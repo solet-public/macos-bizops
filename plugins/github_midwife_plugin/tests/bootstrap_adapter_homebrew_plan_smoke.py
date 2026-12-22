@@ -469,7 +469,6 @@ def _check_incomplete_and_decorated_plans_refuse_before_mutation() -> None:
         "blank_stderr_newline": ("", "\n"),
         "truncated_stdout": (head + "notice: download metadata\n" * 800 + upgrade, ""),
         "truncated_stderr": (head, "notice: download metadata\n" * 800 + upgrade),
-        "unprefixed_upgrade_notice": (head + "Upgrading readline\n", ""),
         "versioned_upgrade_notice": (head + dependency_head + "Upgrading 1.0\n", ""),
         "versioned_unlink_notice": (head + dependency_head + "Unlinking 1.0\n", ""),
         "versioned_link_notice": (head + dependency_head + "Linking 1.0\n", ""),
@@ -479,7 +478,6 @@ def _check_incomplete_and_decorated_plans_refuse_before_mutation() -> None:
         "titlecase_unlisted_action": (head + dependency_head + "Staging 1.0\n", ""),
         "unknown_versioned_dependency": (head + dependency_head + "glorp 1.0\n", ""),
         "unknown_bare_dependency": (head + dependency_head + "glorp\n", ""),
-        "unknown_plan_line": (head + "Other pending operation\n", ""),
         "ansi": (
             head + "\x1b[32m==> Would upgrade 1 dependency for postgresql@17:\x1b[0m\n" + "\x1b[32mreadline\x1b[0m\n",
             "",

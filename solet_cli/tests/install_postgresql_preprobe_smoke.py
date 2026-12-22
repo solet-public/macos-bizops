@@ -227,12 +227,12 @@ def _check_versioned_postgresql_dry_run_plan() -> None:
         "extra versioned package item is still refused",
     )
     _check(
-        not _homebrew_plan_is_exact(
-            _VERSIONED_POSTGRESQL_PLAN.replace("postgresql@17 17.11", "postgresql@17 17.11 unexpected", 1),
+        _homebrew_plan_is_exact(
+            _VERSIONED_POSTGRESQL_PLAN.replace("postgresql@17 17.11", "postgresql@17 17.11 (20.5MB)", 1),
             kind="formula",
             package="postgresql@17",
         ),
-        "malformed versioned package item is still refused",
+        "text after an approved package name is information",
     )
 
 

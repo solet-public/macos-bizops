@@ -19,7 +19,6 @@ _HOMEBREW_GUARD_ENV = {
     "HOMEBREW_NO_INSTALL_CLEANUP": "1",
 }
 _OUTPUT_LIMIT = 16_384
-_VERSIONED_PACKAGE_ITEM = re.compile(r"^(?P<name>[a-z0-9][a-z0-9@._+/-]*)(?:\s+[0-9][A-Za-z0-9@._+/-]*)?$")
 _PACKAGE_HEADER = re.compile(r"^Would install (?P<count>[1-9][0-9]*) (?P<kind>cask|casks|formula|formulas|formulae):$")
 _DEPENDENCY_HEADER = re.compile(r"^Would install (?P<count>[1-9][0-9]*) dependenc(?:y|ies) for (?P<parent>.+):$")
 _UPGRADE_DEPENDENCY_HEADER = re.compile(r"^Would upgrade (?P<count>[1-9][0-9]*) dependenc(?:y|ies) for (?P<parent>.+):$")
@@ -49,6 +48,7 @@ class CommandOutcome:
     stderr: str
     output_complete: bool = True
     upgraded_dependencies: tuple[str, ...] = ()
+    advisory_lines: tuple[str, ...] = ()
 
 
 class CommandExecutionError(AdapterError):
@@ -93,6 +93,7 @@ class _PlanInspection:
     exact: bool
     unrecognized_line: str | None = None
     upgraded_dependencies: tuple[str, ...] = ()
+    advisory_lines: tuple[str, ...] = ()
 
 
 @dataclass
@@ -103,6 +104,7 @@ class _PlanAccumulator:
     block_counts: list[tuple[list[str], int]] = field(default_factory=list)
     current_items: list[str] | None = None
     current_parent: str | None = None
+    advisory_lines: list[str] = field(default_factory=list)
 
     def begin_upgrade(self, line: str, *, package: str, reviewed: frozenset[str]) -> None:
         """Open a ``Would upgrade N dependencies for <parent>:`` block for this plan."""
@@ -132,11 +134,14 @@ class _PlanAccumulator:
             self.dependency_blocks.append((parent, items))
 
     def add_item(self, line: str, *, package: str, reviewed: frozenset[str]) -> None:
-        if self.current_items is None:
-            raise _UnrecognizedPlanLineError(line)
-        name = _plan_item_name(line)
+        # Only the name is judged: what Homebrew prints after it (version, size, arrow) is information.
+        name = line.split(maxsplit=1)[0]
+        if self.current_items is None or _DEPENDENCY_NAME.fullmatch(name) is None:
+            self.current_items = None  # The block ends here; its declared count then decides.
+            self.advisory_lines.append(line)
+            return
         allowed = {package} if self.current_parent is None else reviewed
-        if name is None or name not in allowed:
+        if name not in allowed:
             raise _UnrecognizedPlanLineError(line)
         self.current_items.append(name)
 
@@ -242,15 +247,8 @@ def _known_plan_information(line: str) -> bool:
     return not line or line in _KNOWN_PLAN_INFORMATION or any(pattern.fullmatch(line) is not None for pattern in _KNOWN_PLAN_INFORMATION_PATTERNS)
 
 
-def _plan_item_name(line: str) -> str | None:
-    """Parse the item shape; the requested package or review set supplies identity."""
-
-    package_item = _VERSIONED_PACKAGE_ITEM.fullmatch(line)
-    return None if package_item is None else package_item["name"]
-
-
 def _homebrew_install_items(lines: list[str], *, kind: str, package: str, reviewed_dependencies: frozenset[str]) -> _PlanAccumulator | None:
-    """Accept only requested or reviewed items; expose every unknown line."""
+    """Accept only requested or reviewed items; keep lines outside a block as advisories."""
 
     state = _PlanAccumulator()
     for line in lines:
@@ -264,6 +262,8 @@ def _homebrew_install_items(lines: list[str], *, kind: str, package: str, review
             continue
         state.add_item(line, package=package, reviewed=reviewed_dependencies)
     if any(len(items) != declared_count for items, declared_count in state.block_counts):
+        if state.advisory_lines:
+            raise _UnrecognizedPlanLineError(state.advisory_lines[0])
         return None
     return state
 
@@ -313,7 +313,7 @@ def _inspect_parsed_plan(parsed: _PlanAccumulator, *, package: str) -> _PlanInsp
         return _PlanInspection(False)
     # Formula-required dependency upgrades are part of the install; the names are receipt evidence.
     upgraded = tuple(dict.fromkeys(name for items in parsed.upgrade_blocks for name in items))
-    return _PlanInspection(True, upgraded_dependencies=upgraded)
+    return _PlanInspection(True, upgraded_dependencies=upgraded, advisory_lines=tuple(parsed.advisory_lines))
 
 
 def _has_plan_control_characters(output: str) -> bool:
@@ -323,7 +323,7 @@ def _has_plan_control_characters(output: str) -> bool:
 
 
 def _unsafe_plan_line(output: str) -> str | None:
-    """Return the first unsafe heading or decorated line for bounded reporting."""
+    """Return the first control-character or unrecognized action line for bounded reporting."""
 
     if _has_plan_control_characters(output):
         return next(line for line in output.split("\n") if _has_plan_control_characters(line))
@@ -332,8 +332,6 @@ def _unsafe_plan_line(output: str) -> str | None:
         normalized = line.removeprefix("==> ")
         if _UPGRADE_DEPENDENCY_HEADER.fullmatch(normalized) is not None:
             continue
-        if line.startswith("==> ") and not line.startswith(("==> Would install ", "==> Downloading ")):
-            return line
         if re.search(r"\bwould\b", normalized, flags=re.IGNORECASE) and not normalized.startswith("Would install "):
             return line
     return None
@@ -474,7 +472,7 @@ def run_homebrew_install_required(
         environment=environment,
     )
     _require_homebrew_command_outcome(outcome, label=label, phase="install")
-    outcome = replace(outcome, upgraded_dependencies=inspection.upgraded_dependencies)
+    outcome = replace(outcome, upgraded_dependencies=inspection.upgraded_dependencies, advisory_lines=inspection.advisory_lines)
     if outcome.returncode != 0:
         if _homebrew_package_is_installed(
             runtime,

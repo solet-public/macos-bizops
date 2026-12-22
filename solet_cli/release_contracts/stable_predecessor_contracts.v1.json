@@ -68,6 +68,10 @@
     {
       "flow_source_revision": "1d54a6a27a668d2e3a14dcb5305cea65cc535c49",
       "flow_contract_digest": "sha256:c44e4837c96a059b1361914b94d1693faa5049a7e293e45596713c4437e7f9e0"
+    },
+    {
+      "flow_source_revision": "b2e33679add9f262cb36561ee9bd03b52a5a3ac5",
+      "flow_contract_digest": "sha256:c44e4837c96a059b1361914b94d1693faa5049a7e293e45596713c4437e7f9e0"
     }
   ]
 }

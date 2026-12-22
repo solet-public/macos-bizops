@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import itertools
 import json
 import os
 import re
@@ -24,6 +23,7 @@ HOMEBREW_GUARD_ENV = {
     "HOMEBREW_NO_AUTO_UPDATE": "1",
     "HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK": "1",
     "HOMEBREW_NO_INSTALL_UPGRADE": "1",
+    "HOMEBREW_NO_INSTALL_CLEANUP": "1",
 }
 
 
@@ -304,13 +304,27 @@ def _homebrew_install_items(lines: list[str], acquisition: HomebrewAcquisition) 
         allowed_headers.add(f"Would install {expected_count} formulae:")
     if header not in allowed_headers:
         return None
-    items: list[str] = []
-    for line in lines[install_headers[0] + 1 :]:
-        if line.startswith("Would "):
+    return _homebrew_block_names(lines[install_headers[0] + 1 :])
+
+
+def _homebrew_block_names(followers: list[str]) -> list[str]:
+    """Each item's first word, up to the first line that does not start with a package name; the rest of a line is information."""
+
+    names: list[str] = []
+    for line in followers:
+        if not line or line.startswith(("Downloading ", "Already downloaded: ")):
+            continue
+        name = line.split(maxsplit=1)[0]
+        if _PACKAGE_NAME.fullmatch(name) is None:
             break
-        if line and not line.startswith("==>"):
-            items.append(line)
-    return items
+        names.append(name)
+    return names
+
+
+def _has_control_characters(output: str) -> bool:
+    """Controls and line separators other than the newline can disguise what a plan line says."""
+
+    return any((ord(char) < 32 and char != "\n") or 127 <= ord(char) <= 159 or char in "\u2028\u2029" for char in output)
 
 
 def homebrew_install_plan_error(outcome: CommandOutcome, acquisition: HomebrewAcquisition | str) -> str | None:
@@ -320,7 +334,10 @@ def homebrew_install_plan_error(outcome: CommandOutcome, acquisition: HomebrewAc
         return "Homebrew dry-run did not produce a complete successful plan."
     expected = _homebrew_acquisition(acquisition)
     approved = {expected.name, *expected.approved_closure}
-    lines = [line.strip() for line in f"{outcome.stdout}\n{outcome.stderr}".splitlines()]
+    output = f"{outcome.stdout}\n{outcome.stderr}"
+    if _has_control_characters(output):
+        return "Homebrew dry-run output contains control characters."
+    lines = [line.strip().removeprefix("==> ").strip() for line in output.split("\n")]
     if _has_prohibited_homebrew_mutation(lines, approved):
         return "Homebrew dry-run includes an unapproved package mutation."
     items = _homebrew_install_items(lines, expected)
@@ -338,35 +355,19 @@ def _homebrew_acquisition(acquisition: HomebrewAcquisition | str) -> HomebrewAcq
 
 
 def _has_prohibited_homebrew_mutation(lines: list[str], parents: set[str]) -> bool:
-    """Reject non-install mutations, except formula-required upgrades of the approved closure's dependencies."""
-
-    prohibited = ("Would reinstall", "Would remove", "Would unlink")
-    return any(line.startswith(prohibited) for line in lines) or not _dependency_upgrades_are_reviewed(lines, parents)
-
-
-_UPGRADE_DEPENDENCY_HEADER = re.compile(
-    r"^Would upgrade (?P<count>[1-9][0-9]*) dependenc(?:y|ies) for (?P<parent>.+):$"
-)
-_UPGRADE_ITEM = re.compile(r"^[a-z0-9][a-z0-9@._+/-]*(?:\s+[0-9][A-Za-z0-9@._+/-]*)?$")
-
-
-def _upgrade_block_is_reviewed(header: re.Match[str], followers: list[str]) -> bool:
-    """A block's items run to the next ``Would`` heading and must match its declared count."""
-
-    items = [item for item in itertools.takewhile(lambda line: not line.startswith("Would "), followers) if item]
-    return len(items) == int(header["count"]) and all(_UPGRADE_ITEM.fullmatch(item) for item in items)
-
-
-def _dependency_upgrades_are_reviewed(lines: list[str], parents: set[str]) -> bool:
-    """Allow only complete ``Would upgrade N dependencies for <parent>:`` blocks of the requested closure."""
+    """Reject every announced action except installs and formula-required upgrades of the approved closure's dependencies."""
 
     for index, line in enumerate(lines):
-        if not line.startswith("Would upgrade"):
+        if line.startswith("Would install ") or re.search(r"\bwould\b", line, flags=re.IGNORECASE) is None:
             continue
         header = _UPGRADE_DEPENDENCY_HEADER.fullmatch(line)
-        if header is None or header["parent"] not in parents or not _upgrade_block_is_reviewed(header, lines[index + 1 :]):
-            return False
-    return True
+        if header is None or header["parent"] not in parents or len(_homebrew_block_names(lines[index + 1 :])) != int(header["count"]):
+            return True
+    return False
+
+
+_UPGRADE_DEPENDENCY_HEADER = re.compile(r"^Would upgrade (?P<count>[1-9][0-9]*) dependenc(?:y|ies) for (?P<parent>.+):$")
+_PACKAGE_NAME = re.compile(r"^[a-z0-9][a-z0-9@._+/-]*$")
 
 
 def bounded_command_outcome(

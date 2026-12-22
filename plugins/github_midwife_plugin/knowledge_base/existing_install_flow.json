@@ -181,6 +181,16 @@
       "origin_id": "31bfa93c-fe20-4988-b019-f8186684e88e",
       "manifest_sha256": "fb54226c822265bbc53752a3e195bee8434bf2c0ee0b91137db7a11bac472667",
       "legacy_anchor_id": null
+    },
+    {
+      "repository": "https://github.com/solet-public/macos-bizops.git",
+      "commit": "b2e33679add9f262cb36561ee9bd03b52a5a3ac5",
+      "tree": "0f5967cb68854dddc9be2d88757b3464898e1c98",
+      "provenance_sha256": "c4b05afe0ee76abae384095394b37abc19c171a4839ccabc542a7717ac246c4d",
+      "seed_id": "dd22a7e6-2ded-5d2f-adf3-af9d6d380628",
+      "origin_id": "31bfa93c-fe20-4988-b019-f8186684e88e",
+      "manifest_sha256": "95d5b49ecf9ae731dd2e22e3666f7ee84ad44b0014acd3e88c49f2c020c14361",
+      "legacy_anchor_id": null
     }
   ],
   "source_operation": {

@@ -2,6 +2,21 @@
 
 Newest release first. Earlier releases follow below the divider.
 
+## 2026-12-22 — r76: a fresh install works again with Homebrew 7.0.22
+
+**Solet Manager manager-v0.1.0-r76.**
+
+This release is r75 plus one repair. Nothing else changed.
+
+### Setup
+
+- Homebrew 7.0.22 prints a download size after each package in its install plan. r75 did not recognise such a line and stopped with "Unrecognized Homebrew dry-run line". Setup now reads the package names of the plan and treats the rest of a line as information; a plan that would install, upgrade or remove an unexpected package is still refused.
+- If setup of r75 stopped there, run `brew install postgresql@17 pgvector llama.cpp`. If you selected Codex and have no Node, also run `brew install node`. Then run the same `solet create` command again.
+
+### Known limit
+
+- If you choose the managed fleet and have no tmux, setup still refuses to install it. Run `brew install tmux` first.
+
 ## 2026-12-17 — r75: session supply, an optional engine client for REACH registration, memory recall and work-folder maintenance
 
 **Solet Manager manager-v0.1.0-r75.**

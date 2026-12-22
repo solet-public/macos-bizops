@@ -5,9 +5,12 @@ from __future__ import annotations
 # ruff: noqa: E402
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
+import unittest
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -27,10 +30,10 @@ from github_midwife_plugin.setup_adapter_runtime import (
     SystemRuntime,
     homebrew_install_plan_error,
 )
-from solet_manager.adapters import _homebrew_install_plan_allowed
+from solet_manager.adapters import _homebrew_environment, _homebrew_install_plan_allowed
 
-from bootstrap_adapter.homebrew import homebrew_guard_environment, run_homebrew_install_required
-from bootstrap_adapter.models import PostgresObservation
+from bootstrap_adapter.homebrew import _inspect_homebrew_plan, homebrew_guard_environment, run_homebrew_install_required
+from bootstrap_adapter.models import AdapterRuntime, PostgresObservation
 from bootstrap_adapter.postgres import postgres_install_actions
 
 
@@ -70,6 +73,114 @@ class _RecordingRuntime:
         self.calls.append((command, kwargs))
         stdout = "Would install 1 formula:\npgvector\n" if "--dry-run" in command else ""
         return subprocess.CompletedProcess(command, 0, stdout, "")
+
+
+# Homebrew 7.0.22 dry-run output (uev_5055657ab8ee4519965a7ad0175ed558). The dependency block of llama.cpp uses the same column layout.
+_REAL_POSTGRES = """==> Would install 1 formula:
+postgresql@17 17.12 (20.5MB)
+==> Downloading https://ghcr.io/v2/homebrew/core/postgresql/17/manifests/sha256:0bbfc297
+Already downloaded: /Users/admin/Library/Caches/Homebrew/downloads/0b56.bottle_manifest.json
+==> Would install 3 dependencies for postgresql@17:
+icu4c@79   79.1
+openssl@4  4.1.1
+krb5       1.22.5
+==> Would upgrade 3 dependencies for postgresql@17:
+lz4   1.10.0  -> 1.11.1
+xz    5.8.4   -> 5.8.5
+zstd  1.5.7_1 -> 1.6.0
+"""
+_REAL_LLAMA_CPP = """==> Would install 1 formula:
+llama.cpp 1.2.0 (9MB)
+==> Would install 2 dependencies for llama.cpp:
+libomp  21.1.8
+ggml    0.15.1
+"""
+_REAL_PGVECTOR = """==> Would install 1 formula:
+pgvector 1.0.0 (178.4KB)
+"""
+# (formula, plan, dependency names from brew deps)
+_REAL_PLANS = (
+    ("postgresql@17", _REAL_POSTGRES, ("icu4c@79", "openssl@4", "krb5", "lz4", "xz", "zstd")),
+    ("llama.cpp", _REAL_LLAMA_CPP, ("libomp", "ggml")),
+    ("pgvector", _REAL_PGVECTOR, ()),
+)
+_STDERR_WARNING = "Warning: `$HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK` is set: not checking for outdated\ndependents or dependents with broken linkage!\n"
+
+
+def _layout_variants(plan: str) -> dict[str, str]:
+    """The same plan as Homebrew might print it next time."""
+
+    suffixes = ("(20.5MB)", "(9MB)", "(178.4KB)")
+    other = bare = plan
+    for suffix in suffixes:
+        other = other.replace(suffix, "[bottle, 1.2 GB]")
+        bare = bare.replace(f" {suffix}", "")
+    extra = plan + "==> Summary\nDownload size: 40MB\nHide these hints with `HOMEBREW_NO_ENV_HINTS=1` (see `man brew`).\n"
+    return {"real": plan, "other_suffix": other, "no_suffix": bare, "extra_lines": extra}
+
+
+class ThreeReadersTests(unittest.TestCase):
+    """All three readers judge package names and announced actions, not line layout."""
+
+    def readers(self, name: str, plan: str, dependencies: tuple[str, ...] = ()) -> dict[str, bool]:
+        allowed = {"bootstrap": _inspect_homebrew_plan(f"{plan}\n{_STDERR_WARNING}", kind="formula", package=name, reviewed_dependencies=frozenset(dependencies)).exact}
+        # The other two read no dependency block: no acquisition they are given declares one.
+        if re.search(r"Would install \d+ dependenc", plan) is None:
+            outcome = CommandOutcome(0, False, 1, plan, _STDERR_WARNING)
+            allowed["setup"] = homebrew_install_plan_error(outcome, name) is None
+            allowed["manager"] = _homebrew_install_plan_allowed(f"{plan}\n{_STDERR_WARNING}", name)
+        return allowed
+
+    def test_real_plans_and_other_layouts_pass(self) -> None:
+        for name, plan, dependencies in _REAL_PLANS:
+            for variant, text in _layout_variants(plan).items():
+                with self.subTest(name=name, variant=variant):
+                    allowed = self.readers(name, text, dependencies)
+                    self.assertEqual(allowed, dict.fromkeys(allowed, True))
+
+    def test_every_protection_still_refuses(self) -> None:
+        upgrade = "==> Would upgrade 1 dependency for pgvector:\nxz    5.8.4   -> 5.8.5\n"
+        plan = _REAL_PGVECTOR + upgrade
+        self.assertEqual(self.readers("pgvector", plan, ("xz",)), {"bootstrap": True, "setup": True, "manager": True})
+        refused = {
+            "unapproved_package": plan.replace("pgvector 1.0.0", "unrelated 1.0.0"),
+            "unapproved_extra_item": plan.replace("(178.4KB)\n", "(178.4KB)\nunrelated 1.0 (1MB)\n"),
+            "count_above_names": plan.replace("install 1 formula", "install 2 formulae"),
+            "upgrade_count_mismatch": plan.replace("upgrade 1 dependency", "upgrade 2 dependencies"),
+            "upgrade_foreign_parent": plan.replace("for pgvector", "for unrelated"),
+            "upgrade_not_a_dependency": plan + "==> Would upgrade 1 formula:\nunrelated 1.0 -> 2.0\n",
+            "removal": plan + "==> Would remove: /opt/homebrew/Cellar/unrelated/1.0\n",
+            "uninstall": plan + "==> Would uninstall 1 formula:\nunrelated\n",
+            "unknown_would": plan + "This would replace unrelated\n",
+            "cleanup": plan + "==> Would run `brew cleanup` which has not been run in the last 30 days\n",
+            "control_character": plan.replace("(178.4KB)", "(178.4KB)\x1b[0m"),
+            "cut_off": "==> Would install 1 formula:\n",
+        }
+        for case, text in refused.items():
+            with self.subTest(case=case):
+                allowed = self.readers("pgvector", text, ("xz",))
+                self.assertEqual(allowed, dict.fromkeys(allowed, False))
+        truncated = CommandOutcome(0, False, 1, _REAL_PGVECTOR, "", stdout_truncated=True, stdout_bytes=10_000)
+        self.assertIsNotNone(homebrew_install_plan_error(truncated, "pgvector"))
+
+    def test_unapproved_dependency_and_upgrade_names_refuse(self) -> None:
+        name, plan, dependencies = _REAL_PLANS[0]
+        for unapproved in ("krb5", "xz"):
+            with self.subTest(unapproved=unapproved):
+                reviewed = tuple(item for item in dependencies if item != unapproved)
+                self.assertFalse(_inspect_homebrew_plan(plan, kind="formula", package=name, reviewed_dependencies=frozenset(reviewed)).exact)
+
+    def test_unknown_lines_are_returned_as_advisories(self) -> None:
+        def run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(command, 0, _REAL_PGVECTOR + "Upgrading readline\nOther pending operation\n" if "--dry-run" in command else "installed", "")
+
+        runtime = AdapterRuntime(run=run, which=lambda _name: "/fixture/brew", now=lambda: datetime(2026, 12, 22, tzinfo=UTC), name="fixture", target=Path("/fixture"))
+        outcome = run_homebrew_install_required(runtime, "/fixture/brew", "pgvector", "pgvector")
+        self.assertEqual(outcome.advisory_lines, ("Upgrading readline", "Other pending operation"))
+
+    def test_the_other_two_readers_suppress_implicit_cleanup(self) -> None:
+        self.assertEqual(SystemRuntime(home=Path("/fixture"))._environment(None)["HOMEBREW_NO_INSTALL_CLEANUP"], "1")  # noqa: SLF001
+        self.assertEqual(_homebrew_environment()["HOMEBREW_NO_INSTALL_CLEANUP"], "1")
 
 
 def main() -> int:
@@ -187,6 +298,8 @@ def main() -> int:
             installed = install_profile_allowlist(venv_dir=target / ".venv", target=target, plugin_allowlist=["example_plugin"])
         _check(installed == [], "compliant Genesis package closure is a no-op")
         _check(run.call_count == 0, "compliant Genesis package closure invokes no pip mutation")
+    result = unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromTestCase(ThreeReadersTests))
+    _check(result.wasSuccessful(), "all three readers judge package names and actions, not line layout")
     print("dependency_provisioning_noop_gate OK")
     return 0
 
