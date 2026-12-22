@@ -362,6 +362,8 @@ def test_spawn_watch_transport_succeeds_without_mcp_json_present() -> None:
             solet_name="testhom",
             permission_mode="bypassPermissions",
             mcp_config_path=tmp_dir / "missing.mcp.json",  # never created
+            solet_bin=_executable_stub(tmp_dir / "venv" / "bin", "solet-bridge"),
+            python_executable=str(tmp_dir / "venv" / "bin" / "python3"),
             cwd=tmp_dir,
             run_fn=_confirm_flow_run_fn(calls),
             sleep_fn=lambda _seconds: None,
@@ -457,6 +459,7 @@ def test_spawn_command_and_env_wiring() -> None:
                 "label": "lane-x",
                 "model": "opus",
                 "effort": "high",
+                "provider_env": {"CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION": "true"},
             },
         )
         _check(
@@ -488,8 +491,13 @@ def test_spawn_command_and_env_wiring() -> None:
             "an unspecified transport resolves to the default transport 'watch'",
         )
         pane_command = cmd[-1]
+        _check("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=true" in cmd[:-1], "the incoming suggestion setting reaches tmux")
         _check(
-            pane_command.startswith("unset GIT_CONTROLLER_NAME; sh "),
+            "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false SHELL=/bin/bash exec " in pane_command,
+            "the final Claude exec turns suggestions off despite the provider environment",
+        )
+        _check(
+            pane_command.startswith("unset GIT_CONTROLLER_NAME; /bin/sh "),
             "the stale setting is cleared before the tag emit and exec",
         )
         _check("exec " in pane_command, "the pane command execs into claude after the emit")
@@ -1470,6 +1478,8 @@ def test_real_tmux_spawn_alive_driver_channel_terminate() -> None:
             permission_mode="default",
             transport="mcp",
             mcp_config_path=tmp_dir / ".mcp.json",
+            solet_bin=_executable_stub(tmp_dir / "venv" / "bin", "solet-bridge"),
+            python_executable=str(tmp_dir / "venv" / "bin" / "python3"),
             cwd=tmp_dir,
             run_fn=recording_run,
         )
@@ -1561,6 +1571,8 @@ def test_real_tmux_pane_shell_is_bash() -> None:
             permission_mode="default",
             transport="mcp",
             mcp_config_path=tmp_dir / ".mcp.json",
+            solet_bin=_executable_stub(tmp_dir / "venv" / "bin", "solet-bridge"),
+            python_executable=str(tmp_dir / "venv" / "bin" / "python3"),
             cwd=tmp_dir,
         )
         spec = {

@@ -1,0 +1,2 @@
+# Claude delivery notice marker and event embedding scope.
+ananta/tests/llm/session_ledger/delivery_notice_marker_smoke.py

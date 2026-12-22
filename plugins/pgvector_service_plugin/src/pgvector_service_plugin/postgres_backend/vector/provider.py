@@ -2,8 +2,8 @@
 
 Pool creation is decoupled from this class via the ``pool_builder`` constructor
 parameter.  The local plugin passes ``make_local_pool``; the RDS plugin passes
-its own builder that wires in SSL and Secrets Manager credentials.  The provider
-never branches on environment — it only calls ``pool_builder(config)``.
+its own builder that wires in SSL and Secrets Manager credentials.  The provider never
+branches on environment: it calls ``pool_builder(config)`` (plus search settings for its search pool).
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from typing import Any, Final, cast
 import psycopg
 from ananta.interfaces.state_service_protocol import StateServiceProtocol
 from ananta.services.state_service.read_bounds import MAX_READ_ROWS
-from psycopg import sql
+from psycopg import conninfo, sql
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
@@ -76,26 +76,87 @@ logger = logging.getLogger(__name__)
 # therefore can never return more rows than the cap allows.
 _EXTERNAL_ID_CHUNK: Final[int] = MAX_READ_ROWS
 
+# get_namespace_stats' search_settings for a namespace the search pool does not serve.
+_NO_SEARCH_SETTINGS: Final[dict[str, Any]] = {
+    "hnsw_ef_search": None,
+    "hnsw_iterative_scan": None,
+    "in_force": False,
+}
+# hnsw.iterative_scan exists from pgvector 0.8.0.
+_ITERATIVE_SCAN_SINCE: Final[tuple[int, ...]] = (0, 8, 0)
 
-def make_local_pool(config: PGVectorConfig) -> ConnectionPool:  # type: ignore[type-arg]
+
+def _session_options(settings: dict[str, str]) -> str:
+    """Render settings as ONE libpq ``options`` value of ``-c name=value`` words."""
+    return " ".join(f"-c {name}={value}" for name, value in settings.items())
+
+
+def make_local_pool(config: PGVectorConfig, search_settings: dict[str, str] | None = None) -> ConnectionPool:  # type: ignore[type-arg]
     """Build a plain local connection pool with pgvector type adapters registered.
 
     Pass this as the ``pool_builder`` argument when constructing
-    :class:`PGVectorProvider` for a local (non-RDS) Postgres database.
+    :class:`PGVectorProvider` for a local (non-RDS) Postgres database. Given
+    ``search_settings`` it builds the search pool instead: at most
+    ``hnsw_search_pool_size`` connections that carry those settings as startup
+    options, so a pooled connection keeps them for its whole life. Without it the
+    pool is unchanged and sets nothing.
     """
     from pgvector.psycopg import register_vector  # type: ignore[import-not-found]
 
-    conninfo = (
-        f"host={config.host} port={config.port} dbname={config.database} "
-        f"user={config.user} password={config.password}"
-    )
+    params = f"host={config.host} port={config.port} dbname={config.database} user={config.user} password={config.password}"
+    max_size = config.pool_size
+    if search_settings is not None:
+        # psycopg writes the string, quoting each value as libpq reads it: text appended after an
+        # empty unquoted password would be read as that password.
+        params = conninfo.make_conninfo(params, options=_session_options(search_settings))
+        max_size = config.hnsw_search_pool_size
     return ConnectionPool(  # type: ignore[return-value]
-        conninfo=conninfo,
+        conninfo=params,
         min_size=1,
-        max_size=config.pool_size,
+        max_size=max_size,
         timeout=30,
         configure=register_vector,
     )
+
+
+def _version(text: str | None) -> tuple[int, ...]:
+    """A dotted version as integers; () when absent or not numeric, below any minimum."""
+    try:
+        return tuple(int(part) for part in (text or "").split("."))
+    except ValueError:
+        return ()
+
+
+def _read_search_settings(pool: ConnectionPool, config: PGVectorConfig) -> dict[str, Any]:  # type: ignore[type-arg]
+    """Read the settings in force on one search-pool connection, once, at initialize.
+
+    ADVISORY, never a refusal: when a value is not the config's, is NULL, or
+    pgvector is older than 0.8.0, ONE error line names the wanted and effective
+    values and the provider keeps running with what is in force. pgvector is
+    loaded first, because a startup option for a setting it does not define is
+    dropped (with a server warning) only when it loads. A changed server default
+    is seen after a restart.
+    """
+    with pool.connection() as conn:
+        conn.execute("SELECT '[1]'::vector")
+        row = conn.execute("SELECT current_setting('hnsw.ef_search', true), current_setting('hnsw.iterative_scan', true), (SELECT extversion FROM pg_extension WHERE extname = 'vector')").fetchone()
+    ef_search, iterative_scan, version = row if row is not None else (None, None, None)
+    in_force = ef_search == str(config.hnsw_ef_search) and iterative_scan == config.hnsw_iterative_scan and _version(version) >= _ITERATIVE_SCAN_SINCE
+    if not in_force:
+        logger.error(
+            "PGVector search settings not in force on the search pool of %s: wanted hnsw.ef_search=%s hnsw.iterative_scan=%s on pgvector 0.8.0 or later, effective hnsw.ef_search=%s hnsw.iterative_scan=%s on pgvector %s; searches run with the effective values",
+            config.hnsw_search_namespaces,
+            config.hnsw_ef_search,
+            config.hnsw_iterative_scan,
+            ef_search,
+            iterative_scan,
+            version,
+        )
+    return {
+        "hnsw_ef_search": ef_search,
+        "hnsw_iterative_scan": iterative_scan,
+        "in_force": in_force,
+    }
 
 
 class PGVectorProvider:
@@ -106,7 +167,7 @@ class PGVectorProvider:
         config: PGVectorConfig,
         plugin_namespace: str,
         *,
-        pool_builder: Callable[[PGVectorConfig], ConnectionPool],  # type: ignore[type-arg]
+        pool_builder: Callable[..., ConnectionPool],  # type: ignore[type-arg]
         state_service: StateServiceProtocol,
     ) -> None:
         self.config = config
@@ -114,13 +175,15 @@ class PGVectorProvider:
         self._pool_builder = pool_builder
         self._state_service = state_service
         self._pool: ConnectionPool | None = None  # type: ignore[type-arg]
+        self._search_pool: ConnectionPool | None = None  # type: ignore[type-arg]
+        self._search_settings: dict[str, Any] = _NO_SEARCH_SETTINGS
         self._initialized = False
 
     def initialize(self) -> None:
-        """Initialize connection pool and register pgvector types.
+        """Initialize the default pool and, for a non-empty hnsw_search_namespaces, the search pool.
 
         Raises:
-            RuntimeError: If initialization fails.
+            RuntimeError: If initialization fails; both pools are closed first.
         """
         if self._initialized:
             return
@@ -131,15 +194,22 @@ class PGVectorProvider:
             with self._pool.connection() as conn:
                 conn.execute("SELECT 1")
 
+            if self.config.hnsw_search_namespaces:
+                self._search_pool = self._pool_builder(self.config, self.config.hnsw_search_settings())
+                self._search_settings = _read_search_settings(self._search_pool, self.config)
+
             self._initialized = True
             logger.debug(
                 "PGVectorProvider initialized: %s:%s/%s",
-                self.config.host, self.config.port, self.config.database,
+                self.config.host,
+                self.config.port,
+                self.config.database,
             )
 
         except Exception as e:
             error_msg = f"Failed to initialize PGVectorProvider: {e}"
             logger.error(error_msg)
+            self.close()
             raise RuntimeError(error_msg) from e
 
     @contextmanager
@@ -174,9 +244,7 @@ class PGVectorProvider:
         return int(list(dimensions)[0])
 
     def _check_dimension_compatibility(self, namespace: str, new_dim: int) -> None:
-        existing_check_result = self._state_service.read_state(
-            namespace=namespace, query={KEY_TABLE: TABLE_EMBEDDINGS, KEY_LIMIT: 1}
-        )
+        existing_check_result = self._state_service.read_state(namespace=namespace, query={KEY_TABLE: TABLE_EMBEDDINGS, KEY_LIMIT: 1})
         if existing_check_result.get(KEY_ACTION_STATUS) != STATUS_COMPLETED:
             return
         data = cast(dict[str, Any], existing_check_result.get(KEY_DATA, {}))
@@ -184,9 +252,7 @@ class PGVectorProvider:
         if records:
             existing_dim = records[0].get(COLUMN_DIMENSION)
             if existing_dim != new_dim:
-                raise ValueError(
-                    f"Dimension mismatch: namespace has {existing_dim}, trying to insert {new_dim}"
-                )
+                raise ValueError(f"Dimension mismatch: namespace has {existing_dim}, trying to insert {new_dim}")
 
     def _prepare_vector_records(self, vectors: list[dict[str, Any]]) -> list[dict[str, Any]]:
         records_to_insert = []
@@ -206,9 +272,7 @@ class PGVectorProvider:
             records_to_insert.append(record)
         return records_to_insert
 
-    def _execute_vector_insert(
-        self, namespace: str, records: list[dict[str, Any]]
-    ) -> dict[str, Any]:
+    def _execute_vector_insert(self, namespace: str, records: list[dict[str, Any]]) -> dict[str, Any]:
         write_result = self._state_service.write_state(
             namespace=namespace,
             data={KEY_TABLE: TABLE_EMBEDDINGS, KEY_RECORDS: records},
@@ -220,7 +284,6 @@ class PGVectorProvider:
         result_data = cast(dict[str, Any], data.get(KEY_RESULT, {}))
         inserted_ids = cast(list[str], result_data.get(KEY_GENERATED_IDS, []))
         return {KEY_INSERTED_IDS: inserted_ids, KEY_COUNT: len(inserted_ids)}
-
 
     def get_vector(self, namespace: str, vector_id: str) -> dict[str, Any]:
         """Retrieve a vector by ID using StateService."""
@@ -271,7 +334,6 @@ class PGVectorProvider:
             logger.error("Failed to get vector: %s", e)
             raise RuntimeError(f"Vector retrieval failed: {e}") from e
 
-
     def delete_vectors(
         self,
         namespace: str,
@@ -312,18 +374,13 @@ class PGVectorProvider:
 
     def delete_all_in_namespace(self, namespace: str) -> dict[str, Any]:
         """Hard-delete every row in {schema}.{namespace}{TABLE_SUFFIX}."""
-        table_name = qualified_table(
-            self.config.schema_name, f"{namespace}{TABLE_SUFFIX}"
-        )
+        table_name = qualified_table(self.config.schema_name, f"{namespace}{TABLE_SUFFIX}")
         sql_result = self._state_service.execute_sql(
             sql_query=f"DELETE FROM {table_name}",
             sql_params=None,
         )
         if sql_result.get(KEY_ACTION_STATUS) != STATUS_COMPLETED:
-            raise RuntimeError(
-                f"delete_all_in_namespace({namespace}) failed: "
-                f"{sql_result.get(KEY_ERROR)}"
-            )
+            raise RuntimeError(f"delete_all_in_namespace({namespace}) failed: {sql_result.get(KEY_ERROR)}")
         data = cast(dict[str, Any], sql_result.get(KEY_DATA, {}))
         deleted = cast(int, data.get("rowcount", data.get(KEY_DELETED_COUNT, 0)))
         return {KEY_DELETED_COUNT: deleted}
@@ -425,17 +482,9 @@ class PGVectorProvider:
             records = cast(list[dict[str, Any]], data.get(KEY_RECORDS, []))
             present.update(str(row.get(COLUMN_EXTERNAL_ID)) for row in records)
 
-        return {
-            KEY_MISSING: [
-                eid
-                for eid in dict.fromkeys(candidate_external_ids)
-                if str(eid) not in present
-            ]
-        }
+        return {KEY_MISSING: [eid for eid in dict.fromkeys(candidate_external_ids) if str(eid) not in present]}
 
-    def update_metadata(
-        self, namespace: str, vector_id: str, metadata: dict[str, Any]
-    ) -> dict[str, Any]:
+    def update_metadata(self, namespace: str, vector_id: str, metadata: dict[str, Any]) -> dict[str, Any]:
         """Update vector metadata using StateService."""
         try:
             metadata_json = json.dumps(metadata)
@@ -470,7 +519,6 @@ class PGVectorProvider:
             logger.error("Failed to update metadata: %s", e)
             raise RuntimeError(f"Metadata update failed: {e}") from e
 
-
     def search_similar(
         self,
         namespaces: list[str],
@@ -479,9 +527,17 @@ class PGVectorProvider:
         filters: dict[str, Any] | None = None,
         distance_metric: DistanceMetric = DEFAULT_DISTANCE_METRIC,
     ) -> dict[str, Any]:
-        """Search for similar vectors (delegates to the extracted search module)."""
+        """Search for similar vectors (delegates to the extracted search module).
+
+        A first namespace in hnsw_search_namespaces is searched on the search pool,
+        with its settings; any other on the default pool, with pgvector's defaults.
+        """
+        on_search_pool = bool(namespaces) and namespaces[0] in self.config.hnsw_search_namespaces
+        pool = self._search_pool if on_search_pool else self._pool
+        if pool is None:
+            raise RuntimeError("Provider not initialized")
         return run_similarity_search(
-            self._state_service,
+            pool.connection(),
             self.config.schema_name,
             namespaces,
             query_vector,
@@ -489,7 +545,6 @@ class PGVectorProvider:
             filters,
             distance_metric,
         )
-
 
     def list_namespaces(self) -> dict[str, Any]:
         """Return the plugin namespace this provider serves."""
@@ -508,9 +563,7 @@ class PGVectorProvider:
                             MAX(created_at) as newest_created
                         FROM {}
                         WHERE (is_deleted IS NULL OR is_deleted = %s)
-                    """).format(
-                        sql.Identifier(self.config.schema_name, f"{namespace}{TABLE_SUFFIX}")
-                    ),
+                    """).format(sql.Identifier(self.config.schema_name, f"{namespace}{TABLE_SUFFIX}")),
                     (DELETED_FLAG_ACTIVE,),
                 )
                 row = cur.fetchone()
@@ -521,12 +574,9 @@ class PGVectorProvider:
                 return {
                     KEY_VECTOR_COUNT: row[KEY_VECTOR_COUNT],
                     KEY_DIMENSIONS: row[KEY_DIMENSIONS],
-                    KEY_OLDEST_CREATED: (
-                        row[KEY_OLDEST_CREATED].isoformat() if row[KEY_OLDEST_CREATED] else None
-                    ),
-                    KEY_NEWEST_CREATED: (
-                        row[KEY_NEWEST_CREATED].isoformat() if row[KEY_NEWEST_CREATED] else None
-                    ),
+                    KEY_OLDEST_CREATED: (row[KEY_OLDEST_CREATED].isoformat() if row[KEY_OLDEST_CREATED] else None),
+                    KEY_NEWEST_CREATED: (row[KEY_NEWEST_CREATED].isoformat() if row[KEY_NEWEST_CREATED] else None),
+                    "search_settings": dict(self._search_settings if namespace in self.config.hnsw_search_namespaces else _NO_SEARCH_SETTINGS),
                 }
 
         except ValueError:
@@ -535,11 +585,16 @@ class PGVectorProvider:
             logger.error("Failed to get namespace stats: %s", e)
             raise RuntimeError(f"Namespace stats retrieval failed: {e}") from e
 
-
     def close(self) -> None:
-        """Close connection pool and release resources."""
-        if self._pool:
-            self._pool.close()
-            self._pool = None
-            self._initialized = False
-            logger.debug("PGVectorProvider closed")
+        """Close the search pool and the default pool, and release resources."""
+        search_pool, pool = self._search_pool, self._pool
+        self._search_pool = self._pool = None
+        self._search_settings = _NO_SEARCH_SETTINGS
+        self._initialized = False
+        try:
+            if search_pool is not None:
+                search_pool.close()
+        finally:
+            if pool is not None:
+                pool.close()
+                logger.debug("PGVectorProvider closed")

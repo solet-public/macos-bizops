@@ -4,7 +4,9 @@ Provides flow management and status tracking operations.
 """
 
 import logging
-from typing import Any, Protocol, runtime_checkable
+from datetime import UTC, datetime
+from functools import partial
+from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 from ananta.core.domain.constants import (
     KEY_ACTION_STATUS,
@@ -13,7 +15,11 @@ from ananta.core.domain.constants import (
     STATUS_COMPLETED,
     STATUS_ERROR,
 )
+from ananta.core.services.call_context import CallContext
 from ananta.interfaces.state_service_protocol import StateServiceProtocol
+
+if TYPE_CHECKING:
+    from ananta.services.flow_service.action_history_archive_run import ArchiveStore
 
 logger = logging.getLogger(__name__)
 
@@ -36,16 +42,77 @@ class FlowManagerProtocol(Protocol):
 class FlowService:
     """Flow service for creating and tracking flows."""
 
-    def __init__(self, flow_manager: FlowManagerProtocol, state_service: StateServiceProtocol):
+    def __init__(self, flow_manager: FlowManagerProtocol, state_service: StateServiceProtocol, *, app_home: str | None = None):
         """Initialize flow service.
 
         Args:
             flow_manager: FlowManager instance for flow creation
             state_service: State service instance for database access
+            app_home: APP_HOME; the action-history archive is written under its data/history/action-history
         """
         self.flow_manager = flow_manager
         self.state_service = state_service
+        self.app_home = app_home
         self.namespace = "core"
+
+    def archive_closed_action_history(
+        self,
+        month: str | None = None,
+        floor: bool = False,
+        confirm: bool = False,
+        budget_seconds: float = 20.0,
+        after: list[str] | None = None,
+        *,
+        call_context: CallContext | None = None,
+    ) -> dict[str, Any]:
+        """Preview (default) or write one bounded batch of the action-history archive; operator-only.
+
+        Writes only files under ``<app_home>/data/history/action-history`` and deletes nothing.
+        """
+        from ananta.services.flow_service.action_history_archive_run import archive_root, run
+
+        if call_context is None or not call_context.is_operator_principal:
+            raise PermissionError("archive_closed_action_history requires an operator/operator-equivalent principal")
+        if not self.app_home:
+            raise RuntimeError("archive_closed_action_history has no archive root: FlowService was built without app_home; it ends when ServiceManager passes APP_HOME")
+        now = datetime.now(UTC).replace(tzinfo=None)  # naive UTC, as the action tables store it
+        state = cast("ArchiveStore", self.state_service)
+        return run(state, archive_root(self.app_home), month=month, floor=floor, confirm=confirm, budget_seconds=budget_seconds, after=after, now=now)
+
+    def prune_archived_action_history(
+        self,
+        month: str | None = None,
+        confirm: bool = False,
+        budget_seconds: float = 20.0,
+        after: list[str] | None = None,
+        *,
+        call_context: CallContext | None = None,
+    ) -> dict[str, object]:
+        """Preview or remove receipt-verified closed-flow history as an operator."""
+        from ananta.core.actions.action_history_archive import live_flow_digest, receipt_for
+        from ananta.core.actions.action_history_prune import BATCH_FLOWS, run
+        from ananta.core.actions.action_history_retention import select_flows
+        from ananta.services.flow_service.action_history_archive_run import _Datetimes, archive_root
+
+        if call_context is None or not call_context.is_operator_principal:
+            raise PermissionError("prune_archived_action_history requires an operator/operator-equivalent principal")
+        if not self.app_home:
+            raise RuntimeError("prune_archived_action_history has no archive root; ServiceManager must supply APP_HOME")
+        now = datetime.now(UTC).replace(tzinfo=None)
+        state = self.state_service
+        root = archive_root(self.app_home)
+        select_page = partial(select_flows, _Datetimes(cast("ArchiveStore", state)), now=now, page_size=BATCH_FLOWS)
+        return run(
+            state,
+            partial(receipt_for, root),
+            partial(live_flow_digest, state),
+            select_page,
+            now=now,
+            month=month,
+            confirm=confirm,
+            budget_seconds=budget_seconds,
+            after=after,
+        )
 
     def create_flow(
         self,

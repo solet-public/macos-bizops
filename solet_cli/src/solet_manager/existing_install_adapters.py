@@ -29,6 +29,7 @@ from .adapter_protocol import (
 from .adapter_validation import bounded_redacted
 from .errors import AdapterError, AdapterMissingError, AdapterProtocolError, StateConflictError
 from .existing_install_bundle import EXISTING_OPERATIONS, ExistingOperation
+from .keychain_metadata_probe import read_keychain_metadata
 from .models import CheckpointStatus, JsonValue
 from .reconciliation_request import ReconciliationOutcome, parse_reconciliation_response
 
@@ -69,8 +70,6 @@ BRIDGE_WRITE_KINDS = frozenset({"migration", "knowledge"})
 #: Kinds the doctor may invoke; ``health`` is the bridge's own subcommand (``bridge_health``).
 BRIDGE_READ_KINDS = frozenset({"migration.read", "knowledge.read", "self_deployment.attest", "health"})
 PS_VECTOR = ("/bin/ps", "-axo", "pid=,lstart=,command=")
-_SECURITY = "/usr/bin/security"
-_SECURITY_TIMEOUT_SECONDS = 10
 _OPERATIONS_BY_REF = {item.operation_ref: item for item in EXISTING_OPERATIONS}
 _BRIDGE_TIMEOUT_SECONDS = 120
 _LAUNCHCTL = "/bin/launchctl"
@@ -268,17 +267,12 @@ def run_ps(timeout_seconds: int = 30) -> subprocess.CompletedProcess[str]:
 
 
 def run_security_metadata(service: str, account: str) -> subprocess.CompletedProcess[str]:
-    """Keychain metadata only -- never ``-w`` -- so no secret value is read (doctor_credential_copy_census precedent)."""
-    if not service or not account or service.startswith("-") or account.startswith("-"):
-        raise StateConflictError("keychain metadata probe requires a plain service and account")
-    return subprocess.run(  # noqa: S603 - closed vector; the two arguments are inventory identities
-        (_SECURITY, "find-generic-password", "-s", service, "-a", account),
-        capture_output=True,
-        check=False,
-        text=True,
-        timeout=_SECURITY_TIMEOUT_SECONDS,
-        stdin=subprocess.DEVNULL,
-    )
+    """Keychain metadata only -- never ``-w`` -- so no secret value is read; the one spawn site is ``keychain_metadata_probe``.
+
+    A read without ``-w`` can still prompt on an item whose access list does not trust ``/usr/bin/security``, so the probe
+    refuses in a test process and a test stubs this seam (``RuntimeSeams(run_security=...)``) instead.
+    """
+    return read_keychain_metadata(service, account)
 
 
 def _run_bridge(argv: tuple[str, ...], registry: ExistingInstallAdapterRegistry, timeout_seconds: int) -> dict[str, JsonValue]:

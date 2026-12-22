@@ -69,6 +69,8 @@ def _spawn(
     instance: str,
     *,
     label: str = "lbl-usage",
+    asker: str = "",
+    kind: str = "",
     runtime: str = "claude_code",
     model: str = "dispatch-model",
     effort: str = "medium",
@@ -84,6 +86,8 @@ def _spawn(
             model=model,
             effort=effort,
             label=label,
+            asker=asker,
+            kind=kind,
             workspace=f"/work/{instance}",
         ),
     )
@@ -240,7 +244,7 @@ def _assert_verb_registered() -> None:
     metadata = getattr(method, "_platform_process_metadata", None)
     parameters = getattr(metadata, "parameters", {})
     _check(
-        callable(method) and set(parameters) == {"label", "agent_instance_id"},
+        callable(method) and set(parameters) == {"label", "agent_instance_id", "asker", "kind"},
         "VERB_REGISTERED_ON_PLUGIN_WITH_DECLARED_PARAMETERS",
     )
 
@@ -275,7 +279,13 @@ def _assert_id_arguments() -> None:
     module = _module()
     state, _raw = _state()
     retired_filter = "_".join(("unit", "id"))
-    for params in ({}, {"label": "lbl-usage", "agent_instance_id": "agi-usage"}, {retired_filter: "retired-input"}):
+    refused_inputs: tuple[dict[str, str], ...] = (
+        {},
+        {"label": "lbl-usage", "agent_instance_id": "agi-usage"},
+        {"agent_instance_id": "agi-usage", "asker": "asker-a"},
+        {retired_filter: "retired-input"},
+    )
+    for params in refused_inputs:
         try:
             module.read_label_usage(state, params, totals_reader=lambda **_kw: {}, now=NOW)
         except module.UsageVerbError as exc:
@@ -319,6 +329,85 @@ def _assert_label_read_totals() -> None:
         unmatched["coverage"] == "none" and unmatched["sessions"] == [] and "managed_session_not_found" in unmatched["notes"]["advisories"],
         "LABEL_MATCHED_EXACTLY_AS_STORED",
     )
+
+
+_SUM_FIELDS = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens", "reasoning_output_tokens", "tool_calls")
+
+
+def _summed_from_sessions(answer: Mapping[str, Any]) -> dict[str, int]:
+    """The test's own sum over every session's observed usage, field by field."""
+    return {field: sum(int(item["usage"][field] or 0) for session in answer["sessions"] for item in session["observed"]) for field in _SUM_FIELDS}
+
+
+def _asker_label_fixture() -> tuple[StateManagementInterface, list[dict[str, Any]]]:
+    state, raw = _state()
+    fixtures = (
+        ("agi-a-alpha-0", "asker-a", "alpha", 10, 5),
+        ("agi-a-alpha-1", "asker-a", "alpha", 20, 10),
+        ("agi-a-alpha-2", "asker-a", "alpha", 30, 15),
+        ("agi-a-beta-0", "asker-a", "beta", 40, 20),
+        ("agi-b-alpha-0", "asker-b", "alpha", 999, 999),
+    )
+    totals: list[dict[str, Any]] = []
+    for instance, asker, label, input_tokens, output_tokens in fixtures:
+        runtime_id = f"runtime-{instance}"
+        _spawn(state, raw, instance, label=label, asker=asker)
+        _mapping(state, instance, runtime_id)
+        totals.append(_total(runtime_id, usage=_usage(input_tokens=input_tokens, output_tokens=output_tokens)))
+    return state, totals
+
+
+def _assert_usage_by_asker_and_label_is_the_sum() -> None:
+    """The returned total equals the sum of the joined sessions' observed usage."""
+    name = "USAGE_BY_ASKER_AND_LABEL_IS_THE_SUM_OF_ITS_SESSIONS"
+    state, totals = _asker_label_fixture()
+    answer = _unit(state, {"asker": "asker-a", "label": "alpha"}, totals)
+    total = answer.get("total", {})
+    joined = {row["agent_instance_id"] for row in answer["sessions"]}
+    _check(answer["coverage"] == "full" and joined == {"agi-a-alpha-0", "agi-a-alpha-1", "agi-a-alpha-2"}, name)
+    summed = _summed_from_sessions(answer)
+    _check(total.get("sessions") == 3 and total.get("usage") == summed, name)
+    _check(summed["input_tokens"] == 60 and summed["output_tokens"] == 30, name)
+    by_asker = _unit(state, {"asker": "asker-a"}, totals)
+    _check(len(by_asker["sessions"]) == 4 and by_asker["total"]["usage"]["input_tokens"] == 100, name)
+    other = _unit(state, {"asker": "asker-b", "label": "alpha"}, totals)
+    _check(len(other["sessions"]) == 1 and other["total"]["usage"]["input_tokens"] == 999, name)
+    missing = _unit(state, {"asker": "asker-a", "label": "gamma"}, totals)
+    zero = {"sessions": 0, "usage": dict.fromkeys(_SUM_FIELDS, 0), "priced_usd": None, "unpriced_tuples": 0}
+    _check(missing["coverage"] == "none" and "managed_session_not_found" in missing["notes"]["advisories"] and missing["total"] == zero, name)
+
+
+def _assert_selector_combinations_are_validated() -> None:
+    """One instance id alone, or any AND of asker, label and kind; nothing else."""
+    name = "USAGE_SELECTOR_COMBINATIONS_ARE_VALIDATED"
+    module = _module()
+    state, _raw = _state()
+    accepted: tuple[dict[str, str], ...] = (
+        {"agent_instance_id": "agi-usage"},
+        {"asker": "asker-a"},
+        {"label": "alpha"},
+        {"kind": "worker"},
+        {"asker": "asker-a", "label": "alpha", "kind": "worker"},
+    )
+    for params in accepted:
+        answer = module.read_label_usage(state, params, totals_reader=lambda **_kw: {}, now=NOW)
+        _check("total" in answer, name)
+    retired_filter = "_".join(("unit", "id"))
+    refused: tuple[dict[str, str], ...] = (
+        {},
+        {"agent_instance_id": "agi-usage", "asker": "asker-a"},
+        {"agent_instance_id": "agi-usage", "label": "alpha"},
+        {retired_filter: "retired-input"},
+    )
+    for params in refused:
+        try:
+            module.read_label_usage(state, params, totals_reader=lambda **_kw: {}, now=NOW)
+        except module.UsageVerbError as exc:
+            _check(exc.code == "parameter_invalid", name)
+        else:
+            raise AssertionError(name)
+    declared = set(AgentMessagingPlugin.read_label_usage._platform_process_metadata.parameters)  # pyright: ignore[reportFunctionMemberAccess]
+    _check(declared == {"label", "agent_instance_id", "asker", "kind"}, name)
 
 
 def _assert_estimate_uses_observed_model() -> None:
@@ -384,6 +473,8 @@ ASSERTIONS: tuple[tuple[str, Callable[[], None]], ...] = (
     ("LABEL_READ_RETURNS_THE_LABELLED_SESSIONS_PER_SESSION_TOTALS", _assert_label_read_totals),
     ("ESTIMATE_COMES_FROM_THE_OBSERVED_MODEL_AND_EFFORT", _assert_estimate_uses_observed_model),
     ("USAGE_RESULT_OMITS_RETIRED_FIELD", _assert_retired_result_field_is_absent),
+    ("USAGE_BY_ASKER_AND_LABEL_IS_THE_SUM_OF_ITS_SESSIONS", _assert_usage_by_asker_and_label_is_the_sum),
+    ("USAGE_SELECTOR_COMBINATIONS_ARE_VALIDATED", _assert_selector_combinations_are_validated),
 )
 
 

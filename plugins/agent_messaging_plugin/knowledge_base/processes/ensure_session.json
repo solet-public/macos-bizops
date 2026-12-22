@@ -1,0 +1,44 @@
+{
+  "process_key": "plugin::agent_messaging_plugin::ensure_session",
+  "display_name": "Ensure one exact managed session start (solet.session_supply.v1)",
+  "description": "Admits at most one managed session per (asker, label) and answers the same stored decision every time that key is presented again: after a lost reply, a concurrent retry, a solet restart, or the session's end. It never allocates a second session for the key. Contract solet.session_supply.v1, exact-start half. Synchronous: the reply is the decision, and the host launch then runs on the solet's launch worker. Arguments: every spawn_session field except spawned_by_instance_id (agent_runtime, model, effort, workspace and first_message required; kind, permission_mode, allowed_tools, allow_askuserquestion, host, visibility, local_name, report_by_seconds, transport, provider_env and degraded_hooks_acknowledged optional), plus asker and label (required, nonblank; asker is stripped and label is kept verbatim) and invocation_digest (required: the caller's token for this exact invocation, 1 to 128 printable ASCII characters with no spaces, compared byte for byte). The solet computes request_digest as 'sha256:' plus the hex SHA-256 of the canonical JSON (sorted keys, no spaces, UTF-8 kept, no NaN) of {spec 'solet.session_supply.request.v1'; agent_runtime, model, effort, workspace, kind, host, visibility, local_name, permission_mode and transport as given, absent equal to empty; asker stripped; label verbatim; first_message_sha256; allowed_tools null when omitted, else sorted and unique; allow_askuserquestion and degraded_hooks_acknowledged, absent false; report_by_seconds, absent 0; provider_env_keys sorted}. provider_env values and server context never enter it. Every reply carries contract, kind, supplier {solet, release} (release null for a checkout), observed_at and requested {asker, label, invocation_digest, request_digest}. Reply kinds: acknowledged adds committed {asker, label, invocation_digest, request_digest, decision 'started', session_ref (the agent_instance_id), start_receipt (the claim id, prefix ssc_)} and already_started (false only for the call that admitted the start). refused adds committed (decision 'refused', session_ref null), fact {kind 'refused', fact_id, fact_version 1, payload_canonical (canonical JSON of the original typed refusal {code, message, data}), digest ('sha256:' over payload_canonical), session_ref null} and never_started {claim_id, session_allocated false}. A refusal is definitive: field and workspace refusals, host refusals, provider_env refusals, model_off, limit_reached and local_name_already_held are stored once and returned byte-equal on every later presentation, even after the cause is gone; a new attempt needs a new label. conflicting adds committed, field (invocation_digest, checked first, or request_digest), committed_value and observed_value; nothing is allocated. pending writes nothing and settles nothing: reason launch_busy (the solet launch slot is held by an active launch; detail.owner names it), retry_exhausted (counted sessions changed during three limit rechecks) or launch_owner_unproven (this process cannot read its own start token). The claim and its 'spawning' managed_session row commit in one transaction before any host effect. The launch records launch_started_at on the claim immediately before the host driver is called. Every exit that recorded no start fences the claim (launch_abandoned_at) and ends the row 'terminated' with end_reason failed ('host launch never began'), so an acknowledged start whose launch never ran always ends. The claim and the persisted launch job hold neither provider_env values nor the first_message text (only its sha256). spawn_session is unchanged, and a claimed session is an ordinary managed_session row that list_sessions and session_status report. Known residual: a host driver that creates the host and then raises before returning its identity leaves the row 'spawning' with launch_started_at set and no host_ref; nothing ends it automatically, and an explicit terminate_session or retire_session ends it.",
+  "embedding_description": "Start a managed session exactly once per asker and action label: the first call stores a start or refusal before any host effect, and every retry, lost reply, restart or call after the session ended returns that same decision without a new start. A changed invocation or request digest returns a conflict.",
+  "processor_policy_category": "edge",
+  "result_processor_customizations": {
+    "action_label": "Exact session start decided",
+    "result_type": "ensure_session_result",
+    "result_description": "kind is acknowledged (committed.session_ref is the admitted instance), refused (fact holds the stored refusal; no session exists), conflicting (field names the digest that differs from the stored one) or pending (nothing was written; present the same request again). requested echoes this call's identity; committed echoes the stored decision.",
+    "presentation_guidance": "Lead with kind. For acknowledged give committed.session_ref and already_started. For refused give the code inside fact.payload_canonical and state that no session exists. For conflicting name the field and both values. For pending give reason and state that nothing was written or settled.",
+    "output_action_guidance": "acknowledged and refused are stored facts: re-presenting the same request returns the same bytes. pending is not a decision: re-present the same asker, label, invocation_digest and fields later. A failure envelope is not a decision either: re-present to read whatever was stored."
+  },
+  "error_processor_customizations": {
+    "action_context": "The request is shape-checked first; then the stored claim for (asker, label) is read. Only when none is stored does the call reserve the solet launch slot, decide admission and write a claim.",
+    "error_interpretation": "session_supply_request_invalid: a field has the wrong type, asker or label is blank, or invocation_digest is not 1 to 128 printable ASCII characters without spaces; the message names every malformed field and nothing was written. missing_flow_context: the call carried no session or flow context, which the launch job needs. session_supply_failed: the decision or the launch hand-off failed. A start whose claim committed before the failure is still the stored decision, and its row was ended FAILED when the launch never began. state_service_unavailable: the state service or async job manager is not bound.",
+    "recovery_guidance": "Fix a malformed field and call again. After session_supply_failed or a transport fault, re-present the identical request: it returns the stored decision if one was committed, or decides once if none was."
+  },
+  "arguments": {
+    "required": [
+      "asker",
+      "label",
+      "invocation_digest",
+      "agent_runtime",
+      "model",
+      "effort",
+      "workspace",
+      "first_message"
+    ],
+    "optional": [
+      "kind",
+      "permission_mode",
+      "allowed_tools",
+      "allow_askuserquestion",
+      "host",
+      "visibility",
+      "local_name",
+      "report_by_seconds",
+      "transport",
+      "provider_env",
+      "degraded_hooks_acknowledged"
+    ]
+  }
+}

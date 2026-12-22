@@ -1,8 +1,8 @@
-"""Ordered operator rules, atomic correction, and policy-aware catalog writes.
+"""Ordered rules, atomic correction, and policy-aware catalog writes.
 
-No telemetry participates. The singleton's ordinary updated_at compare-and-set
-is shared by policy edits and catalog insertion so a new cell cannot commit
-using an obsolete rule. History uses the catalog's existing audit tables.
+The singleton's ordinary updated_at compare-and-set is shared by policy edits
+and catalog insertion so a new cell cannot commit using an obsolete rule.
+History uses the catalog's existing audit tables.
 
 A rule carries an ``enabled`` opinion, a preference ``weight`` opinion, or both.
 Each opinion resolves on its own, last matching rule winning: a weight rule
@@ -17,6 +17,7 @@ import json
 import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from hashlib import sha256
 from math import isfinite
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
@@ -38,6 +39,7 @@ _DIMENSIONS = frozenset({"provider", "runtime", "model_family_prefix", "model", 
 _RULE_KEYS = frozenset({"id", "selector", "enabled", "weight", "kind", "words", "ends_at"})
 DEFAULT_WEIGHT = 1.0
 DEFAULT_WEIGHT_PROVENANCE = "default_weight"
+_SOLET_RULE_SUFFIX = "(written by the solet)"
 logger = logging.getLogger(__name__)
 
 
@@ -108,7 +110,7 @@ def _lapsed(rule: CellRule, now: datetime) -> bool:
     return rule.ends_at is not None and datetime.fromisoformat(rule.ends_at) <= now
 
 
-def _applies(rule: CellRule, kind: str | None, now: datetime) -> bool:
+def applies(rule: CellRule, kind: str | None, now: datetime) -> bool:
     """A missing kind is global; a named kind applies only to that request.
 
     The end is exclusive: at the end instant the rule has already lapsed.
@@ -197,7 +199,7 @@ def decision(policy: CellPolicy, cell: dict[str, Any], kind: str | None = None, 
     enabled, provenance = True, "default_on"
     moment = now if now is not None else _now()
     for rule in policy.rules:
-        if rule.enabled is not None and _applies(rule, kind, moment) and matches(rule.selector, cell):
+        if rule.enabled is not None and applies(rule, kind, moment) and matches(rule.selector, cell):
             enabled, provenance = rule.enabled, rule.id
     return enabled, provenance
 
@@ -207,7 +209,7 @@ def preference(policy: CellPolicy, cell: dict[str, Any], kind: str | None = None
     weight, provenance = DEFAULT_WEIGHT, None
     moment = now if now is not None else _now()
     for rule in policy.rules:
-        if rule.weight is not None and _applies(rule, kind, moment) and matches(rule.selector, cell):
+        if rule.weight is not None and applies(rule, kind, moment) and matches(rule.selector, cell):
             weight, provenance = rule.weight, rule.id
     return weight, provenance
 
@@ -305,7 +307,7 @@ def _next_rules(policy: CellPolicy, params: dict[str, Any]) -> tuple[tuple[CellR
     return _set_rule(policy, params, index)
 
 
-def _audit_run(txn: StateTransaction, previous: CellPolicy, rules: tuple[CellRule, ...], actor: str, reason: str, count: int) -> str:
+def _audit_run(txn: StateTransaction, previous: CellPolicy, rules: tuple[CellRule, ...], actor: str, reason: str, count: int, *, source: str = "operator_policy") -> str:
     stamp = datetime.now(UTC).isoformat()
     snapshot = {"previous_rules": [_rule_dict(rule) for rule in previous.rules], "next_rules": [_rule_dict(rule) for rule in rules], "actor": actor, "reason": reason}
     return txn.write_state(
@@ -318,7 +320,7 @@ def _audit_run(txn: StateTransaction, previous: CellPolicy, rules: tuple[CellRul
                 "finished_at": stamp,
                 "trigger": "policy_change",
                 "status": "completed",
-                "sources_ok": ["operator_policy"],
+                "sources_ok": [source],
                 "sources_failed": [],
                 "cells_accepted": 0,
                 "cells_conflicted": 0,
@@ -327,6 +329,42 @@ def _audit_run(txn: StateTransaction, previous: CellPolicy, rules: tuple[CellRul
             },
         ),
     )
+
+
+def _is_solet_refusal(rule: CellRule, selector: dict[str, str]) -> bool:
+    return rule.selector == selector and rule.enabled is False and rule.weight is None and rule.kind is None and (rule.words or "").endswith(_SOLET_RULE_SUFFIX)
+
+
+def record_provider_exhaustion_rule(state: StateManagementInterface, runtime: str, provider: str, window: str, reset: datetime, now: datetime) -> str | None:
+    """Record one finite rule; retain both operator precedence and audit history."""
+    if reset <= now:
+        return "reset_passed"
+    digest = sha256("\0".join((runtime, provider, window)).encode()).hexdigest()
+    identifier = f"provider-refusal-{digest[:16]}"
+    selector = {"runtime": runtime, "provider": provider}
+    ends_at = reset.astimezone(UTC).isoformat()
+    words = f"{provider} {window} exhausted; resets {ends_at} {_SOLET_RULE_SUFFIX}"
+    replacement = CellRule(identifier, selector, enabled=False, words=words, ends_at=ends_at)
+    policy = read_policy(state)
+    index = next((i for i, rule in enumerate(policy.rules) if rule.id == identifier), None)
+    if index is None:
+        rules = (*policy.rules, replacement)
+    else:
+        previous = policy.rules[index]
+        if not _is_solet_refusal(previous, selector):
+            return "refusal_rule_id_taken"
+        before, after = policy.rules[:index], policy.rules[index + 1 :]
+        if _lapsed(previous, now):
+            rules = (*before, *after, replacement)
+        elif previous.ends_at is not None and datetime.fromisoformat(previous.ends_at) == reset:
+            return None
+        else:
+            rules = (*before, replacement, *after)
+    # Commit the policy and its history together. Call-time matching handles lapse.
+    with state.transactional() as txn:
+        _claim_policy(txn, policy, rules)
+        _audit_run(txn, policy, rules, "solet", words, 0, source="provider_refusal")
+    return None
 
 
 def _apply_cells(
@@ -461,7 +499,7 @@ def _write_warnings(result: dict[str, Any], selector: dict[str, str] | None, row
         result.setdefault("warnings", []).append(notice)
 
 
-def _collect_rule_words(row: dict[str, Any], missing: set[str], found: dict[str, str]) -> None:
+def _gather_rule_text(row: dict[str, Any], missing: set[str], found: dict[str, str]) -> None:
     snapshot = json.loads(cast(str, row["note"]))
     reason = snapshot.get("reason")
     if not isinstance(reason, str) or not reason.strip():
@@ -474,7 +512,7 @@ def _collect_rule_words(row: dict[str, Any], missing: set[str], found: dict[str,
             missing.remove(identifier)
 
 
-def _rule_words(state: StateManagementInterface, rules: tuple[CellRule, ...]) -> dict[str, str]:
+def rule_words(state: StateManagementInterface, rules: tuple[CellRule, ...]) -> dict[str, str]:
     """Recover user words for rules created before words were stored on rules.
 
     Policy history is ordered newest first by timestamp and stable identifier.
@@ -499,7 +537,7 @@ def _rule_words(state: StateManagementInterface, rules: tuple[CellRule, ...]) ->
             query["after"] = after
         page = require_records(state.query_ordered(NS, query))
         for row in page:
-            _collect_rule_words(row, missing, found)
+            _gather_rule_text(row, missing, found)
         if len(page) < 100:
             break
         after = [page[-1]["created_at"], page[-1]["id"]]
@@ -531,7 +569,7 @@ def read_model_cell_policy(state: StateManagementInterface, *, history_limit: ob
             },
         )
     )
-    words = _rule_words(state, policy.rules)
+    words = rule_words(state, policy.rules)
     rules = [
         {
             **_rule_dict(rule),

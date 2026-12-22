@@ -42,7 +42,9 @@ from agent_messaging_plugin import operator_codex_launcher as launcher  # noqa: 
 from agent_messaging_plugin import operator_codex_registration as registration  # noqa: E402
 from agent_messaging_plugin import operator_repository_mapping as mapping  # noqa: E402
 from agent_messaging_plugin.bridge_sessions import BridgeSessionManager  # noqa: E402
+from agent_messaging_plugin.codex_app_server import CodexAppServerHostDriver  # noqa: E402
 from agent_messaging_plugin.codex_common import _codex_config_overrides  # noqa: E402
+from agent_messaging_plugin.codex_tmux import CodexTmuxHostDriver  # noqa: E402
 from agent_messaging_plugin.http_routes import register_routes  # noqa: E402
 from agent_messaging_plugin.local_cli.client import BridgeCallError, BridgeClient  # noqa: E402
 from agent_messaging_plugin.peer_registry import PeerRegistry  # noqa: E402
@@ -323,6 +325,61 @@ class RegistrationTests(unittest.TestCase):
         client.close()
 
 
+class ManagedCompactionTests(unittest.TestCase):
+    def test_managed_launchers_set_compaction_limit(self) -> None:
+        setting = "model_auto_compact_token_limit=150000"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            spec: dict[str, object] = {"agent_instance_id": INSTANCE, "model": "fixture"}
+            env = {"AGENT_WAKE_CLI": "/bin/bridge", "PATH": "/bin:/usr/bin"}
+            overrides = _codex_config_overrides(
+                config={},
+                solet_name="smoke",
+                transport="watch",
+                agent_instance_id=INSTANCE,
+                agent_session_id=SESSION,
+                label="smoke",
+                solet_bin=env["AGENT_WAKE_CLI"],
+                worker_cli_path=env["PATH"],
+            )
+            tmux = CodexTmuxHostDriver(cwd=root, codex_home=root, solet_name="smoke", codex_bin="codex", tmux_bin="tmux")
+            tmux_argv = tmux._codex_command(
+                spec,
+                tmux._spawn_identity(spec),
+                "watch",
+                root,
+                solet_bin=env["AGENT_WAKE_CLI"],
+                worker_cli_path=env["PATH"],
+            )
+            app = CodexAppServerHostDriver(cwd=root, codex_home=root, solet_name="smoke", codex_bin="codex")
+            app_argv = app._build_client(spec, app._spawn_identity(spec), "watch", env, root)._launch.argv
+            suffix = ("--", "Prompt with spaces")
+            attended = launcher.LaunchSpec(
+                role="Operator-Smoke",
+                solet="smoke",
+                cwd=root,
+                bridge_cli=Path(env["AGENT_WAKE_CLI"]),
+                codex_binary=Path("/bin/codex"),
+                codex_args=("-m", "fixture", *suffix),
+            )
+            attended_argv = launcher._codex_argv(attended)
+            self.assertEqual(tuple(attended_argv[attended_argv.index("--") :]), suffix)
+            for name, argv in (
+                ("no MCP", overrides),
+                ("tmux", tmux_argv),
+                ("app-server", app_argv),
+                ("attended", attended_argv),
+            ):
+                with self.subTest(launcher=name):
+                    self.assertEqual(argv.count(setting), 1)
+                    if name != "no MCP":
+                        self.assertEqual(argv[argv.index(setting) - 1], "-c")
+                    if name == "app-server":
+                        self.assertLess(argv.index(setting), argv.index("app-server"))
+                    if name == "attended":
+                        self.assertLess(argv.index(setting), argv.index("--"))
+
+
 class LauncherTests(unittest.TestCase):
     def spec(self) -> launcher.LaunchSpec:
         return launcher.LaunchSpec(
@@ -430,12 +487,14 @@ class LauncherTests(unittest.TestCase):
             agent_session_id=SESSION,
             label="Operator-Smoke",
             solet_bin="/bin/bridge",
+            worker_cli_path="/bin:/usr/bin",
         )
         self.assertIn(
             "features.apps=false",
             overrides,
             "managed Codex excludes account-level Codex Apps connector",
         )
+        self.assertIn('shell_environment_policy.set.PATH="/bin:/usr/bin"', overrides)
         self.assertEqual(
             [value for value in overrides if value.startswith("mcp_servers.smoke.")],
             [

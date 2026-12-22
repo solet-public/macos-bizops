@@ -51,6 +51,7 @@ REGISTERED_MEMORY_OPERATIONS = frozenset(
         "memorize",
         "memorize_by_tag",
         "memory_stats",
+        "populate_memory_vectors",
         "process_memorization_queue",
         "process_memorization_queue_cron",
         "purge_memories",

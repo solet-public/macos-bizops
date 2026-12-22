@@ -28,10 +28,12 @@ from __future__ import annotations
 
 import logging
 import os
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ananta.interfaces.inference_service_interface import InferenceRequest
+from ananta.llm.session_ledger.schema import SessionSummaryState
 from ananta.llm.session_ledger.types import MessageRole
 from ananta.services.session_ledger_service.interfaces.public import (
     SessionLedgerSummarizeAPI,
@@ -64,21 +66,15 @@ _LEDGER_PERIODIC_SUMMARIZE_SESSION_ID = "sess-ledger-periodic-summarize"
 # its origin path. Architect's 2026-05-31 §3 mapping is preserved
 # (custom_title remains the operator-authoritative summary text) while
 # making those sessions searchable by also embedding the seed text.
-_AUTO_SUMMARIZE_CLIENT_ID_CUSTOM_TITLE = (
-    "internal:auto_summarize:custom_title_seed"
-)
+_AUTO_SUMMARIZE_CLIENT_ID_CUSTOM_TITLE = "internal:auto_summarize:custom_title_seed"
 # M19 (Codex state_5.threads.title → __session.summary_text_seed): distinct
 # discriminator per v2 §5.5 canonical (``_title`` suffix prevents collision
 # if a future M-section adds another state_5-derived seed like
 # ``first_user_message`` or ``preview``). Source-kind dispatch in
 # ``_summarize_one_session`` picks this over CUSTOM_TITLE when the
 # session's __source.source_kind is ``codex_state``.
-_AUTO_SUMMARIZE_CLIENT_ID_CODEX_STATE_TITLE = (
-    "internal:auto_summarize:codex_state_title_seed"
-)
-_AUTO_SUMMARIZE_CLIENT_ID_EXTRACTED = (
-    "internal:auto_summarize:extracted_away_summary"
-)
+_AUTO_SUMMARIZE_CLIENT_ID_CODEX_STATE_TITLE = "internal:auto_summarize:codex_state_title_seed"
+_AUTO_SUMMARIZE_CLIENT_ID_EXTRACTED = "internal:auto_summarize:extracted_away_summary"
 _AUTO_SUMMARIZE_CLIENT_ID_INFERRED = "internal:auto_summarize:inferred"
 
 # Source-kind → seed-discriminator dispatch. Sessions whose source_kind
@@ -92,6 +88,10 @@ _SEED_DISCRIMINATOR_BY_SOURCE_KIND: dict[str, str] = {
 # cost when a quiescent session has thousands of events.
 _AUTO_SUMMARIZE_MAX_EVENTS = 50
 _AUTO_SUMMARIZE_MAX_CHARS = 24_000
+# One drain examines at most this many sessions, then ends cleanly; the cron
+# fire after it takes the next ones. Inference costs about 6 seconds a session,
+# so the cap bounds the host load of one fire when a long backlog unblocks.
+_AUTO_SUMMARIZE_MAX_SESSIONS_PER_DRAIN = 50
 # System prompt sets the model's ROLE as an outside analyst — NOT a
 # participant. Without this, the configured instruct model
 # (qwen/qwen3-30b-a3b-2507) gets pulled into CONTINUING the transcript
@@ -102,12 +102,7 @@ _AUTO_SUMMARIZE_MAX_CHARS = 24_000
 # bare "summarize" prompt made the model write MORE transcript,
 # finish_reason=length at 299 tokens; the analyst framing below returns a
 # clean 3–5 sentence summary in ~150–200 tokens with finish_reason=stop.
-_AUTO_SUMMARIZE_PROMPT = (
-    "You are a transcript analyst. You are given a record of a past "
-    "conversation between a user and an AI assistant. Your only job is to "
-    "DESCRIBE what happened in it. Never continue, answer, or roleplay the "
-    "conversation — only summarize it from the outside."
-)
+_AUTO_SUMMARIZE_PROMPT = "You are a transcript analyst. You are given a record of a past conversation between a user and an AI assistant. Your only job is to DESCRIBE what happened in it. Never continue, answer, or roleplay the conversation — only summarize it from the outside."
 # The transcript is fenced between markers and the instruction is RE-STATED
 # AFTER it — models follow a trailing instruction far more reliably than one
 # buried before a long transcript. ``{transcript}`` is filled at call time.
@@ -146,18 +141,18 @@ _AUTO_SUMMARIZE_TRIVIAL_MIN_EVENTS = 4
 # conversation and noise-only sessions are correctly marked trivial.
 _CONVERSATION_ROLES = frozenset({MessageRole.USER.value, MessageRole.ASSISTANT.value})
 
-# iss_8b8a970b / iss_b535985b fix (2026-09-27): a deterministic per-session
-# failure (an exception raised from inside ``_summarize_one_session``, caught
-# by ``_summarize_row``) must not retry silently forever — the "transient skip
-# self-clears on a later drain" invariant this module otherwise relies on is
-# false for a failure whose cause never changes drain to drain. The singleton
-# drain guard (``BoundedSummaryExecutor``) ensures at most one drain runs at a
-# time, so a plain module-level dict is the smallest sound mechanism: no
-# locking, no schema change, no new state-service table. It is intentionally
-# process-lifetime only (resets on restart) — durable tracking would need a
-# real column and this is a visibility aid, not a correctness mechanism (the
-# session's actual eligibility is still governed by the sentinel/idempotency
-# rules, untouched by this counter).
+# iss_8b8a970b / iss_b535985b fix (2026-09-27), parked semantics (prb_794c9fae):
+# a per-session failure (an exception raised from inside
+# ``_summarize_one_session``, caught by ``_summarize_row``) parks the session as
+# ``errored`` so the drain moves past it, and the daily errored reset retries
+# it. This dict counts each session's consecutive failed attempts, so a session
+# whose cause never changes is visible as "same failure N consecutive
+# attempt(s)" without reading every traceback. The singleton drain guard
+# (``BoundedSummaryExecutor``) ensures at most one drain runs at a time, so a
+# plain module-level dict is the smallest sound mechanism: no locking, no new
+# state-service table. It is intentionally process-lifetime only (resets on
+# restart): a visibility aid, not a correctness mechanism (the persisted
+# ``summary_state`` decides what the drain reads).
 _CONSECUTIVE_ERROR_COUNTS: dict[str, int] = {}
 
 
@@ -230,9 +225,7 @@ class SessionLedgerSummarizeMixin(SessionLedgerSummarizeAPI):
             }
         if self._scheduling_service is None:
             raise RuntimeError(
-                "lift_codex_stage1_summaries requires scheduling_service "
-                "to be bound at session_ledger_service construction (to "
-                "pause+resume the M6 summarize cron around the rewrite)",
+                "lift_codex_stage1_summaries requires scheduling_service to be bound at session_ledger_service construction (to pause+resume the M6 summarize cron around the rewrite)",
             )
         lifted_count = 0
         resume_outcome = "skipped"
@@ -240,9 +233,10 @@ class SessionLedgerSummarizeMixin(SessionLedgerSummarizeAPI):
             self._scheduling_service.clear_scheduled_actions_by_tag(tag=tag)
             lifted_count = self._lift_stage1_candidates(candidates)
             logger.info(
-                "lift_codex_stage1_summaries: stage1_row_count=%d "
-                "candidate_count=%d lifted_count=%d",
-                stage1_row_count, candidate_count, lifted_count,
+                "lift_codex_stage1_summaries: stage1_row_count=%d candidate_count=%d lifted_count=%d",
+                stage1_row_count,
+                candidate_count,
+                lifted_count,
             )
         finally:
             # MUST re-ensure the cron even on exception.
@@ -298,14 +292,11 @@ class SessionLedgerSummarizeMixin(SessionLedgerSummarizeAPI):
                     session_id=session_id,
                     chunk_index=0,
                     summary_text=row.rollout_summary,
-                    generated_by_client_id=(
-                        "internal:auto_summarize:codex_stage1_seed"
-                    ),
+                    generated_by_client_id=("internal:auto_summarize:codex_stage1_seed"),
                 )
             except Exception:
                 logger.exception(
-                    "lift_codex_stage1_summaries: chunk push failed for "
-                    "session_id=%s; continuing with remaining candidates",
+                    "lift_codex_stage1_summaries: chunk push failed for session_id=%s; continuing with remaining candidates",
                     session_id,
                 )
                 continue
@@ -327,13 +318,12 @@ class SessionLedgerSummarizeMixin(SessionLedgerSummarizeAPI):
         if the slot is held (a drainer is already active → this fire is a no-op).
         The drain's per-session counts are logged when it completes (it runs
         asynchronously, so they cannot ride this return). ``batch_size`` is the
-        drainer's per-iteration page (clamped by the read to 1..50), NOT a
+        drainer's per-iteration page (clamped by the drain to 1..50), NOT a
         per-fire cap — the drainer loops until nothing eligible remains.
         """
         if self._inference_service is None:
             raise RuntimeError(
-                "summarize_quiescent_sessions requires inference_service "
-                "to be bound at session_ledger_service construction",
+                "summarize_quiescent_sessions requires inference_service to be bound at session_ledger_service construction",
             )
         started = self._summary_executor.submit(
             lambda: self._drain_all_quiescent(
@@ -344,7 +334,9 @@ class SessionLedgerSummarizeMixin(SessionLedgerSummarizeAPI):
         outcome = "started" if started else "already_running"
         logger.info(
             "auto-summarize drain %s (quiescence=%dm, batch=%d)",
-            outcome, int(quiescence_minutes), int(batch_size),
+            outcome,
+            int(quiescence_minutes),
+            int(batch_size),
         )
         return {
             "drainer": outcome,
@@ -358,30 +350,32 @@ class SessionLedgerSummarizeMixin(SessionLedgerSummarizeAPI):
         quiescence_minutes: int,
         batch_size: int,
     ) -> dict[str, int]:
-        """Drain every eligible quiescent session, in series, until none remain.
+        """Drain every pending quiescent session, in series, until none remain.
 
         Runs on the executor's daemon thread (off the action queue), so its
-        synchronous inference calls cannot park the queue. Two properties:
+        synchronous inference calls cannot park the queue. It first returns the
+        errored sessions to pending when their daily reset is due
+        (``_reset_errored_sessions``), then each iteration reads the newest
+        ``batch_size`` pending sessions (``list_pending_summary_sessions``): a
+        decided session never comes back, so the read stays cheap however long
+        the history. Two properties:
 
         * LIVENESS (termination): ``attempted`` holds every id tried this drain;
           each pass processes only the fresh (not-yet-attempted) rows and stops
           when a page surfaces none. It grows ≥1 per pass over a finite universe,
-          so the loop always terminates — even for a ``"skipped_empty"`` or
-          ``"errored"`` return, neither of which writes a ``__summary`` row or a
-          sentinel and would otherwise re-list forever. ``"errored"`` additionally
-          gets a per-session consecutive-failure counter (module-level
-          ``_CONSECUTIVE_ERROR_COUNTS``) so a session whose failure is actually
-          DETERMINISTIC (never self-clears, unlike a transient
-          ``"skipped_empty"``) is visible at WARNING level instead of retrying
-          silently forever (iss_8b8a970b/iss_b535985b, 2026-09-27).
-        * COVERAGE: progress requires processed rows to LEAVE eligibility.
-          Summarized (→ ``__summary`` row) AND deterministic no-content skips
-          (→ sentinel via ``_mark_unsummarizable``) both do, so no persistent
-          no-content cluster can pin the DESC (newest-first) head page and strand
-          older backlog behind it. Only a TRANSIENT inference-empty cluster
-          filling the whole newest page can stall ONE drain
-          (``_log_drain_stall``); it self-clears — a later cron-fired drain
-          re-picks it once the backend recovers.
+          so the loop always terminates — even for a ``"skipped_empty"`` return,
+          which decides nothing and would otherwise re-list forever. An
+          ``"errored"`` session is parked (``summary_state`` ``errored``), so it
+          leaves the pending read; one WARNING per drain names the parked
+          sessions, and the daily errored reset retries them (prb_794c9fae).
+        * COVERAGE: progress requires processed rows to LEAVE the pending set.
+          Summarized (→ ``summarized``), deterministic no-content skips
+          (→ ``trivial`` via ``_mark_unsummarizable``) and failures
+          (→ ``errored``) all do, so no persistent cluster can pin the DESC
+          (newest-first) head page and strand older sessions behind it. Only a
+          TRANSIENT inference-empty cluster filling the whole newest page can
+          stall ONE drain (``_log_drain_stall``); it self-clears — a later
+          cron-fired drain re-picks it once the backend recovers.
         """
         attempted: set[str] = set()
         # Per-branch outcome counts (iss_b535985b: the aggregate "summarized"/
@@ -389,54 +383,69 @@ class SessionLedgerSummarizeMixin(SessionLedgerSummarizeAPI):
         # hid that "skipped" was overwhelmingly a deterministic error, not a
         # transient one — see _summarize_row and _request_inference_summary).
         counts = {
-            "seeded": 0, "extracted": 0, "inferred": 0,
-            "marked_trivial": 0, "skipped_empty": 0, "errored": 0,
+            "seeded": 0,
+            "extracted": 0,
+            "inferred": 0,
+            "marked_trivial": 0,
+            "skipped_empty": 0,
+            "errored": 0,
         }
         iterations = 0
+        # (session_id, exception class) of each session parked as errored.
+        parked: list[tuple[str, str]] = []
+        _reset_errored_sessions(self._repository)
+        # One cutoff per drain: a session that turns quiescent during this drain
+        # is picked by the next one.
+        cutoff = datetime.now(UTC) - timedelta(minutes=max(1, int(quiescence_minutes)))
+        page_size = max(1, min(int(batch_size), 50))
         while True:
-            candidates = self._repository.list_quiescent_sessions(
-                quiescence_minutes=quiescence_minutes,
-                limit=batch_size,
-                trivial_sentinel=_AUTO_SUMMARIZE_TRIVIAL_SENTINEL,
-            )
+            candidates = self._repository.list_pending_summary_sessions(cutoff=cutoff, limit=page_size)
             if not candidates:
-                break  # clean drain — nothing eligible remains
-            fresh = [
-                row for row in candidates if str(row.get("id")) not in attempted
-            ]
-            if not fresh:
-                # Persistent-skip clog: candidates remain but all were already
-                # tried this drain. The ``attempted`` set stops the spin; surface
-                # it loudly so a real coverage gap is never a silent no-op.
-                _log_drain_stall(candidates)
+                break  # clean drain — nothing pending remains
+            fresh = [row for row in candidates if str(row.get("id")) not in attempted]
+            if _drain_page_ends(candidates, fresh, len(attempted)):
                 break
             iterations += 1
             for row in fresh:
                 session_id = str(row.get("id"))
                 attempted.add(session_id)
-                counts[_summarize_row(self._summarize_one_session, session_id, row)] += 1
+                outcome = _summarize_row(
+                    self._summarize_one_session,
+                    self._repository.park_session_summary_error,
+                    session_id,
+                    row,
+                    parked,
+                )
+                counts[outcome] += 1
         summarized = counts["seeded"] + counts["extracted"] + counts["inferred"]
         skipped = counts["skipped_empty"] + counts["errored"]
         logger.info(
-            "auto-summarize DRAIN complete: examined=%d seeded=%d extracted=%d "
-            "inferred=%d marked_trivial=%d skipped_empty=%d errored=%d "
-            "iterations=%d (quiescence=%dm, batch=%d)",
-            len(attempted), counts["seeded"], counts["extracted"],
-            counts["inferred"], counts["marked_trivial"], counts["skipped_empty"],
-            counts["errored"], iterations, quiescence_minutes, batch_size,
+            "auto-summarize DRAIN complete: examined=%d seeded=%d extracted=%d inferred=%d marked_trivial=%d skipped_empty=%d errored=%d parked=%d iterations=%d (quiescence=%dm, batch=%d)",
+            len(attempted),
+            counts["seeded"],
+            counts["extracted"],
+            counts["inferred"],
+            counts["marked_trivial"],
+            counts["skipped_empty"],
+            counts["errored"],
+            len(parked),
+            iterations,
+            quiescence_minutes,
+            batch_size,
         )
+        _log_parked(parked)
         # Standing guidance: provider/backend outages fail LOUDLY, never
         # silently. The INFO line above is easy to skim past; a WARNING fires
         # whenever this drain produced ANY non-clean outcome so an operator
         # watching only WARNING+ still sees it.
         if counts["errored"] or counts["skipped_empty"]:
             logger.warning(
-                "auto-summarize DRAIN had non-clean outcomes: errored=%d "
-                "skipped_empty=%d (of %d examined) — see per-session ERROR/"
-                "WARNING lines above for which session_id(s) and why "
-                "(quiescence=%dm, batch=%d)",
-                counts["errored"], counts["skipped_empty"], len(attempted),
-                quiescence_minutes, batch_size,
+                "auto-summarize DRAIN had non-clean outcomes: errored=%d skipped_empty=%d (of %d examined) — see per-session ERROR/WARNING lines above for which session_id(s) and why (quiescence=%dm, batch=%d)",
+                counts["errored"],
+                counts["skipped_empty"],
+                len(attempted),
+                quiescence_minutes,
+                batch_size,
             )
         return {
             "sessions_examined": len(attempted),
@@ -467,7 +476,9 @@ class SessionLedgerSummarizeMixin(SessionLedgerSummarizeAPI):
            sentinel), push that text through ``push_summary_chunk`` so it
            becomes searchable too — Architect's authoritative-title
            mapping was previously the silent reason claude_code sessions
-           never got embedded by M6. Returns ``"seeded"``.
+           never got embedded by M6. Returns ``"seeded"``. A seed that does
+           not fit the embedding limit is not a title: it is logged and
+           skipped, and the session falls through to branches 1-3.
         1. Cheap SQL for an existing claude_code ``away_summary`` recap —
            if present, write it as the summary chunk (zero inference).
            Returns ``"extracted"``.
@@ -482,7 +493,7 @@ class SessionLedgerSummarizeMixin(SessionLedgerSummarizeAPI):
            thread, so the model call cannot park the action queue). A usable
            completion is pushed and returns ``"inferred"``; an empty/failed
            completion is a TRANSIENT skip → returns ``"skipped_empty"`` WITHOUT
-           a sentinel (summary_text stays NULL → deliberately re-picked on a
+           a sentinel (the session stays pending → deliberately re-picked on a
            later drain so a recovered backend self-resolves it) — and logs a
            per-session WARNING naming the provider result shape it could not
            extract text from (iss_b535985b, 2026-09-27).
@@ -504,21 +515,26 @@ class SessionLedgerSummarizeMixin(SessionLedgerSummarizeAPI):
         per v2 §5.5; sources not present in
         ``_SEED_DISCRIMINATOR_BY_SOURCE_KIND`` keep the pre-M19 default.
         """
-        if (
-            existing_summary_text
-            and existing_summary_text != _AUTO_SUMMARIZE_TRIVIAL_SENTINEL
-        ):
-            seed_discriminator = _SEED_DISCRIMINATOR_BY_SOURCE_KIND.get(
-                source_kind or "",
-                _AUTO_SUMMARIZE_CLIENT_ID_CUSTOM_TITLE,
+        if existing_summary_text and existing_summary_text != _AUTO_SUMMARIZE_TRIVIAL_SENTINEL:
+            if self._summary_writer.fits_embedding(existing_summary_text):
+                seed_discriminator = _SEED_DISCRIMINATOR_BY_SOURCE_KIND.get(
+                    source_kind or "",
+                    _AUTO_SUMMARIZE_CLIENT_ID_CUSTOM_TITLE,
+                )
+                self._summary_writer.push_summary_chunk(
+                    session_id=session_id,
+                    chunk_index=0,
+                    summary_text=existing_summary_text,
+                    generated_by_client_id=seed_discriminator,
+                )
+                return "seeded"
+            # A seed the provider would refuse is not a title: describe the session
+            # from its transcript below (branches 1-3 never read the seed).
+            logger.info(
+                "session %s: seed of %d characters does not fit the embedding limit; summarizing from the transcript",
+                session_id,
+                len(existing_summary_text),
             )
-            self._summary_writer.push_summary_chunk(
-                session_id=session_id,
-                chunk_index=0,
-                summary_text=existing_summary_text,
-                generated_by_client_id=seed_discriminator,
-            )
-            return "seeded"
 
         extracted = self._repository.find_latest_away_summary_for_session(
             session_id,
@@ -587,19 +603,21 @@ class SessionLedgerSummarizeMixin(SessionLedgerSummarizeAPI):
     ) -> dict[str, Any]:
         """Idempotently install a cron firing summarize_quiescent_sessions every N minutes."""
         cron_expression, cleared_count = clear_and_prep_periodic_cron(
-            self._scheduling_service, cadence_minutes=int(cadence_minutes), tag=tag,
+            self._scheduling_service,
+            cadence_minutes=int(cadence_minutes),
+            tag=tag,
         )
         # The create_cron_schedule call lives HERE (not in a shared helper) so its
         # literal process_key is AST-visible to the whole-tree C5.1 cron-target
         # gate, which grants the EDGE_SINK exemption only for a resolvable literal.
         create_result = self._scheduling_service.create_cron_schedule(
             cron_expression=cron_expression,
-            actions=[{
-                "process_key": (
-                    "service_interface::session_ledger_service::summarize_quiescent_sessions"
-                ),
-                "arguments": {},
-            }],
+            actions=[
+                {
+                    "process_key": ("service_interface::session_ledger_service::summarize_quiescent_sessions"),
+                    "arguments": {},
+                }
+            ],
             label="Ledger periodic auto-summarize",
             tags=[tag],
             state={
@@ -608,42 +626,44 @@ class SessionLedgerSummarizeMixin(SessionLedgerSummarizeAPI):
             },
         )
         return periodic_cron_result(
-            create_result, tag=tag, cadence_minutes=int(cadence_minutes),
+            create_result,
+            tag=tag,
+            cadence_minutes=int(cadence_minutes),
             cleared_count=cleared_count,
         )
 
 
 def _summarize_row(
     summarize_one: Callable[..., str],
+    park: Callable[[str], int],
     session_id: str,
     row: dict[str, object],
+    parked: list[tuple[str, str]],
 ) -> str:
-    """Summarize one drain row; map any per-session error to ``"errored"``.
+    """Summarize one drain row; park it and return ``"errored"`` on any per-session error.
 
     A module-level free function (not a method) so it stays off
     ``SessionLedgerSummarizeMixin``'s god-class LOC budget. It owns the
     per-session ``try/except`` so the drain's counting never sees an
     exception leak past here — one bad session cannot kill the drain.
 
-    iss_8b8a970b/iss_b535985b (2026-09-27): an exception here is NOT assumed
-    transient the way an empty inference completion is — some causes (e.g. a
-    conversation group whose event volume permanently exceeds a bounded read's
-    window) never self-clear, and the session is never sentinel-marked on this
-    path (doing so would misrepresent a real failure as "successfully assessed
-    as trivial"), so it retries every drain forever by design. That is only
-    safe if a permanently-failing session is VISIBLE, not just silently
-    retried: this tracks a per-session consecutive-failure count
-    (``_CONSECUTIVE_ERROR_COUNTS``) and logs it at WARNING (in addition to the
-    existing per-exception ``logger.exception`` traceback), so "same failure
-    N consecutive drains" is greppable without reading every traceback. The
-    counter resets on any non-error outcome for that session_id — a session
-    that eventually succeeds or resolves deterministically is no longer
-    "stuck" and should not keep inflating a stale count.
+    iss_8b8a970b/iss_b535985b (2026-09-27), parked semantics (prb_794c9fae): an
+    exception here is NOT assumed transient the way an empty inference
+    completion is — some causes (e.g. a conversation group whose event volume
+    permanently exceeds a bounded read's window) never self-clear. The session
+    is never sentinel-marked on this path (that would misrepresent a real
+    failure as "successfully assessed as trivial"); it is parked as ``errored``
+    (``park``), so the drain moves past it instead of stalling on it, and the
+    daily errored reset retries it. A transient outage parks too, and is
+    retried within a day. Each parked session is noted in ``parked`` with its
+    exception class for the drain's one parked WARNING. A per-session
+    consecutive-failure count (``_CONSECUTIVE_ERROR_COUNTS``) is logged at
+    WARNING besides the ``logger.exception`` traceback, so "same failure N
+    consecutive attempts" is greppable; it resets on any non-error outcome for
+    that session_id.
     """
     existing_summary = row.get("summary_text")
-    existing_summary_text = (
-        existing_summary if isinstance(existing_summary, str) else None
-    )
+    existing_summary_text = existing_summary if isinstance(existing_summary, str) else None
     row_source_kind = row.get("source_kind")
     source_kind = row_source_kind if isinstance(row_source_kind, str) else None
     try:
@@ -652,7 +672,7 @@ def _summarize_row(
             existing_summary_text=existing_summary_text,
             source_kind=source_kind,
         )
-    except Exception:  # noqa: BLE001 — one bad session must not kill the drain
+    except Exception as exc:  # noqa: BLE001 — one bad session must not kill the drain
         logger.exception(
             "auto-summarize failed for session_id=%s; continuing drain",
             session_id,
@@ -660,15 +680,88 @@ def _summarize_row(
         streak = _CONSECUTIVE_ERROR_COUNTS.get(session_id, 0) + 1
         _CONSECUTIVE_ERROR_COUNTS[session_id] = streak
         logger.warning(
-            "auto-summarize session_id=%s errored — same failure %d "
-            "consecutive drain(s); it is NOT sentinel-marked and will be "
-            "retried on the next drain (deterministic causes never "
-            "self-clear — see the traceback just logged above)",
-            session_id, streak,
+            "auto-summarize session_id=%s errored — same failure %d consecutive attempt(s); it is parked as errored and retried after the daily errored reset, not on the next drain (see the traceback just logged above)",
+            session_id,
+            streak,
         )
+        _park_errored(park, session_id, type(exc).__name__, parked)
         return "errored"
     _CONSECUTIVE_ERROR_COUNTS.pop(session_id, None)
     return outcome
+
+
+def _park_errored(
+    park: Callable[[str], int],
+    session_id: str,
+    error_class: str,
+    parked: list[tuple[str, str]],
+) -> None:
+    """Set a failed session aside as ``errored`` and note it for the drain's parked WARNING.
+
+    A park that raises is logged and leaves the session pending, so the drain's
+    ``attempted`` set still ends the drain; a park that changes no row (the
+    session was decided meanwhile) is not counted as parked.
+    """
+    try:
+        changed = park(session_id)
+    except Exception:  # noqa: BLE001 — a failed park must not kill the drain either
+        logger.exception(
+            "auto-summarize could not park session_id=%s as errored; it stays pending",
+            session_id,
+        )
+        return
+    if changed:
+        parked.append((session_id, error_class))
+
+
+def _log_parked(parked: list[tuple[str, str]]) -> None:
+    """One WARNING per drain naming the sessions it parked: the count and the first three ids with their exception class."""
+    if parked:
+        logger.warning(
+            "auto-summarize parked %d session(s) as errored; first ids %s codes %s; retried after the daily errored reset",
+            len(parked),
+            [session_id for session_id, _ in parked[:3]],
+            [error_class for _, error_class in parked[:3]],
+        )
+
+
+def _reset_errored_sessions(repository: SessionLedgerRepository) -> None:
+    """Run the daily errored reset at drain start; a failure is logged and the drain goes on.
+
+    The reset only returns parked sessions to pending, so its failure costs a
+    retry, never the drain: the errored sessions stay parked until a later
+    drain's reset succeeds.
+    """
+    try:
+        repository.reset_errored_summary_states()
+    except Exception:  # noqa: BLE001 — the drain still runs without its reset
+        logger.exception(
+            "auto-summarize errored reset failed; parked sessions stay parked until a later drain's reset succeeds",
+        )
+
+
+def _drain_page_ends(
+    candidates: list[dict[str, object]],
+    fresh: list[dict[str, object]],
+    examined: int,
+) -> bool:
+    """Whether the drain stops before this page, logging why.
+
+    A page with no fresh row is a persistent-skip clog: candidates remain but all
+    were already tried this drain, so the ``attempted`` set stops the spin and the
+    stall is surfaced loudly, never a silent no-op. A drain that has examined the
+    per-drain cap stops cleanly and the rest waits for the next cron fire.
+    """
+    if not fresh:
+        _log_drain_stall(candidates)
+        return True
+    if examined >= _AUTO_SUMMARIZE_MAX_SESSIONS_PER_DRAIN:
+        logger.info(
+            "auto-summarize drain cap reached: %d examined, the rest waits for the next fire",
+            examined,
+        )
+        return True
+    return False
 
 
 def _log_drain_stall(candidates: list[dict[str, object]]) -> None:
@@ -679,9 +772,7 @@ def _log_drain_stall(candidates: list[dict[str, object]]) -> None:
     transcript anomaly). Kept visible so a coverage gap is never a silent no-op.
     """
     logger.warning(
-        "auto-summarize drain STALLED: %d candidate(s) remain but all were "
-        "already attempted this drain (persistent skip / clog); ids=%s. "
-        "Retried on the next cron-fired drain.",
+        "auto-summarize drain STALLED: %d candidate(s) remain but all were already attempted this drain (persistent skip / clog); ids=%s. Retried on the next cron-fired drain.",
         len(candidates),
         [str(row.get("id")) for row in candidates[:20]],
     )
@@ -689,18 +780,21 @@ def _log_drain_stall(candidates: list[dict[str, object]]) -> None:
 
 def _mark_unsummarizable(repository: Any, session_id: str) -> str:
     """Sentinel-mark a DETERMINISTICALLY-unsummarizable session so it leaves the
-    quiescent-eligibility set and returns ``"marked_trivial"``.
+    pending set (``summary_state`` ``trivial``) and returns ``"marked_trivial"``.
 
     Used for the genuinely-trivial floor AND the two deterministic no-content
     skips (empty timeline; all-blob-offloaded / empty transcript). Marking them
     the way the trivial floor does is what stops a no-content cluster from
     pinning the DESC (newest-first) head page and permanently stranding older
-    backlog behind it (Reviewer-C MEDIUM, 2026-07-02). TRANSIENT skips
-    (inference-returned-empty, caught exceptions) are deliberately NOT marked —
-    they must stay eligible so a later drain re-picks and self-resolves them.
+    backlog behind it (Reviewer-C MEDIUM, 2026-07-02). The state makes the mark
+    land over a seeded ``summary_text`` too. An inference-returned-empty skip is
+    deliberately NOT marked — it stays pending so a later drain re-picks and
+    self-resolves it; a caught exception is parked as ``errored`` instead.
     """
     repository.mark_session_summary_text(
-        session_id=session_id, summary_text=_AUTO_SUMMARIZE_TRIVIAL_SENTINEL,
+        session_id=session_id,
+        summary_text=_AUTO_SUMMARIZE_TRIVIAL_SENTINEL,
+        summary_state=SessionSummaryState.TRIVIAL,
     )
     return "marked_trivial"
 
@@ -743,21 +837,18 @@ def _is_trivial_session(events: list[dict[str, object]]) -> bool:
     to summarize usefully — the cron writes the sentinel and moves on rather than
     burning inference tokens on a noise-only session.
     """
-    conversation = [
-        event
-        for event in events
-        if str(event.get("role") or "") in _CONVERSATION_ROLES
-    ]
+    conversation = [event for event in events if str(event.get("role") or "") in _CONVERSATION_ROLES]
     if len(conversation) < _AUTO_SUMMARIZE_TRIVIAL_MIN_EVENTS:
         return True
     assistant_value = MessageRole.ASSISTANT.value
-    return not any(
-        str(event.get("role") or "") == assistant_value for event in conversation
-    )
+    return not any(str(event.get("role") or "") == assistant_value for event in conversation)
 
 
 def _request_inference_summary(
-    *, inference_service: Any, transcript: str, session_id: str,
+    *,
+    inference_service: Any,
+    transcript: str,
+    session_id: str,
 ) -> str:
     """Call ``inference_service.generate_completion`` for a 2-4 sentence summary.
 
@@ -774,9 +865,9 @@ def _request_inference_summary(
     text = _extract_summary_text(result)
     if not text:
         logger.warning(
-            "auto-summarize: inference returned no usable text for "
-            "session_id=%s; result envelope shape: %s",
-            session_id, _describe_result_shape(result),
+            "auto-summarize: inference returned no usable text for session_id=%s; result envelope shape: %s",
+            session_id,
+            _describe_result_shape(result),
         )
     return text
 
@@ -855,10 +946,7 @@ def _describe_result_shape(result: Any) -> str:
         return f"envelope keys={envelope_keys} action_status={action_status!r}"
     data = result.get("data") if isinstance(result.get("data"), dict) else result
     data_keys = sorted(data.keys()) if isinstance(data, dict) else None
-    return (
-        f"envelope keys={envelope_keys} action_status={action_status!r} "
-        f"data keys={data_keys!r}"
-    )
+    return f"envelope keys={envelope_keys} action_status={action_status!r} data keys={data_keys!r}"
 
 
 def _strip_or_empty(value: Any) -> str:
@@ -902,9 +990,7 @@ def _extract_message_content(data: dict[str, Any]) -> str:
     return _strip_or_empty(message.get("content"))
 
 
-_SUMMARY_TEXT_EXTRACTORS: tuple[
-    Callable[[dict[str, Any]], str], ...
-] = (
+_SUMMARY_TEXT_EXTRACTORS: tuple[Callable[[dict[str, Any]], str], ...] = (
     _extract_completion_field,
     _extract_flat_completion_field,
     _extract_text_field,

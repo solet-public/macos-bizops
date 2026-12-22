@@ -44,6 +44,7 @@ sys.path.insert(0, str(REPO_ROOT / "plugins" / "agent_messaging_plugin" / "src")
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from _real_state_fake import RealShapeState  # noqa: E402
+from ananta.core.actions.action_metadata import ActionMetadata  # noqa: E402
 from ananta.interfaces.state_management_interface import (  # noqa: E402, TC002
     StateManagementInterface,
 )
@@ -269,6 +270,11 @@ def test_unregistered_session_fails_loud() -> None:
     _check(
         result["error"]["code"] == "identity_not_registered",
         "unknown session id is identity_not_registered",
+    )
+    remedy = result["error"]["message"]
+    _check(
+        "solet-bridge watch" in remedy and "<solet> watch" not in remedy,
+        "the refusal recommends the owned watcher command without an instance launcher",
     )
     _check(
         service.seen is None,
@@ -1011,7 +1017,7 @@ def test_handover_notice_is_the_pinned_backlog_dependency() -> None:
     )
 
     # (c) it is RUNNABLE — against the live decorator, not a copied literal.
-    declared = AgentMessagingPlugin.peer_inbox_action._platform_process_metadata  # noqa: SLF001
+    declared = cast(ActionMetadata, getattr(AgentMessagingPlugin.peer_inbox_action, "_platform_process_metadata"))  # noqa: B009
     key = f"plugin::agent_messaging_plugin::{declared.name}"
     _check(key in prose, f"the notice names the verb's own registered key ({key})")
     required = sorted(name for name, meta in declared.parameters.items() if meta.required)

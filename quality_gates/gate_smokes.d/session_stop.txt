@@ -1,0 +1,2 @@
+# engine-s5-e3 (chg_5823b035): stop by id or by asker with a label or a kind, safe to repeat, records who stopped it.
+plugins/agent_messaging_plugin/tests/session_stop_smoke.py

@@ -1,34 +1,5 @@
 #!/usr/bin/env python3
-"""Smoke: a lane spawned in tmux resolves ``solet-bridge`` by name.
-
-Problem prb_e03ec2bb (Change chg_1f9fa4db). ``tmux_adapter._env_pairs`` builds a
-PATH with the CLI directory first (``solet_cli.expose_worker_cli``) and passes it
-as ``new-session -e PATH=...``, yet a spawned lane could not run a bare
-``solet-bridge``.
-
-Where it was lost (measured 2026-11-20, tmux 3.7b, private servers): tmux keeps
-the ``-e PATH`` value in the SESSION environment (``show-environment -t`` shows
-it) but hands the pane process the PATH of the tmux CLIENT that ran the command.
-Other ``-e`` variables reach the pane; PATH does not. With server-global PATH
-``/serverA``, ``-e PATH=/eflagC`` and client PATH ``/clientB`` the pane saw
-``/clientB``. The fix therefore exports the same PATH inside the pane command
-before ``exec`` (``_pane_command``).
-
-T1 (offline): ``_env_pairs`` with an absolute ``solet_bin`` returns a ``PATH=``
-pair whose first entry is that binary's directory, even when the ambient PATH is
-the tmux default.
-
-T2 (real tmux, hermetic): a private tmux server on a temp socket (``-S``, config
-``-f /dev/null``) is started with the argv shape ``TmuxHostDriver.spawn`` builds
-(the real ``_env_pairs`` output and the real ``_pane_command``), the final
-``exec`` running a probe that prints ``command -v solet-bridge``; the pane must
-resolve the stub CLI. The smoke kills only its own server and deletes only its
-own temp directory; it never touches the operator's tmux server.
-
-Without the PATH export in ``_pane_command``, T2 fails: the pane resolves nothing.
-A host without a tmux binary skips T2 loudly (advisory: the tmux driver cannot
-spawn there either), never silently.
-"""
+"""Exercise the managed Claude launch with a private tmux server and owned tools."""
 
 from __future__ import annotations
 
@@ -39,154 +10,218 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Generator
-from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+from tmux_adapter_smoke import _stub_worker_hook_files
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 sys.path.insert(0, str(REPO_ROOT / "plugins" / "agent_messaging_plugin" / "src"))
 
-from agent_messaging_plugin.tmux_adapter import (  # noqa: E402
-    _env_pairs,
-    _pane_command,
+from agent_messaging_plugin.session_hosts import HostCannotSpawnError  # noqa: E402
+from agent_messaging_plugin.solet_cli import managed_worker_path, resolve_solet_bin  # noqa: E402
+from agent_messaging_plugin.tmux_adapter import TmuxHostDriver  # noqa: E402
+
+_AMBIENT_PATHS = (
+    "/forbidden-one:/usr/bin:/bin:/forbidden-two",
+    "/forbidden-two:/bin:/usr/bin:/forbidden-one",
 )
-
-#: The PATH a tmux pane (or any launchd-started process) runs with: no CLI directory.
-TMUX_DEFAULT_PATH = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-_PROBE_TIMEOUT_SECONDS = 10.0
-
-_passed = 0
-_failed: list[str] = []
-
-
-def _check(condition: object, label: str) -> None:
-    global _passed
-    if condition:
-        _passed += 1
-        print(f"  PASS  {label}")
-    else:
-        _failed.append(label)
-        print(f"  FAIL  {label}")
+_SHELL_ENTRY_PATH = "/shell-entry-sentinel:/usr/bin:/bin"
+_TOOL_DIRS = (
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    "/usr/sbin",
+    "/opt/homebrew/opt/postgresql@17/bin",
+    "/usr/local/opt/postgresql@17/bin",
+    "/usr/lib/postgresql/17/bin",
+)
+_SOLET = "lanepathsmoke"
+_LABEL = "lane-path-smoke"
+_INSTANCE_ID = "agi-lane-path-smoke"
+_SESSION_ID = f"ases-{_INSTANCE_ID}"
+_IDENTITY = '"$PATH" "$SOLET_NAME" "$AGENT_IDENTITY" "$AGENT_INSTANCE_ID" "$AGENT_SESSION_ID" "$AGENT_SESSION_LABEL" "$AGENT_WAKE_CLI"'
 
 
-@contextmanager
-def _ambient_path(value: str) -> Generator[None]:
-    """Run with this process's PATH set to ``value``.
-
-    Production hands the tmux client this process's environment, so this PATH is
-    both what ``_env_pairs`` extends and what tmux gives the pane.
-    """
-    saved = os.environ.get("PATH")
-    os.environ["PATH"] = value
-    try:
-        yield
-    finally:
-        if saved is None:
-            os.environ.pop("PATH", None)
-        else:
-            os.environ["PATH"] = saved
+def _executable(path: Path, script: str) -> str:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"#!/bin/sh\n{script}\n")
+    path.chmod(0o755)
+    return str(path)
 
 
-def _stub_cli(root: Path) -> str:
-    """A stub ``solet-bridge`` in its own directory; returns its absolute path."""
-    bin_dir = root / "bin"
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    stub = bin_dir / "solet-bridge"
-    stub.write_text("#!/bin/sh\nexit 0\n")
-    stub.chmod(0o755)
-    return str(stub)
-
-
-def _lane_env_pairs(solet_bin: str, cwd: Path) -> list[str]:
-    return _env_pairs(
-        agent_instance_id="agi-lane-path-smoke",
-        agent_session_id="ases-agi-lane-path-smoke",
-        label="lane-path-smoke",
-        solet_name="lanepathsmoke",
-        solet_bin=solet_bin,
-        allowed_tools=(),
-        transport="watch",
-        context_gauge_reporter_path=cwd / "rotation_due_watch.py",
-        cwd=cwd,
+def _owned_tools(root: Path) -> tuple[str, str, str]:
+    release = root / "rel-20261129-fixture"
+    bin_dir = release / "venv" / "bin"
+    bridge = _executable(
+        bin_dir / "solet-bridge",
+        f"""if [ "$1" = watch ]; then
+    printf '%s\\n' {_IDENTITY} "$@" end > {shlex.quote(str(root / "watch"))}
+fi""",
     )
+    (bin_dir / "python3").symlink_to(sys.executable)
+    pointer = root / "current"
+    pointer.symlink_to(release, target_is_directory=True)
+    python = str(bin_dir / "python3")
+    stable_bridge = str(pointer / "venv" / "bin" / "solet-bridge")
+    assert resolve_solet_bin(bridge, python_executable=python) == stable_bridge
+    return bridge, python, stable_bridge
 
 
-def test_t1_env_pairs_put_the_cli_directory_first() -> None:
-    print("\nT1: _env_pairs puts the CLI directory first on the lane PATH")
-    with tempfile.TemporaryDirectory() as tmp:
-        solet_bin = _stub_cli(Path(tmp))
-        with _ambient_path(TMUX_DEFAULT_PATH):
-            pairs = _lane_env_pairs(solet_bin, Path(tmp))
-    assignments = [pair for flag, pair in zip(pairs[::2], pairs[1::2], strict=True) if flag == "-e"]
-    path_values = [pair.partition("=")[2] for pair in assignments if pair.startswith("PATH=")]
-    _check(len(path_values) == 1, "T1: exactly one -e PATH= pair is built")
-    first_entry = path_values[0].split(os.pathsep)[0] if path_values else ""
-    _check(
-        first_entry == str(Path(solet_bin).parent),
-        f"T1: the first PATH entry is the CLI's directory (got {first_entry!r})",
-    )
-
-
-def _find_tmux() -> str | None:
-    return shutil.which("tmux", path=os.pathsep.join([os.environ.get("PATH", ""), TMUX_DEFAULT_PATH]))
-
-
-def _client_env() -> dict[str, str]:
-    """The tmux client's environment: this process's, minus any enclosing tmux."""
-    return {key: value for key, value in os.environ.items() if key not in {"TMUX", "TMUX_PANE"}}
-
-
-def _wait_for_probe(out_file: Path) -> str:
-    deadline = time.monotonic() + _PROBE_TIMEOUT_SECONDS
+def _wait_for_probe(path: Path) -> list[str]:
+    deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline:
-        text = out_file.read_text() if out_file.exists() else ""
-        if text.endswith("\n"):
-            return text
-        time.sleep(0.1)
-    return ""
+        lines = path.read_text().splitlines() if path.exists() else []
+        if lines and lines[-1] == "end":
+            return lines[:-1]
+        time.sleep(0.05)
+    raise AssertionError(f"private tmux probe did not finish writing {path.name}")
 
 
-def test_t2_a_real_tmux_pane_resolves_the_cli_by_name() -> None:
-    print("\nT2: a pane spawned with the driver's argv shape resolves solet-bridge by name")
-    tmux = _find_tmux()
-    if tmux is None:
-        print("  SKIP  T2: no tmux binary on this host (advisory: the tmux driver cannot spawn here either)")
-        return
-    # A short directory under /tmp: a unix socket path is limited to ~104 bytes and
-    # a gate TMPDIR can be deeper than that.
-    root = Path(tempfile.mkdtemp(prefix="lp-", dir="/tmp"))  # noqa: S108
+def _probe_spawn(tmux: str, root: Path, ambient_path: str) -> tuple[str, str, list[str], list[str], str]:
+    root.mkdir()
     socket = root / "sock"
-    out_file = root / "resolved.txt"
+    prefix = [tmux, "-S", str(socket), "-f", "/dev/null"]
+    env = {key: value for key, value in os.environ.items() if key not in {"TMUX", "TMUX_PANE"}}
+    env.update(PATH=ambient_path, SOLET_NAME=_SOLET)
+    pairs: list[str] = []
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if argv[1] == "new-session":
+            pairs.extend(value for value in argv if value.startswith("PATH="))
+            entry = shlex.quote(str(root / "entry"))
+            argv = [
+                *argv[:-1],
+                f'export PATH={_SHELL_ENTRY_PATH}; printf "%s\\n" "$PATH" > {entry}; {argv[-1]}',
+            ]
+        return subprocess.run([*prefix, *argv[1:]], env=env, check=False, **kwargs)  # noqa: S603
+
+    bridge, python, stable_bridge = _owned_tools(root)
+    runtime = _executable(
+        root / "runtime" / "claude",
+        f"""printf '%s\\n' {_IDENTITY} "$(command -v solet-bridge)" "$(command -v python3)" "$(python3 -c 'print(6 * 7)')" end > {shlex.quote(str(root / "child"))}
+/bin/sleep 30""",
+    )
+    _stub_worker_hook_files(root)
     try:
-        solet_bin = _stub_cli(root)
-        probe = ["sh", "-c", 'printf "resolved:%s\\n" "$(command -v solet-bridge)" > ' + shlex.quote(str(out_file))]
-        with _ambient_path(TMUX_DEFAULT_PATH):
-            env_pairs = _lane_env_pairs(solet_bin, root)
-            pane = _pane_command(probe, label="lane-path-smoke", solet_bin=solet_bin, transport="watch")
-            argv = [tmux, "-S", str(socket), "-f", "/dev/null", "new-session", "-d", "-s", "probe", "-x", "120", "-y", "30", *env_pairs, "-c", str(root), "sh", "-c", pane]
-            started = subprocess.run(argv, env=_client_env(), capture_output=True, text=True, timeout=15, check=False)  # noqa: S603
-        if started.returncode != 0:
-            _check(False, f"T2: private tmux server started (exit {started.returncode}: {started.stderr.strip()})")
-            return
-        observed = _wait_for_probe(out_file).strip()
-        _check(
-            observed == f"resolved:{solet_bin}",
-            f"T2: the pane's `command -v solet-bridge` is the stub CLI (got {observed!r}, want {'resolved:' + solet_bin!r})",
+        with patch.dict(os.environ, {"PATH": ambient_path, "SOLET_NAME": _SOLET}):
+            driver = TmuxHostDriver(
+                tmux_bin=tmux,
+                claude_bin=runtime,
+                solet_bin=bridge,
+                python_executable=python,
+                cwd=root,
+                permission_mode="default",
+                run_fn=run,
+            )
+            driver.spawn(
+                {
+                    "agent_instance_id": _INSTANCE_ID,
+                    "label": _LABEL,
+                    "provider_env": {"CLAUDE_CODE_USE_BEDROCK": "1"},
+                }
+            )
+        (session_path,) = pairs
+        child = _wait_for_probe(root / "child")
+        expected_path = os.pathsep.join(
+            (
+                str(Path(stable_bridge).parent),
+                str(Path(runtime).parent),
+                "/usr/bin",
+                "/bin",
+                *_TOOL_DIRS,
+            )
         )
+        assert child[0] == expected_path, f"bounded child PATH: got {child[0]!r}, want {expected_path!r}"
+        watch = _wait_for_probe(root / "watch")
+        entry_path = (root / "entry").read_text().strip()
+        identity = [_SOLET, "claude_code", _INSTANCE_ID, _SESSION_ID, _LABEL, stable_bridge]
+        assert entry_path == _SHELL_ENTRY_PATH
+        assert child[1:7] == watch[1:7] == identity
+        assert child[7:] == [stable_bridge, str(Path(stable_bridge).with_name("python3")), "42"]
+        assert watch[7:11] == ["watch", "--agent-id", "claude_code", "--no-claim"]
+        return expected_path, session_path.removeprefix("PATH="), child, watch, entry_path
     finally:
-        subprocess.run([tmux, "-S", str(socket), "kill-server"], env=_client_env(), capture_output=True, timeout=10, check=False)  # noqa: S603
-        shutil.rmtree(root, ignore_errors=True)
+        subprocess.run([*prefix, "kill-server"], env=env, capture_output=True, timeout=10, check=False)  # noqa: S603
+
+
+def test_bounded_path_at_real_pane_exec() -> None:
+    tmux = shutil.which("tmux")
+    if tmux is None:
+        print("SKIP: private tmux proof requires an installed tmux binary")
+        return
+    with tempfile.TemporaryDirectory(prefix="lp-", dir="/tmp") as tmp:  # noqa: S108 -- short AF_UNIX socket path
+        results = [_probe_spawn(tmux, Path(tmp) / str(index), ambient) for index, ambient in enumerate(_AMBIENT_PATHS)]
+    for ambient, (expected, session, child, watch, entry_path) in zip(_AMBIENT_PATHS, results, strict=True):
+        assert session == watch[0] == expected
+        print(
+            f"T1_OK ambient={ambient} shell_entry={entry_path} path={child[0]} identity={'|'.join(child[1:7])} bridge={child[7]} python={child[8]} probe={child[9]}",
+            flush=True,
+        )
+
+
+def test_path_separator_in_directory() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        bridge, python, stable_bridge = _owned_tools(root)
+        runtime = _executable(root / f"bad{os.pathsep}runtime" / "claude", "exit 0")
+        assert Path(runtime).is_file() and os.access(runtime, os.X_OK)
+        try:
+            managed_worker_path(stable_bridge, runtime)
+        except ValueError as exc:
+            assert runtime in str(exc) and "directory contains PATH separator" in str(exc)
+        else:
+            raise AssertionError("path_separator_in_directory: helper accepted a PATH separator")
+
+        calls: list[list[str]] = []
+
+        def run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0, "tmux 3.7b", "")
+
+        driver = TmuxHostDriver(
+            tmux_bin="/bin/sh",
+            claude_bin=runtime,
+            solet_bin=bridge,
+            python_executable=python,
+            cwd=root,
+            solet_name=_SOLET,
+            permission_mode="default",
+            run_fn=run,
+        )
+        try:
+            driver.spawn({"agent_instance_id": _INSTANCE_ID})
+        except HostCannotSpawnError as exc:
+            assert runtime in str(exc) and "directory contains PATH separator" in str(exc) and not calls, (exc, calls)
+        else:
+            raise AssertionError("path_separator_in_directory: spawn accepted a PATH separator")
+
+
+def test_path_precedence_and_deduplication() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        _, _, stable_bridge = _owned_tools(root)
+        runtime = _executable(root / "runtime" / "claude", "exit 0")
+        node = _executable(root / "runtime" / "node", "exit 0")
+        path = managed_worker_path(stable_bridge, runtime, platform_tools=(node, stable_bridge))
+        entries = path.split(os.pathsep)
+        assert entries == [
+            str(Path(stable_bridge).parent),
+            str(Path(runtime).parent),
+            "/usr/bin",
+            "/bin",
+            *_TOOL_DIRS,
+        ]
+        assert shutil.which("node", path=path) == node
+        assert len(entries) == len(set(entries)) and all(entries)
 
 
 def main() -> int:
-    test_t1_env_pairs_put_the_cli_directory_first()
-    test_t2_a_real_tmux_pane_resolves_the_cli_by_name()
-    print(f"\nPASSED: {_passed}")
-    print(f"FAILED: {len(_failed)}")
-    for label in _failed:
-        print(f"  - {label}")
-    return 1 if _failed else 0
+    test_bounded_path_at_real_pane_exec()
+    test_path_separator_in_directory()
+    test_path_precedence_and_deduplication()
+    return 0
 
 
 if __name__ == "__main__":

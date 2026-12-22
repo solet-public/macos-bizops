@@ -411,7 +411,7 @@ def case_f_model_cell_policy() -> None:
         fx.seed_cell(_MODEL, disabled_by=_DISABLED_RULE)
         receipt, _ = fx.spawn(fx.generic_params(), caller=_CALLER)
         error = cast(dict[str, Any], receipt.get("error") or {})
-        _check(_error_code(receipt) == "model_cell_disabled", f"(f) a turned-off cell is refused model_cell_disabled (got {_error_code(receipt) or receipt.get('action_status')})")
+        _check(_error_code(receipt) == "model_off", f"(f) a turned-off cell is refused model_off (got {_error_code(receipt) or receipt.get('action_status')})")
         _check(_DISABLED_RULE in str(error.get("message") or ""), "(f) the refusal names the rule that turned the cell off")
         _check(fx.rows(TABLE_MANAGED_SESSION) == [] and fx.rows("job") == [] and fx.driver.specs == [], "(f) no row was written and no host launched")
 
@@ -521,6 +521,8 @@ _GENERIC_FIELDS = frozenset(
         "provider_env",
         "degraded_hooks_acknowledged",
         "spawned_by_instance_id",
+        "asker",
+        "kind",
     },
 )
 _OLD_FIELDS = (
@@ -719,7 +721,10 @@ def case_codex_workspace() -> None:
         tmux = CodexTmuxHostDriver(cwd=root, run_fn=run, solet_name="fixture", codex_home=root)
         for driver, name in ((app, "headless"), (tmux, "tmux")):
             spec = lifecycle_verbs._host_spawn_spec(request, "agi-fixture", "fixture", name)
-            with patch.object(driver, "verify_config", return_value=[]):
+            with (
+                patch.object(driver, "_verify_config", return_value=[]),
+                patch(f"{type(driver).__module__}._managed_codex_path", return_value="/usr/bin:/bin"),
+            ):
                 for explicit, expected in ((True, workspace), (False, root)):
                     if not explicit:
                         spec.pop("workspace")
@@ -764,13 +769,19 @@ def case_s2p_host_builders_have_no_assignment_prompt() -> None:
         _check(_FIRST_MESSAGE in argv and _MODEL in argv and _EFFORT in argv, "(s2p) Claude launch preserves first message, model and effort")
         codex = codex_host.CodexTmuxHostDriver(cwd=cwd, solet_name="fixture", solet_bin="/bin/true", codex_home=cwd)
         identity = codex_host._TmuxSpawnIdentity("agi-fixture", "ases-fixture", "fixture")
-        with patch.object(codex_host, "_codex_config_overrides", return_value=[]):
-            argv = codex._codex_command(spec, identity, "watch", cwd)
+        solet_bin = "/release/bin/solet-bridge"
+        bounded_path = "/release/bin:/usr/bin:/bin"
+        with patch.object(codex_host, "_codex_config_overrides", return_value=[]) as overrides:
+            argv = codex._codex_command(spec, identity, "watch", cwd, solet_bin=solet_bin, worker_cli_path=bounded_path)
+        _check(
+            overrides.call_args.kwargs["agent_instance_id"] == identity.agent_instance_id and overrides.call_args.kwargs["solet_bin"] == solet_bin and overrides.call_args.kwargs["worker_cli_path"] == bounded_path,
+            "(s2p) Codex tmux forwards the existing identity and explicit managed launch paths",
+        )
         _check(not any("developer_instructions=" in value for value in argv), "(s2p) Codex tmux omits the authority config option")
         _check(_MODEL in argv and any("model_reasoning_effort=" in value for value in argv), "(s2p) Codex tmux preserves model and effort")
         app = app_host.CodexAppServerHostDriver(cwd=cwd, solet_name="fixture", solet_bin="/bin/true", codex_home=cwd)
         with patch.object(app_host, "_codex_config_overrides", return_value=[]), patch.object(app_host, "_authority_system_prompt", return_value="legacy-authority", create=True):
-            client = app._build_client(spec, app_host._SpawnIdentity("agi-fixture", "ases-fixture", "fixture"), "watch", {}, cwd)
+            client = app._build_client(spec, app_host._SpawnIdentity("agi-fixture", "ases-fixture", "fixture"), "watch", {"AGENT_WAKE_CLI": solet_bin, "PATH": bounded_path}, cwd)
         with patch.object(client, "_request", return_value={"thread": {"id": "fixture"}}) as request:
             client._start_thread()
         params = request.call_args.args[1]

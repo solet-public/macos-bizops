@@ -11,29 +11,93 @@ import asyncio
 import contextlib
 import importlib
 import inspect
-import itertools
 import json
 import os
 import pkgutil
+import subprocess
 import sys
 import threading
 import time
 from collections import Counter
 from collections.abc import Generator, Mapping
+from dataclasses import replace
 from functools import wraps
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any, cast
 from unittest.mock import patch
+from uuid import uuid4
 
-from fast_return_census_fixtures import BoundaryAnswer, UnsafeAttempt, audited_setup, isolated_boundaries, owned_timezone, private_pg_environment, runtime_environment, temporary_app_home
+from fast_return_census_fixtures import BoundaryAnswer, BoundaryProbe, UnsafeAttempt, audited_setup, isolated_boundaries, owned_timezone, private_pg_environment, runtime_environment, temporary_app_home
 from fast_return_census_vault import CensusVault as CensusVault
 
-from quality_gates.private_test_pg import load_fixture
+from quality_gates.private_test_pg import FixtureConfig, load_fixture, pg_binary, without_libpq
 
-_SCHEMAS = itertools.count(1)
 _WRITE_PREFIXES = ("write", "update", "delete", "create", "install", "drop", "set", "clear", "execute", "upsert", "insert", "increment")
 _GUARDED_STARTS = frozenset({"actr_memory_plugin", "agent_messaging_plugin", "claude_code_cloud_session_source_plugin", "codex_cloud_session_source_plugin", "comfyui_image_generation_plugin", "default_scheduling_plugin", "marketo_plugin", "platform_health_plugin"})
+
+
+type SchemaObject = tuple[str, str, str, str]
+
+
+def create_census_user(config: FixtureConfig, scratch: Path) -> str:
+    """Give the audited graph a separate owner with the fixture's startup privileges."""
+    user = f"census_audit_{uuid4().hex}"
+    createuser = pg_binary("createdb").with_name("createuser")
+    subprocess.run(
+        [str(createuser), *config.endpoint_args(), "--no-password", "--superuser", user],
+        env=without_libpq(os.environ) | private_pg_environment(config) | {"HOME": str(scratch)},
+        check=True,
+    )
+    return user
+
+
+def _create_control_schema(config: FixtureConfig, root: Path, scratch: Path, probe: BoundaryProbe, schema: str) -> None:
+    from postgres_state_management_plugin.postgres_backend.database_setup import create_schema
+
+    with isolated_boundaries(root, scratch, probe, postgres=config):
+        result = create_schema(config.host, config.port, config.user, "fixture", config.database, schema)
+    assert result.success and result.details and result.details.get("created") is True, result
+
+
+def _schema_objects(config: FixtureConfig, root: Path, scratch: Path, probe: BoundaryProbe) -> set[SchemaObject]:
+    """Read physical private-database object identities and catalog owners.
+
+    State-call annotations alone cannot prove that a service's own DDL did
+    not create public objects. The audited login starts with no objects, and
+    peer contexts write with a separate login in the same database.
+    Native driver use here is a private-fixture probe, never a data consumer.
+    """
+    import psycopg
+
+    query = """SELECT n.nspname, 'relation', c.oid::text, pg_get_userbyid(c.relowner) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+    UNION ALL SELECT n.nspname, 'function', p.oid::text, pg_get_userbyid(p.proowner) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+    UNION ALL SELECT n.nspname, 'operator', o.oid::text, pg_get_userbyid(o.oprowner) FROM pg_operator o JOIN pg_namespace n ON n.oid=o.oprnamespace
+    UNION ALL SELECT n.nspname, 'type', t.oid::text, pg_get_userbyid(t.typowner) FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace
+    UNION ALL SELECT n.nspname, 'schema', n.oid::text, pg_get_userbyid(n.nspowner) FROM pg_namespace n"""
+    with isolated_boundaries(root, scratch, probe, postgres=config), psycopg.connect("") as connection:
+        rows = connection.execute(query).fetchall()
+    return {(str(schema), str(kind), str(identity), str(owner)) for schema, kind, identity, owner in rows if not str(schema).startswith("pg_") and schema != "information_schema"}
+
+
+def schema_is_confined(objects: set[SchemaObject], schema: str, user: str) -> bool:
+    owned = [item for item in objects if item[3] == user]
+    return any(kind == "relation" for _schema, kind, _identity, _owner in owned) and all(item[0] == schema for item in owned)
+
+
+def schema_control_observations(context: CensusContext, peer: FixtureConfig, probe: BoundaryProbe) -> tuple[set[SchemaObject], set[SchemaObject], set[SchemaObject], set[SchemaObject]]:
+    """Measure one peer addition and one owned escape while the graph is live."""
+    config, root, scratch = context.config, context.root, context.scratch
+    peer_schema, escape_schema = f"{context.schema}_peer", f"{context.schema}_escape"
+    _create_control_schema(peer, root, scratch, probe, peer_schema)
+    objects = _schema_objects(config, root, scratch, probe)
+    peer_objects = {item for item in objects if item[0] == peer_schema}
+    _create_control_schema(config, root, scratch, probe, escape_schema)
+    after = _schema_objects(config, root, scratch, probe)
+    escaped = {item for item in after - objects if item[0] == escape_schema and item[3] == config.user}
+    owned_count = sum(item[3] == config.user for item in objects)
+    print(f"CENSUS_SCHEMA_OBJECTS schema={context.schema} owner={config.user} owned={owned_count} peer={sorted(peer_objects)!r} escaped={sorted(escaped)!r}")
+    return objects, peer_objects, after, escaped
 
 
 def measurement_options(context: Any) -> dict[str, Any]:
@@ -256,8 +320,27 @@ def _platform_registry(context: Any) -> dict[str, object]:
     return build_process_registry(context.registry)
 
 
+def _owner_worker_name(owner: str) -> str:
+    """Ask the platform for the name it gives ``owner``'s registered worker.
+
+    The platform names the thread inside ``_start_worker``; starting one idle
+    worker for a stand-in owner reads that name from the platform itself, so
+    the grant cannot go stale when the naming changes.
+    """
+    from ananta.core.state.registered_job_operations import RegisteredOperationOwner
+
+    stand_in = SimpleNamespace(owner=owner, _thread=None, _drain=lambda: None)
+    RegisteredOperationOwner._start_worker(cast(Any, stand_in))
+    return cast(threading.Thread, stand_in._thread).name
+
+
 def _control_threads(plugin_class: type[Any]) -> frozenset[str]:
-    """Grant exact declared F5 executor names, while job targets stay parked."""
+    """Grant exact declared F5 executor names and the memory owner worker.
+
+    The memory service's synchronous calls (``memory.remember``) wait on its
+    registered owner worker, so that one declared worker must run. Every other
+    job target stays parked.
+    """
     names = set()
     for module_name in (plugin_class.__module__, "actr_memory_plugin.plugin", "default_scheduling_plugin.plugin"):
         executor = getattr(sys.modules.get(module_name), "_F5_EXECUTOR", None)
@@ -265,6 +348,9 @@ def _control_threads(plugin_class: type[Any]) -> frozenset[str]:
         workers = getattr(executor, "_max_workers", 0)
         if isinstance(prefix, str) and isinstance(workers, int):
             names.update(f"{prefix}_{index}" for index in range(workers))
+    memory_owner = getattr(sys.modules.get("actr_memory_plugin.plugin"), "PLUGIN_NAME", None)
+    if isinstance(memory_owner, str):
+        names.add(_owner_worker_name(memory_owner))
     return frozenset(names)
 
 
@@ -312,7 +398,7 @@ class CensusContext:
         self.plugin_class, self.probe = plugin_class, probe
         self.modules = preparers_for(plugin, modules)
         self.config = load_fixture("fast_return_census")
-        self.schema = f"census_{next(_SCHEMAS)}"
+        self.schema = f"census_{uuid4().hex}"
         self.services: dict[str, Any] = {}
         self.registry: Any = PluginManager()
         self.started_plugins: list[Any] = []
@@ -450,8 +536,13 @@ class CensusContext:
 
     def _install_schemas(self) -> None:
         from ananta.config.core_schemas import CoreSchemaDefinitions
+        from ananta.services.embedding_service import EmbeddingService
+        from ananta.services.memory_service.actr.vector_schema import build_memory_vectors_schema
 
         declarations = CoreSchemaDefinitions.get_all_core_schemas()
+        # Startup installs the memory vector store next to the core schemas, typed by the
+        # embedder's dimension; memory deletes read it even for a memory with no vectors.
+        declarations.append(build_memory_vectors_schema(EmbeddingService(self.registry, "openai_embeddings_plugin").get_default_dimensions()))
         instances: list[Any] = list(self.registry.plugins.values())
         seen: set[tuple[str, tuple[str, ...]]] = set()
         for instance in instances:
@@ -575,10 +666,12 @@ class CensusContext:
 
 
 @contextlib.contextmanager
-def plugin_context(root: Path, scratch: Path, plugin: str, plugin_class: type[Any], probe: Any, modules: list[ModuleType]) -> Generator[CensusContext]:
+def plugin_context(root: Path, scratch: Path, plugin: str, plugin_class: type[Any], probe: Any, modules: list[ModuleType], *, database_user: str | None = None) -> Generator[CensusContext]:
     """Keep the real state pool alive across this plugin's deterministic verbs."""
     with temporary_app_home(scratch) as home:
         context = CensusContext(root, home, plugin, plugin_class, probe, modules)
+        if database_user is not None:
+            context.config = replace(context.config, user=database_user)
         context.app_home, context.export_root = home / "application" / "profile", home / "export"
         context.app_home.mkdir(parents=True)
         context.export_root.mkdir()

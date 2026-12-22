@@ -49,7 +49,8 @@ import psycopg
 REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 sys.path.insert(
-    0, str(REPO_ROOT / "plugins" / "postgres_state_management_plugin" / "src"),
+    0,
+    str(REPO_ROOT / "plugins" / "postgres_state_management_plugin" / "src"),
 )
 sys.path.insert(0, str(REPO_ROOT / "plugins" / "pgvector_service_plugin" / "src"))
 sys.path.insert(0, str(REPO_ROOT / "plugins" / "actr_memory_plugin" / "src"))
@@ -71,7 +72,7 @@ _passed = 0
 _failed: list[str] = []
 
 _MEMORY_TABLE = "actr_memory_plugin__memory"
-_EMBEDDINGS_TABLE = "pgvector_service_plugin__embeddings"
+_EMBEDDINGS_TABLE = "memory_vectors__embeddings"
 
 
 def _check(condition: object, label: str) -> None:
@@ -84,10 +85,7 @@ def _check(condition: object, label: str) -> None:
         print(f"  FAIL  {label}")
 
 
-_PROFILE_PG_CONFIG = (
-    REPO_ROOT / "profile" / "config" / "plugins"
-    / "postgres_state_management_plugin.json"
-)
+_PROFILE_PG_CONFIG = REPO_ROOT / "profile" / "config" / "plugins" / "postgres_state_management_plugin.json"
 
 
 def _load_pg_config(schema_name: str) -> PostgresConfig:
@@ -135,12 +133,7 @@ _MEMORY_DDL = (
     "created_at timestamp NOT NULL DEFAULT (NOW() AT TIME ZONE 'UTC'), "
     "updated_at timestamp NOT NULL DEFAULT (NOW() AT TIME ZONE 'UTC')"
 )
-_EMBEDDINGS_DDL = (
-    "id text PRIMARY KEY, external_id text, "
-    "is_deleted integer NOT NULL DEFAULT 0, "
-    "created_at timestamp NOT NULL DEFAULT (NOW() AT TIME ZONE 'UTC'), "
-    "updated_at timestamp NOT NULL DEFAULT (NOW() AT TIME ZONE 'UTC')"
-)
+_EMBEDDINGS_DDL = "id text PRIMARY KEY, external_id text, is_deleted integer NOT NULL DEFAULT 0, created_at timestamp NOT NULL DEFAULT (NOW() AT TIME ZONE 'UTC'), updated_at timestamp NOT NULL DEFAULT (NOW() AT TIME ZONE 'UTC')"
 
 
 def _create_tables(provider: PostgresProvider, schema: str) -> None:
@@ -150,15 +143,19 @@ def _create_tables(provider: PostgresProvider, schema: str) -> None:
 
 
 def _seed_memory(
-    provider: PostgresProvider, schema: str, *, mid: str, content: str, status: str, is_deleted: int,
+    provider: PostgresProvider,
+    schema: str,
+    *,
+    mid: str,
+    content: str,
+    status: str,
+    is_deleted: int,
 ) -> None:
     with provider.get_transactional_connection() as conn, conn.cursor() as cur:
         cur.execute(
             cast(
                 LiteralString,
-                f'INSERT INTO "{schema}"."{_MEMORY_TABLE}" '
-                "(id, namespace, content, status, tags, is_deleted) "
-                "VALUES (%s, %s, %s, %s, %s, %s)",
+                f'INSERT INTO "{schema}"."{_MEMORY_TABLE}" (id, namespace, content, status, tags, is_deleted) VALUES (%s, %s, %s, %s, %s, %s)',
             ),
             (mid, "actr_memory_plugin", content, status, "[]", is_deleted),
         )
@@ -169,8 +166,7 @@ def _seed_vector(provider: PostgresProvider, schema: str, *, vid: str, external_
         cur.execute(
             cast(
                 LiteralString,
-                f'INSERT INTO "{schema}"."{_EMBEDDINGS_TABLE}" (id, external_id, is_deleted) '
-                "VALUES (%s, %s, 0)",
+                f'INSERT INTO "{schema}"."{_EMBEDDINGS_TABLE}" (id, external_id, is_deleted) VALUES (%s, %s, 0)',
             ),
             (vid, external_id),
         )

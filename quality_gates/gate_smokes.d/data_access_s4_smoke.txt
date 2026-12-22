@@ -1,0 +1,3 @@
+# prb_fdc4e7bb (chg_3435b19c, upl_a570446cdf124db48083778dea59242a): the advisory S4 data-access detector of the
+# SQL-access gate. T1 to T14 on synthetic trees in temporary directories, plus one whole-tree gate run (T11). Offline.
+quality_gates/tests/data_access_s4_smoke.py

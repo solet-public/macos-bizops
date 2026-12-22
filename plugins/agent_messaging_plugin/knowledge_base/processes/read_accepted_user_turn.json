@@ -1,0 +1,28 @@
+{
+  "process_key": "plugin::agent_messaging_plugin::read_accepted_user_turn",
+  "display_name": "Read the accepted first user turn of an ensured managed session",
+  "description": "Reads the evidence of the user-role turn that the host of a session started by ensure_session accepted, identified by asker, label, invocation_digest and agent_instance_id: the same four fields read_session_supply takes, all required and nonblank, with asker stripped and the others compared byte for byte. No other field is accepted. The reply is exactly one object of one of three shapes. {\"state\": \"pending\"}: no accepted turn is recorded for that key yet, including a key with no stored claim. {\"state\": \"unavailable\"}: the session's host cannot expose the original turn and its identity, so the evidence is unavailable and success is left open. {\"state\": \"accepted\", \"turn_id\", \"sequence\", \"byte_count\", \"sha256\"}: the host's own id and sequence number for the instance's first accepted user-role turn, the byte count of its exact UTF-8 content after the host decoded its input and before any model processing (not trimmed, reordered or newline-converted), and the SHA-256 of those bytes as 64 lowercase hex characters. The reply never carries the turn's text. The evidence comes from the host's durable per-instance record, which outlives a solet restart, the session's exit and workspace cleanup, so a read after a lost reply, a restart or the exit returns the same values. The read writes nothing and allocates no session. A host that keeps no such record answers unavailable. The caller keeps the evidence with its own request and compares the sha256 with the digest it froze for the first turn. An ambiguous launch is not a reply kind of this read: the caller reads ensure_session (acknowledged with already_started) and read_session_supply (not_terminal with launch_started_at set and host_ref null, or the host reference reconciled from the same host).",
+  "embedding_description": "Check which first user message a started managed session's host actually accepted, by its turn id, sequence, byte count and SHA-256 digest without the text, to confirm the exact first turn was received.",
+  "processor_policy_category": "edge",
+  "result_processor_customizations": {
+    "action_label": "Accepted first turn read",
+    "result_type": "read_accepted_user_turn_result",
+    "result_description": "state is pending (nothing accepted yet), unavailable (the host cannot expose the original turn) or accepted (turn_id, sequence, byte_count and sha256 of the host's accepted turn).",
+    "presentation_guidance": "Lead with state. For accepted give turn_id, sequence, byte_count and sha256. Never ask for or show the turn's text.",
+    "output_action_guidance": "accepted is the evidence to compare with the digest frozen for the first turn; it does not change on a later read. pending settles nothing while read_session_supply is not_terminal: read again later with the same four values; pending while read_session_supply is terminal means no turn was accepted (an abandoned launch or an ended session stays pending). unavailable leaves success open; do not treat it as a match or a mismatch."
+  },
+  "error_processor_customizations": {
+    "action_context": "The field names are checked first, then the four key fields' shape, then the stored claim for asker and label, then the admitted session's ledger row and its host's accepted-turn record.",
+    "error_interpretation": "unexpected_fields: the call carried a field other than asker, label, invocation_digest and agent_instance_id; data.unexpected_fields lists them and nothing was read. session_supply_request_invalid: a key field is missing or blank; data.fields names each. conflicting: the stored claim for asker and label holds another invocation_digest or admitted another instance (a refused claim admitted none); data.field names which. session_supply_failed: a storage or host read failed; nothing is settled by it, and the message names only the fault's type (its detail, which may hold a path or turn text, stays in the solet log). state_service_unavailable: the state service is not bound.",
+    "recovery_guidance": "Send only the four key fields. Fix a blank field and read again. conflicting means this key belongs to another request: do not retry it with the same values. After session_supply_failed or a transport fault, read again with the same four values."
+  },
+  "arguments": {
+    "required": [
+      "asker",
+      "label",
+      "invocation_digest",
+      "agent_instance_id"
+    ],
+    "optional": []
+  }
+}

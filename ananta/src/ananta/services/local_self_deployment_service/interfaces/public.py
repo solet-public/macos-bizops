@@ -100,7 +100,18 @@ def _complete_swap_return_schema() -> ReturnValueSchema:
         type=ParameterType.OBJECT,
         description="complete_swap outcome.",
         properties={
-            "status": ParameterMetadata(type=ParameterType.STRING, description="Terminal status."),
+            "status": ParameterMetadata(
+                type=ParameterType.STRING,
+                description="completed for a cleared or absent record, or incomplete_prior_may_be_alive for a retained record.",
+            ),
+            "prior_exit_observed": ParameterMetadata(
+                type=ParameterType.BOOLEAN,
+                description="Whether this call established that the recorded prior process is gone.",
+            ),
+            "recovery": ParameterMetadata(
+                type=ParameterType.STRING,
+                description="Recovery guidance when the pending-finisher record was retained.",
+            ),
             "prior_instance_id": ParameterMetadata(type=ParameterType.STRING, description="Prior router instance."),
             "prior_color": ParameterMetadata(type=ParameterType.STRING, description="Prior color token."),
             "steps_completed": ParameterMetadata(type=ParameterType.LIST, description="Completed cleanup steps."),
@@ -117,6 +128,9 @@ def _swap_status_return_schema() -> ReturnValueSchema:
             "swap_in_progress": ParameterMetadata(type=ParameterType.BOOLEAN, description="Whether this plugin is mid-swap."),
             "self_color": ParameterMetadata(type=ParameterType.STRING, description="This process color."),
             "self_instance_id": ParameterMetadata(type=ParameterType.STRING, description="This router instance id."),
+            "serving_release_id": ParameterMetadata(type=ParameterType.STRING, description="Serving process release ID, or an empty string when unknown."),
+            "current_release_id": ParameterMetadata(type=ParameterType.STRING, description="Release ID named by the current pointer, or null when absent."),
+            "release_pointer_stale": ParameterMetadata(type=ParameterType.BOOLEAN, description="Whether a current release exists and differs from the serving release."),
         },
     )
 

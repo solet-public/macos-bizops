@@ -31,7 +31,7 @@ from github_midwife_plugin.coordination_hook_installation import (  # noqa: E402
     receipt_matches_hook_root,
 )
 from github_midwife_plugin.setup_adapter_contract import AdapterRequest  # noqa: E402
-from github_midwife_plugin.setup_adapter_runtime import CommandOutcome  # noqa: E402
+from github_midwife_plugin.setup_adapter_runtime import CommandOutcome, bounded_command_outcome  # noqa: E402
 
 HOOKS = REPO / "plugins/github_midwife_plugin/claude_plugin/coordination-hooks/hooks"
 PYTHON = REPO / ".venv/bin/python3"
@@ -236,6 +236,128 @@ def _atomic_publication_checks(check: Check) -> None:
         check(beta_path.read_bytes() == old_beta_bytes, "interrupted alpha publication leaves the other solet receipt unchanged")
 
 
+def fixture_git_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Build a fresh Git subprocess environment without inherited selectors."""
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    if extra_env:
+        env.update(extra_env)
+    env.update({"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"})
+    return env
+
+
+class FakeRuntime:
+    def __init__(self, home: Path) -> None:
+        self.home = home
+        self.commands: list[tuple[str, ...]] = []
+        self.writes: list[Path] = []
+        self.claude_running = False
+        self.claude_plugins: list[dict[str, Any]] = [{"id": "coordination-hooks@iris", "enabled": True}]
+        self.marketplace_refused = False
+        self.plugin_to_install: dict[str, Any] | None = None
+        self.launchctl_loaded: set[str] = set()
+
+    def run(self, argv: tuple[str, ...], *, timeout_seconds: int, cwd: Path | None = None, extra_env: dict[str, str] | None = None, input_text: str | None = None, output_limit: int = 4096) -> CommandOutcome:
+        del timeout_seconds, input_text
+        self.commands.append(argv)
+        if argv[0] == "git":
+            completed = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, env=fixture_git_env(extra_env), check=False)
+            return bounded_command_outcome(returncode=completed.returncode, timed_out=False, duration_ms=1, stdout=completed.stdout, stderr=completed.stderr, output_limit=output_limit)
+        if argv[0] == "/bin/launchctl":
+            return self._launchctl(argv)
+        if argv[0] == "/fixture/bin/claude":
+            return self._claude(argv, output_limit)
+        return self._host_probe(argv)
+
+    def _launchctl(self, argv: tuple[str, ...]) -> CommandOutcome:
+        if argv[1] != "print":
+            return CommandOutcome(0, False, 1, "", "")
+        return CommandOutcome(0 if argv[2].rsplit("/", 1)[1] in self.launchctl_loaded else 113, False, 1, "", "")
+
+    def _claude(self, argv: tuple[str, ...], output_limit: int) -> CommandOutcome:
+        if argv[1:3] == ("plugin", "list"):
+            return bounded_command_outcome(returncode=0, timed_out=False, duration_ms=1, stdout=json.dumps(self.claude_plugins), stderr="", output_limit=output_limit)
+        if argv[1:4] == ("plugin", "marketplace", "add") and self.marketplace_refused:
+            return CommandOutcome(1, False, 1, "", "Marketplace is not in the allowed marketplace list")
+        if argv[1:3] == ("plugin", "install") and self.plugin_to_install is not None:
+            self.claude_plugins = [self.plugin_to_install]
+        return CommandOutcome(0, False, 1, "", "")
+
+    def _host_probe(self, argv: tuple[str, ...]) -> CommandOutcome:
+        if argv[:2] == ("/usr/bin/pgrep", "-x"):
+            return CommandOutcome(0 if self.claude_running else 1, False, 1, "", "")
+        if argv[:2] == ("/usr/bin/which", "claude"):
+            return CommandOutcome(0, False, 1, "/fixture/bin/claude\n", "")
+        return CommandOutcome(0, False, 1, "", "")
+
+    def http_json(self, url: str, *, timeout_seconds: int, payload: dict[str, Any] | None = None) -> tuple[int, Any]:
+        del url, timeout_seconds, payload
+        return 503, None
+
+    def atomic_write(self, path: Path, content: str, *, mode: int) -> None:
+        self.writes.append(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        path.chmod(mode)
+
+
+def copy_cache_hooks(target: Path, cache: Path) -> None:
+    for name in ("coordination_owner.py", "rotation_due_watch.py", "wake_waiter.py", "hooks.json"):
+        (cache / "hooks" / name).write_bytes((target / "plugins/github_midwife_plugin/claude_plugin/coordination-hooks/hooks" / name).read_bytes())
+
+
+def prepare_rehosted_cache(target: Path, runtime: FakeRuntime, check: Check) -> Path:
+    runtime.marketplace_refused = True
+    cache = runtime.home / ".claude/plugins/cache/allowed-market/coordination-hooks/1.0.0"
+    (cache / "hooks").mkdir(parents=True)
+    shipped_plugin = target / "plugins/github_midwife_plugin/claude_plugin/coordination-hooks"
+    plugin_manifest = shipped_plugin / ".claude-plugin/plugin.json"
+    plugin_manifest.parent.mkdir()
+    plugin_manifest.write_text("{}", encoding="utf-8")
+    interpreter = target / ".venv/bin/python3"
+    interpreter.parent.mkdir(parents=True)
+    interpreter.write_text("fixture", encoding="utf-8")
+    (target / "profile").mkdir()
+    pin_error = setup_plugin_operations._patch_hook_manifest(shipped_plugin / "hooks/hooks.json", target, cast(Any, runtime))  # noqa: SLF001
+    check(pin_error is None, f"fixture installs the documented interpreter pin: {pin_error}")
+    copy_cache_hooks(target, cache)
+    write_cache_registry(runtime, {"coordination-hooks@allowed-market": cache})
+    runtime.claude_plugins = [
+        {"id": "coordination-hooks@iris", "enabled": False},
+        {"id": "coordination-hooks@allowed-market", "enabled": True, "installPath": str(cache)},
+    ]
+    runtime.writes.clear()
+    return cache
+
+
+def write_cache_registry(runtime: FakeRuntime, roots: dict[str, Path]) -> None:
+    registry = runtime.home / ".claude/plugins/installed_plugins.json"
+    registry.write_text(json.dumps({"plugins": {key: [{"installPath": str(path)}] for key, path in roots.items()}}), encoding="utf-8")
+
+
+def check_rehosted_receipt_root(target: Path, cache: Path, check: Check) -> None:
+    receipt = json.loads((target / "profile/data/coordination-hooks/claude/installation.v1.json").read_text(encoding="utf-8"))
+    hook_root = str((cache / "hooks").resolve())
+    check(receipt["plugin_selector"] == "coordination-hooks@iris", "the receipt retains the configured selector")
+    check(receipt["default_hook_root"] == hook_root, "the receipt default names the loaded cache")
+    check(any(surface["kind"] == "plugin_cache" and surface["hook_root"] == hook_root for surface in receipt["surfaces"]), "the receipt attests the loaded cache surface")
+
+
+def _rehosted_owner_checks(root: Path, owner: Any, check: Check) -> None:
+    from existing_install_operations_smoke import _NAME, _RECEIPT_FILE, _publish_approved_fixture_receipt, _rehosted_fixture
+
+    target, runtime, cache = _rehosted_fixture(root)
+    error = _publish_approved_fixture_receipt(target, runtime)
+    check(error is None, f"T2 publishes the re-hosted cache receipt: {error}")
+    if error is not None:
+        return
+    env = _env(target / _RECEIPT_FILE, _NAME)
+    hooks = cache / "hooks"
+    for capability, filename in (("wake", "wake_waiter.py"), ("context_watch", "rotation_due_watch.py")):
+        check(owner.verify(capability, str(hooks / filename), env).eligible, f"T2 {capability} is eligible at the re-hosted cache")
+        check(not owner.verify(capability, str(HOOKS / filename), env).eligible, f"T2 {capability} refuses from an unrecorded root")
+    check(not owner.verify("heartbeat", str(hooks / "wake_waiter.py"), env).eligible, "T2 heartbeat is no longer owned by the plugin")
+
+
 def main() -> int:
     owner = _owner_module()
     failures: list[str] = []
@@ -364,6 +486,9 @@ def main() -> int:
     _atomic_publication_checks(check)
 
     _installer_probe_checks(check)
+
+    with tempfile.TemporaryDirectory() as temporary:
+        _rehosted_owner_checks(Path(temporary).resolve(), owner, check)
 
     return 1 if failures else 0
 

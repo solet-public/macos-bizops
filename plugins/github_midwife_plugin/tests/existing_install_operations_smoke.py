@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import plistlib
 import subprocess
 import sys
@@ -44,9 +43,19 @@ from github_midwife_plugin.autostart import render_launchagent_plist  # noqa: E4
 from github_midwife_plugin.managed_render import marker_lines, sha256_bytes  # noqa: E402
 from github_midwife_plugin.setup_adapter import dispatch_request  # noqa: E402
 from github_midwife_plugin.setup_adapter_contract import AdapterInputError, AdapterRequest  # noqa: E402
-from github_midwife_plugin.setup_adapter_runtime import CommandOutcome, bounded_command_outcome  # noqa: E402
 
 from bootstrap_adapter.routes import execute_adapter_request  # noqa: E402
+from plugins.github_midwife_plugin.tests.installation_hook_ownership_smoke import (  # noqa: E402
+    FakeRuntime,
+    check_rehosted_receipt_root,
+    copy_cache_hooks,
+    fixture_git_env,
+    prepare_rehosted_cache,
+    write_cache_registry,
+)
+
+# The repair-text smoke uses this fixture export.
+_copy_hooks = copy_cache_hooks
 
 _KB = _PLUGIN_ROOT / "knowledge_base"
 _TEMPLATES = _KB / "hydration_templates"
@@ -60,65 +69,8 @@ def _check(condition: object, label: str) -> None:
         raise AssertionError(label)
 
 
-def _fixture_git_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
-    """Build a fresh Git subprocess environment without inherited selectors."""
-    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-    if extra_env:
-        env.update(extra_env)
-    env.update({"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"})
-    return env
-
-
-class FakeRuntime:
-    def __init__(self, home: Path) -> None:
-        self.home = home
-        self.commands: list[tuple[str, ...]] = []
-        self.writes: list[Path] = []
-        self.claude_running = False
-        self.launchctl_loaded: set[str] = set()
-
-    def run(self, argv: tuple[str, ...], *, timeout_seconds: int, cwd: Path | None = None, extra_env: dict[str, str] | None = None, input_text: str | None = None, output_limit: int = 4096) -> CommandOutcome:
-        del timeout_seconds, input_text
-        self.commands.append(argv)
-        if argv[0] == "git":
-            completed = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, env=_fixture_git_env(extra_env), check=False)
-            return bounded_command_outcome(returncode=completed.returncode, timed_out=False, duration_ms=1, stdout=completed.stdout, stderr=completed.stderr, output_limit=output_limit)
-        if argv[0] == "/bin/launchctl":
-            return self._launchctl(argv)
-        if argv[0] == "/fixture/bin/claude":
-            return self._claude(argv, output_limit)
-        return self._host_probe(argv)
-
-    def _launchctl(self, argv: tuple[str, ...]) -> CommandOutcome:
-        if argv[1] != "print":
-            return CommandOutcome(0, False, 1, "", "")
-        return CommandOutcome(0 if argv[2].rsplit("/", 1)[1] in self.launchctl_loaded else 113, False, 1, "", "")
-
-    def _claude(self, argv: tuple[str, ...], output_limit: int) -> CommandOutcome:
-        if argv[1:3] == ("plugin", "list"):
-            return bounded_command_outcome(returncode=0, timed_out=False, duration_ms=1, stdout=json.dumps([{"id": f"coordination-hooks@{_NAME}", "enabled": True}]), stderr="", output_limit=output_limit)
-        return CommandOutcome(0, False, 1, "", "")
-
-    def _host_probe(self, argv: tuple[str, ...]) -> CommandOutcome:
-        if argv[:2] == ("/usr/bin/pgrep", "-x"):
-            return CommandOutcome(0 if self.claude_running else 1, False, 1, "", "")
-        if argv[:2] == ("/usr/bin/which", "claude"):
-            return CommandOutcome(0, False, 1, "/fixture/bin/claude\n", "")
-        return CommandOutcome(0, False, 1, "", "")
-
-    def http_json(self, url: str, *, timeout_seconds: int, payload: dict[str, Any] | None = None) -> tuple[int, Any]:
-        del url, timeout_seconds, payload
-        return 503, None
-
-    def atomic_write(self, path: Path, content: str, *, mode: int) -> None:
-        self.writes.append(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
-        path.chmod(mode)
-
-
 def _git(repo: Path, *args: str) -> str:
-    return subprocess.run(("git", "-C", str(repo), *args), check=True, capture_output=True, text=True, env=_fixture_git_env()).stdout.strip()
+    return subprocess.run(("git", "-C", str(repo), *args), check=True, capture_output=True, text=True, env=fixture_git_env()).stdout.strip()
 
 
 def _digest(name: str) -> str:
@@ -741,7 +693,7 @@ def _check_clone_exclude(root: Path) -> None:
     ref = "existing::hydration.reconcile"
     exclude = target / ".git" / "info" / "exclude"
     original = exclude.read_text()
-    _check(subprocess.run(("git", "-C", str(target), "check-ignore", "-q", "--no-index", "--", f"client/{_NAME}-fleet.zsh"), env=_fixture_git_env(), check=False).returncode == 1, "fixture: the clone does not ignore client/")
+    _check(subprocess.run(("git", "-C", str(target), "check-ignore", "-q", "--no-index", "--", f"client/{_NAME}-fleet.zsh"), env=fixture_git_env(), check=False).returncode == 1, "fixture: the clone does not ignore client/")
     probe = _probe(target, runtime, ref, "clone_exclude_block")
     row = _state(probe, "clone_exclude_block")
     _check((probe["checkpoint_status"], row["state"], row["action"]) == ("pending", "absent", "append_block"), "no block: the plan appends one")
@@ -751,7 +703,7 @@ def _check_clone_exclude(root: Path) -> None:
     written = exclude.read_text()
     begin, end = marker_lines("# BEGIN SOLET {NAME} v{TEMPLATE_DIGEST8}", "# END SOLET {NAME}", _NAME, _digest(_EXCLUDE_TEMPLATE))
     _check(written.startswith(original) and f"{begin}\n" in written and "\nclient/\n" in written and written.rstrip("\n").endswith(end), "the block is appended under the versioned marker and the existing lines are untouched")
-    _check(subprocess.run(("git", "-C", str(target), "check-ignore", "-q", "--no-index", "--", f"client/{_NAME}-fleet.zsh"), env=_fixture_git_env(), check=False).returncode == 0, "the clone now ignores the fleet file")
+    _check(subprocess.run(("git", "-C", str(target), "check-ignore", "-q", "--no-index", "--", f"client/{_NAME}-fleet.zsh"), env=fixture_git_env(), check=False).returncode == 0, "the clone now ignores the fleet file")
     again = _probe(target, runtime, ref, "clone_exclude_block", purpose="post_apply")
     _check((again["checkpoint_status"], _state(again, "clone_exclude_block")["state"]) == ("verified", "stamped_current"), "post-apply the block reads back as stamped current")
     writes = len(runtime.writes)
@@ -839,7 +791,7 @@ def _check_plugin_cache(target: Path, runtime: FakeRuntime) -> None:
     (target / ".venv/bin").mkdir(parents=True, exist_ok=True)
     (target / ".venv/bin/python3").write_text("fixture")
     (runtime.home / ".claude" / "plugins" / "installed_plugins.json").write_text(json.dumps({"plugins": {f"coordination-hooks@{_NAME}": [{"installPath": str(cache)}]}}))
-    _copy_hooks(target, cache)
+    copy_cache_hooks(target, cache)
     bare = cast(dict[str, Any], dispatch_request(_request(target, ref), runtime))
     _check((bare["checkpoint_status"], [action["id"] for action in bare["planned_actions"]]) == ("pending", ["claude.patch_hook_interpreter", "cache.reinstall", "claude.publish_coordination_receipt"]), "iss_fa27466f: a matching cache copy of bare hooks with no receipt is not current")
     _settle_as_create(target, runtime, cache)
@@ -871,18 +823,126 @@ def _check_plugin_cache(target: Path, runtime: FakeRuntime) -> None:
     _check((refreshed["checkpoint_status"], refreshed.get("error_kind"), vectors) == ("blocked", "coordination_receipt_invalid", ["uninstall", "install"]), "refresh is uninstall then install, then a receipt only over the cache it reads back")
 
 
-def _copy_hooks(target: Path, cache: Path) -> None:
-    for name in ("coordination_owner.py", "rotation_due_watch.py", "wake_waiter.py", "hooks.json"):
-        (cache / "hooks" / name).write_bytes((target / "plugins/github_midwife_plugin/claude_plugin/coordination-hooks/hooks" / name).read_bytes())
-
-
 def _settle_as_create(target: Path, runtime: FakeRuntime, cache: Path) -> None:
     """Create's pin, a cache copy of the pinned hooks, and create's receipt."""
     manifest = target / "plugins/github_midwife_plugin/claude_plugin/coordination-hooks/hooks/hooks.json"
     _check(setup_plugin_operations._patch_hook_manifest(manifest, target, cast(Any, runtime)) is None, "fixture: create's pin applies")  # noqa: SLF001
-    _copy_hooks(target, cache)
+    copy_cache_hooks(target, cache)
     published = setup_plugin_operations._publish_claude_receipt(_request(target, "existing::runtime.plugin_cache_refresh", phase="apply"), cast(Any, runtime), "/fixture/bin/claude", _NAME, f"coordination-hooks@{_NAME}")  # noqa: SLF001
     _check(published is None, f"fixture: create's receipt publishes: {published}")
+
+
+_CACHE_REFRESH = "existing::runtime.plugin_cache_refresh"
+_CONFIGURED_PLUGIN = f"coordination-hooks@{_NAME}"
+_REHOSTED_PLUGIN = "coordination-hooks@allowed-market"
+_RECEIPT_FILE = Path("profile/data/coordination-hooks/claude/installation.v1.json")
+
+
+def _rehosted_fixture(root: Path) -> tuple[Path, FakeRuntime, Path]:
+    target, _ = _target(root)
+    runtime = FakeRuntime(root / "home")
+    return target, runtime, prepare_rehosted_cache(target, runtime, _check)
+
+
+def _publish_fixture_receipt(target: Path, runtime: FakeRuntime, *, inputs: dict[str, Any] | None = None) -> str | None:
+    return setup_plugin_operations._publish_claude_receipt(  # noqa: SLF001
+        _request(target, _CACHE_REFRESH, phase="apply", inputs=inputs),
+        cast(Any, runtime),
+        "/fixture/bin/claude",
+        _NAME,
+        _CONFIGURED_PLUGIN,
+    )
+
+
+def _approved_rehosted_inputs(preview: dict[str, Any]) -> dict[str, Any]:
+    selection = next(row["observed"] for row in preview["evidence"] if row["id"] == "cache.coordination_receipt.selection")
+    return {"receipt_only": True, "receipt_write_approved": True, **dict(fact.split("=", 1) for fact in selection)}
+
+
+def _publish_approved_fixture_receipt(target: Path, runtime: FakeRuntime) -> str | None:
+    preview = cast(dict[str, Any], dispatch_request(_request(target, _CACHE_REFRESH), runtime))
+    return _publish_fixture_receipt(target, runtime, inputs=_approved_rehosted_inputs(preview))
+
+
+def _check_rehosted_publish(root: Path) -> None:
+    target, runtime, cache = _rehosted_fixture(root)
+    error = _publish_approved_fixture_receipt(target, runtime)
+    _check(error is None, f"T1 publishes the already-loaded re-hosted cache: {error}")
+    check_rehosted_receipt_root(target, cache, _check)
+
+
+def _check_rehosted_refresh(root: Path) -> None:
+    target, runtime, cache = _rehosted_fixture(root)
+    manifest = cache / "hooks/hooks.json"
+    original = manifest.read_bytes()
+    probe = cast(dict[str, Any], dispatch_request(_request(target, _CACHE_REFRESH), runtime))
+    applied = dispatch_request(_request(target, _CACHE_REFRESH, phase="apply", inputs=_approved_rehosted_inputs(probe)), runtime)
+    _check(applied["checkpoint_status"] == "applied", f"T1 existing update publishes the receipt: {applied['error_kind']} {applied['repair']}")
+    _check(
+        (probe["checkpoint_status"], [action["id"] for action in probe["planned_actions"]]) == ("pending", ["claude.publish_coordination_receipt"]),
+        "T1 existing update plans only receipt publication",
+    )
+    check_rehosted_receipt_root(target, cache, _check)
+    _check(manifest.read_bytes() == original and not runtime.writes, "T1 keeps the proven interpreter pin and marketplace files intact")
+    _check(not any(argv[1:2] == ("plugin",) and argv[2] != "list" for argv in runtime.commands), "T1 never calls a marketplace, install or uninstall command")
+    after = dispatch_request(_request(target, _CACHE_REFRESH, purpose="post_apply"), runtime)
+    _check(after["checkpoint_status"] == "verified", "T1 existing update verifies the published receipt")
+
+
+def _check_rehosted_rejections(root: Path) -> None:
+    target, runtime, cache = _rehosted_fixture(root)
+    hook = cache / "hooks/wake_waiter.py"
+    expected = hook.read_bytes()
+    hook.write_bytes(expected + b" ")
+    error = _publish_fixture_receipt(target, runtime)
+    _check(error is not None and "bytes" in error and not (target / _RECEIPT_FILE).exists(), f"T3 rejects altered hook bytes: {error}")
+    hook.write_bytes(expected)
+    runtime.claude_plugins.append({"id": "coordination-hooks@second", "enabled": True})
+    error = _publish_fixture_receipt(target, runtime)
+    _check(error is not None and "multiple" in error and not (target / _RECEIPT_FILE).exists(), f"T3 rejects multiple enabled alternate copies: {error}")
+    runtime.claude_plugins.pop()
+    different_cache = cache.with_name("runtime")
+    (different_cache / "hooks").mkdir(parents=True)
+    copy_cache_hooks(target, different_cache)
+    runtime.claude_plugins[1]["installPath"] = str(different_cache)
+    error = _publish_fixture_receipt(target, runtime)
+    _check(error is not None and "installPath" in error, f"T3 rejects disagreement between runtime and registry: {error}")
+    probe = cast(dict[str, Any], dispatch_request(_request(target, _CACHE_REFRESH), runtime))
+    applied = dispatch_request(_request(target, _CACHE_REFRESH, phase="apply"), runtime)
+    _check(any(action["id"] == "cache.register_marketplace" for action in probe["planned_actions"]), "T3 mismatched roots are ineligible for receipt-only planning")
+    _check(applied["error_kind"] == "claude_marketplace_add_failed" and not (target / _RECEIPT_FILE).exists(), "T3 apply does not attest the registry-only root")
+    del runtime.claude_plugins[1]["installPath"]
+    preview = cast(dict[str, Any], dispatch_request(_request(target, _CACHE_REFRESH), runtime))
+    error = _publish_fixture_receipt(target, runtime, inputs=_approved_rehosted_inputs(preview))
+    _check(error is None, f"T3 an omitted installPath permits the unique byte-identical registry root: {error}")
+    check_rehosted_receipt_root(target, cache, _check)
+
+
+def _check_configured_cache_priority(root: Path) -> None:
+    target, runtime, alternate = _rehosted_fixture(root)
+    configured = alternate.with_name("configured")
+    (configured / "hooks").mkdir(parents=True)
+    copy_cache_hooks(target, configured)
+    write_cache_registry(runtime, {_CONFIGURED_PLUGIN: configured, _REHOSTED_PLUGIN: alternate})
+    runtime.claude_plugins[0] = {"id": _CONFIGURED_PLUGIN, "enabled": True, "installPath": str(configured)}
+    error = _publish_fixture_receipt(target, runtime)
+    _check(error is None, f"T5 publishes the configured cache when both copies load: {error}")
+    check_rehosted_receipt_root(target, configured, _check)
+
+
+def _check_normal_cache_registration(root: Path) -> None:
+    target, runtime, cache = _rehosted_fixture(root)
+    runtime.claude_plugins = []
+    runtime.marketplace_refused = False
+    runtime.plugin_to_install = {"id": _CONFIGURED_PLUGIN, "enabled": True, "installPath": str(cache)}
+    write_cache_registry(runtime, {_CONFIGURED_PLUGIN: cache})
+    probe = cast(dict[str, Any], dispatch_request(_request(target, _CACHE_REFRESH), runtime))
+    _check(any(action["id"] == "cache.register_marketplace" for action in probe["planned_actions"]), "T1 control plans normal registration when no copy loads")
+    applied = dispatch_request(_request(target, _CACHE_REFRESH, phase="apply"), runtime)
+    _check(applied["checkpoint_status"] == "applied", f"T1 control applies normal registration: {applied['repair']}")
+    _check(("/fixture/bin/claude", "plugin", "marketplace", "add", str(target)) in runtime.commands, "T1 control registers the configured marketplace")
+    _check(("/fixture/bin/claude", "plugin", "install", _CONFIGURED_PLUGIN) in runtime.commands, "T1 control installs the configured copy")
+    check_rehosted_receipt_root(target, cache, _check)
 
 
 def _check_dependency_route(root: Path) -> None:
@@ -981,6 +1041,11 @@ def main() -> int:
         _check_clone_exclude(root / "exclude")
         _check_rename_migration(root / "rename")
         _check_export_root_and_cache(root / "export")
+        _check_rehosted_publish(root / "rehosted-publish")
+        _check_rehosted_refresh(root / "rehosted-refresh")
+        _check_rehosted_rejections(root / "rehosted-rejections")
+        _check_configured_cache_priority(root / "configured-priority")
+        _check_normal_cache_registration(root / "normal-registration")
         _check_dependency_route(root / "route")
     _check_seed_validator()
     _check(set(ops.operation_handlers()) == set(ops.EXISTING_ALLOWED_PUBLIC_INPUTS), "handler table and allowed inputs agree")

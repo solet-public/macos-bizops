@@ -18,6 +18,7 @@ from ananta.llm.agent_messaging.state_results import (
     require_updated,
 )
 
+from .delivery_notice import delivery_notice
 from .park_drive import (
     drive_session_channel,
     interrupt_parked_channel,
@@ -36,6 +37,7 @@ from .schema import (
     TABLE_SESSION_DEPENDENCY,
     TABLE_SESSION_TRANSITION,
 )
+from .session_end_reason import end_reason_of, stop_reason
 from .session_hosts import (
     DEFAULT_AGENT_RUNTIME,
     AgentRuntimeNotSupportedError,
@@ -58,6 +60,8 @@ from .session_lifecycle_store import (
     transition_lifecycle_state,
 )
 from .session_runtime_files import end_session_runtime_files
+from .session_temp_folders import end_session_temp_folders
+from .tmux_adapter import stop_proven_tmux_session
 from .verb_errors import VerbError
 
 if TYPE_CHECKING:
@@ -103,6 +107,8 @@ def _probe_host_liveness(  # pyright: ignore[reportUnusedFunction]
 
 
 _HOST_ATTEMPT_SCHEMA = "managed-session.host-attempt/v1"
+# The rationale session_end writes when a session reports its own end: no host attempt was made.
+_SELF_REPORTED_END = "ended: the session reported its own end"
 
 
 @dataclass(frozen=True)
@@ -166,10 +172,13 @@ def _validate_host_observation(attempt: HostAttempt) -> None:
 
 
 def read_host_attempt(state: StateManagementInterface, agent_instance_id: str) -> dict[str, Any]:
-    """Read the latest termination rationale; never search past a newer unknown.
+    """Read the latest host attempt; never search past a newer unknown.
 
-    Legacy and unreadable evidence remain readable/advisory. They cannot be
-    converted to proof, and history is never corrected in place.
+    The latest termination rationale decides, unless a later retire transition
+    carries a versioned attempt (a retire that stopped the host of a session
+    that had ended itself). A plain retire rationale is no host claim and is
+    passed over. Legacy and unreadable evidence remain readable/advisory. They
+    cannot be converted to proof, and history is never corrected in place.
     """
     result: dict[str, Any] = {"prior_host_outcome": None, "prior_host_reason": None, "prior_host_advisory": None}
     try:
@@ -178,28 +187,33 @@ def read_host_attempt(state: StateManagementInterface, agent_instance_id: str) -
                 AGENT_ROLE_BINDING_NAMESPACE,
                 {
                     "table": TABLE_SESSION_TRANSITION,
-                    "filters": {"agent_instance_id": agent_instance_id, "to_state": LIFECYCLE_TERMINATED, "is_deleted": 0},
+                    "filters": {"agent_instance_id": agent_instance_id, "to_state": [LIFECYCLE_TERMINATED, LIFECYCLE_RETIRED], "is_deleted": 0},
                     "order_by": [["occurred_at", "desc"], ["id", "desc"]],
-                    "limit": 1,
+                    # One session ends a handful of times at most (revive cycles); the cap only bounds the read.
+                    "limit": 20,
                 },
             )
         )
     except Exception as exc:  # noqa: BLE001 -- evidence unavailable is an explicit advisory
         result["prior_host_advisory"] = f"prior_host_evidence_unreadable: {type(exc).__name__}: {exc}"
         return result
-    if not rows:
+    row = next((row for row in rows if row.get("to_state") == LIFECYCLE_TERMINATED or str(row.get("reason") or "").startswith("{")), None)
+    if row is None:
         result["prior_host_advisory"] = "prior_host_evidence_unknown: no recorded termination attempt"
         return result
-    row = rows[0]
+    return {**result, **_interpret_host_rationale(row, agent_instance_id)}
+
+
+def _interpret_host_rationale(row: Mapping[str, Any], agent_instance_id: str) -> dict[str, Any]:
+    """One transition's rationale as prior host evidence: an attempt, a self-end, or unknown."""
     reason = row.get("reason")
-    result["prior_host_reason"] = reason
+    if str(reason or "").startswith(_SELF_REPORTED_END):
+        return {"prior_host_reason": reason, "prior_host_advisory": "prior_host_evidence_none: the session ended itself; no host attempt was recorded"}
     try:
         attempt = _decode_host_attempt(str(reason or ""), agent_instance_id)
     except (TypeError, ValueError) as exc:
-        result["prior_host_advisory"] = f"prior_host_evidence_unknown: {exc}"
-        return result
-    result["prior_host_outcome"] = {**dataclasses.asdict(attempt), "transition_id": row.get("id")}
-    return result
+        return {"prior_host_reason": reason, "prior_host_advisory": f"prior_host_evidence_unknown: {exc}"}
+    return {"prior_host_reason": reason, "prior_host_outcome": {**dataclasses.asdict(attempt), "transition_id": row.get("id")}}
 
 
 def refuse_if_local_name_held(
@@ -413,14 +427,6 @@ class CodexDrainChannel(Protocol):
     def send_drain_notice(self, text: str) -> DrainReceipt: ...
 
 
-def _sanitize_notice_label(label: str) -> str:
-    """Collapse all whitespace (including newlines) to single spaces and
-    strip the ends. The driver channel (tmux send-keys) is line-oriented — an
-    interpolated sender label must never be able to smuggle a line break into
-    the notice text."""
-    return " ".join(label.split())
-
-
 def _resolve_delivery_managed_session(
     state: StateManagementInterface,
     *,
@@ -560,7 +566,7 @@ class _DeliveryTarget:
 
 
 def _delivery_notice(sender_label: str) -> str:
-    return f"delivery waiting from {_sanitize_notice_label(sender_label)} — drain peer_inbox"
+    return delivery_notice(sender_label)
 
 
 def _has_retained_claude_pickup(state: StateManagementInterface, row: Mapping[str, Any]) -> bool:
@@ -571,23 +577,31 @@ def _has_retained_claude_pickup(state: StateManagementInterface, row: Mapping[st
     """
     from .delivery_drive import PICKUP_PAGE_LIMIT, TABLE_DELIVERY_PICKUP  # noqa: PLC0415
 
-    routes = [("recipient_instance", str(row["agent_instance_id"]))]
+    instance = str(row["agent_instance_id"])
     session = str(row.get("agent_session_id") or "")
-    if session:
-        routes.append(("recipient_session", session))
-    for field, value in routes:
-        if require_records(
-            state.query_state(
-                AGENT_ROLE_BINDING_NAMESPACE,
-                {
-                    "table": TABLE_DELIVERY_PICKUP,
-                    "filters": {"pending": True, field: value},
-                    "limit": 1,
-                },
-            )
-        ):
-            return True
-    role_routes = [("agent_instance_id", str(row["agent_instance_id"]))]
+    if require_records(
+        state.query_state(
+            AGENT_ROLE_BINDING_NAMESPACE,
+            {
+                "table": TABLE_DELIVERY_PICKUP,
+                "filters": {"pending": True, "recipient_instance": instance},
+                "limit": 1,
+            },
+        )
+    ):
+        return True
+    if session and require_records(
+        state.query_state(
+            AGENT_ROLE_BINDING_NAMESPACE,
+            {
+                "table": TABLE_DELIVERY_PICKUP,
+                "filters": {"pending": True, "recipient_session": session},
+                "limit": 1,
+            },
+        )
+    ):
+        return True
+    role_routes = [("agent_instance_id", instance)]
     if session:
         role_routes.append(("agent_session_id", session))
     return any(_route_has_pending_role(state, field, value, PICKUP_PAGE_LIMIT) for field, value in role_routes)
@@ -606,18 +620,19 @@ def _route_has_pending_role(state: StateManagementInterface, field: str, value: 
             },
         )
     )
-    for role in roles:
-        if require_records(
-            state.query_state(
-                AGENT_ROLE_BINDING_NAMESPACE,
-                {
-                    "table": TABLE_DELIVERY_PICKUP,
-                    "filters": {"pending": True, "role_name": role["role"]},
-                    "limit": 1,
-                },
-            )
-        ):
-            return True
+    if not roles:
+        return len(roles) == limit
+    if require_records(
+        state.query_state(
+            AGENT_ROLE_BINDING_NAMESPACE,
+            {
+                "table": TABLE_DELIVERY_PICKUP,
+                "filters": {"pending": True, "role_name": [role["role"] for role in roles]},
+                "limit": 1,
+            },
+        )
+    ):
+        return True
     return len(roles) == limit
 
 
@@ -1340,8 +1355,12 @@ def terminate_session(
     agent_instance_id: str,
     directed_by: str,
     grace_seconds: int = DEFAULT_TERMINATE_GRACE_SECONDS,
+    asker: str | None = None,
 ) -> dict[str, Any]:
     """Invoke the existing driver, observe it, then transition the ledger.
+
+    ``asker`` types the end: stopped_by_asker when it names the record's own asker,
+    else stopped_by_solet. Every result carries that ``end_reason``.
 
     A driver return is an invocation outcome, not proof of death. Operator
     hosts retain their ledger-only path and manual remedy. The successful
@@ -1370,6 +1389,7 @@ def terminate_session(
         return {
             "already_terminal": True,
             "lifecycle_state": current,
+            "end_reason": end_reason_of(row),
             "session_terminal_edges_fired": fired,
             **_host_result(state, row),
         }
@@ -1393,6 +1413,7 @@ def terminate_session(
         observed_at=datetime.now(UTC).isoformat(),
         provenance="terminate_session",
     )
+    end_reason = stop_reason(row, asker)
     try:
         transition_lifecycle_state(
             state,
@@ -1401,6 +1422,7 @@ def terminate_session(
             to_state=LIFECYCLE_TERMINATED,
             directed_by=directed_by,
             reason=attempt.reason("terminate_session"),
+            end_reason=end_reason,
         )
     except IllegalLifecycleTransitionError as exc:
         raise VerbError("illegal_lifecycle_transition", str(exc)) from exc
@@ -1416,6 +1438,7 @@ def terminate_session(
             return {
                 "already_terminal": True,
                 "lifecycle_state": latest_state,
+                "end_reason": end_reason_of(latest),
                 "session_terminal_edges_fired": fired,
                 **_host_result(state, latest),
             }
@@ -1428,6 +1451,7 @@ def terminate_session(
     return {
         "already_terminal": False,
         "lifecycle_state": LIFECYCLE_TERMINATED,
+        "end_reason": end_reason,
         "session_terminal_edges_fired": fired,
         **_host_result(state, row, action=action, remedy=host_remedy, observation=observation),
     }
@@ -1465,6 +1489,7 @@ def _fire_session_terminal_dependencies(
     edges have fired: every terminal path passes this function, so none can end a
     session and leave them behind. A family whose watcher still holds its lock is
     kept for the solet's next start check. A fault there never fails the terminal event.
+    The session's Claude temp folders end here on the same terms (``session_temp_folders``).
 
     ``{"op": "is_null"}``, NEVER a bare ``None`` filter value: a bare
     ``None`` compiles to SQL ``col = NULL``, which the postgres provider's
@@ -1508,7 +1533,66 @@ def _fire_session_terminal_dependencies(
                 channel_delivered=False,
             )
     end_session_runtime_files(agent_instance_id)
+    end_session_temp_folders(state, agent_instance_id)
     return fired
+
+
+def _finish_ended_host(
+    state: StateManagementInterface,
+    row: Mapping[str, Any],
+    registered_parent_pid: int | None,
+) -> tuple[dict[str, Any], HostAttempt | None] | None:
+    """Stop the still-live tmux host of a row that already ended, on an exact identity proof only.
+
+    A session that reports its own end never passes the live-to-terminated stop,
+    so its host can outlive the record. A tmux name can be reused, so the stop
+    needs the lane's registered parent pid inside the named session's only pane
+    group; without that proof nothing is signalled and the result says why.
+    ``None`` means the row is not a tmux row with a live host, so the caller's
+    usual observation stands. Other hosts keep their behavior.
+    """
+    if row.get("host") != "tmux":
+        return None
+    observation = _probe_host_liveness(row)
+    if observation[0] != "alive":
+        return None
+    host_ref = str(row.get("host_ref") or "")
+    if registered_parent_pid is None:
+        why = "no peer registration names a parent_pid to prove the tmux session is this lane's"
+        result = _host_result(state, row, remedy=f"{why}; check tmux session {host_ref!r} and stop it by hand", observation=observation)
+        return {**result, "host_identity": why}, None
+    stop = stop_proven_tmux_session(host_ref, registered_parent_pid, DEFAULT_TERMINATE_GRACE_SECONDS)
+    if not stop.stopped:
+        result = _host_result(state, row, remedy=f"{stop.identity}; check tmux session {host_ref!r} and stop it by hand", observation=observation)
+        return {**result, "host_identity": stop.identity}, None
+    detail = f"exact tmux stop: {stop.identity}"
+    attempt = HostAttempt(
+        agent_instance_id=str(row.get("agent_instance_id") or ""),
+        host="tmux",
+        host_ref=host_ref,
+        action=HOST_ACTION_TERMINATED,
+        remedy=None,
+        observation=stop.observation,
+        observed_at=datetime.now(UTC).isoformat(),
+        provenance="retire_session",
+    )
+    result = _host_result(state, row, action=HOST_ACTION_TERMINATED, observation=(stop.observation, detail))
+    return {**result, "host_identity": stop.identity}, attempt
+
+
+def _finish_terminated_host(
+    state: StateManagementInterface,
+    row: Mapping[str, Any],
+    terminate_result: dict[str, Any],
+    registered_parent_pid: int | None,
+) -> tuple[dict[str, Any], HostAttempt | None]:
+    """On a row that was already terminated, fold :func:`_finish_ended_host` into the terminate result."""
+    if not terminate_result.get("already_terminal") or terminate_result.get("lifecycle_state") != LIFECYCLE_TERMINATED:
+        return terminate_result, None
+    finished = _finish_ended_host(state, row, registered_parent_pid)
+    if finished is None:
+        return terminate_result, None
+    return {**terminate_result, **finished[0]}, finished[1]
 
 
 def retire_session(
@@ -1516,21 +1600,30 @@ def retire_session(
     *,
     agent_instance_id: str,
     directed_by: str,
+    registered_parent_pid: int | None = None,
 ) -> dict[str, Any]:
-    """Stop the host, release its role claim, and retire its ledger row."""
+    """Stop the host, release its role claim, and retire its ledger row.
+
+    ``registered_parent_pid`` is the lane's peer registration, read before the
+    retire. On an already-ended tmux row whose host is still alive it is the
+    identity proof for :func:`_finish_ended_host`; the stop is recorded on the
+    retire transition when there is one.
+    """
     initial_row = read_managed_session(state, agent_instance_id)
     initial_state = str(initial_row.get("lifecycle_state") or "")
     if initial_state == LIFECYCLE_RETIRED:
+        finished = _finish_ended_host(state, initial_row, registered_parent_pid)
         return _retire_outcome(
             already_retired=True,
             fired=0,
-            terminate_result=_host_result(state, initial_row),
+            terminate_result=finished[0] if finished is not None else _host_result(state, initial_row),
         )
     terminate_result = terminate_session(
         state,
         agent_instance_id=agent_instance_id,
         directed_by=directed_by,
     )
+    terminate_result, attempt = _finish_terminated_host(state, initial_row, terminate_result, registered_parent_pid)
     fired = int(terminate_result.get("session_terminal_edges_fired") or 0)
     row = read_managed_session(state, agent_instance_id)
     # Best-effort — a role this session held is released through the normal
@@ -1548,7 +1641,7 @@ def retire_session(
             from_state=LIFECYCLE_TERMINATED,
             to_state=LIFECYCLE_RETIRED,
             directed_by=directed_by,
-            reason="retire_session",
+            reason=attempt.reason("retire_session") if attempt is not None else "retire_session",
         )
     except StaleLifecycleStateError as exc:
         raise VerbError("stale_lifecycle_state", str(exc)) from exc

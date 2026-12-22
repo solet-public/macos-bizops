@@ -32,22 +32,27 @@ for source in (ROOT / "ananta/src", ROOT / "plugins/default_scheduling_plugin/sr
 import default_scheduling_plugin  # noqa: E402
 import postgres_state_management_plugin  # noqa: E402
 from ananta.config.core_schemas import CoreSchemaDefinitions  # noqa: E402
-from ananta.core.state.async_job_manager import AsyncJobManager  # noqa: E402
+from ananta.core.plugins.plugin_manager import PluginManager  # noqa: E402
+from ananta.core.process_registry.invocation_schema_generator import InvocationSchemaGenerator  # noqa: E402
+from ananta.core.process_registry.plugin_process_scanner import PluginProcessScanner  # noqa: E402
+from ananta.core.process_registry.plugin_registration_validator import PluginRegistrationValidator  # noqa: E402
+from ananta.core.process_registry.service_interface_metadata_generator import ServiceInterfaceMetadataGenerator  # noqa: E402
+from ananta.core.state.async_job_manager import AsyncJobManager, registered_action_context  # noqa: E402
+from ananta.core.state.execution_token_context import action_execution_context  # noqa: E402
+from ananta.core.state.flow_runtime_graph import FlowRuntimeGraph  # noqa: E402
 from ananta.interfaces.state_management_interface import StateTransaction  # noqa: E402
 from ananta.services.plugin_schema_service.serialization import to_json  # noqa: E402
-from ananta.services.scheduling_service import SchedulingService  # noqa: E402
 from ananta.services.state_service import StateService  # noqa: E402
 from default_scheduling_plugin.models import ScheduleData  # noqa: E402
 from default_scheduling_plugin.plugin import SchedulingPlugin  # noqa: E402
 from default_scheduling_plugin.scheduling.scheduler_manager import SchedulerManager  # noqa: E402
 from default_scheduling_plugin.storage.schedule_repository import ScheduleRepository  # noqa: E402
-from platform_health_plugin.plugin import PlatformHealthPlugin  # noqa: E402
+from g1_scheduler_registered_admission_smoke import FixtureAction, Harness  # noqa: E402
 from postgres_state_management_plugin.plugin import PostgresStatePlugin  # noqa: E402
 from schedule_target_rebind_smoke import TEXT, Recorder, check, rebind, schedule  # noqa: E402
 
 import agent_messaging_plugin  # noqa: E402
 import ananta  # noqa: E402
-from plugins.agent_messaging_plugin.tests.small_plugin_job_support import CONTEXT, execute  # noqa: E402
 from quality_gates.private_test_pg import MissingFixtureError, load_fixture, skip_fixture  # noqa: E402
 
 
@@ -345,7 +350,47 @@ def _job_outcome(manager: AsyncJobManager, job_id: str) -> dict[str, Any]:
     raise AssertionError("persistent_registry_job_terminal")
 
 
-def _check_registry_job(plugin: SchedulingPlugin, manager: AsyncJobManager, ids: list[str], verb: str, parameters: dict[str, Any]) -> None:
+class RegistryHarness(Harness):
+    def __init__(self, plugin: SchedulingPlugin, backend: StateService) -> None:
+        super().__init__(plugin, backend)
+        self.persisted_graph = FlowRuntimeGraph(cast(Any, backend))
+
+    @staticmethod
+    def _registry(plugins: PluginManager) -> dict[str, Any]:
+        registry = Harness._registry(plugins)
+        scanner = PluginProcessScanner(plugins, PluginRegistrationValidator(), ServiceInterfaceMetadataGenerator(), InvocationSchemaGenerator())
+        health = plugins.plugins["platform_health_plugin"]
+        for metadata in health.get_available_actions():
+            scanner._register_plugin_process(health.name, metadata, registry)
+        return registry
+
+    def guard_action(self) -> FixtureAction:
+        action_id = self.factory.submit_action_definition(
+            {
+                "process_key": "plugin::platform_health_plugin::ensure_model_capability_guard_schedule",
+                "arguments": {},
+                "notes": "owned rebind smoke guard admission",
+                "session_id": "sess-scheduler-fixture",
+                "flow_id": "flow-scheduler-fixture",
+                "error_processor_kind": "bridge_delivery",
+            }
+        )
+        return self.records[action_id]
+
+    def owned_job(self, action: FixtureAction, receipt: dict[str, Any]) -> str:
+        assert receipt["action_status"] == "completed" and receipt["data"]["status"] == "queued", receipt
+        job_id = str(receipt["data"]["job_id"])
+        job = cast(dict[str, Any], self.manager.get_job(job_id))["data"]["job"]
+        action_token = self.persisted_graph.get_token_for_action(action.id)
+        check(
+            action_token is not None and job["flow_token_id"] == action_token == action.flow_token_id and job["group_id"] == f"registered:{action.id}",
+            f"private_persisted_action_and_job_token_{action.process_key}",
+        )
+        return job_id
+
+
+def _check_registry_job(harness: RegistryHarness, ids: list[str], verb: str, parameters: dict[str, Any]) -> None:
+    plugin, manager = harness.plugin, harness.manager
     entered, release = Event(), Event()
     original: Callable[[], dict[str, Any]] = plugin._load_schedules
 
@@ -356,49 +401,48 @@ def _check_registry_job(plugin: SchedulingPlugin, manager: AsyncJobManager, ids:
 
     with patch.object(plugin, "_load_schedules", parked):
         try:
-            receipt = execute(plugin, verb, parameters)
-            assert receipt["data"]["status"] == "queued" and entered.wait(2), "private_registry_admission"
-            job_id = receipt["data"]["job_id"]
+            action = harness.action("plugin", verb, parameters)
+            receipt, _ = harness.dispatch(action)
+            job_id = harness.owned_job(action, receipt)
+            assert entered.wait(2), "private_registry_admission"
             readback = cast(dict[str, Any], manager.get_job(job_id))["data"]["job"]
             request = cast(dict[str, Any], manager.get_job_payload(job_id))["data"]["payload"]
             assert readback["provider_name"] == f"{plugin.name}.{verb}" and request["parameters"] == parameters, "private_receipt_and_request_persisted"
             current = plugin._store_for(ids[0]).load_schedule(ids[0])
             assert current is not None
-            assert execute(plugin, "rebind_scheduled_action", {"schedule_id": ids[0], "action_index": 0, "target_kind": "role", "target_value": "ordinary-fixture", "expected_revision": current.revision, "reason": "ordinary dispatch during registry walk"})["action_status"] == "completed", (
-                "private_ordinary_dispatch_during_walk"
-            )
+            rebind_action = harness.action("plugin", "rebind_scheduled_action", {"schedule_id": ids[0], "action_index": 0, "target_kind": "role", "target_value": "ordinary-fixture", "expected_revision": current.revision, "reason": "ordinary dispatch during registry walk"})
+            rebind_result, _ = harness.dispatch(rebind_action)
+            assert rebind_result["action_status"] == "completed", "private_ordinary_dispatch_during_walk"
         finally:
             release.set()
         result = _job_outcome(manager, job_id)
     assert result["data"]["complete"] and {row["schedule_id"] for row in result["data"]["schedules"]} == set(ids), "private_complete_job_readback"
-    bound = plugin.admit_registered_operation(verb, parameters, CONTEXT)
+    bound_action = harness.action("plugin", verb, parameters)
+    with action_execution_context(bound_action.flow_token_id), registered_action_context(bound_action.id, bound_action.flow_id, bound_action.session_id):
+        bound = plugin.admit_registered_operation(verb, parameters, {"session_id": bound_action.session_id, "flow_id": bound_action.flow_id})
     assert bound is not None
-    assert _job_outcome(manager, bound["data"]["job_id"])["data"]["count"] == len(ids), "private_bound_owner_admission"
+    bound_job = harness.owned_job(bound_action, bound)
+    assert _job_outcome(manager, bound_job)["data"]["count"] == len(ids), "private_bound_owner_admission"
 
 
 def check_registry_jobs(fixture: Fixture, ids: list[str]) -> None:
     """Actual registered admissions, real repositories and durable job payloads."""
     plugin = fixture.plugins[0]
-    health = PlatformHealthPlugin()
-    health.name = "platform_health_plugin"
-    manager = AsyncJobManager(cast(Any, fixture.states[0]))
-    plugins = {plugin.name: plugin, health.name: health}
-    registry = SimpleNamespace(plugins=plugins, get_plugin=plugins.get)
-    plugin.set_ready()
-    service = SchedulingService(plugin_manager=cast(Any, registry), app_home=str(ROOT))
-    orchestrator = SimpleNamespace(async_job_manager=manager, plugin_manager=registry, get_service=lambda _name: service)
-    plugin.orchestrator_ref = orchestrator
-    health.orchestrator_ref = orchestrator
+    harness = RegistryHarness(plugin, fixture.states[0])
+    manager, service = harness.manager, harness.service
     for verb, parameters in (("list_schedules", {}), ("get_schedules_by_tag", {"tag": "fixture"})):
-        _check_registry_job(plugin, manager, ids, verb, parameters)
+        _check_registry_job(harness, ids, verb, parameters)
     check(cast(dict[str, Any], service.list_schedules())["data"]["count"] == len(ids), "private_service_dependency_stays_synchronous")
-    for parameters in ({"tag": ""},):
-        failed = execute(plugin, "get_schedules_by_tag", parameters)
-        result = _job_outcome(manager, failed["data"]["job_id"])
-        assert result["action_status"] == "error" and result["error"]["type"] == "scheduling_error", "private_terminal_error_envelope"
-    first = execute(health, "ensure_model_capability_guard_schedule", {})
-    second = execute(health, "ensure_model_capability_guard_schedule", {})
-    outcomes = [_job_outcome(manager, receipt["data"]["job_id"])["data"]["status"] for receipt in (first, second)]
+    invalid = harness.action("plugin", "get_schedules_by_tag", {"tag": ""})
+    failed, _ = harness.dispatch(invalid)
+    result = _job_outcome(manager, harness.owned_job(invalid, failed))
+    assert result["action_status"] == "error" and result["error"]["type"] == "scheduling_error", "private_terminal_error_envelope"
+    guard_jobs: list[str] = []
+    for _ in range(2):
+        guard = harness.guard_action()
+        receipt, _ = harness.dispatch(guard)
+        guard_jobs.append(harness.owned_job(guard, receipt))
+    outcomes = [_job_outcome(manager, job_id)["data"]["status"] for job_id in guard_jobs]
     assert outcomes == ["created", "already_present"], "private_guard_serial_no_recursive_job"
     guards = cast(dict[str, Any], service.get_schedules_by_tag("model_capability_guard"))["data"]["schedules"]
     assert len(guards) == 1, "private_exactly_one_guard"
@@ -408,8 +452,6 @@ def check_registry_jobs(fixture: Fixture, ids: list[str]) -> None:
 
 def check_bounded_census(fixture: Fixture) -> None:
     """Valid bounded entries on real PG and an owned UTC TZif path."""
-    from g1_scheduler_registered_admission_smoke import Harness
-
     plugin, repo = fixture.plugins[0], fixture.repos[0]
     harness = Harness(plugin, fixture.states[0])
     previous_paths = zoneinfo.TZPATH

@@ -1,0 +1,2 @@
+# Pickup event history lookup index shape (unit unt_4bd47307): the event table declares an index led by (message_id, version).
+plugins/agent_messaging_plugin/tests/pickup_event_index_shape_smoke.py

@@ -1,0 +1,2 @@
+# The supply verb registration, typed errors, and bounded read over offline state.
+plugins/agent_messaging_plugin/tests/supply_read_verb_smoke.py

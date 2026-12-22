@@ -410,8 +410,13 @@ def check_live_context_reads_only_the_solet(res: Results) -> None:
     leaked = [name for name in (*names, "resume-digest", "register-wide") if name in lowered]
     res.check(not leaked, "clean-environment live context names no development register", f"found {leaked}")
     res.check(
-        context.split("\n") == ["peer_inbox count unavailable (MissingIdentity).", "Principles unavailable (FileNotFoundError)."],
-        "clean-environment live context is the inbox advisory and the principle advisory, nothing else",
+        context.split("\n")
+        == [
+            "peer_inbox count unavailable (MissingIdentity).",
+            "Ruling articles unavailable (no collection directory).",
+            "Principles unavailable (FileNotFoundError).",
+        ],
+        "clean-environment live context gives the inbox, collection and legacy statement advisories in order",
         repr(context),
     )
 

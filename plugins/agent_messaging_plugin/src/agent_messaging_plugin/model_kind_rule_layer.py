@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 from .dispatch_tier_selection import CapabilityCell, TierSelectionError
 from .model_capability_store import CatalogError, _cell_key, read_cells_page
 from .model_capability_verbs import _ChooseCell, _select_from_rows
-from .model_cell_enablement import CellPolicy, CellRule, _applies, _rule_words, decision, matches, preference, read_policy
+from .model_cell_enablement import CellPolicy, CellRule, applies, decision, matches, preference, read_policy, rule_words
 from .schema import CELL_ACCEPTANCE_ACCEPTED
 
 if TYPE_CHECKING:
@@ -37,7 +37,7 @@ def _kind_word(value: object) -> str | None:
 def _rule_evidence(state: StateManagementInterface, kind: str | None, rule: CellRule | None) -> dict[str, Any]:
     if rule is None:
         return {"kind": kind, "rule_id": None, "words": None}
-    words = rule.words or _rule_words(state, (rule,)).get(rule.id, "no words were recorded for this rule")
+    words = rule.words or rule_words(state, (rule,)).get(rule.id, "no words were recorded for this rule")
     return {"kind": kind, "rule_id": rule.id, "words": words}
 
 
@@ -57,7 +57,7 @@ def _last_removal(policy: CellPolicy, kind: str | None, now: datetime, candidate
     enabled = set(range(len(candidates)))
     deciding = None
     for rule in policy.rules:
-        if rule.enabled is None or not _applies(rule, kind, now):
+        if rule.enabled is None or not applies(rule, kind, now):
             continue
         matching = (index for index, row in enumerate(candidates) if matches(rule.selector, row))
         if rule.enabled:

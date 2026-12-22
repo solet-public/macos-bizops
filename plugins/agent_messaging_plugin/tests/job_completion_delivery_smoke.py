@@ -146,7 +146,10 @@ def test_envelope_carries_what_the_recipient_needs() -> None:
     )
 
     err = plugin_module._format_job_completion_message(
-        job_id=_JOB, provider_name="", status="error", payload={"message": "boom"},
+        job_id=_JOB,
+        provider_name="",
+        status="error",
+        payload={"message": "boom"},
     )
     _check("boom" in err and "error" in err, "an error payload is rendered the same way")
 
@@ -156,7 +159,10 @@ def test_truncation_discloses_itself() -> None:
     print("\ntest_truncation_discloses_itself")
     big = {"rows": ["x" * 200 for _ in range(60)]}
     text = plugin_module._format_job_completion_message(
-        job_id=_JOB, provider_name="p.v", status="completed", payload=big,
+        job_id=_JOB,
+        provider_name="p.v",
+        status="completed",
+        payload=big,
     )
     _check("TRUNCATED" in text, "truncation is disclosed in the message body")
     _check(
@@ -203,9 +209,7 @@ class _FakeStateService:
         # (iss_d9c955a2); no registry row means the recipient role is not retired.
         return {"action_status": "completed", "data": {"records": []}}
 
-    def update_state(
-        self, namespace: str, query: dict[str, object], updates: dict[str, object]
-    ) -> dict[str, object]:
+    def update_state(self, namespace: str, query: dict[str, object], updates: dict[str, object]) -> dict[str, object]:
         if self._update_raises:
             raise RuntimeError("smoke: metadata write failed")
         self.updates.append(updates)
@@ -274,13 +278,11 @@ def test_sender_is_the_sentinel_never_the_recipient() -> None:
     _result, captured = _run_verb(svc, state)
 
     _check(
-        captured.kwargs.get("sender_agent_instance_id")
-        == plugin_module.SYSTEM_JOB_COMPLETION_ID,
+        captured.kwargs.get("sender_agent_instance_id") == plugin_module.SYSTEM_JOB_COMPLETION_ID,
         "the sender is the job-completion sentinel",
     )
     _check(
-        captured.kwargs.get("sender_agent_instance_id") != _ROLE
-        and captured.kwargs.get("sender_session_label") != "Lane W Recipient",
+        captured.kwargs.get("sender_agent_instance_id") != _ROLE and captured.kwargs.get("sender_session_label") != "Lane W Recipient",
         "and is NOT the attributed caller — a completion is never 'from' its recipient",
     )
     _check(
@@ -299,11 +301,7 @@ def test_reach_is_stamped_only_on_a_measured_handoff() -> None:
     print("\ntest_reach_is_stamped_only_on_a_measured_handoff")
     svc = _FakeStateService()
     result, _captured = _run_verb(svc, {})
-    stamped = [
-        json.loads(str(u.get("metadata")))
-        for u in svc.updates
-        if isinstance(u.get("metadata"), str)
-    ]
+    stamped = [json.loads(str(u.get("metadata"))) for u in svc.updates if isinstance(u.get("metadata"), str)]
     _check(
         any(s.get(COMPLETION_REACH_KEY) == REACH_ROLE_INBOX_DELIVERED for s in stamped),
         "a delivered completion upgrades completion_reach to role_inbox_delivered",

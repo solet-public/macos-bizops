@@ -1,0 +1,20 @@
+{
+  "process_key": "service_interface::flow_service::prune_archived_action_history",
+  "display_name": "Prune Archived Action History",
+  "description": "Preview action events, action results and flow tokens eligible for removal from the live tables. Removal requires explicit operator confirmation, a verified archive receipt, matching live row counts and canonical content hash, and a flow that still meets retention criteria. The flows row stays. Apply uses transactions of up to 500 flows and checks its time budget between batches. An optional YYYY-MM selects the receipt archive month, including month parts. Confirm only after the relevant verified archive has a second copy.",
+  "embedding_description": "Preview or reclaim live database rows for old closed flows whose archive receipt matches the current content. Remove verified archived events, results and tokens in resumable batches.",
+  "processor_policy_category": "EDGE",
+  "result_processor_customizations": {
+    "action_label": "Prune Archived Action History",
+    "result_type": "action_history_prune",
+    "result_description": "Queued job receipt. Its completed result includes confirmed, month, scanned_count, candidate_flows, pruned_flows, event_rows, result_rows, token_rows, refused, refused_count, advisories, started_at, elapsed_seconds, complete and next_after.",
+    "presentation_guidance": "Show the preview's flow ids, archive ids, counts and running Joseki run advisory. Report applied counts and refusals separately. An empty next_after and complete=true indicate the scan reached the end.",
+    "output_action_guidance": "Read the submitted job. To continue, use its next_after as after with the same month. Inspect the preview and confirm the second copy before using confirm=true."
+  },
+  "error_processor_customizations": {
+    "retryable": false,
+    "action_context": "Read the archive receipts and live state. For a confirmed apply, remove results, tokens and then events in one transaction per batch.",
+    "error_interpretation": "PermissionError requires an operator principal. ValueError identifies an invalid month, time budget or resume cursor. A failed apply batch rolls back and stops the job. A flow-level refusal reports a missing or unverified receipt, count mismatch, active flow, evidence floor, or content_changed_since_archive.",
+    "recovery_guidance": "Correct invalid arguments or request an operator call. For a refused flow, inspect the stated cause. A changed flow stays live until a verified archive receipt covers its current content. The ordinary archive call skips flows with an existing verified receipt."
+  }
+}

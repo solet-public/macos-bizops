@@ -1,0 +1,3 @@
+# prb_9046eec0 (unt_ab3c44a9): the event-embedding writer does not embed Claude user lines the vendor declares injected, or texts
+# on the recorded exclusion map; the map is read once per drain fire and a failed read halts the fire. Offline.
+ananta/tests/llm/session_ledger/event_embedding_exclusions_smoke.py

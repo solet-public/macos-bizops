@@ -60,6 +60,91 @@ class EnrolledInventoryCollisionTests(unittest.TestCase):
         self.assertFalse(fixture.paths.registry_path.exists(), "the enrolled v2 row has no v1 create registry")
         return fixture, stale
 
+    def _attention_fixture(self, *, enrolled_matches: bool | None) -> Fixture:
+        fixture = build_fixture(self.root, at_candidate=True)
+        inventory = fixture.paths.maintenance_inventory_path
+        if enrolled_matches is None:
+            inventory.unlink()
+        else:
+            record = fixture.record()
+            identity = record.target.filesystem_identity
+            stat = fixture.target.stat()
+            identity = replace(identity, inode=stat.st_ino, device=stat.st_dev) if enrolled_matches else replace(identity, inode=identity.inode + 1)
+            write_maintenance_inventory_v2(inventory, (replace(record, target=replace(record.target, filesystem_identity=identity)),))
+        (fixture.target / "README.md").write_text("local edit\n", encoding="utf-8")
+        return fixture
+
+    def _inspect(self, fixture: Fixture) -> tuple[int, dict[str, Any]]:
+        def loader(channel: str, tracker: InspectionEffectTracker) -> Any:
+            return fixture.request.descriptor_loader(channel, tracker).metadata
+
+        with patch.object(enrollment, "_paired_installed_metadata", loader), patch.object(manager_cli, "load_installed_inspection_metadata", loader):
+            return cli_resume(fixture, ["inspect", "--target", str(fixture.target), "--channel", "stable"])
+
+    def test_inspect_names_matching_enrollment(self) -> None:
+        fixture = self._attention_fixture(enrolled_matches=True)
+        record = fixture.record()
+        code, result = self._inspect(fixture)
+        self.assertEqual(code, 3)
+        self.assertEqual(result["status"], "attention_required")
+        self.assertEqual(result["error_kind"], "enrolled_instance", f"repair={result['repair']!r}")
+        for detail in (record.name, record.instance_id, str(fixture.target)):
+            self.assertIn(detail, result["message"])
+        self.assertEqual(result["repair"], "Use `solet-manager update fixture --dry-run` for this enrolled instance.")
+
+    def test_inspect_keeps_generic_headline_for_two_matching_enrollments(self) -> None:
+        fixture = self._attention_fixture(enrolled_matches=True)
+        record = replace(fixture.record(), instance_id="ins_" + "1" * 32)
+        other = replace(record, name="other", instance_id="ins_" + "2" * 32)
+        inventory_path = fixture.paths.maintenance_inventory_path
+        write_maintenance_inventory_v2(inventory_path, (record, other))
+        before = inventory_path.read_bytes()
+
+        code, result = self._inspect(fixture)
+
+        self.assertEqual(code, 3)
+        self.assertEqual(result["status"], "attention_required")
+        inventory = next(check for check in result["data"]["checks"] if check["check_id"] == "manager_inventory")
+        self.assertEqual(inventory["status"], "verified")
+        self.assertEqual(
+            [(entry["instance_id"], entry["name"], entry["target_identity_matches"]) for entry in inventory["observed"]["enrolled_instances"]],
+            [(record.instance_id, record.name, True), (other.instance_id, other.name, True)],
+        )
+        self.assertEqual(result["error_kind"], "inspection_incomplete", f"repair={result['repair']!r}")
+        self.assertEqual(result["message"], "Existing Solet inspection completed.")
+        self.assertIsNone(result["repair"])
+        self.assertEqual(inventory_path.read_bytes(), before)
+
+    def test_inspect_unenrolled_target_remains_incomplete(self) -> None:
+        fixture = self._attention_fixture(enrolled_matches=None)
+        code, result = self._inspect(fixture)
+        self.assertEqual(code, 3)
+        self.assertEqual(result["status"], "attention_required")
+        self.assertEqual(result["error_kind"], "inspection_incomplete")
+        self.assertIsNone(result["repair"])
+        self.assertEqual(result["message"], "Existing Solet inspection completed.")
+
+    def test_inspect_update_repair_matches_import_collision(self) -> None:
+        fixture = self._attention_fixture(enrolled_matches=True)
+        active = replace(fixture.record(), active_operation=ActiveOperation(MaintenanceOperationKind.UPDATE, "opr_" + "6" * 32))
+        write_maintenance_inventory_v2(fixture.paths.maintenance_inventory_path, (active,))
+        _, inspected = self._inspect(fixture)
+        with patch.object(enrollment, "inspect_existing_install", _with_inventory):
+            code, imported = cli_resume(fixture, ["import", "fixture", "--target", str(fixture.target), "--channel", "stable", "--dry-run"])
+        self.assertEqual(code, 3)
+        self.assertEqual(imported["error_kind"], "registry_uniqueness_violation")
+        self.assertEqual(inspected["repair"], imported["repair"])
+
+    def test_inspect_mismatched_enrollment_keeps_recovery(self) -> None:
+        fixture = self._attention_fixture(enrolled_matches=False)
+        code, result = self._inspect(fixture)
+        self.assertEqual(code, 3)
+        self.assertEqual(result["status"], "attention_required")
+        self.assertEqual(result["error_kind"], "inspection_incomplete")
+        self.assertIsNone(result["repair"])
+        inventory = next(check for check in result["data"]["checks"] if check["check_id"] == "manager_inventory")
+        self.assertEqual(inventory["observed"]["enrolled_instances"][0]["next_step"], TARGET_RECOVERY)
+
     def test_six_commands_have_terminal_recovery_advice(self) -> None:
         fixture, record = self._fixture()
         inventory_before = fixture.paths.maintenance_inventory_path.read_bytes()

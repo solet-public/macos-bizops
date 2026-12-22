@@ -60,7 +60,9 @@ class _FakeProvider:
         self.seen_states: list[dict[str, object]] = []
 
     def process_error(
-        self, params: dict[str, object], state: dict[str, object],
+        self,
+        params: dict[str, object],
+        state: dict[str, object],
     ) -> dict[str, object]:
         del params
         self.error_calls += 1
@@ -68,7 +70,9 @@ class _FakeProvider:
         return self._envelope()
 
     def process_results(
-        self, params: dict[str, object], state: dict[str, object],
+        self,
+        params: dict[str, object],
+        state: dict[str, object],
     ) -> dict[str, object]:
         del params
         self.result_calls += 1
@@ -133,7 +137,10 @@ class _FakeState:
         self.deferred_rows: list[dict[str, object]] = []
 
     def read_state(
-        self, *, namespace: str, query: dict[str, object],
+        self,
+        *,
+        namespace: str,
+        query: dict[str, object],
     ) -> dict[str, object]:
         del namespace
         filters = query.get("filters")
@@ -148,26 +155,22 @@ class _FakeState:
         conflict = data.get("conflict_columns")
         if not isinstance(record, dict) or not isinstance(conflict, list):
             return {"action_status": "failed", "data": {}}
-        self.deferred_rows = [
-            row for row in self.deferred_rows
-            if not all(row.get(col) == record.get(col) for col in conflict)
-        ]
-        self.deferred_rows.append({
-            **record,
-            "is_deleted": 0,
-            "created_at": f"2026-09-15T00:00:00.{len(self.deferred_rows):06d}+00:00",
-            "id": f"deferred-{len(self.deferred_rows)}",
-        })
+        self.deferred_rows = [row for row in self.deferred_rows if not all(row.get(col) == record.get(col) for col in conflict)]
+        self.deferred_rows.append(
+            {
+                **record,
+                "is_deleted": 0,
+                "created_at": f"2026-09-15T00:00:00.{len(self.deferred_rows):06d}+00:00",
+                "id": f"deferred-{len(self.deferred_rows)}",
+            }
+        )
         return {"action_status": "completed", "data": {"result": {"upserted": 1}}}
 
     def query_state(self, namespace: str, filters: dict[str, object]) -> dict[str, object]:
         del namespace
         inner = filters.get("filters")
         want = inner if isinstance(inner, dict) else {}
-        rows = [
-            dict(row) for row in self.deferred_rows
-            if all(row.get(key) == value for key, value in want.items())
-        ]
+        rows = [dict(row) for row in self.deferred_rows if all(row.get(key) == value for key, value in want.items())]
         return {"action_status": "completed", "data": {"records": rows}}
 
     def query_ordered(self, namespace: str, data: dict[str, object]) -> dict[str, object]:
@@ -176,7 +179,10 @@ class _FakeState:
         return query_ordered_rows(self.deferred_rows, data)
 
     def update_state(
-        self, namespace: str, query: dict[str, object], updates: dict[str, object],
+        self,
+        namespace: str,
+        query: dict[str, object],
+        updates: dict[str, object],
     ) -> dict[str, object]:
         del namespace
         inner = query.get("filters")
@@ -193,10 +199,7 @@ class _FakeState:
         inner = query.get("filters")
         want = inner if isinstance(inner, dict) else {}
         before = len(self.deferred_rows)
-        self.deferred_rows = [
-            r for r in self.deferred_rows
-            if not all(r.get(k) == v for k, v in want.items())
-        ]
+        self.deferred_rows = [r for r in self.deferred_rows if not all(r.get(k) == v for k, v in want.items())]
         return {
             "action_status": "completed",
             "data": {"result": {"deleted": before - len(self.deferred_rows)}},
@@ -204,7 +207,9 @@ class _FakeState:
 
 
 def _service(
-    *, plugin: object | None, trigger_by_flow: dict[str, object],
+    *,
+    plugin: object | None,
+    trigger_by_flow: dict[str, object],
 ) -> tuple[InferenceService, _FakeState]:
     state = _FakeState(trigger_by_flow)
     svc = InferenceService(
@@ -246,10 +251,7 @@ def _flip_cases() -> None:
         "F2 process_error untagged+vacant→vertex_deferred no-op (never local)",
     )
     _check(
-        any(
-            row.get("role") == "sys:autonomic" and row.get("flow_id") == "fe"
-            for row in state.deferred_rows
-        ),
+        any(row.get("role") == "sys:autonomic" and row.get("flow_id") == "fe" for row in state.deferred_rows),
         "F2b deferral recorded DURABLY under role=sys:autonomic (drain key)",
     )
 
@@ -258,8 +260,7 @@ def _flip_cases() -> None:
     out = svc.process_results({"model": {}}, {"flow_id": "fr"})
     data = out.get("data")
     _check(
-        isinstance(data, dict) and data.get("vertex_deferred") is True
-        and any(row.get("flow_id") == "fr" for row in state.deferred_rows),
+        isinstance(data, dict) and data.get("vertex_deferred") is True and any(row.get("flow_id") == "fr" for row in state.deferred_rows),
         "F3 process_results untagged+vacant→vertex_deferred (durable)",
     )
 
@@ -282,7 +283,9 @@ def _safe_floor_cases() -> None:
     # F5 — messaging plugin UNREACHABLE → _route_vertex None (local floor).
     svc, state = _service(plugin=None, trigger_by_flow={"fu": _UNTAGGED})
     routed = svc._route_vertex(  # noqa: SLF001 — the smoke asserts the routing seam
-        is_error=True, state={"flow_id": "fu"}, params={"model": {}},
+        is_error=True,
+        state={"flow_id": "fu"},
+        params={"model": {}},
     )
     _check(
         routed is None and state.deferred_rows == [],
@@ -291,10 +294,13 @@ def _safe_floor_cases() -> None:
 
     # F6 — slot lookup RAISES → None (local floor) + fault-degrade counted.
     svc, state = _service(
-        plugin=_FakePlugin(raise_autonomic=True), trigger_by_flow={"fx": _UNTAGGED},
+        plugin=_FakePlugin(raise_autonomic=True),
+        trigger_by_flow={"fx": _UNTAGGED},
     )
     routed = svc._route_vertex(  # noqa: SLF001 — the smoke asserts the routing seam
-        is_error=False, state={"flow_id": "fx"}, params={"model": {}},
+        is_error=False,
+        state={"flow_id": "fx"},
+        params={"model": {}},
     )
     _check(
         routed is None and state.deferred_rows == [],
@@ -318,8 +324,7 @@ def _cold_context_cases() -> None:
     )
     svc.process_error({"model": {}}, {"flow_id": "fc"})
     _check(
-        holder.error_calls == 1
-        and "autonomic_assembled_context" not in holder.seen_states[0],
+        holder.error_calls == 1 and "autonomic_assembled_context" not in holder.seen_states[0],
         "F7 assembly fault→forward proceeds WITHOUT assembled context (floor)",
     )
 
@@ -337,8 +342,7 @@ def _cold_context_cases() -> None:
     svc2.process_results({"model": {}}, {"flow_id": "fd"})
     forwarded = holder2.seen_states[0]
     _check(
-        forwarded.get("autonomic_assembled_context") == assembled
-        and forwarded.get("flow_id") == "fd",
+        forwarded.get("autonomic_assembled_context") == assembled and forwarded.get("flow_id") == "fd",
         "F7b assembled context rides the forward state (raw refs intact)",
     )
 

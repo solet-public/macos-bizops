@@ -551,6 +551,28 @@ class MemoryServiceInterface(ABC):
         ...
 
     @abstractmethod
+    def populate_memory_vectors(self, dry_run: bool = True, max_memories: int = 100) -> dict[str, Any]:
+        """Fill the memory vector table (``memory_vectors``) from the active memories, a bounded amount per call.
+
+        Embeds up to ``max_memories`` active memories the table does not cover and
+        removes the vectors of up to ``max_memories`` populated memories that are gone,
+        then returns so the memory owner's queue serves other work; the shared
+        memory-vector namespace is neither read nor written. The caller calls again
+        until ``complete`` is True.
+
+        Args:
+            dry_run: If True (the default), report the counts and write nothing.
+            max_memories: Memories to embed, and separately to remove, in this call:
+                an int from 1 to 500 (default 100); anything else raises
+                ``memory.populate_limit_invalid`` before any read or write.
+
+        Returns:
+            Dict {dry_run, active_memories, uncovered, embedded, removed, failed,
+            target_count, max_memories, remaining, complete}.
+        """
+        ...
+
+    @abstractmethod
     def reindex_orphaned_vectors(self) -> dict[str, Any]:
         """Attempt to relink orphaned vectors to memories.
 

@@ -361,14 +361,14 @@ def _listed_ids(harness_lists: Mapping[str, HarnessList]) -> dict[str, tuple[str
     return {runtime: tuple(model.model_id for model in harness_list.models) if _usable(harness_list) else () for runtime, harness_list in harness_lists.items()}
 
 
-def _read_api(client: httpx.Client, api_key: str | None, failures: list[tuple[str, str]]) -> tuple[list[EffortVariant], list[str]]:
+def _read_api(client: httpx.Client, api_key: str | None, failures: list[tuple[str, str]]) -> tuple[list[EffortVariant], list[str], float | None]:
     if api_key is None:
-        return [], ["Data API key unavailable; embedded model records are the fallback"]
+        return [], ["Data API key unavailable; embedded model records are the fallback"], None
     try:
         return fetch_api_variants(client, api_key)
     except FetchError as exc:
         failures.append((SOURCE_API, f"{exc.status}: {exc.message}"))
-        return [], ["Data API unavailable; embedded model records are the fallback"]
+        return [], ["Data API unavailable; embedded model records are the fallback"], None
 
 
 def _discovery_run(
@@ -384,6 +384,7 @@ def _discovery_run(
     api_notes: list[str],
     page_notes: list[str],
     leaderboard_advisories: tuple[str, ...],
+    intelligence_index_version: float | None,
 ) -> DiscoveryRun:
     sources = (
         (SOURCE_API, bool(api_variants)),
@@ -405,6 +406,7 @@ def _discovery_run(
         listed_not_launchable=tuple(name for tally in tallies.values() for name in tally.not_launchable)[:_NOT_LAUNCHABLE_REPORTED],
         creator_label_unmatched=_unmatched_labels(rows),
         advisories=(*leaderboard_advisories, *api_notes, *page_notes, *_advisories(tallies, harness_lists)),
+        intelligence_index_version=intelligence_index_version,
     )
 
 
@@ -424,7 +426,7 @@ def discover_readings(
     fetched_at = context.now.isoformat()
     failures: list[tuple[str, str]] = []
     harness_lists = _read_harnesses(context)
-    api_variants, api_notes = _read_api(client, api_key, failures)
+    api_variants, api_notes, intelligence_index_version = _read_api(client, api_key, failures)
     rows = _read_page(client, failures)
     leaderboard_advisories = _source_advisories([item for item in failures if item[0] == SOURCE_LEADERBOARD_HTML])
     api_rows = [variant.as_row() for variant in api_variants]
@@ -455,6 +457,7 @@ def discover_readings(
         api_notes=api_notes,
         page_notes=page_notes,
         leaderboard_advisories=leaderboard_advisories,
+        intelligence_index_version=intelligence_index_version,
     )
 
 

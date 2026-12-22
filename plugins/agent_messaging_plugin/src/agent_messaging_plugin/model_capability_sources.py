@@ -199,6 +199,7 @@ class DiscoveryRun:
     listed_not_launchable: tuple[str, ...]
     creator_label_unmatched: tuple[str, ...]
     advisories: tuple[str, ...]
+    intelligence_index_version: float | None = None
 
 
 # --------------------------------------------------------------------------- the leaderboard
@@ -763,12 +764,31 @@ def _api_page_has_more(payload: object, page: int) -> bool | None:
     return has_more
 
 
-def fetch_api_variants(client: httpx.Client, api_key: str) -> tuple[list[EffortVariant], list[str]]:
+def _wire_index_version(payload: object) -> int | float | None:
+    raw = payload.get("intelligence_index_version") if isinstance(payload, dict) else None
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    try:
+        version = float(raw)
+    except OverflowError:
+        return None
+    return raw if math.isfinite(version) and version > 0 else None
+
+
+def _agreed_index_version(versions: set[int | float | None], usable: list[EffortVariant]) -> float | None:
+    if not usable or len(versions) != 1:
+        return None
+    version = next(iter(versions))
+    return None if version is None else float(version)
+
+
+def fetch_api_variants(client: httpx.Client, api_key: str) -> tuple[list[EffortVariant], list[str], float | None]:
     """Read bounded free-list pages; the credential stays in the HTTP header only."""
     variants: list[EffortVariant] = []
     notes: list[str] = []
     seen: set[tuple[str, str, str]] = set()
     duplicates: set[tuple[str, str, str]] = set()
+    versions: set[int | float | None] = set()
     for page in range(1, _MAX_API_PAGES + 1):
         payload = _api_response(client, api_key, page)
         parsed, page_notes = parse_api_variants(payload)
@@ -777,7 +797,8 @@ def fetch_api_variants(client: httpx.Client, api_key: str) -> tuple[list[EffortV
             notes.append(f"Data API page {page}: {len(page_notes) - 20} further unscored or changed records")
         has_more = _api_page_has_more(payload, page)
         if has_more is None:
-            return [], [f"Data API page {page} pagination changed; embedded records are the fallback"]
+            return [], [f"Data API page {page} pagination changed; embedded records are the fallback"], None
+        versions.add(_wire_index_version(payload))
         for variant in parsed:
             if variant.key in seen:
                 notes.append(f"Data API duplicate across pages: {variant.key!r}")
@@ -786,5 +807,6 @@ def fetch_api_variants(client: httpx.Client, api_key: str) -> tuple[list[EffortV
                 seen.add(variant.key)
                 variants.append(variant)
         if not has_more:
-            return [variant for variant in variants if variant.key not in duplicates], notes
-    return [], [f"Data API exceeds {_MAX_API_PAGES} page bound; embedded records are the fallback"]
+            usable = [variant for variant in variants if variant.key not in duplicates]
+            return usable, notes, _agreed_index_version(versions, usable)
+    return [], [f"Data API exceeds {_MAX_API_PAGES} page bound; embedded records are the fallback"], None

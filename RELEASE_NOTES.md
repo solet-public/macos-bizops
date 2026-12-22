@@ -2,6 +2,58 @@
 
 Newest release first. Earlier releases follow below the divider.
 
+## 2026-12-17 — r75: session supply, an optional engine client for REACH registration, memory recall and work-folder maintenance
+
+**Solet Manager manager-v0.1.0-r75.**
+
+### Updating from r74
+
+- A solet on stable r74 can update to r75 through the Manager.
+- The Manager's Homebrew caveat and `solet-manager inspect` name the enrolled instance and its update step; an active-instance refusal identifies the failed check and observed instance IDs.
+
+### Sessions and the engine client
+
+- The new optional engine_client_plugin holds the REACH client: when `reach_registration` is configured it registers a developer connection and answers policy and ownership reads, and caller-supplied pin provenance remains opaque through policy reads. Its token is the vault entry `<solet>.engine_client_plugin.reach_bearer_token`. agent_messaging_plugin no longer carries REACH code or the websockets dependency. A new macos-bizops solet lists engine_client_plugin from birth. `solet-manager update` installs it on an existing macos-bizops solet but never writes the profile: to load it, add `engine_client_plugin` to the `plugins:` list of the solet's profile manifest and restart.
+- The engine client records an approved lane workspace at the exact granted commit, tracks ownership of its resources, and retains claimed or changed work through settlement. Its journal supports repeatable cleanup.
+- Gated, keyed lane start, status, reporting and settlement use durable native first-turn acceptance, preserve and replay the grant and claim identity, and reconcile cleanup after handoff. Accepted turns can be verified after the host exits, and Codex tmux first-turn submission is verified.
+- REACH configuration is read during cold boot.
+- An asker can start an exact session, submit its output and read its settled result. A repeated start with the same asker and label returns the existing session, and starts retain the asker and kind.
+- Sessions can be listed and their usage totaled by asker, label and kind. A session awaiting its own question appears as needing input until answered or ended.
+- A session can be stopped by ID or by asker with a label or kind; repeating the stop is safe and the actor is recorded. A hand-registered harness records its process ID and can be ended after an exact process check.
+- Headless sessions record whether they finished or failed from their exit status. Session-ledger census reports failed sessions and failed batches.
+- A supply read shows available model cells, exclusions, limits, expired rules and the age of readings, optionally for a kind of work; dispatch-policy guidance describes the read. Provider window readings and their history remain available, including expired Codex observations; Claude weekly refusals can produce expiring rules.
+- Session limits recheck counted hosts before refusing a start. A pace rollback restores the previous session cap, and start refusals remain typed when older model-rule wording cannot be read.
+- The steering guidance explains work choices, model exclusions, session-status readings and both model and session limit refusal points. Peer-send guidance identifies the argument sources and callable surfaces.
+- Managed Claude headless workers honor per-spawn provider selection. Managed Claude panes suppress prompt suggestions; idle Claude and Codex workers receive more reliable delivery wakeups.
+- Codex state discovery batches dynamic tool reads. Owed role-message polling is bounded, and existing capped messages are marked so they leave the owed set.
+- Candidate-tree Git blob transport is bounded. Ledger processing reads its quiescent summary backlog once per drain, selects pending sessions for summarization and finds existing events by external ID.
+- Managed workers use the release-owned bridge and bounded execution paths. Large tmux launches pass their input through stdin, and managed Codex sessions use a configured compaction limit.
+- The merged inbox returns a bounded page and can resume unshown messages. Stale role pickups that the current holder cannot read are settled instead of repeatedly waking it; a self-ended lane's still-live tmux host is stopped on retirement after an exact identity check.
+- A caller waiting for asker changes is released on disconnect, and committed session changes signal its waiters.
+
+### Memory and knowledge
+
+- Filtered memory recall works again. Memory vectors can be stored, read and deleted in a dimension-typed indexed store, with bounded population and operator reads and controls for ledger embedding exclusions.
+- ACT-R recall batches its candidate reads. Typed compare-and-swap returns the row that was actually persisted.
+- Vector searches use a larger search setting and iterative scans; offline reload shares PostgreSQL text sanitization.
+- Session transcripts continue from their saved offset, and a session can be summarized from its transcript when its seeded title exceeds the embedding limit. Ledger ingestion excludes vendor-declared injected lines and recorded boilerplate from embeddings, and recognizes Claude queued-delivery notices.
+- The solet can create encrypted file-tree copy sets, verify them by reading them back, restore them and report the age of the newest proven copy.
+- Multiline principles survive metadata headings; principle articles and retrieval tests include the newly published principles, including starting with the customer and working backwards. Session memory guidance clarifies what belongs there.
+- Session-start context retains complete ruling text and reports optional overflow. The session ledger exposes summary state and a bounded, resumable external-ID backfill.
+
+### Maintenance and operations
+
+- Closed full-battery campaigns end seven days after closure in the existing sweep. Daily worktree maintenance removes dead, clean, merged worktrees, including those with a regenerable local environment, and identifies retained worktrees by family and owner.
+- Work-folder sweep results identify their producers and appear in duty status. A session's Claude temporary folders are removed when it ends.
+- Closed action history can be inspected for archiving, archived with a dry run by default, and pruned only after its archive receipt and current content are verified. Archive scans are bounded by month and budget, and the archive writer accepts the completion timestamps returned by the live interface.
+- Setup rejects changes to a decision after its resolution stage has passed. Loaded coordination hooks record their ownership.
+- Seed launchers keep the caller's working directory when starting an agent. A failed Codex hook installation restores the previously live hook versions.
+- Cutover status and schema refusals identify a serving-versus-current release divergence, and swap completion passes recovery guidance back to the caller.
+- Deploys no longer request a full smoke campaign after every deployment. Installed gate tools are available to managed workers, and proof mode honors its requested smoke-worker cap.
+- The SQL-access gate reports an advisory for the S4 data-access pattern. Release-batch validation and authorization-event paging have been simplified.
+- Shipped guidance updates scratchpad examples, launcher file locations, session ending, memory-vector storage, Controller handoffs, candidate metadata, peer gates and close-out decisions. A Joseki card explains how to end your own session when its work is done. The model intelligence index records its version.
+- Shipped-contract header edits stay local and fragment renames retain their hashes; the Joseki companion records the measured ranks.
+
 ## 2026-11-19 — r74: session start carries the solet's own principles, the project work model and role legislation are removed, fleet sweeps no longer run on a clock, and solets run without the external work register
 
 **Solet Manager manager-v0.1.0-r74.**

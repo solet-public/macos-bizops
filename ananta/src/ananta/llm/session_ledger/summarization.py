@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from ananta.llm.session_ledger.event_embeddings import EVENT_CHUNK_MAX_CHARS
 from ananta.llm.session_ledger.schema import SUMMARY_VECTOR_NAMESPACE
 
 if TYPE_CHECKING:
@@ -118,6 +119,20 @@ class SummaryWriter:
             "chunk_index": chunk_index,
         }
 
+    def fits_embedding(self, text: str) -> bool:
+        """Whether ``text`` can be embedded whole, without the provider refusing it.
+
+        The answer comes from the provider's own token budget; a provider that
+        declares none gets the fixed window the event path uses. No other effect.
+        """
+        self._require_services()
+        if self._embedding_service is None:  # pragma: no cover - guarded above
+            raise SummaryServicesUnavailableError("embedding_service is None")
+        budget = self._embedding_service.input_token_budget()
+        if budget is None:
+            return len(text) <= EVENT_CHUNK_MAX_CHARS
+        return budget.fits(text)
+
     # ------------------------------------------------------------------
     # Read — search_sessions
     # ------------------------------------------------------------------
@@ -141,10 +156,7 @@ class SummaryWriter:
             list(score_by_external_id.keys()),
         )
         session_by_id = self._build_session_lookup(summary_rows)
-        envelopes = [
-            self._build_envelope(row, score_by_external_id, session_by_id)
-            for row in summary_rows
-        ]
+        envelopes = [self._build_envelope(row, score_by_external_id, session_by_id) for row in summary_rows]
         envelopes.sort(key=lambda e: e.score, reverse=True)
         return envelopes
 
@@ -158,14 +170,11 @@ class SummaryWriter:
         see ``interfaces/public.py`` search_sessions return_value_schema).
         Rows missing ``external_id`` or ``distance`` are silently skipped.
         """
-        return {
-            str(r["external_id"]): 1.0 - float(r["distance"])
-            for r in ann_rows
-            if r.get("external_id") is not None and r.get("distance") is not None
-        }
+        return {str(r["external_id"]): 1.0 - float(r["distance"]) for r in ann_rows if r.get("external_id") is not None and r.get("distance") is not None}
 
     def _build_session_lookup(
-        self, summary_rows: list[dict[str, Any]],
+        self,
+        summary_rows: list[dict[str, Any]],
     ) -> dict[str, dict[str, Any]]:
         """Load the session rows referenced by ``summary_rows`` and key by id."""
         session_ids = {str(r["session_id"]) for r in summary_rows}
@@ -195,15 +204,15 @@ class SummaryWriter:
     def _require_services(self) -> None:
         if self._embedding_service is None or self._vector_service is None:
             raise SummaryServicesUnavailableError(
-                "M6 requires both embedding_service and vector_service bindings; "
-                "this profile has not bound at least one of them.",
+                "M6 requires both embedding_service and vector_service bindings; this profile has not bound at least one of them.",
             )
 
     def _generate_embedding(self, text: str) -> list[float]:
         if self._embedding_service is None:  # pragma: no cover - guarded above
             raise SummaryServicesUnavailableError("embedding_service is None")
         result = self._embedding_service.generate_embeddings(
-            inputs=[text], input_type="text",
+            inputs=[text],
+            input_type="text",
         )
         if result.get("action_status") != "completed":
             raise RuntimeError(
@@ -243,7 +252,8 @@ class SummaryWriter:
             },
         }
         result = self._vector_service.store_vectors(
-            namespace=VECTOR_NAMESPACE, vectors=[record],
+            namespace=VECTOR_NAMESPACE,
+            vectors=[record],
         )
         if result.get("action_status") != "completed":
             raise RuntimeError(
@@ -262,7 +272,10 @@ class SummaryWriter:
         return external_id
 
     def _vector_search(
-        self, *, query_vector: list[float], top_k: int,
+        self,
+        *,
+        query_vector: list[float],
+        top_k: int,
     ) -> list[dict[str, Any]]:
         if self._vector_service is None:  # pragma: no cover - guarded above
             raise SummaryServicesUnavailableError("vector_service is None")

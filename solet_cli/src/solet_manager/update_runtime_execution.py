@@ -87,12 +87,15 @@ from .update_journal import (
     write_update_journal,
 )
 from .update_runtime_plan import (
+    CACHE_REFRESH_REF,
     PlanContext,
     build_runtime_plan,
     operation_request,
     public_inputs_for,
+    runtime_fingerprint,
 )
 from .update_runtime_plan_codec import plan_from_json, plan_to_json
+from .update_runtime_probe import require_cache_approval
 
 if TYPE_CHECKING:
     from .update_execution import UpdateRequest, _Execution
@@ -117,6 +120,17 @@ _REFUSALS = frozenset({CheckpointStatus.BLOCKED, CheckpointStatus.AWAITING_USER,
 _EVIDENCE_PREFIXES = ("artifact.", "closure.", "environment.", "migration.", "cache.")
 _MANUAL_TYPES = frozenset({OperationType.MANUAL_TARGET_MIGRATION.value, OperationType.MANUAL_ADDITIVE_PLATFORM_MIGRATION.value})
 REPAIR_RECONCILE = "Run `solet-manager reconcile {name} --dry-run` to plan a successor operation."
+
+
+def _approved_cache_inputs(plan: RuntimePlan, context: PlanContext, operation: RuntimeOperation, approved: str) -> dict[str, JsonValue]:
+    row = next(item for item in plan.operations if item.operation_id == operation.operation_id)
+    # Ordinary cache rows carry no alternate receipt authority. A saved legacy
+    # plan can resume them with its recorded token and live postcondition checks.
+    if row.public_inputs == {}:
+        return row.public_inputs
+    if runtime_fingerprint(plan, context) != approved:
+        raise ProbeDriftError("the journaled cache operation does not reproduce the runtime approval", repair="Inspect the update journal and run --dry-run again.")
+    return row.public_inputs
 
 
 class StagePausedError(ManagerError):
@@ -435,6 +449,8 @@ class RuntimeExecution:
         result = self.context.seams.invoke_adapter(self.context.registry, request)
         self.executed.append(f"probe:{operation.operation_id}:{purpose}")
         self._record(operation.operation_id, "probe", result, status=None)
+        if operation.operation_ref == CACHE_REFRESH_REF and result.checkpoint_status not in _REFUSALS:
+            require_cache_approval(result, inputs, self.record.name, self.context.registry.target)
         return result
 
     def _apply(self, operation: RuntimeOperation, inputs: dict[str, JsonValue]) -> OperationResult:
@@ -514,6 +530,8 @@ class RuntimeExecution:
 
     def _inputs(self, operation: RuntimeOperation) -> dict[str, JsonValue]:
         plan = self._plan()
+        if operation.operation_ref == CACHE_REFRESH_REF:
+            return _approved_cache_inputs(plan, self.context, operation, self.approved)
         artifacts = tuple((self.context.candidate.bundle.artifact(state.artifact_id), state.destination) for state in plan.managed_artifacts)
         return public_inputs_for(self.context, operation, plan.declared_closure, artifacts)
 
@@ -619,10 +637,7 @@ class RuntimeExecution:
             "mutation_counters": self.mutation_counters(),
             "source_mode": self.journal["source_mode"],
             "recovers": self.journal["recovers"],
-            "runtime_operations": [
-                {"operation_id": cast(dict[str, JsonValue], row)["operation_id"], "status": cast(dict[str, JsonValue], row)["status"]}
-                for row in cast(list[JsonValue], self.journal["runtime_operations"])
-            ],
+            "runtime_operations": [{"operation_id": cast(dict[str, JsonValue], row)["operation_id"], "status": cast(dict[str, JsonValue], row)["status"]} for row in cast(list[JsonValue], self.journal["runtime_operations"])],
             "router_previous_is_code_only": True,
         }
 

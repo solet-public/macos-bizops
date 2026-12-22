@@ -20,7 +20,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, cast
 from uuid import uuid4
 
 from ananta.llm.agent_messaging.role_binding import AGENT_ROLE_BINDING_NAMESPACE as NS
@@ -29,6 +29,7 @@ from ananta.services.state_service.bounded_read import iter_table_rows
 from ananta.types.column_types import ColumnType
 from ananta.types.schema_types import ColumnDefinition, IndexDefinition, SchemaDefinition, TableSchema
 
+from .asker_change_signal import asker_change_signal
 from .model_capability_store import CatalogError, read_cells_page
 from .model_cell_enablement import _DIMENSIONS, _selector, matches
 from .schema import LIFECYCLE_RETIRED, LIFECYCLE_TERMINATED, LIFECYCLE_TRANSITIONS
@@ -105,6 +106,7 @@ class RoomAnswer:
 
     room: bool
     refusals: tuple[Refusal, ...]
+    applied: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
         return {"room": self.room, "refusals": [_refusal_dict(refusal) for refusal in self.refusals]}
@@ -204,13 +206,16 @@ def room_for(
     candidate_view = selector_view(candidate, providers)
     counted = [(str(row["agent_instance_id"]), selector_view(row, providers)) for row in sessions if _is_counted(row)]
     refusals: list[Refusal] = []
+    applied: list[str] = []
     for limit in limits:
         if limit.lapsed(now) or not matches(limit.selector, candidate_view):
             continue
         in_use = sorted(instance for instance, view in counted if matches(limit.selector, view))
         if len(in_use) >= limit.sessions:
             refusals.append(Refusal(limit, len(in_use), tuple(in_use)))
-    return RoomAnswer(not refusals, tuple(refusals))
+        else:
+            applied.append(limit.limit_id)
+    return RoomAnswer(not refusals, tuple(refusals), tuple(applied))
 
 
 def _stored_end(raw: object) -> datetime | None:
@@ -230,17 +235,37 @@ def _provider_map(cells: Iterable[Mapping[str, Any]]) -> dict[tuple[str, str, st
     return {(str(cell["runtime"]), str(cell["model"]), str(cell["effort"])): str(cell["provider"]) for cell in cells if cell.get("provider")}
 
 
+def active_limits(state: StateManagementInterface) -> list[SessionLimit]:
+    """Every active limit, oldest first: the order the limits are applied and shown in."""
+    return [_limit_of(row) for row in _active_rows(state)]
+
+
+def counted_session_views(state: StateManagementInterface) -> list[dict[str, str]]:
+    """The selector view of each live session the solet started: the sessions the room function counts."""
+    providers = _provider_map(read_cells_page(state, ceiling=None).rows)
+    sessions = list_managed_sessions(state, {"lifecycle_state": list(LIVE_STATES), "session_origin": "spawned"})
+    return [selector_view(row, providers) for row in sessions if _is_counted(row)]
+
+
 def read_room(state: StateManagementInterface, candidate: Mapping[str, Any], now: datetime) -> RoomAnswer:
     """Is there room for the candidate, reading the active limits, the catalog and the live sessions the solet started.
 
     With no active limit there is room, and nothing else is read.
     """
+    answer, _ = _read_room_and_rows(state, candidate, now)
+    return answer
+
+
+def _read_room_and_rows(state: StateManagementInterface, candidate: Mapping[str, Any], now: datetime) -> tuple[RoomAnswer, dict[str, Mapping[str, Any]]]:
+    """Read the room answer and the rows that counted toward its refusals together."""
     rows = _active_rows(state)
     if not rows:
-        return RoomAnswer(True, ())
+        return RoomAnswer(True, ()), {}
     providers = _provider_map(read_cells_page(state, ceiling=None).rows)
     sessions = list_managed_sessions(state, {"lifecycle_state": list(LIVE_STATES), "session_origin": "spawned"})
-    return room_for(candidate, [_limit_of(row) for row in rows], sessions, providers, now)
+    answer = room_for(candidate, [_limit_of(row) for row in rows], sessions, providers, now)
+    refusing_ids = {instance for refusal in answer.refusals for instance in refusal.in_use}
+    return answer, {str(row["agent_instance_id"]): dict(row) for row in sessions if str(row["agent_instance_id"]) in refusing_ids}
 
 
 def _invalid(message: str) -> LimitError:
@@ -365,7 +390,19 @@ def set_limit(state: StateManagementInterface, params: Mapping[str, Any], *, act
         limit_id, revision, warnings = _retire(state, params, actor, reason, moment)
     else:
         raise _invalid(f"action must be one of {', '.join(_ACTIONS)}.")
-    return {"limit": _view(_revision_row(state, limit_id, revision), moment), "limits": [_view(row, moment) for row in _active_rows(state)], "warnings": warnings}
+    current = _revision_row(state, limit_id, revision)
+    result = {
+        "limit": _view(current, moment),
+        "limits": [_view(row, moment) for row in _active_rows(state)],
+        "warnings": warnings,
+    }
+    if action == "retire":
+        asker_change_signal.limit_freed(limit_id, revision)
+    elif action == "correct":
+        replaced_revision = revision - 1
+        if cast(int, current["sessions"]) > cast(int, _revision_row(state, limit_id, replaced_revision)["sessions"]):
+            asker_change_signal.limit_freed(limit_id, replaced_revision)
+    return result
 
 
 def list_limits(state: StateManagementInterface, *, history_limit: object = 20, now: datetime | None = None) -> dict[str, Any]:

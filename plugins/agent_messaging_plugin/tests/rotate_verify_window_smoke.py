@@ -84,13 +84,16 @@ def test_wait_for_new_claude_session_finds_id_during_the_poll_loop() -> None:
     result = _with_fake_mappings(
         fake,
         lambda: plugin._wait_for_new_claude_session(  # noqa: SLF001 -- testing directly
-            object(), "agi-x", set(), 5.0, 0.01,
+            object(),
+            "agi-x",
+            set(),
+            5.0,
+            0.01,
         ),
     )
     _check(
         result == ["new-id-during-loop"],
-        "an id present on the very first poll is returned immediately, "
-        "well within the window",
+        "an id present on the very first poll is returned immediately, well within the window",
     )
 
 
@@ -110,15 +113,16 @@ def test_wait_for_new_claude_session_final_recheck_catches_a_late_arrival() -> N
     result = _with_fake_mappings(
         fake,
         lambda: plugin._wait_for_new_claude_session(  # noqa: SLF001 -- testing directly
-            object(), "agi-x", set(), 0.0, 0.01,
+            object(),
+            "agi-x",
+            set(),
+            0.0,
+            0.01,
         ),
     )
     _check(
         result == ["new-id-arrived-late"],
-        "a claude_session_id observed only by the post-deadline final "
-        "re-check (the loop body never ran) is still returned -- a healthy "
-        "rotation is never reported as verify_timeout just because the id "
-        "landed a moment after the window",
+        "a claude_session_id observed only by the post-deadline final re-check (the loop body never ran) is still returned -- a healthy rotation is never reported as verify_timeout just because the id landed a moment after the window",
     )
 
 
@@ -135,23 +139,23 @@ def test_wait_for_new_claude_session_returns_empty_when_truly_absent() -> None:
     result = _with_fake_mappings(
         fake,
         lambda: plugin._wait_for_new_claude_session(  # noqa: SLF001 -- testing directly
-            object(), "agi-x", set(), 0.0, 0.01,
+            object(),
+            "agi-x",
+            set(),
+            0.0,
+            0.01,
         ),
     )
     _check(
         result == [],
-        "a genuinely-absent id still resolves to empty, even with the "
-        "final re-check in place -- verify_timeout is still a real, "
-        "reachable outcome for an actually-stuck rotation",
+        "a genuinely-absent id still resolves to empty, even with the final re-check in place -- verify_timeout is still a real, reachable outcome for an actually-stuck rotation",
     )
 
 
 def test_rotate_verify_window_raised_with_measured_rationale() -> None:
     _check(
         AgentMessagingPlugin._ROTATE_VERIFY_MAX_WAIT_SECONDS == 300.0,  # noqa: SLF001
-        "_ROTATE_VERIFY_MAX_WAIT_SECONDS raised to 300.0s (from the old "
-        "60.0s that measurably false-negatived a healthy production "
-        "rotation) -- named constant, not a magic number at the call site",
+        "_ROTATE_VERIFY_MAX_WAIT_SECONDS raised to 300.0s (from the old 60.0s that measurably false-negatived a healthy production rotation) -- named constant, not a magic number at the call site",
     )
 
 

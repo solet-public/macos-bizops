@@ -261,8 +261,11 @@ def read_peer_inbox_for_session(
             "identity_not_registered",
             f"no live peer_binding for agent_session_id {agent_session_id!r}. "
             f"This usually means this session's watcher or bridge is no longer "
-            f"registered — re-arm it ('<solet> watch --role <role>', or "
-            f"peer_register over MCP) and retry. Read this as 'the reader is "
+            f"registered. For a managed session, restore its existing watcher. "
+            f"For an interactive session, re-arm the watcher with the owned "
+            f"solet-bridge watch command or restore its MCP bridge registration. "
+            f"Keep the supplied session ID, instance ID and existing claim mode, "
+            f"then retry. Read this as 'the reader is "
             f"unknown', never as 'the reader has no mail': the messages are "
             f"durable and still waiting. A wrong agent_session_id produces this "
             f"same error, so check the value came from $AGENT_SESSION_ID and not "

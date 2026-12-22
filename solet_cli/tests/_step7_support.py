@@ -137,6 +137,7 @@ from solet_manager.existing_install_inspection import (  # noqa: E402
     InspectionAnchorKind,
     InstalledInspectionMetadata,
 )
+from solet_manager.keychain_metadata_probe import KEYCHAIN_PROBE_ENV  # noqa: E402
 from solet_manager.maintenance_inventory import read_maintenance_inventory_v2, write_maintenance_inventory_v2  # noqa: E402
 from solet_manager.models import JsonValue  # noqa: E402
 from solet_manager.paths import ManagerPaths  # noqa: E402
@@ -1045,12 +1046,15 @@ def build_keg(root: Path, *, seed_lock: bytes, anchors: dict[str, JsonValue], ve
 
 
 def manager_subprocess(fixture: RealStyleFixture, argv: list[str], *, keg: FakeKeg | None = None, env_extra: dict[str, str] | None = None, path_prefix: tuple[Path, ...] = ()) -> tuple[int, dict[str, Any]]:
-    """Section 4.3: the Manager as a fresh process, with a from-scratch environment (nothing inherited)."""
+    """Section 4.3: the Manager as a fresh process, with a from-scratch environment (nothing inherited).
+
+    The child is not a test run and no seam crosses a process, so the Keychain probe is told it cannot run (prb_36ad91b4).
+    """
     keg_value = keg or fixture.keg
     assert keg_value is not None, "every subprocess row needs a FakeKeg: the installed-metadata loader fails loud on an editable tree"
     cold = cast(ColdHost, fixture.cold_host)
     path = ":".join([*(str(item) for item in path_prefix), str(cold.bin), str(keg_value.bin), "/usr/bin", "/bin"])
-    env = {"HOME": str(fixture.home), "SOLET_HOME": str(fixture.manager_home), "PATH": path, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "LC_ALL": "C", **(env_extra or {})}
+    env = {"HOME": str(fixture.home), "SOLET_HOME": str(fixture.manager_home), "PATH": path, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "LC_ALL": "C", KEYCHAIN_PROBE_ENV: "unqueryable", **(env_extra or {})}
     completed = subprocess.run((str(keg_value.bin / "solet-manager"), *argv, "--json"), capture_output=True, text=True, env=env, check=False, timeout=300)
     try:
         payload = json.loads(completed.stdout) if completed.stdout.strip() else {}

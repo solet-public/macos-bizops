@@ -58,12 +58,15 @@ from agent_messaging_plugin.local_cli.spool import (  # noqa: E402
 from agent_messaging_plugin.models import (  # noqa: E402
     WATCH_AGENT_INSTANCE_PREFIX,
 )
+from agent_messaging_plugin.session_hosts import HostCannotSpawnError  # noqa: E402
 from agent_messaging_plugin.solet_cli import (  # noqa: E402
     expose_worker_cli,
+    managed_worker_path,
     resolve_solet_bin,
     watch_sidecar_argv,
 )
 from agent_messaging_plugin.tmux_adapter import (  # noqa: E402
+    TmuxHostDriver,
     _env_pairs,
     _pane_command,
 )
@@ -111,6 +114,7 @@ def _tmux_env(solet_bin: str, *, transport: str = "watch") -> dict[str, str]:
             label="lane-x",
             solet_name="testsolet",
             solet_bin=solet_bin,
+            path=managed_worker_path(solet_bin, "/bin/sh"),
             allowed_tools=(),
             transport=transport,
             context_gauge_reporter_path=(Path(solet_bin).parent / "rotation_due_watch.py"),
@@ -172,7 +176,7 @@ def _run_rename_recipe(
         ps.chmod(0o755)
         env = {
             **os.environ,
-            "PATH": f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}",
+            "PATH": os.pathsep.join((str(bindir), "/usr/bin", "/bin")),
             "CALL_LOG": str(call_log),
             "PEER_FILE": str(peer_file),
             "PROCESS_FILE": str(process_file),
@@ -185,9 +189,40 @@ def _run_rename_recipe(
             env["AGENT_INSTANCE_ID"] = managed_id
         else:
             env.pop("AGENT_INSTANCE_ID", None)
-        result = subprocess.run(["bash", "-c", recipe], env=env, capture_output=True, text=True, check=False)
+        result = subprocess.run(["/bin/bash", "-c", recipe], env=env, capture_output=True, text=True, check=False)
         calls = call_log.read_text(encoding="utf-8").splitlines() if call_log.exists() else []
         return result, calls, resolved_id
+
+
+def test_tmux_refuses_invalid_launch_inputs_before_host_calls() -> None:
+    print("\nmanaged Claude spawn validates launch prerequisites before touching tmux")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        bin_dir = root / "venv" / "bin"
+        bridge = _executable(bin_dir, "solet-bridge")
+        runtime = _executable(root / "runtime", "claude")
+        host_calls: list[str] = []
+
+        def run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            host_calls.append(argv[1])
+            return subprocess.CompletedProcess(argv, 0, "tmux 3.7b", "")
+
+        for case, solet_bin, claude_bin, instance_id, expected in (
+            ("missing bridge", str(root / "missing" / "solet-bridge"), runtime, "agi-test", "bridge"),
+            ("missing runtime", bridge, str(root / "missing" / "claude"), "agi-test", "claude"),
+            ("invalid identity", bridge, runtime, "", "agent_instance_id"),
+        ):
+            host_calls.clear()
+            driver = TmuxHostDriver(tmux_bin="/bin/sh", solet_bin=solet_bin, claude_bin=claude_bin, python_executable=str(bin_dir / "python3"), solet_name="testsolet", cwd=REPO_ROOT, permission_mode="default", run_fn=run)
+            error = ""
+            try:
+                driver.spawn({"agent_instance_id": instance_id, "provider_env": {"CLAUDE_CODE_USE_BEDROCK": "1"}})
+            except HostCannotSpawnError as exc:
+                error = str(exc)
+            _check(
+                expected in error and not host_calls,
+                f"{case}: refuses before any host call including tmux -V (error={error!r}, calls={host_calls!r})",
+            )
 
 
 def test_tmux_env_exports_absolute_cli_and_path() -> None:
@@ -225,19 +260,15 @@ def test_tmux_pane_command_arms_registration_sidecar_with_spool() -> None:
             ["claude", "--print"],
             label="lane-x",
             solet_bin=solet_bin,
+            path=managed_worker_path(solet_bin, "/bin/sh"),
             transport="watch",
         )
         mcp_pane = _pane_command(
             ["claude", "--print"],
             label="lane-x",
             solet_bin=solet_bin,
+            path=managed_worker_path(solet_bin, "/bin/sh"),
             transport="mcp",
-        )
-        no_cli_pane = _pane_command(
-            ["claude", "--print"],
-            label="lane-x",
-            solet_bin="",
-            transport="watch",
         )
     _check(
         f"{shlex.quote(solet_bin)} watch" in pane or f"{solet_bin} watch" in pane,
@@ -261,13 +292,6 @@ def test_tmux_pane_command_arms_registration_sidecar_with_spool() -> None:
         "the pane still execs the worker command last",
     )
     _check("watch" not in mcp_pane, "no sidecar on the mcp transport (the bridge registers)")
-    _check(
-        "watch" not in no_cli_pane
-        and no_cli_pane.endswith(
-            f"exec {shlex.join(['claude', '--print'])}",
-        ),
-        "an unresolvable CLI degrades to the pre-fix pane, never a broken one",
-    )
 
 
 def test_headless_env_and_watcher() -> None:
@@ -291,8 +315,9 @@ def test_headless_env_and_watcher() -> None:
         bin_dir = Path(tmp) / "venv" / "bin"
         bin_dir.mkdir(parents=True)
         solet_bin = _executable(bin_dir, "solet-bridge")
+        claude_bin = _executable(bin_dir, "claude")
         driver = HeadlessHostDriver(
-            claude_bin="/bin/true",
+            claude_bin=claude_bin,
             solet_name="testsolet",
             solet_bin=solet_bin,
             transport="watch",
@@ -304,6 +329,8 @@ def test_headless_env_and_watcher() -> None:
             agent_instance_id="agi-test",
             agent_session_id="ases-agi-test",
             label="lane-x",
+            solet_bin=solet_bin,
+            path=managed_worker_path(solet_bin, claude_bin),
             allowed_tools=(),
             transport="watch",
             context_gauge_reporter_path=(Path(tmp) / ".claude" / "hooks" / "rotation_due_watch.py"),
@@ -449,6 +476,7 @@ def test_presence_and_liveness_regress_independently() -> None:
             ["claude", "--print"],
             label="lane-x",
             solet_bin=solet_bin,
+            path=managed_worker_path(solet_bin, "/bin/sh"),
             transport="watch",
         )
         env = _tmux_env(solet_bin)
@@ -460,15 +488,15 @@ def test_presence_and_liveness_regress_independently() -> None:
     # whether the watch sidecar was armed.
     _check(
         presence_ok,
-        "LEG 1 baseline: presence assertion is green (sidecar armed in the pane) -- named mutation: neuter the `if transport == 'watch' and solet_bin:` block in tmux_adapter.py::_pane_command; must redden ONLY this assertion",
+        "LEG 1 baseline: presence assertion is green (sidecar armed in the pane) -- named mutation: neuter the `if transport == 'watch':` block in tmux_adapter.py::_pane_command; must redden ONLY this assertion",
     )
     _check(
         liveness_ok,
-        "LEG 2 baseline: liveness assertion is green (PATH resolves the worker coordination CLI) -- named mutation: skip the PATH-prepend in solet_cli.py::expose_worker_cli; must redden ONLY this assertion",
+        "LEG 2 baseline: liveness assertion is green (PATH resolves the worker coordination CLI) -- named mutation: drop the bridge directory from solet_cli.py::managed_worker_path; must redden ONLY this assertion",
     )
     _check(
         presence_ok and liveness_ok,
-        "LEG 3: both assertions are green from the SAME baseline build, so a mutation applied to only one of _pane_command/expose_worker_cli has exactly one of these two checks available to redden -- see the report for the two separate single-mutation runs",
+        "LEG 3: both assertions are green from the SAME baseline build, so a mutation applied to only one of _pane_command/managed_worker_path has exactly one of these two checks available to redden -- see the report for the two separate single-mutation runs",
     )
 
 
@@ -583,6 +611,7 @@ def test_watch_id_recipe_matches_the_code() -> None:
 
 def main() -> int:
     tests = [
+        test_tmux_refuses_invalid_launch_inputs_before_host_calls,
         test_tmux_env_exports_absolute_cli_and_path,
         test_tmux_pane_command_arms_registration_sidecar_with_spool,
         test_headless_env_and_watcher,

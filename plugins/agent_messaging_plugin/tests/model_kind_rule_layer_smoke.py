@@ -79,7 +79,7 @@ class ModelKindRuleLayerSmoke(unittest.TestCase):
         chosen = grant["selected"]
         with spawn._fixture() as host, patch.object(host.plugin, "_get_state_service", return_value=cells.typed(self.db)):
             receipt, _ = host.spawn(host.generic_params(agent_runtime=chosen["runtime"], model=chosen["model"], effort=chosen["effort"]), caller=spawn._CALLER)
-            self.assertEqual(receipt["error"]["code"], "model_cell_disabled")
+            self.assertEqual(receipt["error"]["code"], "model_off")
             self.assertIn(self.off, receipt["error"]["message"])
             self.assertEqual(host.driver.specs, [], "the planning grant did not launch a host")
 

@@ -1,0 +1,12 @@
+# ensure_session, contract solet.session_supply.v1, exact start (frq_71a1ccc6,
+# chg_9c9cb1d4): one durable claim per (asker, label), the same decision on every
+# presentation, the start fence and not-run cleanup. Registered in its own
+# fragment per quality_gates/gate_smokes.txt's header (prb_ae6d81ea).
+#
+# S01 to S11 on in-memory state with a recording host driver. Offline.
+plugins/agent_messaging_plugin/tests/session_supply_start_smoke.py
+# P01 to P05 on private PostgreSQL: the unique claim under two coordinators, the
+# second insert of either kind, failed admission paths, the launch slot barrier
+# against spawn_session and restart holders, and both start fence orders. Exits
+# 77 (skipped, never a pass) without quality_gates/provision_test_pg.py --exec.
+plugins/agent_messaging_plugin/tests/session_supply_start_pg_smoke.py

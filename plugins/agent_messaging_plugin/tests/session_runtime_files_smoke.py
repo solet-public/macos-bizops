@@ -308,7 +308,8 @@ def case_start_check_sweeps_only_when_asked() -> None:
         _check(_gone(ended) and _gone(orphan), "(e) the sweep removes a terminated record's family and a fixture-shaped id with no record")
         _check(_exist(live), "(e) the sweep keeps the family of the record still live")
         _check(_exist(watched), "(e) the sweep keeps a family whose watcher lock is held")
-        _check(swept["session_files"] == {"removed": 12, "kept_locked": 1, "failed": 0}, "(e) result['session_files'] counts them", f"got {swept.get('session_files')}")
+        runtime_counts = {key: swept["session_files"][key] for key in ("removed", "kept_locked", "failed")}  # "temp_folders" is session_temp_folders_smoke.py's
+        _check(runtime_counts == {"removed": 12, "kept_locked": 1, "failed": 0}, "(e) result['session_files'] counts them", f"got {swept.get('session_files')}")
         _check(swept["counts"]["present"] == 1, "(e) the host-gone half of the check still ran")
 
 

@@ -44,21 +44,24 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal
 
 from ananta.llm.agent_messaging.role_binding import AGENT_ROLE_BINDING_NAMESPACE
 from ananta.llm.agent_messaging.state_results import (
+    StateOperationError,
     require_completed,
     require_records,
     require_updated,
 )
+from ananta.llm.session_ledger.shared import _strip_nuls
 from ananta.services.state_service.bounded_read import (
     PagedReadError,
     ReadCeilingError,
 )
 
+from .asker_change_signal import asker_change_signal
 from .schema import (
     LIFECYCLE_LIVE,
     LIFECYCLE_SPAWNING,
@@ -188,6 +191,11 @@ class ManagedSessionSpec:
     # The session's working directory, used verbatim as the host cwd; nothing
     # is created or removed in it.
     workspace: str = ""
+    # Plain text recorded at the start and never parsed; it grants nothing.
+    asker: str = ""
+    kind: str = ""
+    # What admitted the row, as a JSON object; empty until an admission rule records it.
+    admitted_by: dict[str, Any] = field(default_factory=dict)
     session_origin: Literal["spawned", "registered", "historical_read_only", "synthetic", "unknown"] = "unknown"
 
 
@@ -200,6 +208,21 @@ def insert_managed_session(
     ``agent_instance_id`` is UNIQUE, so a caller retrying a failed dispatch
     with the SAME id would conflict here rather than double-insert; callers
     mint a fresh id per spawn attempt."""
+    record = managed_session_record(spec)
+    require_completed(
+        state.write_state(
+            AGENT_ROLE_BINDING_NAMESPACE,
+            {"table": TABLE_MANAGED_SESSION, "record": record},
+        ),
+        "insert managed_session",
+    )
+    asker_change_signal.mark_changed(record["asker"])
+    return record
+
+
+def managed_session_record(spec: ManagedSessionSpec) -> dict[str, Any]:
+    """The ``spawning`` ledger row :func:`insert_managed_session` writes, built
+    without writing it, so a caller can insert it inside its own transaction."""
     now = _now_iso()
     record: dict[str, Any] = {
         _COL_AGENT_INSTANCE_ID: spec.agent_instance_id,
@@ -223,6 +246,10 @@ def insert_managed_session(
         "directed_by": spec.directed_by,
         "label": spec.label,
         "workspace": spec.workspace,
+        # Bind and notify from the same TEXT value.
+        "asker": _strip_nuls(spec.asker),
+        "kind": spec.kind,
+        "admitted_by": spec.admitted_by,
         "session_origin": spec.session_origin,
     }
     # Always persisted (even 0) — the WINDOW LENGTH itself, distinct from
@@ -246,13 +273,6 @@ def insert_managed_session(
     record["report_by_seconds"] = effective_report_by_seconds
     if effective_report_by_seconds:
         record["report_by"] = (datetime.now(UTC) + timedelta(seconds=effective_report_by_seconds)).isoformat()
-    require_completed(
-        state.write_state(
-            AGENT_ROLE_BINDING_NAMESPACE,
-            {"table": TABLE_MANAGED_SESSION, "record": record},
-        ),
-        "insert managed_session",
-    )
     return record
 
 
@@ -492,6 +512,69 @@ def _recover_spawn_instance_id(agent_session_id: str) -> str | None:
     return recovered or None
 
 
+#: ``directed_by`` of the end the bridge's close route writes when a harness closes its bridge's stdin.
+BRIDGE_CLOSE_DIRECTED_BY = "bridge_close"
+_BRIDGE_CLOSE_REVIVED_REASON = "revived by registration of the same identity after a bridge close"
+
+
+def _ended_by_bridge_close(row: Mapping[str, Any]) -> bool:
+    """Is this the row of a hand-registered session whose last move was its bridge's close?
+
+    Read from the stored row, not inferred: the row keeps the ``directed_by`` of its last
+    transition. Any other end (the session's own report, the start check's pid check, a tmux
+    or headless notice, a stop) carries a different ``directed_by`` and is never matched.
+    """
+    return str(row.get(_COL_LIFECYCLE_STATE) or "") == LIFECYCLE_TERMINATED and row.get("host") == OPERATOR_HOST and row.get("directed_by") == BRIDGE_CLOSE_DIRECTED_BY
+
+
+def _revive_if_ended_by_bridge_close(state: StateManagementInterface, row: Mapping[str, Any]) -> None:
+    """Move a row its bridge's close ended back to ``live`` because the same identity registered again.
+
+    Any other row is left exactly as it is.
+
+    A closed bridge says its stdin closed, not that the harness is gone: an MCP reconnect closes
+    the old bridge and registers a new one under the same identity. This is the one edge out of
+    ``terminated`` and ``LIFECYCLE_TRANSITIONS`` does not carry it, so it is written here, as
+    narrowly as the end that caused it: the write is predicated on the row still being the
+    bridge-closed operator row, and the same audit row an end writes records it. Losing the
+    race writes nothing.
+    """
+    if not _ended_by_bridge_close(row):
+        return
+    instance = str(row[_COL_AGENT_INSTANCE_ID])
+    now = _now_iso()
+    updated = _write_lifecycle_change(
+        state,
+        {
+            _COL_AGENT_INSTANCE_ID: instance,
+            _COL_LIFECYCLE_STATE: LIFECYCLE_TERMINATED,
+            _COL_IS_DELETED: 0,
+            "host": OPERATOR_HOST,
+            "directed_by": BRIDGE_CLOSE_DIRECTED_BY,
+        },
+        {_COL_LIFECYCLE_STATE: LIFECYCLE_LIVE, "last_transition_at": now, "directed_by": "registration_hook", "end_reason": ""},
+    )
+    if not updated:
+        return
+    require_completed(
+        state.write_state(
+            AGENT_ROLE_BINDING_NAMESPACE,
+            {
+                "table": TABLE_SESSION_TRANSITION,
+                "record": {
+                    _COL_AGENT_INSTANCE_ID: instance,
+                    "from_state": LIFECYCLE_TERMINATED,
+                    "to_state": LIFECYCLE_LIVE,
+                    "directed_by": "registration_hook",
+                    "reason": _BRIDGE_CLOSE_REVIVED_REASON,
+                    "occurred_at": now,
+                },
+            },
+        ),
+        "insert session_transition",
+    )
+
+
 def backfill_registration(
     state: StateManagementInterface,
     *,
@@ -583,6 +666,7 @@ def backfill_registration(
             {"registration_overdue_at": None, "registration_overdue_reason": ""},
         )
     if str(row.get(_COL_LIFECYCLE_STATE) or "") != LIFECYCLE_SPAWNING:
+        _revive_if_ended_by_bridge_close(state, row)
         return True
     try:
         transition_lifecycle_state(
@@ -702,6 +786,27 @@ def _transition_filters(instance: str, from_state: str, observation: Mapping[str
     return filters
 
 
+def _write_lifecycle_change(
+    state: StateManagementInterface,
+    filters: dict[str, Any],
+    updates: dict[str, object],
+) -> bool:
+    try:
+        with state.transactional() as txn:
+            row = txn.update_state_returning(
+                AGENT_ROLE_BINDING_NAMESPACE,
+                {"table": TABLE_MANAGED_SESSION, "filters": filters},
+                updates,
+            )
+    except Exception as exc:
+        raise StateOperationError(f"state update managed_session failed: {exc}") from exc
+    if row is None:
+        return False
+    # The transaction has committed. The independent audit may still fail.
+    asker_change_signal.mark_changed(row.get("asker"))
+    return True
+
+
 def transition_lifecycle_state(
     state: StateManagementInterface,
     *,
@@ -741,17 +846,7 @@ def transition_lifecycle_state(
         transition_record.update(recorded_fields)
     if to_state == LIFECYCLE_TERMINATED:
         transition_record["end_reason"] = require_end_reason(end_reason or UNKNOWN)
-    updated = require_updated(
-        state.update_state(
-            AGENT_ROLE_BINDING_NAMESPACE,
-            {
-                "table": TABLE_MANAGED_SESSION,
-                "filters": _transition_filters(agent_instance_id, from_state, expected_observation),
-            },
-            transition_record,
-        ),
-    )
-    if updated != 1:
+    if not _write_lifecycle_change(state, _transition_filters(agent_instance_id, from_state, expected_observation), transition_record):
         raise StaleLifecycleStateError(agent_instance_id, from_state, to_state)
     # AMEND 2a: audit AFTER the ledger write succeeds — never document a
     # transition that lost its race. Insert-only; concurrent writers never
@@ -776,6 +871,7 @@ def transition_lifecycle_state(
 
 
 __all__ = [
+    "BRIDGE_CLOSE_DIRECTED_BY",
     "IllegalLifecycleTransitionError",
     "ManagedSessionFilterRequiredError",
     "ManagedSessionSpec",
@@ -788,6 +884,7 @@ __all__ = [
     "iter_managed_sessions_unbounded",
     "list_managed_sessions",
     "list_managed_sessions_bounded",
+    "managed_session_record",
     "persist_first_turn_evidence",
     "persist_session_liveness",
     "read_managed_session",

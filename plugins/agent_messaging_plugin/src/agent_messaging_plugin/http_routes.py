@@ -24,12 +24,14 @@ sub-phase 2e for the route table and dispatch semantics.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import logging
 import re
 import secrets
 from datetime import datetime as _dt
-from typing import TYPE_CHECKING, Any, Final
+from time import monotonic
+from typing import TYPE_CHECKING, Any, Final, cast
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -51,11 +53,12 @@ from ananta.llm.agent_messaging.service import (
     role_message_external_id,
 )
 from ananta.llm.agent_messaging.state_results import StateOperationError
-from fastapi import Body, FastAPI
+from fastapi import Body, FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from ._role_refresh_evidence import RoleRefreshEvidence, capture_role_refresh_evidence
+from .asker_change_signal import ChangeToken, asker_change_signal, is_asker_name
 from .bridge_lifecycle import run_full_bridge_cleanup
 from .bridge_sessions import (
     BridgeNotFoundError,
@@ -130,11 +133,15 @@ from .role_claim import (
     claim_role_for_session,
 )
 from .sender_provenance import SENDER_PRINCIPAL_KIND_STDIO_AGENT
+from .session_end import end_reported_session
 from .session_hosts import OPERATOR_HOST
 from .session_lifecycle_store import (
+    BRIDGE_CLOSE_DIRECTED_BY,
     ManagedSessionSpec,
     backfill_registration,
     insert_managed_session,
+    read_managed_session,
+    set_host_ref,
 )
 
 if TYPE_CHECKING:
@@ -152,6 +159,8 @@ _WATCHER_DELIVERY_EVENT_TYPES: Final[frozenset[str]] = frozenset(
 
 
 API_PREFIX: Final[str] = "/api/v1/bridge"
+_ASKER_WAIT_SECONDS: Final[float] = 25.0
+_ASKER_WAIT_SLICE_SECONDS: Final[float] = 0.25
 
 _AGENT_ID_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9._-]{1,64}")
 
@@ -242,6 +251,10 @@ class PeerRegisterBody(BaseModel):
     agent_instance_id: str
     session_label: str = ""
     parent_pid: int | None = None
+    # The harness process, sent by the MCP bridge (its parent). parent_pid cannot
+    # say it: the local watcher sends its own pid there. Stored as the operator
+    # row's host_ref so the solet can later ask whether that process still exists.
+    harness_pid: int | None = None
     # S1 (agent_session_id splice): the STABLE per-logical-session key the client
     # already sends (mcp_bridge/__main__.py + forwarder.py). The model previously
     # DROPPED it silently; it is now stored on the BridgeBinding and drives the
@@ -394,6 +407,7 @@ def register_routes(
         peer_registry=peer_registry,
         agent_messaging_service=agent_messaging_service,
         long_poll_timeout_s=long_poll_timeout_s,
+        state_service=state_service,
         inference_provider_clear=inference_provider_clear,
         autonomic_on_close=autonomic_on_close,
     )
@@ -475,6 +489,7 @@ def _register_bridge_lifecycle_routes(
     peer_registry: PeerRegistry,
     agent_messaging_service: Any,
     long_poll_timeout_s: int,
+    state_service: Any | None = None,
     inference_provider_clear: Callable[[str], int] | None = None,
     autonomic_on_close: Callable[[str], str] | None = None,
 ) -> None:
@@ -528,14 +543,18 @@ def _register_bridge_lifecycle_routes(
         record_handler_entry("route::agent_messaging_plugin::close_bridge", "route")
 
         def _close_blocking() -> None:
+            reported = body.get("client_reported_reason")
+            client_reason = reported if isinstance(reported, str) else None
+            # Read BEFORE the cleanup: unregister removes the binding that names the session.
+            harness_closed = _instances_of_closed_harness(peer_registry, state_service, bridge_id, client_reason)
             run_full_bridge_cleanup(
                 bridge_id,
                 inference_provider_clear=inference_provider_clear,
                 autonomic_on_close=autonomic_on_close,
                 unregister=peer_registry.unregister,
             )
-            reported = body.get("client_reported_reason")
-            bridge_manager.close(bridge_id, reason="explicit_close", client_reported_reason=reported if isinstance(reported, str) else None)
+            bridge_manager.close(bridge_id, reason="explicit_close", client_reported_reason=client_reason)
+            _end_operator_records(state_service, harness_closed)
 
         # iss_5cf6184d: the cleanup is DB work (sidecar, autonomic, unregister).
         await run_bridge_work(_close_blocking)
@@ -571,6 +590,50 @@ def _register_bridge_lifecycle_routes(
             },
             status_code=200,
         )
+
+    @app.post(f"{API_PREFIX}/wait-asker-change")
+    async def wait_asker_change(request: Request, body: dict[str, Any]) -> Response:
+        return await _wait_asker_change(request, body)
+
+
+def _wait_asker_slice(asker: str, current: ChangeToken, deadline: float) -> ChangeToken:
+    # Recompute after worker scheduling so a queued slice does not extend the hold.
+    remaining = max(0.0, deadline - monotonic())
+    return asker_change_signal.wait_for_change(asker, current, min(remaining, _ASKER_WAIT_SLICE_SECONDS))
+
+
+async def _await_asker_disconnect(request: Request) -> None:
+    while (await request.receive())["type"] != "http.disconnect":
+        pass
+
+
+async def _wait_asker_change(request: Request, body: dict[str, Any]) -> Response:
+    asker: object = body.get("asker")
+    if body.keys() != {"asker", "token"} or not is_asker_name(asker):
+        return JSONResponse({"detail": "Expected a nonblank asker and an epoch/counter token"}, status_code=422)
+    token = cast(ChangeToken, body["token"])
+    deadline = monotonic() + _ASKER_WAIT_SECONDS
+    try:
+        current = await asyncio.to_thread(asker_change_signal.wait_for_change, asker, token, 0.0)
+    except ValueError as exc:
+        return JSONResponse({"detail": str(exc)}, status_code=422)
+
+    # A real ASGI receive can cross middleware checkpoints. On disconnect the
+    # task group joins the current bounded worker slice before returning.
+    async with asyncio.TaskGroup() as tasks:
+        disconnect = tasks.create_task(_await_asker_disconnect(request))
+        try:
+            while current["epoch"] == token["epoch"] and current["counter"] <= token["counter"]:
+                if monotonic() >= deadline:
+                    return JSONResponse({"token": current, "changed": False})
+                worker = tasks.create_task(asyncio.to_thread(_wait_asker_slice, asker, current, deadline))
+                done, _ = await asyncio.wait((disconnect, worker), return_when=asyncio.FIRST_COMPLETED)
+                if disconnect in done:
+                    return Response(status_code=499)
+                current = worker.result()
+        finally:
+            disconnect.cancel()
+    return JSONResponse({"token": current, "changed": True})
 
 
 # ---------------------------------------------------------------------------
@@ -798,6 +861,45 @@ def _probe_claude_host_ref(body: PeerRegisterBody) -> str:
         return ""
 
 
+def _instances_of_closed_harness(
+    peer_registry: PeerRegistry,
+    state_service: Any | None,
+    bridge_id: str,
+    client_reason: str | None,
+) -> list[str]:
+    """The sessions bound to a bridge whose stdin its harness closed; none for any other close.
+
+    A bridge is its harness's stdio child, so ``stdio_eof`` is the harness going away.
+    ``client_shutdown`` and ``stdio_error`` say nothing about the harness. A fault here is
+    logged and reads as no sessions: a close never fails on this.
+    """
+    if state_service is None or client_reason != "stdio_eof":
+        return []
+    try:
+        return [binding.agent_instance_id for binding in peer_registry.list_by_bridge(bridge_id)]
+    except Exception:  # noqa: BLE001 — best-effort; the close MUST still succeed
+        logger.exception("bridge close: could not read the sessions bound to bridge %s; no record is ended", bridge_id)
+        return []
+
+
+def _end_operator_records(state_service: Any | None, agent_instance_ids: list[str]) -> None:
+    """End the live record of each hand-registered (operator-host) session named; others are left as they are."""
+    if state_service is None:
+        return
+    for agent_instance_id in agent_instance_ids:
+        try:
+            if read_managed_session(state_service, agent_instance_id).get("host") != OPERATOR_HOST:
+                continue
+            end_reported_session(
+                state_service,
+                agent_instance_id=agent_instance_id,
+                reason="the harness closed the bridge's stdin",
+                directed_by=BRIDGE_CLOSE_DIRECTED_BY,
+            )
+        except Exception:  # noqa: BLE001 — best-effort; the close MUST still succeed
+            logger.exception("bridge close: could not end the record of %s after its harness closed the bridge's stdin", agent_instance_id)
+
+
 def _managed_session_registration_backfill(
     state_service: Any | None,
     *,
@@ -805,6 +907,7 @@ def _managed_session_registration_backfill(
     agent_id: str,
     agent_session_id: str,
     session_label: str = "",
+    harness_pid: int | None = None,
 ) -> None:
     """Fleet session-management D1 (§3.2/§5) registration-hook fix: fires the
     ``spawning -> live`` edge and backfills ``agent_session_id``/``agent_id``
@@ -848,6 +951,8 @@ def _managed_session_registration_backfill(
                 local_name=session_label or agent_instance_id,
             ),
         )
+        if harness_pid is not None and harness_pid > 1:
+            set_host_ref(state_service, agent_instance_id=agent_instance_id, host_ref=str(harness_pid))
         if not backfill_registration(
             state_service,
             agent_instance_id=agent_instance_id,
@@ -1409,6 +1514,7 @@ def _register_peer_routes(
             agent_id=agent_id,
             agent_session_id=effective_agent_session_id,
             session_label=effective_label,
+            harness_pid=body.harness_pid,
         )
         # Steady-state re-assert support: answer "do I still hold my configured
         # role?" HERE, on the INFRA route, so the caller never has to ask via the
@@ -1721,10 +1827,13 @@ def _register_peer_routes(
         body: PeerDeliveredBody,
     ) -> JSONResponse:
         # v10 Control #5: flip ``delivered=true`` after a successful emit.
-        # Idempotent + ownership-fenced (a displaced holder can't mark
-        # deliveries) — ``flagged=false`` if the caller no longer holds the role.
+        # Ownership-fenced (a displaced holder can't mark deliveries) and
+        # count-guarded — ``flagged=false`` if the caller no longer holds the
+        # role, the row is missing or already terminal, or its guarded update
+        # kept losing to concurrent confirms.
         # REL-05: also records the emit bookkeeping (emit_count/last_emitted_at +
-        # F3 emitted_to instance) inside the fenced confirm.
+        # F3 emitted_to instance) inside the fenced confirm; the confirm that
+        # reaches the cap marks the row terminal in the same update.
         # iss_5cf6184d: binding read + fenced confirm are DB work.
         record_handler_entry("route::agent_messaging_plugin::peer_delivered_route", "route")
         return await run_bridge_work(_peer_delivered_blocking, bridge_id, body)
@@ -1756,6 +1865,9 @@ def _register_peer_routes(
                 # "the recipient's activity state as of this emission". Frozen on
                 # the row so guard 2 cannot drift afterwards.
                 activity_at_emission=bridge.last_model_activity_at or None,
+                # The same cap the drain filters on: the confirm that reaches
+                # it marks the row terminal, so it leaves the drain.
+                cap=re_emit_cap,
             )
         except AgentMessagingError as exc:
             return _agent_messaging_error_response(exc)

@@ -2,12 +2,12 @@
   "process_key": "plugin::macos_self_deployment_plugin::complete_swap",
   "display_name": "Complete blue-green swap (green-side finisher)",
   "description": "The registered call returns a queued job receipt with job_id and status. Read the complete original outcome from service_interface::job_service::get_job using that exact job_id; admission is not operation completion. Durable action enqueued by blue after a successful activate so green can finish the swap. Plugin-namespace registration backing the service-interface verb service_interface::local_self_deployment_service::complete_swap. Implements the post-activate cleanup: SIGTERM prior_pid (blue's solet process), unregister prior_instance_id from the local-blue-green router, and remove prior_color from the router's known-colors map. Green's action_queue_poller picks this up via the EDGE category. Idempotent on prior_pid: missing-process is success.",
-  "embedding_description": "Complete blue-green swap — green-side finisher. Receives prior_pid + prior_color from blue's restart_with_manifest. SIGTERMs prior_pid (graceful flush), waits, SIGKILLs if needed. Calls router.unregister_color() to clean the router map. Idempotent: missing prior_pid returns already_complete. Platform-machinery; not operator-invoked. Returns prior_pid, terminated_at, router_unregistered.",
+  "embedding_description": "Find the final result of local blue-green swap cleanup. Check whether the previous color process exited, whether its router entry was removed, and what recovery is available if the finisher retained the record.",
   "result_processor_customizations": {
     "action_label": "blue-green swap finisher complete",
     "result_type": "local_blue_green_complete_swap_result",
-    "result_description": "Queued receipt; the complete operational outcome is in the exact job.result. Status, prior_pid, terminated_at, router_unregistered flag.",
-    "presentation_guidance": "Lead with status. If status='completed', surface prior_pid + terminated_at. If status='already_complete', surface the no-op reason (prior already dead). If status='failed', surface the error verbatim — this is platform-machinery; failure here indicates a swap-protocol bug worth investigation."
+    "result_description": "Queued receipt; the complete operational outcome is in the exact job.result. The result includes status, prior_instance_id, prior_color, steps_completed, and prior_exit_observed. Status completed covers a confirmed prior exit or an absent-record no-op. Status incomplete_prior_may_be_alive means the record was retained and includes recovery guidance.",
+    "presentation_guidance": "Lead with status and prior_exit_observed. An absent record returns completed with prior_exit_observed false. If the result is incomplete_prior_may_be_alive, relay the returned recovery guidance as written, including any stated limits on automatic signalling and any operator steps."
   },
   "error_processor_customizations": {
     "action_context": "Green-side finisher of a local blue-green swap.",

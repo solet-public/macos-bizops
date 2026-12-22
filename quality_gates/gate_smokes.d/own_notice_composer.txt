@@ -1,0 +1,1 @@
+plugins/agent_messaging_plugin/tests/own_notice_composer_smoke.py

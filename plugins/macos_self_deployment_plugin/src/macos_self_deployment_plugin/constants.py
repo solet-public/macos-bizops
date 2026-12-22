@@ -312,6 +312,7 @@ AUDIT_TOKEN_PREFIX: Final[str] = "local_bg_restart_"
 # Status string tokens.
 STATUS_QUEUED: Final[str] = "queued"
 STATUS_COMPLETED: Final[str] = "completed"
+STATUS_INCOMPLETE_PRIOR_MAY_BE_ALIVE: Final[str] = "incomplete_prior_may_be_alive"
 STATUS_FAILED: Final[str] = "failed"
 STATUS_PROBE_FAILED: Final[str] = "probe_failed"
 STATUS_ROLLBACK_NOT_APPLICABLE: Final[str] = "rollback_not_applicable"

@@ -63,10 +63,10 @@ ID_PREFIX_ROLE_READ_PAGE_ITEM = "arri"
 # as the META_KEY_* keys below) so the layers cannot drift on spelling.
 #
 # The BOOLEAN companion columns (``consumed`` / ``escalated``) are the
-# equality-filterable predicates the state interface can express (it filters on
-# equality only, exactly like the existing ``delivered`` bit); the ``*_at``
-# timestamps are audit + the basis for the Python-side re-emit-window / cap
-# comparisons the equality filter cannot do.
+# equality predicates the owed poll filters on (like the existing ``delivered``
+# bit). ``emit_count`` is filtered by range (``emit_count < cap``) in the same
+# query; the ``*_at`` timestamps are audit + the basis for the Python-side
+# re-emit window, which needs an OR the state filter grammar lacks.
 COL_CONSUMED = "consumed"
 COL_CONSUMED_AT = "consumed_at"
 COL_ESCALATED = "escalated"
@@ -168,11 +168,7 @@ def get_agent_messaging_schema() -> SchemaDefinition:
     thread = TableSchema(
         table_name=TABLE_AGENT_THREAD,
         id_prefix=ID_PREFIX_THREAD,
-        description=(
-            "Durable per-thread state for inter-agent messaging. "
-            "Owned by an originator (today: an MCP bridge in "
-            "agent_messaging_plugin)."
-        ),
+        description=("Durable per-thread state for inter-agent messaging. Owned by an originator (today: an MCP bridge in agent_messaging_plugin)."),
         columns={
             "originator_type": ColumnDefinition(
                 type=ColumnType.TEXT,
@@ -185,15 +181,11 @@ def get_agent_messaging_schema() -> SchemaDefinition:
             ),
             "originator_session_id": ColumnDefinition(
                 type=ColumnType.TEXT,
-                description=(
-                    "Platform session id minted for the originating bridge."
-                ),
+                description=("Platform session id minted for the originating bridge."),
             ),
             "originator_bridge_id": ColumnDefinition(
                 type=ColumnType.TEXT,
-                description=(
-                    "Bridge id that owns this thread (for ownership checks)."
-                ),
+                description=("Bridge id that owns this thread (for ownership checks)."),
             ),
             "target_backend": ColumnDefinition(
                 type=ColumnType.TEXT,
@@ -243,31 +235,16 @@ def get_agent_messaging_schema() -> SchemaDefinition:
             ),
             "originator_agent_instance_id": ColumnDefinition(
                 type=ColumnType.TEXT,
-                description=(
-                    "Snapshot of the originator bridge's "
-                    "agent_instance_id at thread-creation time. The "
-                    "durable per-bridge UUID per the identity model in "
-                    "03_inter_agent_messaging.md. NULL for non-peer "
-                    "threads."
-                ),
+                description=("Snapshot of the originator bridge's agent_instance_id at thread-creation time. The durable per-bridge UUID per the identity model in 03_inter_agent_messaging.md. NULL for non-peer threads."),
             ),
             "recipient_session_label": ColumnDefinition(
                 type=ColumnType.TEXT,
-                description=(
-                    "Snapshot of the recipient's session_label at "
-                    "thread-creation time. NULL for non-peer threads. "
-                    "Sibling of recipient_agent_instance_id; this is "
-                    "the human-readable label that powers operator "
-                    "queries like 'show Coordinator <-> Architect "
-                    "threads'."
-                ),
+                description=("Snapshot of the recipient's session_label at thread-creation time. NULL for non-peer threads. Sibling of recipient_agent_instance_id; this is the human-readable label that powers operator queries like 'show Coordinator <-> Architect threads'."),
             ),
             "target_plugin_name": ColumnDefinition(
                 type=ColumnType.TEXT,
                 not_null=True,
-                description=(
-                    "Concrete plugin satisfying the backend at thread-open."
-                ),
+                description=("Concrete plugin satisfying the backend at thread-open."),
             ),
             "title": ColumnDefinition(
                 type=ColumnType.TEXT,
@@ -275,9 +252,7 @@ def get_agent_messaging_schema() -> SchemaDefinition:
             ),
             "working_directory": ColumnDefinition(
                 type=ColumnType.TEXT,
-                description=(
-                    "Filesystem root the backend should treat as cwd."
-                ),
+                description=("Filesystem root the backend should treat as cwd."),
             ),
             "status": ColumnDefinition(
                 type=ColumnType.TEXT,
@@ -287,10 +262,7 @@ def get_agent_messaging_schema() -> SchemaDefinition:
             ),
             "backend_session_id": ColumnDefinition(
                 type=ColumnType.TEXT,
-                description=(
-                    "Backend-generated session id (informational; "
-                    "resume not used in first slice)."
-                ),
+                description=("Backend-generated session id (informational; resume not used in first slice)."),
             ),
             "active_action_id": ColumnDefinition(
                 type=ColumnType.TEXT,
@@ -304,10 +276,7 @@ def get_agent_messaging_schema() -> SchemaDefinition:
                 type=ColumnType.INTEGER,
                 not_null=True,
                 default=0,
-                description=(
-                    "Highest cursor allocated to a message in this thread. "
-                    "Allocated atomically via UPDATE…RETURNING."
-                ),
+                description=("Highest cursor allocated to a message in this thread. Allocated atomically via UPDATE…RETURNING."),
             ),
             "metadata": ColumnDefinition(
                 type=ColumnType.JSON,
@@ -374,10 +343,7 @@ def get_agent_messaging_schema() -> SchemaDefinition:
             "cursor": ColumnDefinition(
                 type=ColumnType.INTEGER,
                 not_null=True,
-                description=(
-                    "Per-thread monotonically increasing position. "
-                    "Allocated atomically by the repository."
-                ),
+                description=("Per-thread monotonically increasing position. Allocated atomically by the repository."),
             ),
             "role": ColumnDefinition(
                 type=ColumnType.TEXT,
@@ -394,17 +360,11 @@ def get_agent_messaging_schema() -> SchemaDefinition:
             "content": ColumnDefinition(
                 type=ColumnType.JSON,
                 not_null=True,
-                description=(
-                    "List of typed parts (text-only in first slice)."
-                ),
+                description=("List of typed parts (text-only in first slice)."),
             ),
             "action_id": ColumnDefinition(
                 type=ColumnType.TEXT,
-                description=(
-                    "The action_id this message was produced by, if any "
-                    "(historically the now-retired run_turn EDGE process's "
-                    "action id on backend-dispatch threads)."
-                ),
+                description=("The action_id this message was produced by, if any (historically the now-retired run_turn EDGE process's action id on backend-dispatch threads)."),
             ),
             "backend_session_id": ColumnDefinition(
                 type=ColumnType.TEXT,
@@ -424,10 +384,7 @@ def get_agent_messaging_schema() -> SchemaDefinition:
                 type=ColumnType.JSON,
                 not_null=True,
                 default="{}",
-                description=(
-                    "Free-form per-message metadata "
-                    "(e.g., assembled_prompt for originator turns)."
-                ),
+                description=("Free-form per-message metadata (e.g., assembled_prompt for originator turns)."),
             ),
             "important": ColumnDefinition(
                 type=ColumnType.BOOLEAN,
@@ -494,11 +451,7 @@ def get_agent_role_message_schema() -> SchemaDefinition:
     role_message = TableSchema(
         table_name=TABLE_AGENT_ROLE_MESSAGE,
         id_prefix=ID_PREFIX_ROLE_MESSAGE,
-        description=(
-            "Authoritative role-addressed delivery envelope. One row per "
-            "logical role send, idempotent on external_id; delivered flag "
-            "drives the at-least-once drain. Threadless (no agent_thread row)."
-        ),
+        description=("Authoritative role-addressed delivery envelope. One row per logical role send, idempotent on external_id; delivered flag drives the at-least-once drain. Threadless (no agent_thread row)."),
         columns={
             "recipient_kind": ColumnDefinition(
                 type=ColumnType.TEXT,
@@ -509,19 +462,12 @@ def get_agent_role_message_schema() -> SchemaDefinition:
             "recipient_key": ColumnDefinition(
                 type=ColumnType.TEXT,
                 not_null=True,
-                description=(
-                    "The role name (recipient_kind='role') or instance id. "
-                    "The load-bearing durable addressing key — a role query "
-                    "matches recipient_key only, so cross-kind takeover works."
-                ),
+                description=("The role name (recipient_kind='role') or instance id. The load-bearing durable addressing key — a role query matches recipient_key only, so cross-kind takeover works."),
             ),
             "message_id": ColumnDefinition(
                 type=ColumnType.TEXT,
                 not_null=True,
-                description=(
-                    "Stable per-logical-send id (minted once per send, not "
-                    "per transport attempt) — the third external_id component."
-                ),
+                description=("Stable per-logical-send id (minted once per send, not per transport attempt) — the third external_id component."),
             ),
             "sender_agent_id": ColumnDefinition(
                 type=ColumnType.TEXT,
@@ -531,11 +477,7 @@ def get_agent_role_message_schema() -> SchemaDefinition:
             "sender_agent_instance_id": ColumnDefinition(
                 type=ColumnType.TEXT,
                 not_null=True,
-                description=(
-                    "Sender's per-bridge instance id. MANDATORY: native wake "
-                    "delivers meta-less prose, so the receiver builds a "
-                    "targeted reply from this embedded value."
-                ),
+                description=("Sender's per-bridge instance id. MANDATORY: native wake delivers meta-less prose, so the receiver builds a targeted reply from this embedded value."),
             ),
             "sender_session_label": ColumnDefinition(
                 type=ColumnType.TEXT,
@@ -545,61 +487,37 @@ def get_agent_role_message_schema() -> SchemaDefinition:
                 type=ColumnType.TEXT,
                 not_null=True,
                 default=SENDER_PRINCIPAL_KIND_UNKNOWN,
-                check=(
-                    "sender_principal_kind IN "
-                    f"({_quoted_csv(_SENDER_PRINCIPAL_KIND_VALUES)})"
-                ),
-                description=(
-                    "Immutable sender transport provenance: oauth_client, "
-                    "stdio_agent, system, or unknown for pre-provenance rows."
-                ),
+                check=(f"sender_principal_kind IN ({_quoted_csv(_SENDER_PRINCIPAL_KIND_VALUES)})"),
+                description=("Immutable sender transport provenance: oauth_client, stdio_agent, system, or unknown for pre-provenance rows."),
             ),
             "sender_transport_principal": ColumnDefinition(
                 type=ColumnType.TEXT,
                 not_null=True,
                 default="unknown",
-                description=(
-                    "Immutable authenticated transport principal, distinct from "
-                    "the sender identity. Unknown is retained for legacy or "
-                    "non-attested paths."
-                ),
+                description=("Immutable authenticated transport principal, distinct from the sender identity. Unknown is retained for legacy or non-attested paths."),
             ),
             "sender_identity_trust": ColumnDefinition(
                 type=ColumnType.TEXT,
                 not_null=True,
                 default="unknown",
-                description=(
-                    "What the transport actually verified about the sender "
-                    "identity; never an inferred authority level."
-                ),
+                description=("What the transport actually verified about the sender identity; never an inferred authority level."),
             ),
             "thread_id": ColumnDefinition(
                 type=ColumnType.TEXT,
                 not_null=True,
-                description=(
-                    "Synthetic role-channel handle 'role:{recipient_key}' — "
-                    "informational/display only, NEVER dereferenced as a live "
-                    "thread FK (the role channel is threadless by design)."
-                ),
+                description=("Synthetic role-channel handle 'role:{recipient_key}' — informational/display only, NEVER dereferenced as a live thread FK (the role channel is threadless by design)."),
             ),
             "important": ColumnDefinition(
                 type=ColumnType.BOOLEAN,
                 not_null=True,
                 default=False,
-                description=(
-                    "True iff the sender used the IMPORTANT marker — gates the "
-                    "auto-emit drain (silent role messages are inbox-only)."
-                ),
+                description=("True iff the sender used the IMPORTANT marker — gates the auto-emit drain (silent role messages are inbox-only)."),
             ),
             "delivered": ColumnDefinition(
                 type=ColumnType.BOOLEAN,
                 not_null=True,
                 default=False,
-                description=(
-                    "False until the current holder's transport emits the "
-                    "message; flipped true (idempotently) on delivery. The row "
-                    "persists (audit) — never delete-to-prune the undelivered set."
-                ),
+                description=("False until the current holder's transport emits the message; flipped true (idempotently) on delivery. The row persists (audit) — never delete-to-prune the undelivered set."),
             ),
             "content": ColumnDefinition(
                 type=ColumnType.JSON,
@@ -628,31 +546,17 @@ def get_agent_role_message_schema() -> SchemaDefinition:
             ),
             COL_LAST_EMITTED_AT: ColumnDefinition(
                 type=ColumnType.DATETIME,
-                description=(
-                    "When the last emission was confirmed to the holder (NULL "
-                    "until the first). The re-emit window is measured from here."
-                ),
+                description=("When the last emission was confirmed to the holder (NULL until the first). The re-emit window is measured from here."),
             ),
             COL_EMIT_COUNT: ColumnDefinition(
                 type=ColumnType.INTEGER,
                 not_null=True,
                 default=0,
-                description=(
-                    "Emissions so far (original + re-emits). The cap-3 stop "
-                    "condition; compared in Python (the state filter is "
-                    "equality-only). F2 backfill sets it to 1 on delivered=true "
-                    "history."
-                ),
+                description=("Emissions so far (original + re-emits). The cap-3 stop condition: the owed poll filters emit_count < cap, and the confirm that reaches the cap marks the row escalated ('cap_reached') in the same guarded update. F2 backfill sets it to 1 on delivered=true history."),
             ),
             COL_EMITTED_TO_AGENT_INSTANCE_ID: ColumnDefinition(
                 type=ColumnType.TEXT,
-                description=(
-                    "F3: the agent_instance_id the most recent emission was "
-                    "confirmed to (recorded on /peer/delivered). The consumption "
-                    "stamp requires model activity from THIS instance, so a "
-                    "displaced-then-reclaimed role re-owes to the new holder. "
-                    "NULL until first emission."
-                ),
+                description=("F3: the agent_instance_id the most recent emission was confirmed to (recorded on /peer/delivered). The consumption stamp requires model activity from THIS instance, so a displaced-then-reclaimed role re-owes to the new holder. NULL until first emission."),
             ),
             COL_ACTIVITY_AT_EMISSION: ColumnDefinition(
                 type=ColumnType.DATETIME,
@@ -707,10 +611,7 @@ def get_agent_role_message_schema() -> SchemaDefinition:
             ),
             COL_ESCALATION_REASON: ColumnDefinition(
                 type=ColumnType.TEXT,
-                description=(
-                    "Why escalation fired: 'cap_reached' | 'recipient_gone'. "
-                    "NULL until escalated."
-                ),
+                description=("Why escalation fired: 'cap_reached' | 'recipient_gone'. NULL until escalated."),
             ),
         },
         indexes=[
@@ -721,14 +622,35 @@ def get_agent_role_message_schema() -> SchemaDefinition:
                 # ``escalated`` joins so terminal rows drop from the drain.
                 name="idx_agent_role_message_drain",
                 columns=[
-                    "recipient_key", "important", "delivered", "escalated",
-                    "created_at", "id",
+                    "recipient_key",
+                    "important",
+                    "delivered",
+                    "escalated",
+                    "created_at",
+                    "id",
                 ],
             ),
             IndexDefinition(
                 # The silent recent-N inbox scan + tie-break.
                 name="idx_agent_role_message_inbox",
                 columns=["recipient_key", "important", "created_at", "id"],
+            ),
+            IndexDefinition(
+                # The owed poll (list_undelivered_for): the equality prefix of
+                # its filter followed by its (created_at, id) order, so the
+                # page stops at its LIMIT however large the backlog. Plain, not
+                # partial: the prefix and order bound the read whatever plan
+                # is chosen. The drain index above keys on ``delivered``,
+                # which the poll no longer filters on.
+                name="idx_agent_role_message_owed",
+                columns=[
+                    "recipient_key",
+                    "important",
+                    "consumed",
+                    "escalated",
+                    "created_at",
+                    "id",
+                ],
             ),
         ],
     )
@@ -763,21 +685,12 @@ def get_agent_direct_wake_schema() -> SchemaDefinition:
     direct_wake = TableSchema(
         table_name=TABLE_AGENT_DIRECT_WAKE,
         id_prefix=ID_PREFIX_DIRECT_WAKE,
-        description=(
-            "Direct-IMPORTANT-send outbox with consumption-gated re-emit. One "
-            "row per IMPORTANT direct peer_send, idempotent on "
-            "external_id=message_id; the (emit_count, consumed_at) pair is the "
-            "deaf-wake census record. Threadless; never delete-to-prune."
-        ),
+        description=("Direct-IMPORTANT-send outbox with consumption-gated re-emit. One row per IMPORTANT direct peer_send, idempotent on external_id=message_id; the (emit_count, consumed_at) pair is the deaf-wake census record. Threadless; never delete-to-prune."),
         columns={
             "message_id": ColumnDefinition(
                 type=ColumnType.TEXT,
                 not_null=True,
-                description=(
-                    "The persisted thread message this row insures — also the "
-                    "external_id (one outbox row per logical send; a transport "
-                    "retry of the same send collapses to one row)."
-                ),
+                description=("The persisted thread message this row insures — also the external_id (one outbox row per logical send; a transport retry of the same send collapses to one row)."),
             ),
             "thread_id": ColumnDefinition(
                 type=ColumnType.TEXT,
@@ -833,25 +746,16 @@ def get_agent_direct_wake_schema() -> SchemaDefinition:
             "sender_bridge_id": ColumnDefinition(
                 type=ColumnType.TEXT,
                 not_null=True,
-                description=(
-                    "Sender's bridge at send time — the escalation target (the "
-                    "sender is the party with context to chase an unconsumed send)."
-                ),
+                description=("Sender's bridge at send time — the escalation target (the sender is the party with context to chase an unconsumed send)."),
             ),
             "content": ColumnDefinition(
                 type=ColumnType.JSON,
                 not_null=True,
-                description=(
-                    "The already-marker-stripped delivered prose (list of typed "
-                    "parts) — re-emitted byte-identical to the original wake."
-                ),
+                description=("The already-marker-stripped delivered prose (list of typed parts) — re-emitted byte-identical to the original wake."),
             ),
             COL_LAST_EMITTED_AT: ColumnDefinition(
                 type=ColumnType.DATETIME,
-                description=(
-                    "When the last emission was confirmed to the client (NULL "
-                    "until the first). The re-emit window is measured from here."
-                ),
+                description=("When the last emission was confirmed to the client (NULL until the first). The re-emit window is measured from here."),
             ),
             COL_EMIT_COUNT: ColumnDefinition(
                 type=ColumnType.INTEGER,
@@ -876,12 +780,7 @@ def get_agent_direct_wake_schema() -> SchemaDefinition:
                 type=ColumnType.BOOLEAN,
                 not_null=True,
                 default=False,
-                description=(
-                    "Context-entry proof — flipped true when the recipient "
-                    "instance performs model-initiated activity after an "
-                    "emission. The drain STOPS on this. Equality-filterable "
-                    "companion of ``consumed_at``."
-                ),
+                description=("Context-entry proof — flipped true when the recipient instance performs model-initiated activity after an emission. The drain STOPS on this. Equality-filterable companion of ``consumed_at``."),
             ),
             COL_CONSUMED_AT: ColumnDefinition(
                 type=ColumnType.DATETIME,
@@ -891,11 +790,7 @@ def get_agent_direct_wake_schema() -> SchemaDefinition:
                 type=ColumnType.BOOLEAN,
                 not_null=True,
                 default=False,
-                description=(
-                    "Terminal: the cap fired (or recipient_gone past the time "
-                    "cap). No further re-emit. Equality-filterable companion of "
-                    "``escalated_at``."
-                ),
+                description=("Terminal: the cap fired (or recipient_gone past the time cap). No further re-emit. Equality-filterable companion of ``escalated_at``."),
             ),
             COL_ESCALATED_AT: ColumnDefinition(
                 type=ColumnType.DATETIME,
@@ -903,10 +798,7 @@ def get_agent_direct_wake_schema() -> SchemaDefinition:
             ),
             COL_ESCALATION_REASON: ColumnDefinition(
                 type=ColumnType.TEXT,
-                description=(
-                    "Why escalation fired: 'cap_reached' | 'recipient_gone'. "
-                    "NULL until escalated."
-                ),
+                description=("Why escalation fired: 'cap_reached' | 'recipient_gone'. NULL until escalated."),
             ),
         },
         indexes=[
@@ -970,10 +862,7 @@ def get_role_covered_mark_schema() -> SchemaDefinition:
     role_covered_mark = TableSchema(
         table_name=TABLE_ROLE_COVERED_MARK,
         id_prefix=ID_PREFIX_ROLE_COVERED_MARK,
-        description=(
-            "Durable per-role 'covered through' mark bounding the peer_inbox "
-            "role section's default drain (pull-surface boundary design §1)."
-        ),
+        description=("Durable per-role 'covered through' mark bounding the peer_inbox role section's default drain (pull-surface boundary design §1)."),
         columns={
             "recipient_key": ColumnDefinition(
                 type=ColumnType.TEXT,
@@ -983,19 +872,12 @@ def get_role_covered_mark_schema() -> SchemaDefinition:
             "covered_created_at": ColumnDefinition(
                 type=ColumnType.TEXT,
                 not_null=True,
-                description=(
-                    "normalize_sort_value form of the attested row's OWN "
-                    "created_at — never a caller-asserted value (§2)."
-                ),
+                description=("normalize_sort_value form of the attested row's OWN created_at — never a caller-asserted value (§2)."),
             ),
             "covered_id": ColumnDefinition(
                 type=ColumnType.TEXT,
                 not_null=True,
-                description=(
-                    "The attested row's OWN id — paired with "
-                    "covered_created_at for the tie-safe (created_at, id) "
-                    "comparison the merge/cursor logic already uses."
-                ),
+                description=("The attested row's OWN id — paired with covered_created_at for the tie-safe (created_at, id) comparison the merge/cursor logic already uses."),
             ),
             "covered_message_id": ColumnDefinition(
                 type=ColumnType.TEXT,
@@ -1005,10 +887,7 @@ def get_role_covered_mark_schema() -> SchemaDefinition:
             "attested_by_agent_instance_id": ColumnDefinition(
                 type=ColumnType.TEXT,
                 not_null=True,
-                description=(
-                    "Server-sourced from the calling route's own peer_binding "
-                    "(R1) — never caller-supplied."
-                ),
+                description=("Server-sourced from the calling route's own peer_binding (R1) — never caller-supplied."),
             ),
             "attested_by_agent_session_id": ColumnDefinition(
                 type=ColumnType.TEXT,

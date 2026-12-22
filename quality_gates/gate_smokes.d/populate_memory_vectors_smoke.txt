@@ -1,0 +1,4 @@
+# prb_dc3ccd84 lane 2: populate_memory_vectors fills the memory vector table from the active memories,
+# records ids before storing, removes the vectors of memories that are gone, and never touches the old
+# namespace. Offline fakes; exits 0 under the gate environment.
+plugins/actr_memory_plugin/tests/populate_memory_vectors_smoke.py

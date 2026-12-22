@@ -12,13 +12,17 @@ where it ran and publishes a results file.
 # ruff: noqa: E402
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager, redirect_stderr
+from datetime import UTC, datetime, timedelta
 from inspect import signature
 from pathlib import Path
 from types import SimpleNamespace
@@ -37,6 +41,7 @@ from quality_gates import full_smoke_campaign
 from quality_gates.full_smoke_campaign import CampaignStore
 from quality_gates.git_environment import scrubbed_git_environment
 from quality_gates.smoke_identity import FrozenTree
+from quality_gates.smoke_pass_store import CAP_SECONDS
 
 _HELPER = "suite/tests/_helper.py"
 _IDENTITY = {"GIT_AUTHOR_NAME": "fixture", "GIT_AUTHOR_EMAIL": "fixture@example.invalid", "GIT_COMMITTER_NAME": "fixture", "GIT_COMMITTER_EMAIL": "fixture@example.invalid"}
@@ -399,6 +404,158 @@ class RequestPerCommitTests(unittest.TestCase):
         self.tip = "Z"
         manual = self.producer.trigger("manual")
         self.assertEqual((manual["status"], self.runs, [row["state"] for row in self.campaigns_of("Z")]), ("started", ["X", "Z"], ["closed"]))
+
+
+DAY = 24 * 60 * 60
+NOW = datetime(2026, 11, 22, 12, 0, tzinfo=UTC)
+
+
+class _RecordingStore(CampaignStore):
+    """A store that records the order of the worker's calls and holds one closed campaign."""
+
+    def __init__(self, root: Path, log: list[str], closed: list[dict[str, Any]]) -> None:
+        super().__init__(root)
+        self.log, self.closed = log, closed
+
+    @contextmanager
+    def exclusion(self) -> Generator[bool]:
+        self.log.append("exclusion")
+        yield True
+
+    def all(self) -> list[dict[str, Any]]:
+        return self.closed
+
+    def prune(self, now: float | None = None, *, cap_seconds: int = CAP_SECONDS) -> dict[str, int]:
+        self.log.append("prune")
+        return {"kept": 1, "removed": 0, "unreadable": 0}
+
+
+class CampaignEndOfLifeTests(unittest.TestCase):
+    """A closed campaign ends seven days after it closes, by the worker that closed it (prb_a851f4b8)."""
+
+    def setUp(self) -> None:
+        self.store = CampaignStore(Path(self.enterContext(tempfile.TemporaryDirectory())))
+        self.tip, self.outcome, self.runs, self.sent = "X", PASSED, [], []
+        self.producer = FullBatteryProducer(ROOT, "fixture-solet", store=self.store, runner=self.run_one, notifier=self.notify)
+
+    def run_one(self, campaign: dict[str, Any], _root: Path) -> dict[str, Any]:
+        self.runs.append(campaign["request"]["commit"])
+        return self.outcome
+
+    def notify(self, recipient: str, _text: str) -> dict[str, Any]:
+        self.sent.append(recipient)
+        return {"message_id": f"message-{len(self.sent)}"}
+
+    def at_tip(self) -> None:
+        self.enterContext(patch.object(full_battery, "read_tree", side_effect=lambda *_: FrozenTree(self.tip, f"{self.tip}-tree", {})))
+
+    def put(self, number: int, state: str, *, days: float | None = None, result: dict[str, Any] | None = None, notice: dict[str, Any] | None = None) -> Path:
+        """One campaign written through the store: ``days`` is how long before NOW it closed."""
+        key = f"{number:064x}"
+        campaign: dict[str, Any] = {"campaign_id": key, "request": {"commit": f"c{number}"}, "state": state, "queued_at": NOW.isoformat(), "attempts": []}
+        if days is not None:
+            campaign.update(finished_at=(NOW - timedelta(days=days)).isoformat(), result=result or FAILED)
+        if notice is not None:
+            campaign["notice"] = notice
+        self.store.write(key, campaign, expected_version=0, reason="fixture")
+        (self.store.root / f"{key}.1.results.json").write_text("{}")
+        return self.store.root / key
+
+    def prune(self) -> dict[str, int]:
+        return self.store.prune(NOW.timestamp())
+
+    def finished(self, days: float) -> str:
+        return (NOW - timedelta(days=days)).isoformat()
+
+    def test_a_a_closed_campaign_that_is_not_the_newest_clean_one_ends_with_its_results_file(self) -> None:
+        failed, old_clean, newest = self.put(1, "closed", days=8), self.put(2, "closed", days=40, result=PASSED), self.put(3, "closed", days=1, result=PASSED)
+        self.assertEqual(self.prune(), {"kept": 1, "removed": 2, "unreadable": 0})
+        gone = [failed, old_clean]
+        self.assertEqual([path.exists() or Path(f"{path}.1.results.json").exists() for path in gone], [False, False], "the folder and the results file beside it end together")
+        self.assertEqual([newest.exists(), Path(f"{newest}.1.results.json").exists()], [True, True])
+
+    def test_b_what_a_reader_still_needs_stays(self) -> None:
+        open_ones = [self.put(1, "queued"), self.put(2, "running")]
+        for folder in open_ones:
+            os.utime(folder, (NOW.timestamp() - 30 * DAY, NOW.timestamp() - 30 * DAY))
+        kept = [*open_ones, self.put(3, "closed", days=6), self.put(4, "closed", days=30, result=PASSED), self.put(5, "closed", days=30, notice={"status": "due"})]
+        outside = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (outside / "payload.txt").write_text("not a campaign")
+        (self.store.root / f"{9:064x}").symlink_to(outside)
+        others = [self.store.root / "attempts", self.store.root / ("g" * 64)]
+        for folder in others:
+            folder.mkdir()
+            (folder / "kept.txt").write_text("x")
+        (self.store.root / "worker.lock").write_text("")
+        self.assertEqual(self.prune(), {"kept": 5, "removed": 0, "unreadable": 0})
+        self.assertTrue(all(folder.exists() for folder in kept), "queued, running, under seven days, the newest clean one and a due notice")
+        self.assertTrue((outside / "payload.txt").exists() and (self.store.root / f"{9:064x}").is_symlink(), "a symlink is left, and so is what it points to")
+        self.assertTrue(all((folder / "kept.txt").exists() for folder in others) and (self.store.root / "worker.lock").exists())
+
+    def test_c_a_folder_whose_journal_cannot_be_read_is_counted_kept_and_ends_at_its_own_age(self) -> None:
+        folder = self.store.root / f"{7:064x}"
+        folder.mkdir(mode=0o700)
+        (folder / "000000000001.json").write_text("{not json")
+        now = time.time()
+        self.assertEqual(self.store.prune(now), {"kept": 1, "removed": 0, "unreadable": 1})
+        self.assertTrue(folder.exists())
+        os.utime(folder, (now - 8 * DAY, now - 8 * DAY))
+        self.assertEqual(self.store.prune(now), {"kept": 0, "removed": 1, "unreadable": 1})
+        self.assertFalse(folder.exists())
+
+    def test_d_a_second_pass_removes_nothing(self) -> None:
+        self.put(1, "closed", days=8)
+        self.put(2, "closed", days=1, result=PASSED)
+        self.assertEqual((self.prune(), self.prune()), ({"kept": 1, "removed": 1, "unreadable": 0}, {"kept": 1, "removed": 0, "unreadable": 0}))
+
+    def test_e_the_worker_ends_closed_campaigns_after_its_notices_inside_its_exclusion(self) -> None:
+        log: list[str] = []
+        store = _RecordingStore(self.store.root, log, [{"campaign_id": "c" * 64, "state": "closed"}])
+        producer = FullBatteryProducer(ROOT, "fixture-solet", store=store, runner=self.run_one)
+
+        def deliver(row: dict[str, Any]) -> dict[str, Any]:
+            log.append("deliver")
+            return row
+
+        with patch.object(full_battery, "sweep_exports", side_effect=lambda _root: log.append("sweep_exports")), patch.object(producer, "_deliver_notice", side_effect=deliver), redirect_stderr(io.StringIO()) as err:
+            ran = producer.run_due()
+        self.assertEqual((ran, log), ([], ["exclusion", "sweep_exports", "deliver", "prune"]))
+        self.assertEqual(err.getvalue().splitlines(), ["campaign store: kept 1, removed 0"])
+
+    def test_f_a_prune_that_cannot_run_is_one_advisory_and_the_campaign_still_runs(self) -> None:
+        self.at_tip()
+        self.store.enqueue(self.producer._request())
+        with patch.object(self.store, "prune", side_effect=OSError("disk gone")), redirect_stderr(io.StringIO()) as err:
+            (closed,) = self.producer.run_due()
+        self.assertEqual((closed["state"], closed["result"]["result"], self.runs), ("closed", "passed", ["X"]))
+        self.assertEqual(err.getvalue().splitlines(), ["ADVISORY campaign store: not pruned (disk gone)"])
+
+    def test_g_once_an_older_clean_campaign_has_ended_the_oldest_kept_rows_have_no_previous_clean(self) -> None:
+        """Decision (the main seat, 2026-11-22): previous_clean_finished_at is null for a row whose earlier clean campaign has ended."""
+        self.put(1, "closed", days=20, result=PASSED)
+        self.put(2, "closed", days=3)
+        self.put(3, "closed", days=1, result=PASSED)
+
+        def previous(after: str | None = None) -> list[str | None]:
+            return [row["previous_clean_finished_at"] for row in self.producer.list_campaigns(finished_after=after)["campaigns"]]
+
+        self.assertEqual(previous(), [None, self.finished(20), self.finished(20)])
+        self.assertEqual(self.prune()["removed"], 1)
+        self.assertEqual(previous(), [None, None], "the readers take null: the field is the finish of a clean campaign that may no longer exist")
+        self.assertEqual(previous(self.finished(3)), [None])
+        self.assertIsInstance(json.dumps(self.producer.list_campaigns()), str)
+
+    def test_h_a_failed_campaign_of_an_unmoved_master_that_has_ended_is_run_once_more(self) -> None:
+        """Decision (the main seat, 2026-11-22): at most one extra run, and one more notice, per seven days on a static failing master."""
+        self.at_tip()
+        self.enterContext(patch.object(full_battery.threading, "Thread", side_effect=lambda **_: SimpleNamespace(start=self.producer._background)))
+        self.outcome = FAILED
+        first = self.producer.trigger("deploy")
+        self.assertEqual((first["status"], self.producer.trigger("deploy")["status"], self.runs, len(self.sent)), ("started", "have_result", ["X"], 1))
+        self.assertEqual(self.store.prune(time.time() + 8 * DAY), {"kept": 0, "removed": 1, "unreadable": 0})
+        again = self.producer.trigger("deploy")
+        self.assertEqual((again["status"], again["campaign_id"], self.runs, len(self.sent)), ("started", first["campaign_id"], ["X", "X"], 2))
+        self.assertEqual((self.producer.trigger("deploy")["status"], self.runs), ("have_result", ["X", "X"]), "bounded: the new result is kept for seven days")
 
 
 if __name__ == "__main__":

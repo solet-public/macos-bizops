@@ -14,12 +14,14 @@ anything above INFO. This smoke covers the fix:
    ``_summarize_row``) and ``skipped_empty`` (inference returned no usable
    text) SEPARATELY, and logs a WARNING line whenever either is nonzero — a
    clean drain (both zero) logs no such WARNING.
-2. A session that fails with the SAME deterministic error across consecutive
-   drains gets a per-session WARNING naming "same failure N consecutive
-   drains" (module-level ``_CONSECUTIVE_ERROR_COUNTS``, reset once that
-   session's outcome is no longer ``"errored"``) — a permanently-wedged
-   session is visible without grepping tracebacks, and it is deliberately
-   NEVER sentinel-marked (that would misrepresent a real failure as an
+2. A session whose summary attempt raises is parked as ``errored``: the next
+   drain within the day does not retry it, and the daily errored reset does.
+   Failing with the SAME deterministic error across consecutive attempts gets
+   a per-session WARNING naming "same failure N consecutive attempts"
+   (module-level ``_CONSECUTIVE_ERROR_COUNTS``, reset once that session's
+   outcome is no longer ``"errored"``) — a permanently-wedged session is
+   visible without grepping tracebacks, and it is deliberately NEVER
+   sentinel-marked (that would misrepresent a real failure as an
    assessed-trivial session).
 3. An empty inference completion gets a per-session WARNING naming the
    provider's actual result-envelope shape (``_describe_result_shape``) — the
@@ -44,6 +46,7 @@ from __future__ import annotations
 
 import logging
 import sys
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -83,29 +86,44 @@ class _CapturingHandler(logging.Handler):
 
 class _DrainRepo:
     """Same faithful fake shape as ``quiescent_drain_smoke.py``'s — minimal
-    subset needed here."""
+    subset needed here. ``reset_due`` stands for the daily errored reset being
+    due: the next drain's reset returns every parked session to pending."""
 
     def __init__(
-        self, sessions: list[dict[str, Any]], done: set[str],
-        *, timeline_raises: set[str] | None = None,
+        self,
+        sessions: list[dict[str, Any]],
+        done: set[str],
+        *,
+        timeline_raises: set[str] | None = None,
     ) -> None:
         self._sessions = [dict(s) for s in sessions]
         self.done = done
         self._timeline_raises = set(timeline_raises or set())
+        self.parked: set[str] = set()
+        self.reset_due = False
 
-    def list_quiescent_sessions(
-        self, *, quiescence_minutes: int, limit: int, trivial_sentinel: str,
-    ) -> list[dict[str, object]]:
-        _ = quiescence_minutes
-        eligible = [
-            dict(s) for s in self._sessions
-            if str(s["id"]) not in self.done
-            and s.get("summary_text") != trivial_sentinel
-        ]
-        return eligible[:limit]
+    def list_pending_summary_sessions(self, *, cutoff: datetime, limit: int) -> list[dict[str, object]]:
+        _ = cutoff
+        return [dict(s) for s in self._sessions if str(s["id"]) not in self.done | self.parked][:limit]
+
+    def reset_errored_summary_states(self) -> int:
+        if not self.reset_due:
+            return 0
+        self.reset_due = False
+        moved = len(self.parked)
+        self.parked.clear()
+        return moved
+
+    def park_session_summary_error(self, session_id: str) -> int:
+        self.parked.add(session_id)
+        return 1
 
     def get_session_timeline(
-        self, *, session_id: str, after_sequence: int, limit: int,
+        self,
+        *,
+        session_id: str,
+        after_sequence: int,
+        limit: int,
     ) -> list[dict[str, object]]:
         _ = after_sequence, limit
         if session_id in self._timeline_raises:
@@ -121,8 +139,8 @@ class _DrainRepo:
         _ = session_id
         return None
 
-    def mark_session_summary_text(self, *, session_id: str, summary_text: str) -> None:
-        _ = summary_text
+    def mark_session_summary_text(self, *, session_id: str, summary_text: str, summary_state: str | None = None) -> None:
+        _ = summary_text, summary_state
         self.done.add(session_id)
 
 
@@ -132,21 +150,30 @@ class _DrainWriter:
         self.pushes: list[dict[str, Any]] = []
 
     def push_summary_chunk(
-        self, *, session_id: str, chunk_index: int,
-        summary_text: str, generated_by_client_id: str,
+        self,
+        *,
+        session_id: str,
+        chunk_index: int,
+        summary_text: str,
+        generated_by_client_id: str,
     ) -> dict[str, Any]:
-        self.pushes.append({
-            "session_id": session_id, "chunk_index": chunk_index,
-            "summary_text": summary_text,
-            "generated_by_client_id": generated_by_client_id,
-        })
+        self.pushes.append(
+            {
+                "session_id": session_id,
+                "chunk_index": chunk_index,
+                "summary_text": summary_text,
+                "generated_by_client_id": generated_by_client_id,
+            }
+        )
         self.done.add(session_id)
         return {"summary_id": "sum-fixture", "embedding_vector_id": "ev-fixture"}
 
 
 class _StubInference:
     def __init__(
-        self, *, empty_shape_for: dict[str, Any] | None = None,
+        self,
+        *,
+        empty_shape_for: dict[str, Any] | None = None,
         raise_for: set[str] | None = None,
         real_shape_for: set[str] | None = None,
     ) -> None:
@@ -178,7 +205,8 @@ class _StubInference:
                             "model": "apple-system",
                             "provider": "apple_fm",
                             "usage": {
-                                "input_tokens": 120, "output_tokens": 40,
+                                "input_tokens": 120,
+                                "output_tokens": 40,
                                 "total_tokens": 160,
                             },
                             "finish_reason": "stop",
@@ -200,7 +228,10 @@ class _StubInference:
 
 
 def _make_service(
-    *, repository: Any, summary_writer: Any, inference_service: Any,
+    *,
+    repository: Any,
+    summary_writer: Any,
+    inference_service: Any,
 ) -> SessionLedgerService:
     instance = SessionLedgerService.__new__(SessionLedgerService)
     instance._repository = repository  # type: ignore[assignment]
@@ -232,7 +263,9 @@ def test_clean_drain_logs_no_warning() -> None:
         repo = _DrainRepo([_seed("les-clean-1"), _seed("les-clean-2")], done)
         writer = _DrainWriter(done)
         service = _make_service(
-            repository=repo, summary_writer=writer, inference_service=_StubInference(),
+            repository=repo,
+            summary_writer=writer,
+            inference_service=_StubInference(),
         )
         result = service._drain_all_quiescent(quiescence_minutes=10, batch_size=10)
         _check(
@@ -260,13 +293,13 @@ def test_errored_and_skipped_empty_counted_separately_and_warned() -> None:
         writer = _DrainWriter(done)
         weird_shape = {"action_status": "completed", "data": {"unexpected_field": "no completion here"}}
         service = _make_service(
-            repository=repo, summary_writer=writer,
+            repository=repo,
+            summary_writer=writer,
             inference_service=_StubInference(empty_shape_for={"les-weird-shape": weird_shape}),
         )
         result = service._drain_all_quiescent(quiescence_minutes=10, batch_size=10)
         _check(
-            result["sessions_errored"] == 1 and result["sessions_skipped_empty"] == 1
-            and result["sessions_inferred"] == 1,
+            result["sessions_errored"] == 1 and result["sessions_skipped_empty"] == 1 and result["sessions_inferred"] == 1,
             f"errored and skipped_empty counted in separate buckets (got {result})",
         )
         _check(
@@ -275,17 +308,12 @@ def test_errored_and_skipped_empty_counted_separately_and_warned() -> None:
         )
         warnings = handler.messages(level=logging.WARNING)
         _check(
-            any("les-boom" in m and "consecutive drain" in m for m in warnings),
-            f"per-session WARNING names the errored session + consecutive-drain count "
-            f"(got {warnings})",
+            any("les-boom" in m and "consecutive attempt" in m for m in warnings),
+            f"per-session WARNING names the errored session + consecutive-attempt count (got {warnings})",
         )
         _check(
-            any(
-                "les-weird-shape" in m and "unexpected_field" in m
-                for m in warnings
-            ),
-            f"per-session WARNING for skipped_empty names the actual result shape "
-            f"(got {warnings})",
+            any("les-weird-shape" in m and "unexpected_field" in m for m in warnings),
+            f"per-session WARNING for skipped_empty names the actual result shape (got {warnings})",
         )
         _check(
             any("errored=1" in m and "skipped_empty=1" in m for m in warnings),
@@ -296,9 +324,11 @@ def test_errored_and_skipped_empty_counted_separately_and_warned() -> None:
 
 
 def test_consecutive_error_counter_increments_and_resets() -> None:
-    """The SAME session failing across THREE separate drains accumulates a
-    consecutive-failure count (1, 2, 3); once it stops failing, the counter is
-    gone (reset), and it is NEVER sentinel-marked while failing."""
+    """The parked case: a failing session is parked as errored, so a drain within
+    the day does not retry it; each daily reset retries it, and the SAME session
+    failing across THREE retries accumulates a consecutive-failure count
+    (1, 2, 3); once it stops failing, the counter is gone (reset), and it is
+    NEVER sentinel-marked while failing."""
     svc_mod._CONSECUTIVE_ERROR_COUNTS.clear()
     handler, logger = _with_capture()
     try:
@@ -307,10 +337,13 @@ def test_consecutive_error_counter_increments_and_resets() -> None:
         writer = _DrainWriter(done)
         repo = _DrainRepo([_seed(session_id)], done, timeline_raises={session_id})
         service = _make_service(
-            repository=repo, summary_writer=writer, inference_service=_StubInference(),
+            repository=repo,
+            summary_writer=writer,
+            inference_service=_StubInference(),
         )
 
         for expected_streak in (1, 2, 3):
+            repo.reset_due = True
             handler.records.clear()
             result = service._drain_all_quiescent(quiescence_minutes=10, batch_size=10)
             _check(
@@ -322,18 +355,27 @@ def test_consecutive_error_counter_increments_and_resets() -> None:
                 f"drain #{expected_streak}: never sentinel-marked while erroring",
             )
             _check(
+                session_id in repo.parked,
+                f"drain #{expected_streak}: parked as errored",
+            )
+            _check(
                 svc_mod._CONSECUTIVE_ERROR_COUNTS.get(session_id) == expected_streak,
-                f"drain #{expected_streak}: consecutive count is {expected_streak} "
-                f"(got {svc_mod._CONSECUTIVE_ERROR_COUNTS.get(session_id)})",
+                f"drain #{expected_streak}: consecutive count is {expected_streak} (got {svc_mod._CONSECUTIVE_ERROR_COUNTS.get(session_id)})",
             )
             warnings = handler.messages(level=logging.WARNING)
             _check(
-                any(f"{expected_streak} consecutive drain" in m for m in warnings),
+                any(f"{expected_streak} consecutive attempt" in m for m in warnings),
                 f"drain #{expected_streak}: WARNING names the streak (got {warnings})",
             )
+            within_day = service._drain_all_quiescent(quiescence_minutes=10, batch_size=10)
+            _check(
+                within_day["sessions_examined"] == 0 and svc_mod._CONSECUTIVE_ERROR_COUNTS.get(session_id) == expected_streak,
+                f"drain #{expected_streak}: a drain within the day does not retry the parked session (got {within_day})",
+            )
 
-        # Now the SAME session recovers (repo stops raising for it).
+        # Now the SAME session recovers (repo stops raising for it) and the daily reset retries it.
         repo._timeline_raises.discard(session_id)
+        repo.reset_due = True
         result = service._drain_all_quiescent(quiescence_minutes=10, batch_size=10)
         _check(
             result["sessions_inferred"] == 1,
@@ -358,21 +400,19 @@ def test_branch3_inferred_with_real_apple_fm_envelope_shape() -> None:
     writer = _DrainWriter(done)
     inference = _StubInference(real_shape_for={"les-apple-fm"})
     service = _make_service(
-        repository=repo, summary_writer=writer, inference_service=inference,
+        repository=repo,
+        summary_writer=writer,
+        inference_service=inference,
     )
 
     result = service._drain_all_quiescent(quiescence_minutes=10, batch_size=10)
     _check(
         result["sessions_inferred"] == 1 and inference.calls == 1,
-        f"branch 3 called generate_completion once and produced 1 inferred "
-        f"summary (got {result}, calls={inference.calls})",
+        f"branch 3 called generate_completion once and produced 1 inferred summary (got {result}, calls={inference.calls})",
     )
     _check(
-        len(writer.pushes) == 1
-        and writer.pushes[0]["generated_by_client_id"] == "internal:auto_summarize:inferred"
-        and writer.pushes[0]["summary_text"].startswith("Apple FM summary:"),
-        f"the extracted text came from data.result.completion, the real Apple "
-        f"FM field (got {writer.pushes})",
+        len(writer.pushes) == 1 and writer.pushes[0]["generated_by_client_id"] == "internal:auto_summarize:inferred" and writer.pushes[0]["summary_text"].startswith("Apple FM summary:"),
+        f"the extracted text came from data.result.completion, the real Apple FM field (got {writer.pushes})",
     )
 
 

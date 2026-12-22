@@ -51,6 +51,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from typing import cast
 
 REPO_ROOT = Path(__file__).resolve().parents[5]
 sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
@@ -87,14 +88,18 @@ class _FakeProvider:
         self.result_calls = 0
 
     def process_error(
-        self, params: dict[str, object], state: dict[str, object],
+        self,
+        params: dict[str, object],
+        state: dict[str, object],
     ) -> dict[str, object]:
         del params, state
         self.error_calls += 1
         return self._envelope("bridge_delivery_error")
 
     def process_results(
-        self, params: dict[str, object], state: dict[str, object],
+        self,
+        params: dict[str, object],
+        state: dict[str, object],
     ) -> dict[str, object]:
         del params, state
         self.result_calls += 1
@@ -178,7 +183,10 @@ class _FakeState:
         self._next_id = 0
 
     def read_state(
-        self, *, namespace: str, query: dict[str, object],
+        self,
+        *,
+        namespace: str,
+        query: dict[str, object],
     ) -> dict[str, object]:
         del namespace
         filters = query.get("filters")
@@ -194,10 +202,7 @@ class _FakeState:
         conflict = data.get("conflict_columns")
         if not isinstance(record, dict) or not isinstance(conflict, list):
             return {"action_status": "failed", "data": {}}
-        self._deferred_rows = [
-            row for row in self._deferred_rows
-            if not all(row.get(col) == record.get(col) for col in conflict)
-        ]
+        self._deferred_rows = [row for row in self._deferred_rows if not all(row.get(col) == record.get(col) for col in conflict)]
         stored: dict[str, object] = {
             **record,
             "is_deleted": 0,
@@ -212,10 +217,7 @@ class _FakeState:
         del namespace
         inner = filters.get("filters")
         want = inner if isinstance(inner, dict) else {}
-        rows = [
-            dict(row) for row in self._deferred_rows
-            if all(row.get(key) == value for key, value in want.items())
-        ]
+        rows = [dict(row) for row in self._deferred_rows if all(row.get(key) == value for key, value in want.items())]
         return {"action_status": "completed", "data": {"records": rows}}
 
     def query_ordered(self, namespace: str, data: dict[str, object]) -> dict[str, object]:
@@ -224,7 +226,10 @@ class _FakeState:
         return query_ordered_rows(self._deferred_rows, data)
 
     def update_state(
-        self, namespace: str, query: dict[str, object], updates: dict[str, object],
+        self,
+        namespace: str,
+        query: dict[str, object],
+        updates: dict[str, object],
     ) -> dict[str, object]:
         del namespace
         inner = query.get("filters")
@@ -241,10 +246,7 @@ class _FakeState:
         inner = query.get("filters")
         want = inner if isinstance(inner, dict) else {}
         before = len(self._deferred_rows)
-        self._deferred_rows = [
-            r for r in self._deferred_rows
-            if not all(r.get(k) == v for k, v in want.items())
-        ]
+        self._deferred_rows = [r for r in self._deferred_rows if not all(r.get(k) == v for k, v in want.items())]
         return {
             "action_status": "completed",
             "data": {"result": {"deleted": before - len(self._deferred_rows)}},
@@ -252,7 +254,9 @@ class _FakeState:
 
 
 def _resolver(
-    *, plugin: object | None, trigger_by_flow: dict[str, object],
+    *,
+    plugin: object | None,
+    trigger_by_flow: dict[str, object],
 ) -> InferenceProviderResolver:
     return InferenceProviderResolver(
         plugin_manager=_FakePluginManager(plugin),  # type: ignore[arg-type]
@@ -267,17 +271,15 @@ def _resolver_cases() -> None:
     live = _FakeProvider("agi-current")
     res = _resolver(
         plugin=_FakePlugin(
-            role_map={"Claude-B": "agi-current"}, providers={"agi-current": live},
+            role_map={"Claude-B": "agi-current"},
+            providers={"agi-current": live},
         ),
         trigger_by_flow={
-            "f1": {"inference_vertex_role": "Claude-B",
-                   "inference_vertex_session_id": "agi-stale"},
+            "f1": {"inference_vertex_role": "Claude-B", "inference_vertex_session_id": "agi-stale"},
         },
     ).resolve({"flow_id": "f1"})
     _check(
-        res.routing is VertexRouting.PROVIDER
-        and res.provider is live
-        and res.agent_instance_id == "agi-current",
+        res.routing is VertexRouting.PROVIDER and cast("object", res.provider) is live and res.agent_instance_id == "agi-current",
         "R1 role→live provider (role wins over stale instance tag)",
     )
 
@@ -288,7 +290,7 @@ def _resolver_cases() -> None:
         trigger_by_flow={"f2": {"inference_vertex_session_id": "agi-2"}},
     ).resolve({"flow_id": "f2"})
     _check(
-        res.routing is VertexRouting.PROVIDER and res.provider is p2,
+        res.routing is VertexRouting.PROVIDER and cast("object", res.provider) is p2,
         "R2 instance-only→live provider (3a)",
     )
 
@@ -296,8 +298,7 @@ def _resolver_cases() -> None:
     res = _resolver(
         plugin=_FakePlugin(role_map={"Claude-B": "agi-3"}, providers={}),
         trigger_by_flow={
-            "f3": {"inference_vertex_role": "Claude-B",
-                   "inference_vertex_session_id": "agi-old"},
+            "f3": {"inference_vertex_role": "Claude-B", "inference_vertex_session_id": "agi-old"},
         },
     ).resolve({"flow_id": "f3"})
     _check(
@@ -309,8 +310,7 @@ def _resolver_cases() -> None:
     res = _resolver(
         plugin=_FakePlugin(role_map={}, providers={}),
         trigger_by_flow={
-            "f4": {"inference_vertex_role": "Ghost",
-                   "inference_vertex_session_id": "agi-4"},
+            "f4": {"inference_vertex_role": "Ghost", "inference_vertex_session_id": "agi-4"},
         },
     ).resolve({"flow_id": "f4"})
     _check(
@@ -374,7 +374,7 @@ def _resolver_cases() -> None:
         },
     ).resolve({"flow_id": "f11"})
     _check(
-        res.routing is VertexRouting.PROVIDER and res.provider is p11,
+        res.routing is VertexRouting.PROVIDER and cast("object", res.provider) is p11,
         "R11 JSON-string trigger_data parses→PROVIDER",
     )
 
@@ -418,12 +418,11 @@ def _autonomic_cases() -> None:
     # dormant fault-edge live path; sub-slice-2 assignment activates it).
     holder = _FakeProvider("agi-autonomic")
     res = _resolver(
-        plugin=_FakePlugin(autonomic_provider=holder), trigger_by_flow={},
+        plugin=_FakePlugin(autonomic_provider=holder),
+        trigger_by_flow={},
     ).resolve_autonomic()
     _check(
-        res.routing is VertexRouting.PROVIDER
-        and res.provider is holder
-        and res.role == "sys:autonomic",
+        res.routing is VertexRouting.PROVIDER and cast("object", res.provider) is holder and res.role == "sys:autonomic",
         "RA2 sys:autonomic live holder→PROVIDER (role=sys:autonomic)",
     )
 
@@ -438,7 +437,8 @@ def _autonomic_cases() -> None:
     # RA4 — sys:autonomic resolution RAISES → DEFAULT (loud degrade; the
     # fault-edge safe floor never crashes the organism's turn).
     res = _resolver(
-        plugin=_FakePlugin(raise_autonomic=True), trigger_by_flow={},
+        plugin=_FakePlugin(raise_autonomic=True),
+        trigger_by_flow={},
     ).resolve_autonomic()
     _check(
         res.routing is VertexRouting.DEFAULT,
@@ -447,7 +447,9 @@ def _autonomic_cases() -> None:
 
 
 def _inference_service(
-    *, plugin: object | None, trigger_by_flow: dict[str, object],
+    *,
+    plugin: object | None,
+    trigger_by_flow: dict[str, object],
 ) -> InferenceService:
     svc = InferenceService(
         plugin_manager=_FakePluginManager(plugin),  # type: ignore[arg-type]
@@ -461,7 +463,8 @@ def _routing_case_is1_provider_error() -> None:
     prov = _FakeProvider("agi-a")
     svc = _inference_service(
         plugin=_FakePlugin(
-            role_map={"Claude-B": "agi-a"}, providers={"agi-a": prov},
+            role_map={"Claude-B": "agi-a"},
+            providers={"agi-a": prov},
         ),
         trigger_by_flow={"e1": {"inference_vertex_role": "Claude-B"}},
     )
@@ -501,11 +504,7 @@ def _routing_case_is3_defer() -> None:
     deferred = svc.get_deferred_vertices()
     data3 = out.get("data")
     record = deferred.get("e2", {})
-    deferred_ok = (
-        isinstance(data3, dict)
-        and data3.get("vertex_deferred") is True
-        and record.get("method") == "process_error"
-    )
+    deferred_ok = isinstance(data3, dict) and data3.get("vertex_deferred") is True and record.get("method") == "process_error"
     _check(
         deferred_ok and out.get("actions") == [] and out.get("action_status") == "completed",
         "IS3 DEFER→no-op COMPLETED + durably recorded (keyed by flow_id)",
@@ -567,9 +566,7 @@ def _routing_case_is4_flip_vacant_defers() -> None:
     data4 = out.get("data")
     deferred = svc.get_deferred_vertices().get("e3", {})
     _check(
-        isinstance(data4, dict)
-        and data4.get("vertex_deferred") is True
-        and deferred.get("role") == "sys:autonomic",
+        isinstance(data4, dict) and data4.get("vertex_deferred") is True and deferred.get("role") == "sys:autonomic",
         "IS4 ★FLIP untagged + vacant sys:autonomic→DEFER (durable, never LOCAL)",
     )
 
@@ -583,7 +580,9 @@ def _routing_case_is4b_unreachable_stays_local() -> None:
         trigger_by_flow={"e4": {"source_namespace": "agent_messaging_plugin"}},
     )
     routed = svc._route_vertex(  # noqa: SLF001 — smoke asserts the routing seam
-        is_error=True, state={"flow_id": "e4"}, params={"model": {}},
+        is_error=True,
+        state={"flow_id": "e4"},
+        params={"model": {}},
     )
     _check(
         routed is None,

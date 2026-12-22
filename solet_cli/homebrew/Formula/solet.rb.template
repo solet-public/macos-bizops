@@ -168,7 +168,7 @@ class Solet < Formula
 
   def caveats
     <<~EOS
-      Next: run solet create
+      Next: run `solet create <name>` for a new solet, or `solet-manager update <name> --dry-run` if you already enrolled one.
 
       This formula does not depend on python@3.13 and never installs or upgrades it.
       It builds on the Python 3.13 already on this Mac, so installing or upgrading it

@@ -46,3 +46,11 @@ def end_reason_of(row: Mapping[str, Any]) -> str | None:
         return None
     stored = row.get("end_reason")
     return stored if isinstance(stored, str) and stored in END_REASONS else UNKNOWN
+
+
+def stop_reason(row: Mapping[str, Any], asker: str | None) -> str:
+    """:data:`STOPPED_BY_ASKER` when ``asker`` is a non-blank name equal to the
+    record's own asker, else :data:`STOPPED_BY_SOLET`. The name is not checked."""
+    if isinstance(asker, str) and asker.strip() and asker == row.get("asker"):
+        return STOPPED_BY_ASKER
+    return STOPPED_BY_SOLET

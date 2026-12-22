@@ -1,0 +1,2 @@
+# Steering skill reference and hydration contract.
+plugins/agent_messaging_plugin/tests/steering_skill_smoke.py

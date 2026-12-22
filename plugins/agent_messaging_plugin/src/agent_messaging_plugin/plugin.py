@@ -44,6 +44,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextvars import copy_context
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 
 from ananta.constants import FRAMEWORK_ASYNC_JOBS_TABLE, FRAMEWORK_NAMESPACE
@@ -57,7 +58,7 @@ from ananta.core.actions.action_metadata import (
     ReturnValueSchema,
     platform_process,
 )
-from ananta.core.domain.enums import ActionStatus, ProcessorPolicyCategory
+from ananta.core.domain.enums import ProcessorPolicyCategory
 from ananta.core.domain.types import ActionResult, ErrorDetail
 from ananta.core.plugins.plugin_base import ServicePlugin
 from ananta.core.plugins.profile_manifest import load_manifest_plugin_set
@@ -99,7 +100,7 @@ from ananta.llm.agent_messaging.service import (
     AgentMessagingService,
     AgentRequestInvalidError,
 )
-from ananta.llm.session_ledger.trigger_data import extract_authenticated_principal
+from ananta.llm.session_ledger.trigger_data import caller_instance_id, extract_authenticated_principal
 from ananta.services.inference_service.completion_request_queue import (
     SERVE_SERVED,
     serve_completion_request,
@@ -119,6 +120,7 @@ from ananta.services.inference_service.completion_request_schema import (
 from ananta.services.inference_service.completion_request_schema import (
     COL_RESUME_PROCESS_KEY as COL_ICR_RESUME_PROCESS_KEY,
 )
+from ananta.services.vault_service.retrieved_value import retrieved_value
 
 from ._permission_prompt_state import permission_prompt_state
 from .accepted_authorization_verbs import (
@@ -325,6 +327,8 @@ from .peer_registry import (
 from .peer_send_outcome import read_peer_send_outcome
 from .platform_surface import PlatformSurface
 from .process_exposure import ProcessExportPolicy
+from .provider_window_readings import read_provider_window_readings
+from .release_identity import running_release_id
 from .retired_role_registry import (
     RetiredRoleRegistryError,
     RetireRoleCall,
@@ -351,6 +355,7 @@ from .role_claim import (
     live_holder_of,
     send_handover_notice,
 )
+from .role_message_capped_backfill import backfill_role_message_capped
 from .role_message_consumed_backfill import backfill_role_message_consumed
 from .route_activity import make_model_activity_middleware
 from .schema import (
@@ -379,6 +384,7 @@ from .session_end import (
     on_host_session_closed,
 )
 from .session_inference_provider import SessionInferenceProvider
+from .session_input_state import InputStateError, set_needs_input
 from .session_launch_adapters import qualification_request, submit_launch
 from .session_launch_jobs import SessionLaunchJobs, run_reserved_restart
 from .session_launch_store import get_session_launch_schema_definition
@@ -390,6 +396,7 @@ from .session_lifecycle_verbs import (
     ArmSessionDependencyRequest,
     DispatchActor,
     SpawnSessionRequest,
+    StartRefusal,
     VerbError,
 )
 from .session_lifecycle_verbs import arm_session_dependency as lifecycle_arm_session_dependency
@@ -404,7 +411,16 @@ from .session_lifecycle_verbs import spawn_session as lifecycle_spawn_session
 from .session_lifecycle_verbs import terminate_session as lifecycle_terminate_session
 from .session_limits import LimitError, get_session_limit_schema_definition, list_limits, set_limit
 from .session_origin_backfill import backfill_session_origins
+from .session_output_store import get_session_output_schema_definition
 from .session_role_claim_store import delete_session_role_claim_if_still_holds
+from .session_stop import StopRequestError, stop_sessions
+from .session_supply_result import CallIdentity, ReadPort
+from .session_supply_result import read_accepted_user_turn as supply_read_accepted_user_turn
+from .session_supply_result import read_session_supply as supply_read_session_supply
+from .session_supply_result import submit_session_output as supply_submit_session_output
+from .session_supply_start import SupplyFailure, SupplyPort
+from .session_supply_start import ensure_session as supply_ensure_session
+from .session_supply_store import get_session_supply_schema_definition
 from .session_sweep import (
     SessionRoleClaimPruner,
     sweep_deadline_dependencies,
@@ -418,6 +434,9 @@ from .session_usage_verbs import (
 from .session_usage_verbs import (
     read_session_usage_window as lifecycle_read_session_usage_window,
 )
+from .supply_read import _kind as validate_supply_kind
+from .supply_read import empty_supply_answer
+from .supply_read import read_supply as read_supply_answer
 from .system_slots import (
     validate_system_slot_declarations,
 )
@@ -589,12 +608,11 @@ _SERVER_JOIN_TIMEOUT_S = 5.0
 _ROUTER_PLUGIN_NAME = "macos_self_deployment_plugin"
 
 
-# Vault entry holding the HMAC secret that signs Streamable HTTP MCP
-# bearer tokens (HS256). Generated on first solet boot if absent;
-# never rotated except by explicit operator action (vault entry
-# replacement + solet restart invalidates all outstanding tokens, which
-# is the expected one-time disruption window). See
-# ``workbench/2026-05-24_hmac_bearer_tokens_design.md`` §3.
+# Vault entry holding the HMAC secret that signs Streamable HTTP MCP bearer
+# tokens (HS256). Generated on the first solet boot if absent; never rotated
+# except by explicit operator action (replacing the vault entry and restarting
+# the solet invalidates every outstanding token, the expected one-time
+# disruption window).
 #
 # Scoped per master plan §3.3.1: <solet>.<plugin>.<credential>.
 # Built at module-import time from SOLET_NAME; fast-fails if unset.
@@ -667,69 +685,17 @@ def _aa_api_key_vault_name() -> str:
 _AA_API_KEY_VAULT_NAME = _aa_api_key_vault_name()
 
 
-class VaultEnvelopeError(RuntimeError):
-    """Raised by :func:`_vault_retrieve_value` when a vault ``retrieve``
-    call returns anything other than a well-formed hit or a well-formed
-    miss — a REAL vault error (``action_status == "error"``, e.g. keychain
-    unavailable) or an unrecognized envelope shape. This is deliberately
-    NOT swallowed into "key absent": a caller treating a malformed/error
-    envelope as a miss is exactly the vault-read envelope bug this seam
-    exists to close (Dax Part 36 §36.2) — a weird envelope must never
-    silently trigger a read-or-create caller's mint-and-store path."""
-
-
-def _vault_retrieve_value(vault: Any, name: str) -> str | None:
-    """Single seam for every vault ``retrieve`` consumer in this plugin.
-
-    Keys on the REAL ``macos_vault_plugin`` ``ActionResult`` envelope
-    (``plugin.py::_success``/``_not_found``): ``action_status`` is
-    ``"completed"`` for BOTH a hit and a genuine miss — the vault never
-    returns a top-level ``"status"`` key, so a caller keyed on that (the
-    §36.2 bug) never recognizes a hit and re-mints on every read. A hit
-    and a miss are distinguished by ``data`` shape instead: a hit carries
-    a present, non-empty string ``data["value"]``; a well-formed miss
-    carries ``data["found"] is False`` (``_not_found``'s exact shape,
-    no ``"value"`` key at all).
-
-    Returns the stored string value on a well-formed hit, ``None`` on a
-    well-formed miss, and raises :class:`VaultEnvelopeError` on anything
-    else — fast-fail, no silent fallback.
-    """
-    retrieved = vault.retrieve(name)
-    if not isinstance(retrieved, dict):
-        raise VaultEnvelopeError(
-            f"vault.retrieve({name!r}) returned {type(retrieved).__name__}, not a dict envelope",
-        )
-    if retrieved.get("action_status") != ActionStatus.COMPLETED.value:
-        raise VaultEnvelopeError(
-            f"vault.retrieve({name!r}) did not complete: action_status={retrieved.get('action_status')!r}, error={retrieved.get('error')!r}",
-        )
-    data = retrieved.get("data")
-    if not isinstance(data, dict):
-        raise VaultEnvelopeError(
-            f"vault.retrieve({name!r}) returned action_status='completed' with a non-dict data payload: {data!r}",
-        )
-    value = data.get("value")
-    if isinstance(value, str) and value:
-        return value
-    if data.get("found") is False:
-        return None
-    raise VaultEnvelopeError(
-        f"vault.retrieve({name!r}) returned action_status='completed' with an unrecognized data shape (neither a hit with a non-empty 'value' nor a well-formed miss with found=False): {data!r}",
-    )
-
-
 def _load_or_create_bearer_hmac_key(vault: Any) -> bytes:
     """Return the solet's HMAC bearer-signing secret as raw bytes.
 
     Reads from the vault under :data:`_BEARER_HMAC_KEY_VAULT_NAME` via
-    :func:`_vault_retrieve_value`; on first boot the entry is absent so
+    :func:`retrieved_value`; on first boot the entry is absent so
     we mint a fresh ``secrets.token_bytes(HMAC_KEY_BYTE_LENGTH)`` and
     persist its base64 encoding before returning. The value is
     base64-encoded in storage because the vault's ``store`` interface
     accepts a string.
     """
-    stored_value = _vault_retrieve_value(vault, _BEARER_HMAC_KEY_VAULT_NAME)
+    stored_value = retrieved_value(vault, _BEARER_HMAC_KEY_VAULT_NAME)
     if stored_value is not None:
         return base64.b64decode(stored_value)
     fresh = secrets.token_bytes(HMAC_KEY_BYTE_LENGTH)
@@ -873,9 +839,8 @@ class _BridgeRuntimeConfig:
     # claim for every request. Use ONLY when an outer security
     # boundary (OpenAI tunnel-client + runtime API key, mTLS, or
     # explicit network isolation) is the auth gate. Default off —
-    # opt-in opens an otherwise-closed surface. See
-    # ``workbench/2026-06-06_openai_tunnel_client_setup.md`` for the
-    # tunnel-as-security-boundary pattern. Eventual cleanup target:
+    # opt-in opens an otherwise-closed surface, and the tunnel is then the
+    # security boundary. Eventual cleanup target:
     # remove this flag once ``bridge_hmac_key`` lazy creation lands
     # via the Tier 5 vault path (state-service consolidation campaign).
     streamable_no_auth: bool = False
@@ -1078,9 +1043,8 @@ class AgentMessagingPlugin(
     def bridge_port(self) -> int | None:
         """Bridge HTTP server port, or ``None`` before ``start_interface``.
 
-        Cross-plugin discovery surface for Slice 2 of
-        ``workbench/2026-06-05_bridge_port_routing_and_session_lifecycle_design.md``:
-        ``macos_self_deployment_plugin``'s heartbeat reads this attribute
+        Cross-plugin discovery surface: ``macos_self_deployment_plugin``'s
+        heartbeat reads this attribute
         via ``orchestrator_ref.plugin_manager.plugins`` to learn the
         child's actual bound port, replacing the file-mediated detour
         through ``<name>-<color>.bridge.port`` that pre-dated the
@@ -1217,7 +1181,14 @@ class AgentMessagingPlugin(
                 code="state_service_unavailable",
                 message="State service unavailable for start-time session record check",
             )
-        return _success_result(data=check_session_records(state_service, directed_by="solet_start_check", sweep_session_files=True))
+        return _success_result(
+            data=check_session_records(
+                state_service,
+                directed_by="solet_start_check",
+                sweep_session_files=True,
+                manager=self._try_acquire_async_job_manager(),
+            )
+        )
 
     def _submit_start_record_check(self) -> None:
         """Queue the start check once per ``start_services``, from the first worker
@@ -1920,6 +1891,40 @@ class AgentMessagingPlugin(
                     retryable=False,
                 ),
             ),
+            "ensure_session": EdgeProcessDefinition(
+                name="ensure_session",
+                result_processor_template_customizations=MergeResultProcessorCustomizations(),
+                error_processor_template_customizations=MergeErrorProcessorCustomizations(
+                    # The caller re-presents the same identity; the stored
+                    # decision answers it. The platform adds no retry of its own.
+                    retryable=False,
+                ),
+            ),
+            "submit_session_output": EdgeProcessDefinition(
+                name="submit_session_output",
+                result_processor_template_customizations=MergeResultProcessorCustomizations(),
+                error_processor_template_customizations=MergeErrorProcessorCustomizations(
+                    # The worker re-submits the same output; the stored fact
+                    # answers it. The platform adds no retry of its own.
+                    retryable=False,
+                ),
+            ),
+            "read_session_supply": EdgeProcessDefinition(
+                name="read_session_supply",
+                result_processor_template_customizations=MergeResultProcessorCustomizations(),
+                error_processor_template_customizations=MergeErrorProcessorCustomizations(
+                    # The consumer re-reads the same identity on its own schedule.
+                    retryable=False,
+                ),
+            ),
+            "read_accepted_user_turn": EdgeProcessDefinition(
+                name="read_accepted_user_turn",
+                result_processor_template_customizations=MergeResultProcessorCustomizations(),
+                error_processor_template_customizations=MergeErrorProcessorCustomizations(
+                    # The caller re-reads the same key on its own schedule.
+                    retryable=False,
+                ),
+            ),
             "retire_role": EdgeProcessDefinition(
                 name="retire_role",
                 result_processor_template_customizations=MergeResultProcessorCustomizations(),
@@ -2088,6 +2093,13 @@ class AgentMessagingPlugin(
                     retryable=False,
                 ),
             ),
+            "session_needs_input": EdgeProcessDefinition(
+                name="session_needs_input",
+                result_processor_template_customizations=MergeResultProcessorCustomizations(),
+                error_processor_template_customizations=MergeErrorProcessorCustomizations(
+                    retryable=False,
+                ),
+            ),
             "retire_session": EdgeProcessDefinition(
                 name="retire_session",
                 result_processor_template_customizations=MergeResultProcessorCustomizations(),
@@ -2245,6 +2257,11 @@ class AgentMessagingPlugin(
                 result_processor_template_customizations=MergeResultProcessorCustomizations(),
                 error_processor_template_customizations=MergeErrorProcessorCustomizations(retryable=True),
             ),
+            "read_supply": EdgeProcessDefinition(
+                name="read_supply",
+                result_processor_template_customizations=MergeResultProcessorCustomizations(),
+                error_processor_template_customizations=MergeErrorProcessorCustomizations(retryable=True),
+            ),
             "select_dispatch_tier": EdgeProcessDefinition(
                 name="select_dispatch_tier",
                 result_processor_template_customizations=MergeResultProcessorCustomizations(),
@@ -2330,6 +2347,11 @@ class AgentMessagingPlugin(
                 error_processor_template_customizations=MergeErrorProcessorCustomizations(
                     retryable=False,
                 ),
+            ),
+            "read_provider_window_readings": EdgeProcessDefinition(
+                name="read_provider_window_readings",
+                result_processor_template_customizations=MergeResultProcessorCustomizations(),
+                error_processor_template_customizations=MergeErrorProcessorCustomizations(retryable=True),
             ),
             # Read-only joins over managed-session metadata, the S1 usage
             # ledger projection, and S2's pure pricing helpers.
@@ -2660,6 +2682,8 @@ class AgentMessagingPlugin(
             get_accepted_authorization_schema_definition(),
             get_model_catalog_policy_schema_definition(),
             get_session_launch_schema_definition(),
+            get_session_supply_schema_definition(),
+            get_session_output_schema_definition(),
             get_session_limit_schema_definition(),
             get_delivery_pickup_schema(),
         ]
@@ -2684,7 +2708,7 @@ class AgentMessagingPlugin(
                 type=ParameterType.STRING,
             ),
             "peer_agent_session_id": ParameterMetadata(
-                description=("Stable recipient session ID from peer_list. Used only if peer_agent_instance_id cannot resolve a live binding, which reaches a no-claim watcher registration without inventing a role."),
+                description=("Stable recipient session ID, taken from a reply hint or message metadata (peer_list does not expose it). Used only if peer_agent_instance_id cannot resolve a live binding, which reaches a no-claim watcher registration without inventing a role."),
                 required=False,
                 type=ParameterType.STRING,
             ),
@@ -2795,12 +2819,10 @@ class AgentMessagingPlugin(
         return _success_result(data=outcome.to_payload())
 
     # ------------------------------------------------------------------
-    # Peer addressing by role name — peer_send_by_name / peer_claim_role
-    # / peer_release_role. v10 Control #2 made the ``agent_role_binding``
-    # state table (StateManagementInterface) the sole resolution + CAS
-    # authority, retiring the former address-book backing; see
-    # ``role_binding_store`` and the v10 cutover note in
-    # ``workbench/2026-05-29_address_book_driven_peer_addressing.md``.
+    # Peer addressing by role name: peer_send_by_name, peer_claim_role and
+    # peer_release_role. The ``agent_role_binding`` state table
+    # (StateManagementInterface) is the sole resolution and compare-and-set
+    # authority; see ``role_binding_store``.
     # ------------------------------------------------------------------
 
     @platform_process(
@@ -3338,7 +3360,7 @@ class AgentMessagingPlugin(
                 type=ParameterType.STRING,
             ),
             "model": ParameterMetadata(
-                description="Worker model. A model cell turned off by a policy rule is refused (model_cell_disabled).",
+                description="Worker model. A model cell turned off by a policy rule is refused (model_off).",
                 required=True,
                 type=ParameterType.STRING,
             ),
@@ -3359,6 +3381,16 @@ class AgentMessagingPlugin(
             ),
             "label": ParameterMetadata(
                 description="Opaque text stored on the session and reported by list_sessions and session_status; never parsed. May be empty. The session's local name defaults to it.",
+                required=False,
+                type=ParameterType.STRING,
+            ),
+            "asker": ParameterMetadata(
+                description="Plain text naming who is asking for the session. Recorded with the session, never parsed, and it grants nothing. May be empty.",
+                required=False,
+                type=ParameterType.STRING,
+            ),
+            "kind": ParameterMetadata(
+                description="Plain text naming the kind of work the session is for. Recorded with the session, never parsed, and it grants nothing. May be empty.",
                 required=False,
                 type=ParameterType.STRING,
             ),
@@ -3426,9 +3458,9 @@ class AgentMessagingPlugin(
             "provider_env": ParameterMetadata(
                 description=(
                     "Optional per-spawn Claude provider overlay: an object of environment names to string values. "
-                    "Applied to the worker's pane environment only for claude_code workers on the tmux host, carried on the "
+                    "Accepted only for claude_code workers on headless and tmux. Applied to the Claude child environment only on headless and to the pane environment on tmux. Carried on the "
                     "bounded spawn request and never persisted. Refused for non-claude_code runtimes "
-                    "(provider_unsupported_for_runtime), for the headless and operator hosts "
+                    "(provider_unsupported_for_runtime), for unsupported hosts such as operator "
                     "(provider_selection_not_applied_by_host), and for keys that name managed worker variables. "
                     "Values are visible to local ps in the tmux argv for the instant of the new-session call. "
                     "Refusals surface as a failed launch job, not at admission, because the overlay is taken out before preflight."
@@ -3492,9 +3524,258 @@ class AgentMessagingPlugin(
         try:
             req = _spawn_session_request_from_params(raw, state, self._build_session_lifecycle_policy_config())
             result = lifecycle_spawn_session(state_service, req)
+        except StartRefusal as exc:
+            return _failure_result(code=exc.code, message=exc.message, data=exc.data)
         except VerbError as exc:
             return _failure_result(code=exc.code, message=exc.message)
         return _success_result(data=result)
+
+    @platform_process(
+        name="ensure_session",
+        processor_policy_category=ProcessorPolicyCategory.EDGE,
+        parameters={
+            "asker": ParameterMetadata(
+                description="Nonblank text naming who asks; stripped. With label it is the key of exactly one decision.",
+                required=True,
+                type=ParameterType.STRING,
+            ),
+            "label": ParameterMetadata(
+                description="Nonblank action label, stored verbatim. With asker it is the key of exactly one decision; a new decision needs a new label.",
+                required=True,
+                type=ParameterType.STRING,
+            ),
+            "invocation_digest": ParameterMetadata(
+                description="The caller's token for this exact invocation: 1 to 128 printable ASCII characters with no spaces, compared byte for byte.",
+                required=True,
+                type=ParameterType.STRING,
+            ),
+            "agent_runtime": ParameterMetadata(description="Worker runtime: claude_code | codex.", required=True, type=ParameterType.STRING),
+            "model": ParameterMetadata(description="Worker model.", required=True, type=ParameterType.STRING),
+            "effort": ParameterMetadata(description="Worker effort.", required=True, type=ParameterType.STRING),
+            "workspace": ParameterMetadata(description="Absolute path of an existing directory, used verbatim.", required=True, type=ParameterType.STRING),
+            "first_message": ParameterMetadata(description="Non-blank first turn, delivered byte for byte; stored only as its sha256.", required=True, type=ParameterType.STRING),
+            "kind": ParameterMetadata(description="Plain text naming the kind of work; recorded, never parsed.", required=False, type=ParameterType.STRING),
+            "permission_mode": ParameterMetadata(description="As spawn_session; omitted falls back to plugin.yaml.", required=False, type=ParameterType.STRING),
+            "allowed_tools": ParameterMetadata(description="As spawn_session; order-insensitive in the request digest.", required=False, type=ParameterType.LIST),
+            "allow_askuserquestion": ParameterMetadata(description="As spawn_session.", required=False, type=ParameterType.BOOLEAN),
+            "host": ParameterMetadata(description="As spawn_session: tmux | headless | operator.", required=False, type=ParameterType.STRING),
+            "visibility": ParameterMetadata(description="As spawn_session: visible | headless.", required=False, type=ParameterType.STRING),
+            "local_name": ParameterMetadata(description="As spawn_session; omitted defaults to the label.", required=False, type=ParameterType.STRING),
+            "report_by_seconds": ParameterMetadata(description="As spawn_session.", required=False, type=ParameterType.INTEGER),
+            "transport": ParameterMetadata(description="As spawn_session; omitted falls back to plugin.yaml.", required=False, type=ParameterType.STRING),
+            "provider_env": ParameterMetadata(
+                description="As spawn_session. Only its key names enter the request digest; its values are never stored.",
+                required=False,
+                type=ParameterType.OBJECT,
+            ),
+            "degraded_hooks_acknowledged": ParameterMetadata(description="As spawn_session.", required=False, type=ParameterType.BOOLEAN),
+        },
+        output_type="object",
+        output_description="contract solet.session_supply.v1: acknowledged, refused, conflicting or pending, echoing the requested identity.",
+        return_value_schema=ReturnValueSchema(
+            type=ParameterType.OBJECT,
+            description="The stored decision for (asker, label), or a pending answer that wrote nothing.",
+            properties={
+                "contract": ParameterMetadata(type=ParameterType.STRING, description="solet.session_supply.v1."),
+                "kind": ParameterMetadata(type=ParameterType.STRING, description="acknowledged | refused | conflicting | pending."),
+                "supplier": ParameterMetadata(type=ParameterType.OBJECT, description="{solet, release}; release is null for a checkout."),
+                "observed_at": ParameterMetadata(type=ParameterType.STRING),
+                "requested": ParameterMetadata(type=ParameterType.OBJECT, description="{asker, label, invocation_digest, request_digest} of this call."),
+                "committed": ParameterMetadata(
+                    type=ParameterType.OBJECT,
+                    description="Claim-backed replies: {asker, label, invocation_digest, request_digest, decision, session_ref, start_receipt}.",
+                ),
+                "already_started": ParameterMetadata(type=ParameterType.BOOLEAN, description="acknowledged: false only for the call that admitted it."),
+                "fact": ParameterMetadata(
+                    type=ParameterType.OBJECT,
+                    description="refused: {kind, fact_id, fact_version, payload_canonical, digest, session_ref}.",
+                ),
+                "never_started": ParameterMetadata(type=ParameterType.OBJECT, description="refused: {claim_id, session_allocated: false}."),
+                "field": ParameterMetadata(type=ParameterType.STRING, description="conflicting: invocation_digest or request_digest."),
+                "committed_value": ParameterMetadata(type=ParameterType.STRING, description="conflicting: the stored value."),
+                "observed_value": ParameterMetadata(type=ParameterType.STRING, description="conflicting: this call's value."),
+                "reason": ParameterMetadata(type=ParameterType.STRING, description="pending: launch_busy, retry_exhausted or launch_owner_unproven."),
+                "detail": ParameterMetadata(type=ParameterType.OBJECT, description="pending: what was observed."),
+            },
+        ),
+    )
+    def ensure_session(self, params: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+        """Admit one exact managed-session start per asker and label (solet.session_supply.v1).
+
+        Synchronous: answers the stored decision, deciding it first when none is
+        stored; the host launch then runs on the launch worker.
+        """
+        raw = params.get("parameters", params)
+        state_service = self._get_state_service()
+        manager = self._try_acquire_async_job_manager()
+        if state_service is None or manager is None:
+            return _failure_result(
+                code="state_service_unavailable",
+                message="ensure_session requires the state service and the async job manager.",
+            )
+        policy = self._build_session_lifecycle_policy_config()
+        # The registered supplier sets this Path in the process context after apply.
+        # Serialized action arguments and context cannot supply a Path object.
+        supplier_workspace = state.get("supplier_workspace")
+        port = SupplyPort(
+            state=state_service,
+            manager=manager,
+            jobs=self._launch_jobs,
+            supplier={"solet": _resolve_solet_name() or None, "release": running_release_id()},
+            spawn_request=lambda fields: replace(
+                _spawn_session_request_from_params(fields, state, policy),
+                supplier_workspace=supplier_workspace if isinstance(supplier_workspace, Path) else None,
+            ),
+        )
+        try:
+            return _success_result(data=supply_ensure_session(port, raw, state))
+        except SupplyFailure as exc:
+            return _failure_result(code=exc.code, message=exc.message, data=exc.data)
+
+    @platform_process(
+        name="submit_session_output",
+        processor_policy_category=ProcessorPolicyCategory.EDGE,
+        parameters={
+            "output": ParameterMetadata(
+                description="The calling session's own result: a JSON object of at most 262144 canonical bytes, stored once and never changed.",
+                required=True,
+                type=ParameterType.OBJECT,
+            ),
+        },
+        output_type="object",
+        output_description="contract solet.session_supply.v1: the receipt of the stored output fact. A receipt is not a terminal fact.",
+        return_value_schema=ReturnValueSchema(
+            type=ParameterType.OBJECT,
+            description="The stored output fact of the calling session, read back after the insert.",
+            properties={
+                "contract": ParameterMetadata(type=ParameterType.STRING, description="solet.session_supply.v1."),
+                "kind": ParameterMetadata(type=ParameterType.STRING, description="output_recorded."),
+                "supplier": ParameterMetadata(type=ParameterType.OBJECT, description="{solet, release}; release is null for a checkout."),
+                "observed_at": ParameterMetadata(type=ParameterType.STRING),
+                "session_ref": ParameterMetadata(type=ParameterType.STRING, description="The calling session, server-derived."),
+                "fact_id": ParameterMetadata(type=ParameterType.STRING, description="The stored fact (prefix sof_)."),
+                "fact_version": ParameterMetadata(type=ParameterType.INTEGER, description="Always 1."),
+                "digest": ParameterMetadata(type=ParameterType.STRING, description="sha256 over the stored payload_canonical."),
+                "replayed": ParameterMetadata(type=ParameterType.BOOLEAN, description="True when an equal output was already stored."),
+            },
+        ),
+    )
+    def submit_session_output(self, params: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+        """Store the calling session's own output once (solet.session_supply.v1).
+
+        The caller is the call's server-derived identity, never a parameter.
+        """
+        raw = params.get("parameters", params)
+        state_service = self._get_state_service()
+        if state_service is None:
+            return _failure_result(code="state_service_unavailable", message="submit_session_output requires the state service.")
+        supplier = {"solet": _resolve_solet_name() or None, "release": running_release_id()}
+        call = CallIdentity(caller_instance_id(state), format_directed_by(state.get("call_context")))
+        try:
+            return _success_result(data=supply_submit_session_output(state_service, supplier, raw.get("output"), call))
+        except SupplyFailure as exc:
+            return _failure_result(code=exc.code, message=exc.message, data=exc.data)
+
+    @platform_process(
+        name="read_session_supply",
+        processor_policy_category=ProcessorPolicyCategory.EDGE,
+        parameters={
+            "asker": ParameterMetadata(description="The asker the session was ensured for; stripped.", required=True, type=ParameterType.STRING),
+            "label": ParameterMetadata(description="The action label the session was ensured for, verbatim.", required=True, type=ParameterType.STRING),
+            "invocation_digest": ParameterMetadata(
+                description="The invocation token the session was ensured with, compared byte for byte with the stored one.",
+                required=True,
+                type=ParameterType.STRING,
+            ),
+            "agent_instance_id": ParameterMetadata(
+                description="The acknowledged session_ref, compared with the instance the stored claim admitted.",
+                required=True,
+                type=ParameterType.STRING,
+            ),
+        },
+        output_type="object",
+        output_description="contract solet.session_supply.v1: not_claimed, conflicting, refused, not_terminal or terminal, echoing the requested identity.",
+        return_value_schema=ReturnValueSchema(
+            type=ParameterType.OBJECT,
+            description="The exact snapshot of one ensured session. Only refused and terminal carry a fact.",
+            properties={
+                "contract": ParameterMetadata(type=ParameterType.STRING, description="solet.session_supply.v1."),
+                "kind": ParameterMetadata(type=ParameterType.STRING, description="not_claimed | conflicting | refused | not_terminal | terminal."),
+                "supplier": ParameterMetadata(type=ParameterType.OBJECT, description="{solet, release}; release is null for a checkout."),
+                "observed_at": ParameterMetadata(type=ParameterType.STRING),
+                "requested": ParameterMetadata(type=ParameterType.OBJECT, description="{asker, label, invocation_digest, session_ref} of this call."),
+                "committed": ParameterMetadata(
+                    type=ParameterType.OBJECT,
+                    description="Every reply but not_claimed: {asker, label, invocation_digest, request_digest, decision, session_ref, start_receipt}.",
+                ),
+                "fact": ParameterMetadata(
+                    type=ParameterType.OBJECT,
+                    description="refused: {kind, fact_id, fact_version, payload_canonical, digest, session_ref}. terminal: the stored row {kind output|no_output, fact_id, fact_version, payload_canonical, digest, session_ref, evidence, recorded_by, directed_by}.",
+                ),
+                "never_started": ParameterMetadata(type=ParameterType.OBJECT, description="refused: {claim_id, session_allocated: false}."),
+                "field": ParameterMetadata(type=ParameterType.STRING, description="conflicting: invocation_digest, session_ref or session_row_missing."),
+                "committed_value": ParameterMetadata(type=ParameterType.STRING, description="conflicting: the stored value."),
+                "observed_value": ParameterMetadata(type=ParameterType.STRING, description="conflicting: this call's value; null for session_row_missing."),
+                "lifecycle_state": ParameterMetadata(type=ParameterType.STRING, description="not_terminal: the ledger state."),
+                "host_ref": ParameterMetadata(type=ParameterType.STRING, description="not_terminal: the recorded host reference, or null."),
+                "launch_started_at": ParameterMetadata(type=ParameterType.STRING, description="not_terminal: when host launch began, or null."),
+            },
+        ),
+    )
+    def read_session_supply(self, params: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+        """Read the exact snapshot of one ensured session (solet.session_supply.v1).
+
+        Allocates no session. After the ledger ended the session it pins and returns
+        the one stored output or no_output fact.
+        """
+        raw = params.get("parameters", params)
+        state_service = self._get_state_service()
+        manager = self._try_acquire_async_job_manager()
+        if state_service is None or manager is None:
+            return _failure_result(
+                code="state_service_unavailable",
+                message="read_session_supply requires the state service and the async job manager.",
+            )
+        port = ReadPort(state=state_service, manager=manager, supplier={"solet": _resolve_solet_name() or None, "release": running_release_id()})
+        call = CallIdentity(caller_instance_id(state), format_directed_by(state.get("call_context")))
+        try:
+            return _success_result(data=supply_read_session_supply(port, raw, call))
+        except SupplyFailure as exc:
+            return _failure_result(code=exc.code, message=exc.message, data=exc.data)
+
+    @platform_process(
+        name="read_accepted_user_turn",
+        processor_policy_category=ProcessorPolicyCategory.EDGE,
+        parameters={
+            "asker": ParameterMetadata(description="The asker the session was ensured for; stripped.", required=True, type=ParameterType.STRING),
+            "label": ParameterMetadata(description="The action label the session was ensured for, verbatim.", required=True, type=ParameterType.STRING),
+            "invocation_digest": ParameterMetadata(description="The invocation token the session was ensured with, compared byte for byte.", required=True, type=ParameterType.STRING),
+            "agent_instance_id": ParameterMetadata(description="The acknowledged session_ref, compared byte for byte with the admitted instance.", required=True, type=ParameterType.STRING),
+        },
+        output_type="object",
+        output_description="Exactly one of {state: pending}, {state: unavailable} or {state: accepted, turn_id, sequence, byte_count, sha256}; never the turn's text.",
+        return_value_schema=ReturnValueSchema(
+            type=ParameterType.OBJECT,
+            description="The evidence of the user-role turn the session's host accepted for one supply key.",
+            properties={
+                "state": ParameterMetadata(type=ParameterType.STRING, description="pending | unavailable | accepted."),
+                "turn_id": ParameterMetadata(type=ParameterType.STRING, description="accepted: the host's id for the turn."),
+                "sequence": ParameterMetadata(type=ParameterType.INTEGER, description="accepted: the host's sequence number for the turn."),
+                "byte_count": ParameterMetadata(type=ParameterType.INTEGER, description="accepted: the turn's exact UTF-8 byte count."),
+                "sha256": ParameterMetadata(type=ParameterType.STRING, description="accepted: 64 lowercase hex characters, the SHA-256 of those bytes."),
+            },
+        ),
+    )
+    def read_accepted_user_turn(self, params: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+        """Read the evidence of the accepted user-role turn for one supply key; never its text."""
+        del state
+        state_service = self._get_state_service()
+        if state_service is None:
+            return _failure_result(code="state_service_unavailable", message="read_accepted_user_turn requires the state service.")
+        try:
+            return _success_result(data=supply_read_accepted_user_turn(state_service, params.get("parameters", params)))
+        except SupplyFailure as exc:
+            return _failure_result(code=exc.code, message=exc.message, data=exc.data)
 
     @platform_process(
         is_async=True,
@@ -3710,6 +3991,16 @@ class AgentMessagingPlugin(
                 required=False,
                 type=ParameterType.STRING,
             ),
+            "asker": ParameterMetadata(
+                description="Filter to sessions asked for by this asker (exact text).",
+                required=False,
+                type=ParameterType.STRING,
+            ),
+            "kind": ParameterMetadata(
+                description="Filter to sessions of this kind (exact text).",
+                required=False,
+                type=ParameterType.STRING,
+            ),
             "host": ParameterMetadata(
                 description="Filter to one host.",
                 required=False,
@@ -3767,7 +4058,7 @@ class AgentMessagingPlugin(
                 code="state_service_unavailable",
                 message="state_service is not bound on this solet.",
             )
-        filters = {key: str(raw[key]) for key in ("label", "host", "lifecycle_state") if raw.get(key)}
+        filters = {key: str(raw[key]) for key in ("asker", "kind", "label", "host", "lifecycle_state") if raw.get(key)}
         raw_limit = raw.get("limit", LIST_SESSIONS_DEFAULT_LIMIT)
         try:
             result = lifecycle_list_sessions(
@@ -4502,8 +4793,23 @@ class AgentMessagingPlugin(
         processor_policy_category=ProcessorPolicyCategory.EDGE,
         parameters={
             "agent_instance_id": ParameterMetadata(
-                description="The managed_session to terminate.",
-                required=True,
+                description="Id mode: the managed_session to stop. Give it without label or kind.",
+                required=False,
+                type=ParameterType.STRING,
+            ),
+            "asker": ParameterMetadata(
+                description=("Who asks for the stop, a plain name that is not checked. Equal to the session's own asker, the end is stopped_by_asker, else stopped_by_solet. Selector mode needs it."),
+                required=False,
+                type=ParameterType.STRING,
+            ),
+            "label": ParameterMetadata(
+                description="Selector mode, with asker and no id: stop the asker's sessions with this label.",
+                required=False,
+                type=ParameterType.STRING,
+            ),
+            "kind": ParameterMetadata(
+                description="Selector mode, with asker and no id: stop the asker's sessions of this kind.",
+                required=False,
                 type=ParameterType.STRING,
             ),
             "grace_seconds": ParameterMetadata(
@@ -4520,6 +4826,16 @@ class AgentMessagingPlugin(
             properties={
                 "already_terminal": ParameterMetadata(type=ParameterType.BOOLEAN),
                 "lifecycle_state": ParameterMetadata(type=ParameterType.STRING),
+                "end_reason": ParameterMetadata(
+                    type=ParameterType.STRING,
+                    description="Id mode: why the record ended (stopped_by_asker or stopped_by_solet when this call ended it).",
+                ),
+                "matched": ParameterMetadata(type=ParameterType.INTEGER, description="Selector mode: records selected, ended ones included."),
+                "stopped": ParameterMetadata(type=ParameterType.LIST, description="Selector mode: ids this call stopped."),
+                "already_stopped": ParameterMetadata(type=ParameterType.LIST, description="Selector mode: ids that had already ended (at most 50)."),
+                "already_stopped_total": ParameterMetadata(type=ParameterType.INTEGER),
+                "failed": ParameterMetadata(type=ParameterType.LIST, description="Selector mode: {agent_instance_id, code, message} per record that could not be stopped."),
+                "results": ParameterMetadata(type=ParameterType.OBJECT, description="Selector mode: the id-mode result per stopped id."),
                 "session_terminal_edges_fired": ParameterMetadata(type=ParameterType.INTEGER),
                 "host": ParameterMetadata(type=ParameterType.STRING),
                 "host_ref": ParameterMetadata(
@@ -4566,7 +4882,11 @@ class AgentMessagingPlugin(
         rows (degenerate driver, never spawned by us) still land the ledger
         transition — see ``session_lifecycle_verbs.terminate_session``'s
         docstring for why that's not a silent degradation. Idempotent on an
-        already-terminal row."""
+        already-terminal row.
+
+        Id mode takes ``agent_instance_id`` and no label or kind; selector mode
+        takes ``asker`` with a ``label`` and/or ``kind`` and no id. Any other
+        combination is refused ``parameter_invalid``, so no call stops everything."""
         raw = params.get("parameters", params)
         state_service = self._get_state_service()
         if state_service is None:
@@ -4574,20 +4894,33 @@ class AgentMessagingPlugin(
                 code="state_service_unavailable",
                 message="state_service is not bound on this solet.",
             )
-        grace_raw = raw.get("grace_seconds")
         try:
-            result = lifecycle_terminate_session(
-                state_service,
-                agent_instance_id=str(raw.get("agent_instance_id", "")),
-                directed_by=format_directed_by(state.get("call_context")),
-                **({"grace_seconds": int(grace_raw)} if grace_raw is not None else {}),
-            )
-        except VerbError as exc:
+            data = self._stop_by_mode(state_service, raw, format_directed_by(state.get("call_context")))
+        except (VerbError, StopRequestError) as exc:
             return _failure_result(code=exc.code, message=exc.message)
+        return _success_result(data=data)
+
+    def _stop_by_mode(self, state_service: Any, raw: dict[str, Any], directed_by: str) -> dict[str, Any]:
+        """Run id mode or selector mode; any other combination is ``parameter_invalid``."""
+        grace_raw = raw.get("grace_seconds")
+        grace = {"grace_seconds": int(grace_raw)} if grace_raw is not None else {}
+        agent_instance_id, asker, label, kind = (_opt_str(raw.get(key)) for key in ("agent_instance_id", "asker", "label", "kind"))
+        if agent_instance_id and not (label or kind):
+            result = lifecycle_terminate_session(state_service, agent_instance_id=agent_instance_id, directed_by=directed_by, asker=asker, **grace)
+            self._report_terminate_teardown(result, agent_instance_id)
+            return result
+        if not agent_instance_id and (label or kind):
+            return stop_sessions(state_service, asker=asker, label=label, kind=kind, directed_by=directed_by, finish=self._report_terminate_teardown, **grace)
+        raise StopRequestError(
+            "parameter_invalid",
+            "terminate_session takes agent_instance_id alone (asker optional), or asker with label and/or kind and no agent_instance_id.",
+        )
+
+    def _report_terminate_teardown(self, result: dict[str, Any], agent_instance_id: str) -> None:
+        """Add the peer-registry observation to one stop result."""
         registry = getattr(self, "_peer_registry", None)
-        registration = registry.resolve_by_agent_instance_id(str(raw.get("agent_instance_id", ""))) if registry is not None else None
+        registration = registry.resolve_by_agent_instance_id(agent_instance_id) if registry is not None else None
         report_teardown(result, registration, registry_checked=registry is not None)
-        return _success_result(data=result)
 
     @platform_process(
         name="session_host_closed",
@@ -4602,6 +4935,11 @@ class AgentMessagingPlugin(
                 description="The exact reference of the host session that closed (for tmux, the exact session name).",
                 required=True,
                 type=ParameterType.STRING,
+            ),
+            "exit_status": ParameterMetadata(
+                description="A headless child's exit status, when known. It types why the records ended (0 finished, above 0 failed, otherwise unknown); the exact host check still decides whether they end. Ignored for tmux.",
+                required=False,
+                type=ParameterType.INTEGER,
             ),
         },
         output_type="object",
@@ -4648,6 +4986,7 @@ class AgentMessagingPlugin(
                 host=raw.get("host"),
                 host_ref=raw.get("host_ref"),
                 directed_by=format_directed_by(state.get("call_context")) or "session_host_closed",
+                exit_status=raw.get("exit_status"),
             )
         except SessionEndError as exc:
             return _failure_result(code=exc.code, message=exc.message)
@@ -4719,6 +5058,65 @@ class AgentMessagingPlugin(
         return _success_result(data=result)
 
     @platform_process(
+        name="session_needs_input",
+        processor_policy_category=ProcessorPolicyCategory.EDGE,
+        parameters={
+            "agent_instance_id": ParameterMetadata(
+                description="The managed session that is, or is no longer, waiting on its own question.",
+                required=True,
+                type=ParameterType.STRING,
+            ),
+            "needs_input": ParameterMetadata(
+                description="True when the session is waiting on a question it asked; false when the question is answered.",
+                required=True,
+                type=ParameterType.BOOLEAN,
+            ),
+        },
+        output_type="object",
+        output_description="A report that a session is or is no longer waiting on its own question. True keeps the time of the first report; false clears it; an ended record is left as it is and reported as such. The result carries needs_input as read after the call.",
+        return_value_schema=ReturnValueSchema(
+            type=ParameterType.OBJECT,
+            description="session_needs_input outcome",
+            properties={
+                "agent_instance_id": ParameterMetadata(type=ParameterType.STRING),
+                "needs_input": ParameterMetadata(
+                    type=ParameterType.BOOLEAN,
+                    description="True while the record has not ended and a report that it is waiting stands.",
+                ),
+                "changed": ParameterMetadata(type=ParameterType.BOOLEAN, description="True when this call wrote the record."),
+                "already_ended": ParameterMetadata(
+                    type=ParameterType.BOOLEAN,
+                    description="True when the record had ended and was left as it is.",
+                ),
+                "lifecycle_state": ParameterMetadata(
+                    type=ParameterType.STRING,
+                    description="The record's lifecycle state after the call; this report never changes it.",
+                ),
+            },
+        ),
+    )
+    def session_needs_input(self, params: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+        """A session, or any asker, says whether the session is waiting on its own
+        question. Any caller may send it; the report never acts on the host."""
+        raw = params.get("parameters", params)
+        state_service = self._get_state_service()
+        if state_service is None:
+            return _failure_result(
+                code="state_service_unavailable",
+                message="state_service is not bound on this solet.",
+            )
+        try:
+            result = set_needs_input(
+                state_service,
+                agent_instance_id=raw.get("agent_instance_id"),
+                needs_input=raw.get("needs_input"),
+                directed_by=format_directed_by(state.get("call_context")) or "session_needs_input",
+            )
+        except InputStateError as exc:
+            return _failure_result(code=exc.code, message=exc.message)
+        return _success_result(data=result)
+
+    @platform_process(
         is_async=True,
         name="retire_session",
         processor_policy_category=ProcessorPolicyCategory.EDGE,
@@ -4747,6 +5145,10 @@ class AgentMessagingPlugin(
                     description=("Current invocation only: terminated is driver return, none_available is no supported action, not_attempted is no new invocation."),
                 ),
                 "host_remedy": ParameterMetadata(type=ParameterType.STRING),
+                "host_identity": ParameterMetadata(
+                    type=ParameterType.STRING,
+                    description=("Only for a tmux row that had already ended with its host still alive: the proved native identity that was stopped (tmux session id, pane pid, process group holding the registered parent_pid), or why no proof was possible and nothing was stopped."),
+                ),
                 "prior_host_outcome": ParameterMetadata(
                     type=ParameterType.OBJECT,
                     description="Latest persisted attempt, distinct from the current action; null means unknown.",
@@ -4787,17 +5189,21 @@ class AgentMessagingPlugin(
                 message="state_service is not bound on this solet.",
             )
         agent_instance_id = str(raw.get("agent_instance_id", ""))
+        registry = getattr(self, "_peer_registry", None)
+        # Read before the retire: the lane's registered parent pid is the identity
+        # proof for stopping the tmux host of a session that already ended itself.
+        before = registry.resolve_by_agent_instance_id(agent_instance_id) if registry is not None else None
         try:
             result = lifecycle_retire_session(
                 state_service,
                 agent_instance_id=agent_instance_id,
                 directed_by=format_directed_by(state.get("call_context")),
+                registered_parent_pid=before.parent_pid if before is not None else None,
             )
         except VerbError as exc:
             return _failure_result(code=exc.code, message=exc.message)
         # The ledger says "retired"; the registry says whether the lane is still
         # listed. Read it AFTER the retire so the answer is the post-state.
-        registry = getattr(self, "_peer_registry", None)
         registration = registry.resolve_by_agent_instance_id(agent_instance_id) if registry is not None else None
         report_teardown(result, registration, registry_checked=registry is not None)
         return _success_result(data=result)
@@ -6737,6 +7143,44 @@ class AgentMessagingPlugin(
         return _success_result(data=result)
 
     @platform_process(
+        name="read_supply",
+        processor_policy_category=ProcessorPolicyCategory.EDGE,
+        parameters={
+            "kind": ParameterMetadata(
+                type=ParameterType.STRING,
+                required=False,
+                description="Nonblank text naming a kind of work. Omit it to consider only the rules that apply to every kind.",
+            )
+        },
+        output_type="object",
+        output_description="The requested kind and UTC read time, a bounded shortlist of model cells with on cells first, total and omitted cell counts, deciding off rules, limits with use counts, rules and limits lapsed in the last day, current allowance readings with age and an expired count, omitted row counts, a link to the full table via read_model_cell_policy, and advisories for unreadable sections.",
+    )
+    def read_supply(self, params: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:  # noqa: ARG002
+        from collections.abc import Mapping as ParameterMapping
+
+        raw = params.get("parameters", params)
+        if not isinstance(raw, ParameterMapping):
+            return _failure_result(code="parameter_invalid", message="parameters must be an object.")
+        try:
+            kind = validate_supply_kind(raw.get("kind"))
+        except CatalogError as exc:
+            return _failure_result(code=exc.code, message=exc.message)
+
+        try:
+            state_service = self._get_state_service()
+        except Exception as exc:
+            return _success_result(data=empty_supply_answer(kind, f"state_service: {type(exc).__name__}: {exc}"))
+        if state_service is None:
+            return _success_result(data=empty_supply_answer(kind, "state_service is not bound on this solet."))
+        try:
+            result = read_supply_answer(state_service, kind=kind)
+        except Exception as exc:
+            if isinstance(exc, CatalogError) and exc.code == "parameter_invalid":
+                return _failure_result(code=exc.code, message=exc.message)
+            result = empty_supply_answer(kind, f"supply: {type(exc).__name__}: {exc}")
+        return _success_result(data=result)
+
+    @platform_process(
         name="select_dispatch_tier",
         processor_policy_category=ProcessorPolicyCategory.EDGE,
         parameters={
@@ -6942,7 +7386,7 @@ class AgentMessagingPlugin(
         api_key: str | None = None
         if self._vault_service is not None:
             try:
-                api_key = _vault_retrieve_value(self._vault_service, _AA_API_KEY_VAULT_NAME)
+                api_key = retrieved_value(self._vault_service, _AA_API_KEY_VAULT_NAME)
             except Exception as exc:  # noqa: BLE001 -- credential outage is an advisory, not a catalog refusal
                 logger.warning("Artificial Analysis API credential unavailable: %s", type(exc).__name__)
         try:
@@ -7405,6 +7849,44 @@ class AgentMessagingPlugin(
         return _success_result(data=result)
 
     @platform_process(
+        name="read_provider_window_readings",
+        processor_policy_category=ProcessorPolicyCategory.EDGE,
+        parameters={
+            "history": ParameterMetadata(type=ParameterType.BOOLEAN, required=False, description="Read immutable history oldest first. Defaults to false."),
+            "limit": ParameterMetadata(type=ParameterType.INTEGER, required=False, description="Maximum number of rows, from 1 through 200. Defaults to 50."),
+            "after_id": ParameterMetadata(type=ParameterType.STRING, required=False, description="Previous history next_cursor. Requires history=true."),
+        },
+        output_type="object",
+        output_description="Advisory provider window, funding and call statuses, including when each reading becomes stale.",
+        return_value_schema=ReturnValueSchema(
+            type=ParameterType.OBJECT,
+            description="Current provider window readings or one page of immutable history.",
+            properties={
+                "readings": ParameterMetadata(type=ParameterType.LIST, description="Latest per runtime, provider and window, with freshness."),
+                "history": ParameterMetadata(type=ParameterType.LIST, description="Recorded provider events, with freshness and their original write outcomes."),
+                "next_cursor": ParameterMetadata(type=ParameterType.STRING, description="Last history id if more rows exist, otherwise null."),
+            },
+        ),
+    )
+    def read_provider_window_readings(self, params: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:  # noqa: ARG002
+        """Read descriptive provider observations."""
+        state_service = self._get_state_service()
+        if state_service is None:
+            return _failure_result(code="state_service_unavailable", message="state_service is not bound on this solet.")
+        raw = params.get("parameters", params)
+        try:
+            result = read_provider_window_readings(
+                state_service,
+                datetime.now(UTC),
+                history=raw.get("history", False),
+                limit=raw.get("limit", 50),
+                after_id=raw.get("after_id"),
+            )
+        except CatalogError as exc:
+            return _failure_result(code=exc.code, message=exc.message)
+        return _success_result(data=result)
+
+    @platform_process(
         name="retract_allowance_pool_reading",
         processor_policy_category=ProcessorPolicyCategory.EDGE,
         parameters={
@@ -7461,18 +7943,26 @@ class AgentMessagingPlugin(
         name="read_label_usage",
         processor_policy_category=ProcessorPolicyCategory.EDGE,
         parameters={
+            "asker": ParameterMetadata(
+                description="Asker recorded at spawn, matched exactly. Combine with label and kind (ANDed); not with agent_instance_id.",
+                type=ParameterType.STRING,
+            ),
             "label": ParameterMetadata(
-                description="Session label, matched exactly as stored at spawn. Supply this or agent_instance_id, but not both.",
+                description="Session label, matched exactly as stored at spawn. Combine with asker and kind (ANDed); not with agent_instance_id.",
+                type=ParameterType.STRING,
+            ),
+            "kind": ParameterMetadata(
+                description="Session kind recorded at spawn, matched exactly. Combine with asker and label (ANDed); not with agent_instance_id.",
                 type=ParameterType.STRING,
             ),
             "agent_instance_id": ParameterMetadata(
-                description="Managed worker instance id. Supply this or label, but not both.",
+                description="Managed worker instance id. Supply it alone, or instead supply at least one of asker, label, kind.",
                 type=ParameterType.STRING,
             ),
         },
         output_type="object",
         output_description=(
-            "Read-only managed-session usage join. Returns coverage none/partial/full, "
+            "Read-only managed-session usage join. Returns coverage none/partial/full, the summed total, "
             "each matching worker's runtime ids and observed provider/runtime/model/effort "
             "tuples with priced USD and allowance-pool readings, the dispatch-to-observed "
             "mismatch flag, selector estimate, difficulty score, as_of/lag, and coverage notes."
@@ -7485,6 +7975,10 @@ class AgentMessagingPlugin(
                 "sessions": ParameterMetadata(
                     type=ParameterType.LIST,
                     description="Workers with agent_instance_id, runtime_session_ids, provider, runtime, dispatch_model, dispatch_effort, observed tuples, and executor_mismatch.",
+                ),
+                "total": ParameterMetadata(
+                    type=ParameterType.DICT,
+                    description="sessions count, usage summed per field over every session's observed tuples, priced_usd sum (null when none priced), and unpriced_tuples count.",
                 ),
                 "estimate": ParameterMetadata(
                     type=ParameterType.DICT,
@@ -7500,7 +7994,7 @@ class AgentMessagingPlugin(
                     description="Join counts, per-id completeness counts, and advisories.",
                 ),
             },
-            error_conditions={"parameter_invalid": "Supply exactly one of label or agent_instance_id."},
+            error_conditions={"parameter_invalid": "Supply agent_instance_id alone, or at least one of asker, label, kind."},
         ),
     )
     def read_label_usage(
@@ -8842,11 +9336,13 @@ class AgentMessagingPlugin(
                 message="state service is not bound",
             )
         request = qualification_request(
-            spawned_by_instance_id=_caller_instance_id(state),
+            spawned_by_instance_id=caller_instance_id(state),
             directed_by=format_directed_by(state.get("call_context")),
         )
         try:
             spawned = lifecycle_spawn_session(state_service, request)
+        except StartRefusal as exc:
+            return _failure_result(code=exc.code, message=exc.message, data=exc.data)
         except VerbError as exc:
             return _failure_result(code=exc.code, message=exc.message)
         agent_instance_id = str(spawned.get("agent_instance_id") or "")
@@ -9090,6 +9586,27 @@ class AgentMessagingPlugin(
             consumed.get("status"),
             len(consumed_updated) if isinstance(consumed_updated, list) else 0,
         )
+        # prb_0bdd490f: mark the role messages counted to the cap before the
+        # confirm wrote the mark, so they leave the owed set. Unlike the calls
+        # above, a failure logs and boot continues: the poll already skips these
+        # rows, and the unset marker makes the next boot run it again.
+        try:
+            capped = backfill_role_message_capped(
+                state_service,
+                cap=self._build_bridge_runtime_config().re_emit_cap,
+            )
+        except Exception:
+            logger.exception(
+                "%s: agent_role_message capped backfill failed; boot continues and the next boot runs it again",
+                self.name,
+            )
+        else:
+            logger.info(
+                "%s: agent_role_message capped backfill status=%s (%s row(s) marked)",
+                self.name,
+                capped.get("status"),
+                capped.get("rows"),
+            )
         # iss_d9c955a2: the retired-role registry's migration seed (Register-Lead).
         # Idempotent; a failure propagates so the bridge never serves sends with
         # an unseeded registry.
@@ -9913,9 +10430,7 @@ class AgentMessagingPlugin(
         target-group health checks probe ``/api/v1/bridge/health`` on
         the streamable port (9000); honest readiness means the smoke /
         connector that uses health=200 as the OAuth-ready gate doesn't
-        race against an in-flight ``_start_streamable_server`` (see
-        ``workbench/2026-06-12_aws_swap_smoke_run_report.md`` §3 Bug 2,
-        iter 9 — vince's slow boot exposed the race for the first time).
+        race against an in-flight ``_start_streamable_server`` (a slow boot exposed this race).
 
         Only wired in when ``streamable_enabled=True``; local dev mode
         keeps the unconditional-200 contract because no streamable
@@ -11377,26 +11892,6 @@ def _param_positive_int(raw: dict[str, Any], name: str) -> int:
     return int(value) if value else 0
 
 
-def _caller_instance_id(state: dict[str, Any]) -> str:
-    """The calling session's instance id when the call carries one, else "".
-
-    Server-derived only: the authenticated principal, then the bridge's
-    routing identity. An absent identity is information for lineage, never a
-    refusal.
-    """
-    try:
-        principal_instance = extract_authenticated_principal(state).agent_instance_id.strip()
-    except PermissionError:
-        principal_instance = ""
-    if principal_instance:
-        return principal_instance
-    for key in ("inference_vertex_session_id", "caller_attribution_instance_id"):
-        value = state.get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-    return ""
-
-
 def _spawn_session_request_from_params(
     raw: dict[str, Any],
     state: dict[str, Any],
@@ -11413,11 +11908,13 @@ def _spawn_session_request_from_params(
         workspace=_param_text(raw, "workspace"),
         first_message=_param_text(raw, "first_message"),
         label=_param_text(raw, "label"),
+        asker=_param_text(raw, "asker").strip(),
+        kind=_param_text(raw, "kind").strip(),
         host=(str(raw["host"]) if raw.get("host") else None),
         visibility=_param_text(raw, "visibility"),
         local_name=_param_text(raw, "local_name"),
         report_by_seconds=_param_positive_int(raw, "report_by_seconds"),
-        spawned_by_instance_id=_caller_instance_id(state) or _param_text(raw, "spawned_by_instance_id"),
+        spawned_by_instance_id=caller_instance_id(state) or _param_text(raw, "spawned_by_instance_id"),
         directed_by=format_directed_by(state.get("call_context")),
         allowed_tools=_explicit_allowed_tools(raw),
         permission_mode=_param_text(raw, "permission_mode"),

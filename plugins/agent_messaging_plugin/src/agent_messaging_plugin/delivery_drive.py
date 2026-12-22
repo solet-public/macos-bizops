@@ -45,16 +45,27 @@ import uuid
 from collections import OrderedDict
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Any, Final
 
 from ananta.llm.agent_messaging.models import PeerInbox, PeerInboxRequest
+from ananta.llm.agent_messaging.repository import AgentMessagingRepository
 from ananta.llm.agent_messaging.role_binding import AGENT_ROLE_BINDING_NAMESPACE
-from ananta.llm.agent_messaging.service import AgentMessagingService
+from ananta.llm.agent_messaging.service import (
+    ROLE_MESSAGE_ABSENT,
+    ROLE_MESSAGE_ALREADY_RECEIPTED,
+    ROLE_MESSAGE_BELOW_COVERED_MARK,
+    ROLE_MESSAGE_VISIBLE,
+    AgentMessagingConfig,
+    AgentMessagingService,
+    RoleMessageVisibility,
+)
 from ananta.llm.agent_messaging.state_results import require_records
 from ananta.types.column_types import ColumnType
-from ananta.types.schema_types import ColumnDefinition, SchemaDefinition, TableSchema
+from ananta.types.schema_types import ColumnDefinition, IndexDefinition, SchemaDefinition, TableSchema
 
+from .codex_tmux import codex_idle_only_delivery
 from .composer_preservation import COMPOSER_RECOVERY_NEEDED
 from .role_binding_store import resolve_role_binding
 from .session_lifecycle_verbs import (
@@ -117,14 +128,39 @@ TABLE_DELIVERY_PICKUP_EVENT: Final[str] = "delivery_pickup_event"
 PICKUP_ATTEMPT_LIMIT: Final[int] = 3
 PICKUP_LEASE_SECONDS: Final[int] = 60
 PICKUP_PAGE_LIMIT: Final[int] = 64
+# A role pickup whose exact message the current holder's ordinary inbox read
+# cannot return is settled terminal with that read's own rule as its phase
+# (``message_absent``, ``below_covered_mark``, ``already_receipted``;
+# iss_1a94bb2e): ringing it types a doorbell the read it asks for cannot answer.
+PICKUP_RACED: Final[str] = "pickup_raced"
+PICKUP_ROLE_UNRESOLVED: Final[str] = "current role/driver unresolved; refresh next tick"
+PICKUP_VISIBILITY_UNRESOLVED: Final[str] = "current holder inbox visibility unresolved; mail retained; refresh next tick"
 _PICKUP_LOCK: Final[threading.Lock] = threading.Lock()
 _ACTIVE_PICKUPS: set[tuple[int, str]] = set()
 _executor_stopped = False
 
 
+class _PickupSweep:
+    """One forward cursor for the current sweep owner."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.owner: StateManagementInterface | None = None
+        self.after: list[object] | None = None
+
+    def reset(self, owner: StateManagementInterface | None) -> None:
+        self.owner = owner
+        self.after = None
+
+
+_SWEEP: Final = _PickupSweep()
+
+
 def start_delivery_drives() -> None:
     """Start/restart the plugin-owned executor before its sweep rider starts."""
     global DELIVERY_DRIVE_EXECUTOR, _executor_stopped
+    with _SWEEP.lock:
+        _SWEEP.reset(None)
     if _executor_stopped:
         DELIVERY_DRIVE_EXECUTOR = ThreadPoolExecutor(  # pyright: ignore[reportConstantRedefinition] -- restart owned resource
             max_workers=DELIVERY_DRIVE_WORKERS,
@@ -138,6 +174,8 @@ def stop_delivery_drives() -> None:
     global _executor_stopped
     DELIVERY_DRIVE_EXECUTOR.shutdown(wait=True, cancel_futures=True)
     _executor_stopped = True
+    with _SWEEP.lock:
+        _SWEEP.reset(None)
 
 
 def get_delivery_pickup_schema() -> SchemaDefinition:
@@ -172,12 +210,21 @@ def get_delivery_pickup_schema() -> SchemaDefinition:
                 id_prefix="dpk",
                 description="Pending Codex doorbells; message bodies remain in the inbox.",
                 columns=columns,
+                indexes=[
+                    IndexDefinition(name="idx_delivery_pickup_pending_checked", columns=["pending", "checked_at", "id"]),
+                    IndexDefinition(name="idx_delivery_pickup_pending_created", columns=["pending", "created_at", "id"]),
+                    IndexDefinition(name="idx_delivery_pickup_checked", columns=["checked_at", "id"]),
+                    IndexDefinition(name="idx_delivery_pickup_instance_pending", columns=["recipient_instance", "pending"]),
+                    IndexDefinition(name="idx_delivery_pickup_session_pending", columns=["recipient_session", "pending"]),
+                    IndexDefinition(name="idx_delivery_pickup_role_pending", columns=["role_name", "pending"]),
+                ],
             ),
             TABLE_DELIVERY_PICKUP_EVENT: TableSchema(
                 table_name=TABLE_DELIVERY_PICKUP_EVENT,
                 id_prefix="dpe",
                 description="Append-only pickup transition evidence.",
                 columns=event_columns,
+                indexes=[IndexDefinition(name="idx_msg_version", columns=["message_id", "version"])],
             ),
         },
     )
@@ -189,7 +236,9 @@ class CodexPickupStore:
     Routing fields are immutable facts of the original send. Correction is a
     new act-time role/session resolution, never rewriting that history. Pending
     failures may be explicitly reopened with a causal version; returned inbox
-    evidence is terminal. No operation deletes durable mail or pickup history.
+    evidence is terminal, and so is a settlement proving the current holder's
+    ordinary read cannot return the message. No operation deletes durable mail
+    or pickup history.
     """
 
     def __init__(self, state: StateManagementInterface) -> None:
@@ -307,6 +356,17 @@ class CodexPickupStore:
             },
         )
         return [dict(row) for row in require_records(result)]
+
+    def sweep_page(self, after: list[object] | None) -> list[dict[str, object]]:
+        query: dict[str, Any] = {
+            "table": TABLE_DELIVERY_PICKUP,
+            "filters": {"pending": True},
+            "order_by": [["created_at", "asc"], ["id", "asc"]],
+            "limit": PICKUP_PAGE_LIMIT,
+        }
+        if after is not None:
+            query["after"] = after
+        return [dict(row) for row in require_records(self.state.query_ordered(AGENT_ROLE_BINDING_NAMESPACE, query))]
 
     def reopen(self, message_id: str, expected_version: int) -> bool:
         row = self.read(message_id)
@@ -428,24 +488,96 @@ def sweep_codex_pickups(state: StateManagementInterface | None) -> int:
     """Existing startup-owned sweeper rider; retry durable pending rows after restart."""
     if state is None:
         return 0
-    scheduled = 0
-    for row in CodexPickupStore(state).pending():
-        try:
-            scheduled += int(_schedule_pickup(state, row) == DRIVE_DRIVER_SCHEDULED)
-        except Exception:  # noqa: BLE001 -- retained mail survives lookup/schema faults
-            logger.exception("Codex pickup pending for %s", row["message_id"])
-            _record_pickup_resolution_failure(state, row)
-    return scheduled
+    with _SWEEP.lock:
+        if _SWEEP.owner is not state:
+            _SWEEP.reset(state)
+        page = CodexPickupStore(state).sweep_page(_SWEEP.after)
+        scheduled = 0
+        for row in page:
+            outcome = _schedule_sweep_pickup(state, row)
+            if outcome == DRIVE_DRIVER_QUEUE_FULL:
+                return scheduled
+            _SWEEP.after = [row["created_at"], row["id"]]
+            scheduled += int(outcome == DRIVE_DRIVER_SCHEDULED)
+        if len(page) < PICKUP_PAGE_LIMIT:
+            _SWEEP.after = None
+        return scheduled
+
+
+def _schedule_sweep_pickup(state: StateManagementInterface, row: Mapping[str, object]) -> DriveOnDeliveryOutcome:
+    try:
+        return _schedule_pickup(state, row, from_sweep=True)
+    except Exception as exc:  # noqa: BLE001 -- retained mail survives lookup/schema faults
+        logger.exception("Codex pickup pending for %s", row["message_id"])
+        _record_pickup_resolution_failure(state, row, _unresolved_reason(exc))
+        return DRIVE_DRIVER_ERROR
+
+
+def _unresolved_reason(exc: Exception) -> str:
+    return PICKUP_VISIBILITY_UNRESOLVED if isinstance(exc, PickupVisibilityUnresolvedError) else PICKUP_ROLE_UNRESOLVED
 
 
 def _record_pickup_resolution_failure(
     state: StateManagementInterface,
     row: Mapping[str, object],
+    reason: str,
 ) -> None:
     try:
-        _retain_pickup_resolution(CodexPickupStore(state), row, "current role/driver unresolved; refresh next tick")
+        _retain_pickup_resolution(CodexPickupStore(state), row, reason)
     except Exception:  # noqa: BLE001 -- evidence failure must not skip unrelated pending mail
         logger.exception("Codex unresolved pickup evidence write failed for %s", row["message_id"])
+
+
+class PickupVisibilityUnresolvedError(RuntimeError):
+    """The current holder's ordinary-read visibility of a role pickup is unknown."""
+
+
+def _settle_invisible_role_pickup(state: StateManagementInterface, row: Mapping[str, object]) -> str | None:
+    """Settle a role pickup the current holder's ordinary inbox read cannot return.
+
+    Returns ``None`` when no doorbell is ruled out: a direct pickup (unchanged
+    path), or a role message that read can return. Otherwise the terminal phase
+    written (the read's own rule), or :data:`PICKUP_RACED` when a concurrent
+    writer moved the row first; then nothing is written and the next tick
+    re-reads. The holder is resolved at call time, so a replacement holder is
+    the one judged. ``message_absent`` and ``below_covered_mark`` do not depend
+    on the holder (persist precedes every role pickup; the mark only advances);
+    a receipt does, so the holder is resolved again before that settlement.
+    An unknown verdict raises :class:`PickupVisibilityUnresolvedError`; it
+    never settles and never rings.
+    """
+    role_name = str(row["role_name"])
+    if not role_name:
+        return None
+    holder = _pickup_recipient(row, state)[0]
+    try:
+        visibility = _inbox_reader(state).role_message_visibility(recipient_key=role_name, message_id=str(row["message_id"]), agent_instance_id=holder)
+    except Exception as exc:
+        raise PickupVisibilityUnresolvedError(f"role {role_name} message {row['message_id']}: {exc}") from exc
+    if visibility.verdict == ROLE_MESSAGE_VISIBLE:
+        return None
+    if visibility.verdict == ROLE_MESSAGE_ALREADY_RECEIPTED and _pickup_recipient(row, state)[0] != holder:
+        raise PickupVisibilityUnresolvedError(f"role {role_name} holder changed during the receipt check")
+    settled = CodexPickupStore(state).change(row, pending=False, phase=visibility.verdict, lease_until=None, reason=_settlement_reason(row, visibility, holder))
+    if settled is None:
+        return PICKUP_RACED
+    log = logger.warning if visibility.verdict == ROLE_MESSAGE_ABSENT else logger.info
+    log("Role pickup %s (role %s, holder %s, pickup created %s) settled %s without a doorbell", row["message_id"], role_name, holder, row.get("created_at"), visibility.verdict)
+    return visibility.verdict
+
+
+def _inbox_reader(state: StateManagementInterface) -> AgentMessagingService:
+    """The ordinary inbox read's own visibility predicates over ``state``; used only to read."""
+    return AgentMessagingService(repository=AgentMessagingRepository(state), state_service=state, config=AgentMessagingConfig())
+
+
+def _settlement_reason(row: Mapping[str, object], visibility: RoleMessageVisibility, holder: str) -> str:
+    message, role_name = row["message_id"], row["role_name"]
+    if visibility.verdict == ROLE_MESSAGE_ABSENT:
+        return f"message_absent: role {role_name} has no live message row for {message}; no ordinary inbox read can return it; settled without a doorbell"
+    if visibility.verdict == ROLE_MESSAGE_BELOW_COVERED_MARK:
+        return f"below_covered_mark: role {role_name} is covered through {visibility.covered_mark}; row {visibility.row_key} of {message} is at or below it, so holder {holder}'s ordinary inbox read cannot return it; settled without a doorbell"
+    return f"already_receipted: holder {holder} holds a read receipt for row {visibility.row_key} of {message}; its ordinary inbox read already returned it; settled without a doorbell"
 
 
 def _retain_pickup_resolution(store: CodexPickupStore, row: Mapping[str, object], reason: str) -> None:
@@ -456,6 +588,8 @@ def _retain_pickup_resolution(store: CodexPickupStore, row: Mapping[str, object]
 def _schedule_pickup(
     state: StateManagementInterface,
     row: Mapping[str, object],
+    *,
+    from_sweep: bool = False,
 ) -> DriveOnDeliveryOutcome:
     if not row["pending"]:
         return DRIVE_DRIVER_UNAVAILABLE
@@ -463,6 +597,8 @@ def _schedule_pickup(
     waiting = _claude_pickup_wait(state, row)
     if waiting is not None:
         return waiting[0]
+    if _sweep_settles(state, row, from_sweep=from_sweep):
+        return DRIVE_DRIVER_UNAVAILABLE
     if int(str(row["attempts"])) >= PICKUP_ATTEMPT_LIMIT:
         store.change(row, phase="pending_retry_limit", reason="bounded attempts exhausted; mail retained")
         return DRIVE_DRIVER_UNAVAILABLE
@@ -477,13 +613,25 @@ def _schedule_pickup(
         _ACTIVE_PICKUPS.add(key)
         _PENDING.value += 1
     try:
-        future = DELIVERY_DRIVE_EXECUTOR.submit(_run_pickup, state, dict(row), key)
+        future = DELIVERY_DRIVE_EXECUTOR.submit(_run_pickup, state, dict(row), key, from_sweep)
     except RuntimeError:
         _release_pickup(key)
         return DRIVE_DRIVER_UNAVAILABLE
     future.add_done_callback(lambda done: _release_pickup(key) if done.cancelled() else None)
     _record(str(row["message_id"]), future)
     return DRIVE_DRIVER_SCHEDULED
+
+
+def _sweep_settles(state: StateManagementInterface, row: Mapping[str, object], *, from_sweep: bool) -> bool:
+    """Whether the sweep settled ``row`` instead of scheduling it.
+
+    Sweep only, before the coalescing key: a settled row never becomes the one
+    doorbell its recipient gets this tick, and the sweep settles its whole
+    page. A live send persisted its row just before scheduling, so its check
+    is left to the act-time claim, off the send request path. A leased row is
+    left to the drive that holds it.
+    """
+    return from_sweep and _pickup_due(row) and _settle_invisible_role_pickup(state, row) is not None
 
 
 def _release_pickup(key: tuple[int, str]) -> None:
@@ -496,10 +644,11 @@ def _run_pickup(
     state: StateManagementInterface,
     row: dict[str, object],
     key: tuple[int, str],
+    from_sweep: bool,
 ) -> _DriveResult:
     """Resolve again at act time, coalesce pending mail and leave failures readable."""
     try:
-        return _drive_pickup_batch(state, row)
+        return _drive_pickup_batch(state, row, from_sweep=from_sweep)
     except Exception as exc:  # noqa: BLE001 -- durable sends must stay successful
         logger.exception("Codex doorbell for %s failed", row["message_id"])
         return DRIVE_DRIVER_ERROR, str(exc)
@@ -527,7 +676,7 @@ def _claude_pickup_wait(state: StateManagementInterface, row: Mapping[str, objec
     return None
 
 
-def _drive_pickup_batch(state: StateManagementInterface, row: dict[str, object]) -> _DriveResult:
+def _drive_pickup_batch(state: StateManagementInterface, row: dict[str, object], *, from_sweep: bool) -> _DriveResult:
     store = CodexPickupStore(state)
     current = store.read(str(row["message_id"]))
     if current is None or not current["pending"]:
@@ -543,17 +692,31 @@ def _drive_pickup_batch(state: StateManagementInterface, row: dict[str, object])
         return drive, "durable mail retained; refresh at next sweep"
     if int(str(current["attempts"])) >= PICKUP_ATTEMPT_LIMIT:
         return DRIVE_DRIVER_UNAVAILABLE, "bounded attempts exhausted; mail retained"
-    claimed = _claim_pickup_batch(store, current)
+    claimed, left_out = _claim_pickup_batch(store, current)
     if not claimed:
-        return DRIVE_DRIVER_UNAVAILABLE, "pickup raced with recipient read"
+        return DRIVE_DRIVER_UNAVAILABLE, _unclaimed_detail(current, left_out)
+    drive = _drive_naming_claimed_mail(drive, current, claimed)
     details: list[str] = []
-    outcome = drive.run(details.append)
+    with codex_idle_only_delivery(from_sweep and int(str(current["attempts"])) == 0):
+        outcome = drive.run(details.append)
     detail = details[0] if details else str(outcome)
     _finish_pickup_batch(store, claimed, outcome, detail)
     _warn_unconfirmed_submission(state, current, claimed, outcome, detail)
     _alarm_composer_recovery(state, current, detail)
     logger.info("Codex pickup %s: %s (inbox return still pending)", row["message_id"], detail)
     return outcome, detail
+
+
+def _unclaimed_detail(current: Mapping[str, object], left_out: Mapping[str, str]) -> str:
+    lead_outcome = left_out.get(str(current["message_id"]))
+    return f"no doorbell: {lead_outcome}" if lead_outcome else "pickup raced with recipient read"
+
+
+def _drive_naming_claimed_mail(drive: DeliveryDrive, current: Mapping[str, object], claimed: list[dict[str, object]]) -> DeliveryDrive:
+    """The doorbell names a message this drive claimed, never one left out."""
+    if any(item["message_id"] == current["message_id"] for item in claimed):
+        return drive
+    return replace(drive, notice=_pickup_notice(claimed[0]), pickup_message_id=str(claimed[0]["message_id"]))
 
 
 def _warn_unconfirmed_submission(
@@ -585,13 +748,20 @@ def _alarm_composer_recovery(
 def _claim_pickup_batch(
     store: CodexPickupStore,
     current: dict[str, object],
-) -> list[dict[str, object]]:
-    target_key = _pickup_key(current, store.state)
-    batch = [item for item in store.pending() if item["role_name"] == current["role_name"] and _pickup_due(item) and _same_pickup_target(item, store.state, target_key) and int(str(item["attempts"])) < PICKUP_ATTEMPT_LIMIT]
-    if not any(item["message_id"] == current["message_id"] for item in batch):
-        batch.append(current)
+) -> tuple[list[dict[str, object]], dict[str, str]]:
+    """Claim the due mail of one doorbell; return it and why the rest was left out.
+
+    Every candidate, the current row included, is judged against the act-time
+    holder's ordinary read first, so an invisible row is neither claimed nor
+    charged an attempt and never suppresses a visible sibling's doorbell.
+    """
     claimed: list[dict[str, object]] = []
-    for item in batch:
+    left_out: dict[str, str] = {}
+    for item in _pickup_batch_candidates(store, current):
+        outcome = _act_time_settlement(store.state, item)
+        if outcome is not None:
+            left_out[str(item["message_id"])] = outcome
+            continue
         updated = store.change(
             item,
             phase="driver_scheduled",
@@ -600,7 +770,30 @@ def _claim_pickup_batch(
         )
         if updated is not None:
             claimed.append(updated)
-    return claimed
+    return claimed, left_out
+
+
+def _pickup_batch_candidates(store: CodexPickupStore, current: dict[str, object]) -> list[dict[str, object]]:
+    """The due pending mail of ``current``'s role and target, ``current`` always included."""
+    target_key = _pickup_key(current, store.state)
+    batch = [item for item in store.pending() if item["role_name"] == current["role_name"] and _pickup_due(item) and _same_pickup_target(item, store.state, target_key) and int(str(item["attempts"])) < PICKUP_ATTEMPT_LIMIT]
+    if not any(item["message_id"] == current["message_id"] for item in batch):
+        batch.append(current)
+    return batch
+
+
+def _act_time_settlement(state: StateManagementInterface, item: Mapping[str, object]) -> str | None:
+    """``None`` when ``item`` may join this doorbell; otherwise why it stays out.
+
+    An unknown visibility leaves the item pending with a typed reason for the
+    next tick; it never blocks the visible siblings of this doorbell.
+    """
+    try:
+        return _settle_invisible_role_pickup(state, item)
+    except Exception as exc:  # noqa: BLE001 -- one unknown verdict must not block visible siblings
+        logger.exception("Role pickup %s visibility unresolved at act time; mail retained", item["message_id"])
+        _record_pickup_resolution_failure(state, item, _unresolved_reason(exc))
+        return "pending_resolution"
 
 
 def _finish_pickup_batch(

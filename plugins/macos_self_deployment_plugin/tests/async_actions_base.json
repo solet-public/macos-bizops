@@ -38,6 +38,8 @@
       "action_status": "completed",
       "actions": [],
       "data": {
+        "current_release_id": null,
+        "release_pointer_stale": false,
         "router_status": {
           "active_color": "green",
           "active_instance_id": "green-instance",
@@ -46,6 +48,7 @@
         },
         "self_color": "",
         "self_instance_id": "",
+        "serving_release_id": "",
         "swap_in_progress": false
       },
       "error": null,
@@ -59,6 +62,8 @@
       "status": "rolled_back"
     },
     "swap_status": {
+      "current_release_id": null,
+      "release_pointer_stale": false,
       "router_status": {
         "active_color": "green",
         "active_instance_id": "green-instance",
@@ -67,6 +72,7 @@
       },
       "self_color": "",
       "self_instance_id": "",
+      "serving_release_id": "",
       "swap_in_progress": false
     }
   },

@@ -322,6 +322,78 @@ def test_claude_takes_the_newest_cc_file() -> None:
         _check(result.ignored_surfaces == ("cc:b-cc.json (older)",), "the older cc file is reported as ignored")
 
 
+_CLAUDE_56: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
+    ("claude-opus-5-6", "main", "effort", _ALL_EFFORTS),
+    ("claude-sonnet-5-6", "main", "effort", _ALL_EFFORTS),
+)
+
+
+def _effortless(payload: dict[str, object]) -> dict[str, object]:
+    """The same catalog with no thinking block on any entry: the shape of Claude Code's cc.badges.json."""
+    catalog = payload["catalog"]
+    assert isinstance(catalog, dict)
+    config = catalog["config"]
+    assert isinstance(config, dict)
+    models = config["models"]
+    assert isinstance(models, list)
+    for entry in models:
+        assert isinstance(entry, dict)
+        entry.pop("thinking")
+    return payload
+
+
+def test_claude_same_stamp_badges_file_never_shadows_the_full_catalog() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp)
+        stamp, stale = _NOW - timedelta(minutes=61), _NOW + timedelta(minutes=57)
+        _write_claude(home, "cc.json", _claude_file("cc", stamp, stale, 2, (*_CLAUDE_LIST, *_CLAUDE_56)))
+        _write_claude(home, "cc.badges.json", _effortless(_claude_file("cc", stamp, stale, 2, (*_CLAUDE_LIST, *_CLAUDE_56))))
+        result = harness.read_claude_harness(_context(home, _StubRunner(_ok_listing())))
+        _check(result.status == "ok" and {"claude-opus-5-6", "claude-sonnet-5-6"} <= _ids(result), "cc.badges.json sorts first on an equal fetchedAt and does not shadow the full catalog")
+        _check(_model(result, "claude-opus-5-6").efforts == _ALL_EFFORTS and _model(result, "claude-sonnet-5-6").efforts == _ALL_EFFORTS, "both 5.6 models get all five effort labels")
+        _check(result.ignored_surfaces == ("cc:cc.badges.json (no effort)",) and result.advisories == (), "the effort-less file is reported as ignored with its reason; no advisory")
+
+
+def test_claude_the_newest_list_that_carries_effort_wins() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp)
+        _write_claude(home, "a-cc.json", _effortless(_claude_file("cc", _NOW, _NOW + timedelta(hours=1), 2, (("claude-newest-no-effort", "main", "effort", _ALL_EFFORTS),))))
+        _write_claude(home, "b-cc.json", _claude_file("cc", _NOW - timedelta(hours=1), _NOW + timedelta(hours=1), 2, (("claude-middle-capable", "main", "effort", ("low",)),)))
+        _write_claude(home, "c-cc.json", _claude_file("cc", _NOW - timedelta(hours=2), _NOW + timedelta(hours=1), 2, (("claude-oldest-capable", "main", "effort", ("low",)),)))
+        result = harness.read_claude_harness(_context(home, _StubRunner(_ok_listing())))
+        _check(_ids(result) == {"claude-middle-capable"}, "the newest list that carries effort is read, not the newest list")
+        _check(result.ignored_surfaces == ("cc:a-cc.json (no effort)", "cc:c-cc.json (older)"), "the newer effort-less file and the older capable file are each reported with the reason")
+
+
+def test_claude_a_readable_list_with_no_effort_peer_is_kept_with_an_advisory() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp)
+        _write_claude(home, "cc.badges.json", _effortless(_claude_file("cc", _NOW - timedelta(hours=1), _NOW + timedelta(hours=1))))
+        result = harness.read_claude_harness(_context(home, _StubRunner(_ok_listing())))
+        _check(result.status == "ok" and len(result.models) == 12 and all(model.efforts == () for model in result.models), "availability is kept: the readable list is used with no efforts")
+        _check(any("offers any effort options" in note for note in result.advisories), "an advisory says that no readable cc list offers any effort")
+
+
+def test_claude_a_faulty_newest_file_is_not_guessed_past() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp)
+        _fresh_claude(home, name="a-cc.json", fetched=_NOW, version=3)
+        _write_claude(home, "b-cc.json", _claude_file("cc", _NOW - timedelta(hours=1), _NOW + timedelta(hours=1)))
+        result = harness.read_claude_harness(_context(home, _StubRunner(_ok_listing())))
+        _check(result.status == "unreadable" and "version 3" in result.detail, "a newest file with a version it does not understand is unreadable; an older capable list is not used in its place")
+
+
+def test_claude_an_unreadable_candidate_behind_an_effortless_newest_is_skipped_loudly() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp)
+        _write_claude(home, "a-cc.json", _effortless(_claude_file("cc", _NOW, _NOW + timedelta(hours=1), 2, (("claude-newest-no-effort", "main", "effort", _ALL_EFFORTS),))))
+        _fresh_claude(home, name="b-cc.json", fetched=_NOW - timedelta(hours=1), version=3)
+        _write_claude(home, "c-cc.json", _claude_file("cc", _NOW - timedelta(hours=2), _NOW + timedelta(hours=1), 2, (("claude-oldest-capable", "main", "effort", ("low",)),)))
+        result = harness.read_claude_harness(_context(home, _StubRunner(_ok_listing())))
+        _check(_ids(result) == {"claude-oldest-capable"} and any("version 3" in note for note in result.advisories), "the unreadable file is passed over and its version diagnostic is kept as an advisory")
+        _check(result.ignored_surfaces == ("cc:a-cc.json (no effort)", "cc:b-cc.json (unreadable)"), "each file passed over is reported with its reason")
+
+
 def test_claude_unreadable_cases() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         home = Path(tmp)
@@ -543,6 +615,11 @@ _TESTS: tuple[Callable[[], None], ...] = (
     test_claude_reads_the_cc_surface,
     test_claude_ignores_other_surfaces_and_reports_them,
     test_claude_takes_the_newest_cc_file,
+    test_claude_same_stamp_badges_file_never_shadows_the_full_catalog,
+    test_claude_the_newest_list_that_carries_effort_wins,
+    test_claude_a_readable_list_with_no_effort_peer_is_kept_with_an_advisory,
+    test_claude_a_faulty_newest_file_is_not_guessed_past,
+    test_claude_an_unreadable_candidate_behind_an_effortless_newest_is_skipped_loudly,
     test_claude_unreadable_cases,
     test_claude_empty_and_odd_entries,
     test_claude_age_is_an_advisory_not_a_refusal,

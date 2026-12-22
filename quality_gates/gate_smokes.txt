@@ -5904,3 +5904,7 @@ ananta/tests/file_locations/containment_smoke.py
 
 # Credential output boundaries: public resolver retirement and sealed helper reads
 ananta/tests/secrets_output_boundaries_smoke.py
+ananta/tests/core/actions/action_history_retention_smoke.py
+ananta/tests/core/actions/action_history_archive_smoke.py
+ananta/tests/core/actions/action_history_archive_run_smoke.py
+ananta/tests/core/actions/action_history_prune_smoke.py

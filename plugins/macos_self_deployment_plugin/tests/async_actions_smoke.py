@@ -213,6 +213,8 @@ def test_owner_order_context_and_terminal_failure() -> None:
 
 @contextmanager
 def fixture(module: ModuleType, _verb: str, *, delay: float = 0.0, failed: bool = False) -> Generator[tuple[Any, Ledger, list[int]]]:
+    import os
+
     ledger, touches = Ledger(), []
 
     def transport(result: Any) -> Any:
@@ -228,6 +230,7 @@ def fixture(module: ModuleType, _verb: str, *, delay: float = 0.0, failed: bool 
     plugin.orchestrator_ref = SimpleNamespace(async_job_manager=ledger, get_service=lambda _name: state)
     with ExitStack() as stack:
         stack.enter_context(patch.dict("os.environ", {"SOLET_NAME": "fixture"}))
+        os.environ.pop("SOLET_RELEASE_ID", None)
         client = SimpleNamespace(status=lambda: transport({"active_color": "green", "active_instance_id": "green-instance", "colors": [], "drain_entries": []}), rollback=lambda *_args: {"rolled_back": True, "active_color": "blue"})
         stack.enter_context(patch.object(plugin, "_require_client", return_value=client))
         stack.enter_context(patch.object(plugin, "_resolve_prior_target", return_value=("blue", "blue-instance")))

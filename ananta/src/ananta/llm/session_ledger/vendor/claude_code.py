@@ -13,11 +13,11 @@ Line shape (each JSONL line is one JSON object):
 * ``type=assistant`` — assistant message. ``message.content`` is a list of
   content blocks (``text``, ``tool_use``, ``thinking``).
 * ``type=system`` — system event (rare; surfaces as SYSTEM in the ledger).
+* ``type=attachment`` — an exact platform delivery notice in a queued
+  prompt becomes a MESSAGE. Other attachments are skipped.
 * ``type=permission-mode`` / ``file-history-snapshot`` / ``last-prompt`` /
-  ``attachment`` / ``summary`` / ``custom-title`` / ``agent-name`` /
-  ``bridge-session`` / ``ai-title`` — session-config noise, NOT
-  conversation. Skipped. None of these carry a ``timestamp`` field
-  because they are not events.
+  ``summary`` / ``custom-title`` / ``agent-name`` / ``bridge-session`` /
+  ``ai-title`` — skipped session metadata.
 
 ``vendor_event_id`` discipline (load-bearing for the importer's tool-call
 projection — see ``importer._maybe_project_tool_call``):
@@ -47,6 +47,9 @@ projection — see ``importer._maybe_project_tool_call``):
                                     # TOOL_RESULT: the linked toolu_... id
       "project_path": <str|None>,   # the line's cwd field
       "git_branch": <str|None>,     # the line's gitBranch field
+      "subtype": "vendor_injected" | "platform_notice", # marked user MESSAGE only
+      "origin_kind": <str>,         # vendor-injected only (see _injected_origin)
+      "notice_kind": "delivery",    # platform delivery notice only
     }
 
 The payload's ``cwd`` is preserved so the source plugin can populate
@@ -72,6 +75,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from ananta.llm.session_ledger.delivery_notice_shape import is_own_notice
 from ananta.llm.session_ledger.session_failures import record_unknown_line
 from ananta.llm.session_ledger.types import RawSessionEvent
 
@@ -207,6 +211,7 @@ class _LineContext:
     parent_uuid: str | None
     project_path: str | None
     git_branch: str | None
+    injected_origin: str | None
 
     @classmethod
     def from_data(cls, data: dict[str, Any]) -> _LineContext:
@@ -217,7 +222,29 @@ class _LineContext:
             parent_uuid=_optional_str(data.get("parentUuid")),
             project_path=_optional_str(data.get("cwd")),
             git_branch=_optional_str(data.get("gitBranch")),
+            injected_origin=_injected_origin(data),
         )
+
+
+# Claude Code declares the user lines it injects itself (measured 2026-12-02 over the local transcripts): a task
+# notification carries ``origin.kind`` "task-notification"; local-command caveats and system reminders carry
+# ``isMeta`` true and no origin kind. A user MESSAGE from such a line gets payload ``subtype`` SUBTYPE_VENDOR_INJECTED
+# and ``origin_kind`` (the kind, or "meta"); the ledger's event-embedding writer does not embed it (prb_9046eec0).
+# Every other shape is real content and stays unmarked: channel and peer messages (isMeta true with origin kind
+# "channel" / "peer"), human turns, any kind outside this measured set, and any non-dict origin or non-bool isMeta.
+SUBTYPE_VENDOR_INJECTED = "vendor_injected"
+_INJECTED_ORIGIN_KINDS = frozenset({"task-notification"})
+_META_ORIGIN_KIND = "meta"
+
+
+def _injected_origin(data: dict[str, Any]) -> str | None:
+    """The line's vendor-declared injection: its injected origin kind, ``"meta"`` for isMeta with no origin kind, else ``None``."""
+    origin = data.get("origin")
+    kind = origin.get("kind") if isinstance(origin, dict) else None
+    if isinstance(kind, str) and kind in _INJECTED_ORIGIN_KINDS:
+        return kind
+    no_origin_kind = origin is None or (isinstance(origin, dict) and "kind" not in origin)
+    return _META_ORIGIN_KIND if data.get("isMeta") is True and no_origin_kind else None
 
 
 # Top-level JSONL line types that are session-config noise, not conversation.
@@ -321,6 +348,10 @@ def parse_line_data(data: dict[str, Any]) -> Iterator[RawSessionEvent]:
     line_type = data.get("type")
     if not isinstance(line_type, str):
         raise ValueError("claude_code: line missing string 'type'")
+    if line_type == "attachment":
+        notice = _queued_delivery_notice(data.get("attachment"))
+        if notice is not None:
+            yield _build_message_event(_LineContext.from_data(data), role="user", text=notice)
     if line_type in _SKIP_LINE_TYPES:
         return
     # Unknown top-level string types are ordinary vendor drift, including
@@ -337,6 +368,17 @@ def parse_line_data(data: dict[str, Any]) -> Iterator[RawSessionEvent]:
         yield _build_system_event(data, ctx)
         return
     yield from _parse_conversation_line(data, ctx)
+
+
+def _queued_delivery_notice(attachment: object) -> str | None:
+    """Read a delivery notice from Claude Code's queued prompt attachment."""
+    if not isinstance(attachment, dict) or attachment.get("type") != "queued_command" or attachment.get("commandMode") != "prompt":
+        return None
+    origin = attachment.get("origin")
+    if not isinstance(origin, dict) or origin.get("kind") != "human" or attachment.get("humanTurn") is not True:
+        return None
+    prompt = attachment.get("prompt")
+    return prompt if isinstance(prompt, str) and is_own_notice(prompt.strip()) else None
 
 
 def _parse_conversation_line(
@@ -513,16 +555,23 @@ def _build_message_event(
     text: str,
     usage: dict[str, Any] | None = None,
 ) -> RawSessionEvent:
+    payload: dict[str, Any] = {
+        "kind": PAYLOAD_KIND_MESSAGE,
+        "role": role,
+        "text": text,
+        "project_path": ctx.project_path,
+        "git_branch": ctx.git_branch,
+        "usage": usage,
+    }
+    if role == "user" and is_own_notice(text.strip()):
+        payload["subtype"] = "platform_notice"
+        payload["notice_kind"] = "delivery"
+    elif role == "user" and ctx.injected_origin is not None:
+        payload["subtype"] = SUBTYPE_VENDOR_INJECTED
+        payload["origin_kind"] = ctx.injected_origin
     return RawSessionEvent(
         external_session_id=ctx.session_id,
-        payload={
-            "kind": PAYLOAD_KIND_MESSAGE,
-            "role": role,
-            "text": text,
-            "project_path": ctx.project_path,
-            "git_branch": ctx.git_branch,
-            "usage": usage,
-        },
+        payload=payload,
         event_at=ctx.event_at,
         vendor_event_id=ctx.line_uuid,
         vendor_parent_event_id=ctx.parent_uuid,
@@ -677,6 +726,7 @@ __all__ = [
     "PAYLOAD_KIND_SYSTEM",
     "PAYLOAD_KIND_TOOL_CALL",
     "PAYLOAD_KIND_TOOL_RESULT",
+    "SUBTYPE_VENDOR_INJECTED",
     "ClaudeCodeSessionMetadata",
     "parse_line",
     "parse_line_data",

@@ -16,7 +16,8 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from contextlib import closing
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Any, Final, NoReturn, cast
@@ -53,6 +54,7 @@ from .attend import attend
 from .client import (
     DEFAULT_JOB_TIMEOUT_S,
     DEFAULT_POLL_TIMEOUT_S,
+    LONG_POLL_REQUEST_TIMEOUT_S,
     BridgeCallError,
     BridgeClient,
     BridgeRefusedError,
@@ -64,6 +66,13 @@ from .client import (
     resolve_base_url,
     resolve_solet_name,
 )
+from .inbox_bound import (
+    BoundedInbox,
+    inbox_section,
+    load_direct_cursor,
+    role_cursor_exhausted,
+    save_direct_progress,
+)
 from .spool import (
     WATCH_SESSION_ID_ENV,
     WATCH_SESSION_LABEL_ENV,
@@ -71,6 +80,7 @@ from .spool import (
     read_watch_marks,
     resolve_watch_instance_id,
     spool_append,
+    watch_instance_digest,
     watch_marks_path,
     watch_pairing_path,
     watch_singleton_lock_path,
@@ -84,7 +94,7 @@ from .wake import wake
 # a blip, not a stall; the loop is silent while waiting, so it wakes no model.
 WATCH_RECONNECT_DELAY_S: Final[float] = 2.0
 # The events long-poll holds ~25s server-side; give the HTTP client margin.
-WATCH_REQUEST_TIMEOUT_S: Final[float] = 35.0
+WATCH_REQUEST_TIMEOUT_S: Final[float] = LONG_POLL_REQUEST_TIMEOUT_S
 # Heartbeat re-register cadence, field-observed on a live deployment: the peer
 # BINDING can be dropped server-side (post-swap purge, registry eviction) while
 # the BRIDGE stays healthy and keeps answering the events long-poll with empty
@@ -241,8 +251,9 @@ def _run(
     fn: Callable[[BridgeClient], dict[str, Any]],
     *,
     propagate_timeout: bool = False,
+    open_bridge: bool = True,
 ) -> dict[str, Any]:
-    """Open a bridge for THIS solet, run ``fn`` against it, map failures.
+    """Run ``fn`` against this solet's bridge and map failures.
 
     ``propagate_timeout`` re-raises ``BridgeResultTimeoutError`` instead of
     dying on it, for the one caller that has something better to say than the
@@ -254,10 +265,11 @@ def _run(
     except (SoletNotRunningError, SoletIdentityError) as exc:
         _die(str(exc), ExitCodes.CONNECTION_ERROR)
     try:
-        with BridgeClient(
+        client = BridgeClient(
             base_url,
-            caller_agent_session_id=_caller_agent_session_id(),
-        ) as client:
+            caller_agent_session_id=_caller_agent_session_id() if open_bridge else "",
+        )
+        with client if open_bridge else closing(client):
             return fn(client)
     except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
         _die(f"cannot reach the solet bridge at {base_url}: {exc}", ExitCodes.CONNECTION_ERROR)
@@ -504,6 +516,15 @@ def result(action_id: str, wait: bool, timeout_s: float) -> None:
 
 
 @cli.command()
+@click.argument("asker")
+@click.argument("token")
+def wait_asker_change(asker: str, token: str) -> None:
+    """Wait up to 25 seconds for ASKER's change. TOKEN is JSON from list_sessions."""
+    previous = _parse_json_args(token)
+    _emit(_run(lambda client: client.wait_asker_change(asker, previous), open_bridge=False))
+
+
+@cli.command()
 def health() -> None:
     """Report bridge reachability AND action-path liveness.
 
@@ -544,7 +565,7 @@ def _consumed_page_coverage(data: dict[str, Any], section: str) -> dict[str, Any
     type=int,
     default=WATCH_INBOX_DRAIN_LIMIT,
     show_default=True,
-    help="Page size per fetch.",
+    help="Page size per fetch; an ordinary read still emits at most 50 entries in all.",
 )
 @click.option("--observer", is_flag=True, help="Observe pending inbox state without display acknowledgement.")
 @click.option(
@@ -568,7 +589,7 @@ def _consumed_page_coverage(data: dict[str, Any], section: str) -> dict[str, Any
     ),
 )
 def inbox(limit: int, observer: bool, include_covered: bool, since: str | None) -> None:
-    """Read THIS session's full durable inbox — BOTH sections, merged.
+    """Read THIS session's durable inbox — BOTH sections, merged.
 
     MSG-04: `peer_inbox` returns two independently-paged sections —
     ``entries`` (addressed to this instance) and ``role_entries`` (addressed
@@ -576,26 +597,44 @@ def inbox(limit: int, observer: bool, include_covered: bool, since: str | None) 
     preferred task-assignment tool, delivers there). A caller hand-parsing
     the raw ``solet-bridge call ... peer_inbox`` JSON routinely reads only
     ``entries`` and never learns the other half exists, silently missing
-    every role-addressed dispatch. This command drains both sections to
-    exhaustion — reusing the exact per-section paging algorithms `solet-bridge
-    watch` already proved correct. Without ``--since`` both sections page
-    backward from their newest rows. ``--since`` and ``--include-covered`` must
-    be used together; the direct section pages forward with its opaque tie-safe cursor while the role section keeps its
-    independent backward cursor under the fixed horizon. The results are
-    merged into one chronological feed, so there is no field left to forget.
+    every role-addressed dispatch. The results are merged into one
+    chronological feed, so there is no field left to forget.
 
-    Exits non-zero, and marks ``"complete": false`` in the JSON, if either
-    section could not be fully drained or the role section reported its own
-    fault (``role_section_status: "error"``): printing a partial feed that
-    LOOKS like the whole inbox is the exact failure this command exists to
-    close, so it never does that silently. With ``--since`` that includes a
-    role page whose ``role_since_created_at`` echo is null or differs from the
-    horizon sent (an older server that ignored it): the error is
+    The ordinary read (no flags) returns only mail this session has not been
+    shown, at most 50 entries and 200,000 bytes per call (iss_25088d8b; it
+    used to re-emit the whole direct history every call). Direct rows are read
+    forward from this session's stored tie-safe cursor, which moves only after
+    the output is flushed and only past the last emitted row; role pages are
+    acknowledged only when every row on them was emitted, so unshown role mail
+    keeps no read receipt. While anything remains, ``complete`` is false,
+    ``continuation`` says which section has more, the exit status is 0 and
+    stderr says to repeat ``solet-bridge inbox`` until ``complete`` is true.
+    One entry larger than half the byte bound comes back alone and whole,
+    named in ``bounded.oversized``.
+
+    ``--observer`` drains both sections to exhaustion and acknowledges
+    nothing, reusing the per-section paging algorithms `solet-bridge watch`
+    already proved correct. Without ``--since`` both sections page backward
+    from their newest rows. ``--since`` and ``--include-covered`` must be used
+    together; the direct section pages forward with its opaque tie-safe cursor
+    while the role section keeps its independent backward cursor under the
+    fixed horizon.
+
+    Exits non-zero, and marks ``"complete": false`` in the JSON, if a section
+    could not be read or drained or the role section reported its own fault
+    (``role_section_status: "error"``): printing a partial feed that LOOKS
+    like the whole inbox is the exact failure this command exists to close,
+    so it never does that silently. With ``--since`` that includes a role page
+    whose ``role_since_created_at`` echo is null or differs from the horizon
+    sent (an older server that ignored it): the error is
     ``role_since_not_applied`` and the set is never presented as bounded.
 
-    ``since_applied`` (set only with ``--since``) says what each section
-    applied: ``direct`` is the client-side stop mark, ``role`` the server's
-    echo. ``role_read_coverage`` is the first role page's per-role account of
+    ``since_applied`` says what each section applied. With ``--since``,
+    ``direct`` is the client-side stop mark and ``role`` the server's echo. On
+    an ordinary read from a stored direct cursor, ``direct`` is the
+    ``created_at`` of the last direct row this session was shown and ``role``
+    is null, so an empty ordinary read is never mistaken for an empty
+    mailbox. ``role_read_coverage`` is the first role page's per-role account of
     the rows its covered-mark floor and read receipts hid (counts only).
 
     Also worth knowing while reading mail here: a DIRECT ``peer_send`` to
@@ -616,137 +655,69 @@ def inbox(limit: int, observer: bool, include_covered: bool, since: str | None) 
             f"inbox needs the caller's session id: export {WATCH_SESSION_ID_ENV} (the claude-<name> launcher and fleet functions do this)",
             ExitCodes.UNKNOWN_ERROR,
         )
-
-    fault: dict[str, str] = {}
-    page_tokens: list[str] = []
-    role_pages: list[dict[str, Any]] = []
-    direct_coverage: list[dict[str, Any]] = []
-    role_coverage: list[dict[str, Any]] = []
-
-    def _fn(client: BridgeClient) -> dict[str, Any]:
-        registration_recovery = _InboxRegistrationRecovery()
-
-        def _fetch(
-            after: str | None,
-            role_after: str | None,
-            *,
-            observe: bool,
-            covered: bool = False,
-            role_page: bool = False,
-            direct_since: bool = False,
-            since_cursor: str | None = None,
-        ) -> dict[str, Any]:
-            data = _one_shot_peer_inbox_page(
-                client,
-                agent_session_id,
-                limit,
-                after=after,
-                role_after=role_after,
-                observer=observe,
-                include_covered=covered,
-                since=(role_horizon if since is not None and (role_page or (direct_since and since_cursor is None)) else None),
-                since_cursor=since_cursor,
-                registration_recovery=registration_recovery,
-            )
-            if role_page:
-                role_pages.append(data)
-                role_coverage.append(_consumed_page_coverage(data, "role"))
-            else:
-                direct_coverage.append(_consumed_page_coverage(data, "direct"))
-            status = data.get("role_section_status")
-            if status == "error" and "role" not in fault:
-                fault["role"] = str(
-                    data.get("role_section_error") or "role section reported an error with no message",
-                )
-            if role_page and since is not None:
-                horizon_fault = _role_horizon_fault(data, role_horizon)
-                if horizon_fault and "role" not in fault:
-                    fault["role"] = horizon_fault
-            if covered and data.get("role_floor_applied") is True and "role" not in fault:
-                fault["role"] = "include_covered page came back floored (role_floor_applied=true): the server predates the include_covered fix and needs a deploy, or the route dropped the parameter"
-            token = data.get("role_read_page_token")
-            if not observe and isinstance(token, str) and token:
-                page_tokens.append(token)
-            return data
-
-        if since is None:
-            direct_entries, _, direct_exhausted = _drain_instance_section(
-                lambda after, role_after: _fetch(after, role_after, observe=True),
-                role_horizon,
-                seeding=False,
-            )
-        else:
-            direct_entries, _, direct_exhausted = _drain_instance_since_section(
-                lambda cursor: _fetch(
-                    None,
-                    None,
-                    observe=True,
-                    direct_since=True,
-                    since_cursor=cursor,
-                ),
-            )
-        role_entries, _, role_exhausted = _drain_role_section(
-            lambda after, role_after: _fetch(
-                after,
-                role_after,
-                observe=observer,
-                covered=include_covered,
-                role_page=True,
+    if observer:
+        payload = _run(
+            lambda client: _exhaustive_inbox(
+                _InboxReader(client, agent_session_id, limit, role_horizon=role_horizon, check_role_horizon=since is not None),
+                since=since,
+                include_covered=include_covered,
             ),
-            role_horizon,
-            seeding=False,
         )
-        merged = sorted(
-            [{**entry, "section": "direct"} for entry in direct_entries] + [{**entry, "section": "role"} for entry in role_entries],
-            key=_entry_created_at,
-        )
-        role_ok = "role" not in fault
-        return {
-            "messages": merged,
-            "direct_count": len(direct_entries),
-            "role_count": len(role_entries),
-            "direct_exhausted": direct_exhausted,
-            "role_exhausted": role_exhausted,
-            "role_section_status": "ok" if role_ok else "error",
-            "role_section_error": fault.get("role"),
-            "since_applied": _since_applied(role_horizon, role_pages) if since is not None else None,
-            "role_read_coverage": role_pages[0].get("role_read_coverage") if role_pages else None,
-            "read_coverage": {
-                "direct_pages": direct_coverage,
-                "role_pages": role_coverage,
-                "complete_semantics": "drain_exhaustion_within_requested_scope",
-                "range_semantics": "returned_rows_only",
-                "outside_query": "unknown",
-                "human_read": "unknown",
-                "unread_count": None,
-            },
-            "complete": direct_exhausted and role_exhausted and role_ok,
-        }
+        _emit(payload)
+        _flush_inbox_output()
+        _finish_inbox(payload)
+        return
+    cursor_path = _inbox_direct_cursor_path(agent_session_id)
+    reads: list[BoundedInbox] = []
 
-    payload = _run(_fn)
+    def _bounded(client: BridgeClient) -> dict[str, Any]:
+        read = BoundedInbox(_InboxReader(client, agent_session_id, limit), load_direct_cursor(cursor_path), WATCH_INBOX_MAX_PAGES)
+        reads.append(read)
+        return read.run()
+
+    payload = _run(_bounded)
     _emit(payload)
     # Output is the boundary.  A partial write or flush failure raises before
-    # this point, preserving all pending pages for a later retry.
+    # this point, so neither the direct cursor nor any role page moves.
     _flush_inbox_output()
-    if not observer:
-        for token in page_tokens:
-            try:
-                _run(
-                    lambda client, page_token=token: _one_shot_ack_role_read_page(
-                        client,
-                        agent_session_id,
-                        page_token,
-                    ),
-                )
-            except SystemExit:
-                click.echo("solet-bridge inbox: output succeeded but role page acknowledgement failed.", err=True)
-                raise
-    if not payload.get("complete", False):
+    cursor_saved = save_direct_progress(cursor_path, reads[0].committed_cursor())
+    _ack_role_pages(agent_session_id, reads[0].tokens)
+    if not cursor_saved:
+        raise SystemExit(int(ExitCodes.OS_ERROR))
+    _finish_inbox(payload)
+
+
+def _ack_role_pages(agent_session_id: str, page_tokens: list[str]) -> None:
+    """Acknowledge each emitted role page, only after its output was flushed."""
+    for token in page_tokens:
+        try:
+            _run(
+                lambda client, page_token=token: _one_shot_ack_role_read_page(
+                    client,
+                    agent_session_id,
+                    page_token,
+                ),
+            )
+        except SystemExit:
+            click.echo("solet-bridge inbox: output succeeded but role page acknowledgement failed.", err=True)
+            raise
+
+
+def _finish_inbox(payload: dict[str, Any]) -> None:
+    """Exit 0 when complete or resumably bounded; non-zero on a partial drain."""
+    if payload.get("complete", False):
+        return
+    if payload.get("continuation") is not None and payload.get("role_section_status") == "ok":
         click.echo(
-            "solet-bridge inbox: DID NOT fully drain — treat this as a PARTIAL read, not the whole inbox (see role_section_status / *_exhausted above).",
+            "solet-bridge inbox: bounded read: more mail remains (see continuation); repeat solet-bridge inbox until complete is true.",
             err=True,
         )
-        raise SystemExit(int(ExitCodes.EXTERNAL_ERROR))
+        return
+    click.echo(
+        "solet-bridge inbox: DID NOT fully drain — treat this as a PARTIAL read, not the whole inbox (see role_section_status / *_exhausted above).",
+        err=True,
+    )
+    raise SystemExit(int(ExitCodes.EXTERNAL_ERROR))
 
 
 @cli.command("send-by-name")
@@ -1314,13 +1285,6 @@ def _drain_inbox(client: BridgeClient, spool: Path | None, marks_path: Path) -> 
     )
 
 
-def _inbox_section(page: dict[str, Any], section: str) -> list[Any]:
-    items = page.get(section, [])
-    if not isinstance(items, list):
-        raise BridgeCallError(f"inbox section {section!r} malformed: {page!r}")
-    return items
-
-
 PEER_ACK_ROLE_READ_PAGE_PROCESS_KEY: Final[str] = "plugin::agent_messaging_plugin::peer_ack_role_read_page"
 
 
@@ -1442,6 +1406,148 @@ def _one_shot_ack_role_read_page(
     return data
 
 
+@dataclass
+class _InboxReader:
+    """One ``inbox`` invocation's page reads: retry window, section faults, coverage."""
+
+    client: BridgeClient
+    agent_session_id: str
+    limit: int
+    role_horizon: str = ""
+    check_role_horizon: bool = False
+    recovery: _InboxRegistrationRecovery = field(default_factory=_InboxRegistrationRecovery)
+    fault: dict[str, str] = field(default_factory=lambda: {})
+    role_pages: list[dict[str, Any]] = field(default_factory=lambda: [])
+    direct_coverage: list[dict[str, Any]] = field(default_factory=lambda: [])
+    role_coverage: list[dict[str, Any]] = field(default_factory=lambda: [])
+
+    def fetch(
+        self,
+        after: str | None,
+        role_after: str | None,
+        *,
+        observe: bool,
+        covered: bool = False,
+        role_page: bool = False,
+        since: str | None = None,
+        since_cursor: str | None = None,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        data = _one_shot_peer_inbox_page(
+            self.client,
+            self.agent_session_id,
+            self.limit if limit is None else limit,
+            after=after,
+            role_after=role_after,
+            observer=observe,
+            include_covered=covered,
+            since=since,
+            since_cursor=since_cursor,
+            registration_recovery=self.recovery,
+        )
+        if role_page:
+            self.role_pages.append(data)
+            self.role_coverage.append(_consumed_page_coverage(data, "role"))
+        else:
+            self.direct_coverage.append(_consumed_page_coverage(data, "direct"))
+        if data.get("role_section_status") == "error":
+            self.fault.setdefault("role", str(data.get("role_section_error") or "role section reported an error with no message"))
+        horizon_fault = _role_horizon_fault(data, self.role_horizon) if role_page and self.check_role_horizon else None
+        if horizon_fault:
+            self.fault.setdefault("role", horizon_fault)
+        if covered and data.get("role_floor_applied") is True:
+            self.fault.setdefault(
+                "role",
+                "include_covered page came back floored (role_floor_applied=true): the server predates the include_covered fix and needs a deploy, or the route dropped the parameter",
+            )
+        return data
+
+    def payload(
+        self,
+        direct_entries: list[Any],
+        role_entries: list[Any],
+        *,
+        direct_exhausted: bool,
+        role_exhausted: bool,
+        since_applied: dict[str, str | None] | None,
+    ) -> dict[str, Any]:
+        """The merged chronological feed with its section and coverage account."""
+        merged = sorted(
+            [{**entry, "section": "direct"} for entry in direct_entries] + [{**entry, "section": "role"} for entry in role_entries],
+            key=_entry_created_at,
+        )
+        role_ok = "role" not in self.fault
+        return {
+            "messages": merged,
+            "direct_count": len(direct_entries),
+            "role_count": len(role_entries),
+            "direct_exhausted": direct_exhausted,
+            "role_exhausted": role_exhausted,
+            "role_section_status": "ok" if role_ok else "error",
+            "role_section_error": self.fault.get("role"),
+            "since_applied": since_applied,
+            "role_read_coverage": self.role_pages[0].get("role_read_coverage") if self.role_pages else None,
+            "read_coverage": {
+                "direct_pages": self.direct_coverage,
+                "role_pages": self.role_coverage,
+                "complete_semantics": "drain_exhaustion_within_requested_scope",
+                "range_semantics": "returned_rows_only",
+                "outside_query": "unknown",
+                "human_read": "unknown",
+                "unread_count": None,
+            },
+            "complete": direct_exhausted and role_exhausted and role_ok,
+        }
+
+
+def _exhaustive_inbox(reader: _InboxReader, *, since: str | None, include_covered: bool) -> dict[str, Any]:
+    """The observer read: both sections drained to exhaustion, nothing acknowledged."""
+    if since is None:
+        direct_entries, _, direct_exhausted = _drain_instance_section(
+            lambda after, role_after: reader.fetch(after, role_after, observe=True),
+            "",
+            seeding=False,
+        )
+    else:
+        direct_entries, _, direct_exhausted = _drain_instance_since_section(
+            lambda cursor: reader.fetch(
+                None,
+                None,
+                observe=True,
+                since=reader.role_horizon if cursor is None else None,
+                since_cursor=cursor,
+            ),
+        )
+    role_entries, _, role_exhausted = _drain_role_section(
+        lambda after, role_after: reader.fetch(
+            after,
+            role_after,
+            observe=True,
+            covered=include_covered,
+            role_page=True,
+            since=reader.role_horizon if since is not None else None,
+        ),
+        reader.role_horizon,
+        seeding=False,
+    )
+    return reader.payload(
+        direct_entries,
+        role_entries,
+        direct_exhausted=direct_exhausted,
+        role_exhausted=role_exhausted,
+        since_applied=_since_applied(reader.role_horizon, reader.role_pages) if since is not None else None,
+    )
+
+
+def _inbox_direct_cursor_path(agent_session_id: str) -> Path:
+    """Where this session's ordinary read keeps its direct cursor."""
+    try:
+        solet_name = resolve_solet_name()
+    except (SoletNotRunningError, SoletIdentityError) as exc:
+        _die(str(exc), ExitCodes.CONNECTION_ERROR)
+    return get_runtime_dir(solet_name) / f"{solet_name}.inbox-{watch_instance_digest(agent_session_id)}.direct-cursor"
+
+
 def _horizon_mark(since: str) -> str:
     """``--since`` as the naive-UTC ISO mark ``_drain_role_section`` compares against."""
     try:
@@ -1498,7 +1604,7 @@ def _drain_instance_since_section(
     entries: list[Any] = []
     for _ in range(WATCH_INBOX_MAX_PAGES):
         page = fetch_page(since_cursor)
-        entries.extend(_inbox_section(page, "entries"))
+        entries.extend(inbox_section(page, "entries"))
         if page.get("instance_exhausted") is True:
             return entries, since_cursor or "", True
         next_cursor = page.get("next_since_cursor")
@@ -1525,7 +1631,7 @@ def _drain_instance_section(
     newest = mark
     for _ in range(WATCH_INBOX_MAX_PAGES):
         page = fetch_page(after, None)
-        entries = _inbox_section(page, "entries")
+        entries = inbox_section(page, "entries")
         if not entries:
             break
         newest = max(newest, _entry_created_at(entries[0]))
@@ -1547,11 +1653,6 @@ def _drain_instance_section(
     return fresh, newest, True
 
 
-def _role_cursor_exhausted(cursor: object, role_after: str | None) -> bool:
-    """No cursor, or one that does not advance past ``role_after``."""
-    return not isinstance(cursor, str) or not cursor or cursor == role_after
-
-
 def _drain_role_section(
     fetch_page: _PageFetcher,
     mark: str,
@@ -1570,7 +1671,7 @@ def _drain_role_section(
     newest = mark
     for _ in range(WATCH_INBOX_MAX_PAGES):
         page = fetch_page(None, role_after)
-        entries = _inbox_section(page, "role_entries")
+        entries = inbox_section(page, "role_entries")
         if not entries:
             break
         newest = max(newest, _entry_created_at(entries[0]))
@@ -1583,7 +1684,7 @@ def _drain_role_section(
         if len(newer) < len(entries):
             break
         cursor = page.get("next_role_cursor")
-        if _role_cursor_exhausted(cursor, role_after):
+        if role_cursor_exhausted(cursor, role_after):
             # No token, or a token that does not ADVANCE. A non-advancing cursor
             # would otherwise re-serve the same page until the page bound, and
             # every one of those entries is still "newer than the mark", so the

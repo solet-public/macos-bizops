@@ -1,0 +1,3 @@
+# prb_0dec6c5b (chg_027e7e94, upl_aed4d7e926774a6a95a43f65af34474e): the importer's two duplicate lookups filter on the
+# unique external-id index instead of the unindexed vendor id. Offline fake state service, about 1 s.
+ananta/tests/llm/session_ledger/event_lookup_by_external_id_smoke.py

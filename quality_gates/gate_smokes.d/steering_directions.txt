@@ -1,0 +1,2 @@
+# Steering quiz reference answers and fixture execution.
+plugins/agent_messaging_plugin/tests/steering_directions_smoke.py

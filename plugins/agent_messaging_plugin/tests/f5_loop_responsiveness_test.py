@@ -162,7 +162,13 @@ def configure_vector(plugin: Any, backend: SlowBackend, stack: ExitStack) -> Non
 
 def configure_seed(plugin: Any, backend: SlowBackend, stack: ExitStack) -> None:
     plugin._release_worker = SimpleNamespace(start=backend, stop=backend)
+    plugin._verify_status_reader = SimpleNamespace(stop=Mock())
     backend.value = True
+
+
+def configure_session_bridge(plugin: Any, backend: SlowBackend, stack: ExitStack) -> None:
+    plugin._drain_lock = threading.Lock()
+    plugin._drain_executor = None
 
 
 CONFIGURERS: dict[str, Callable[[Any, SlowBackend, ExitStack], None]] = {
@@ -177,6 +183,7 @@ CONFIGURERS: dict[str, Callable[[Any, SlowBackend, ExitStack], None]] = {
     "pgvector_service_plugin": configure_vector,
     "rds_pgvector_service_plugin": configure_vector,
     "seed_factory_plugin": configure_seed,
+    "session_bridge_plugin": configure_session_bridge,
 }
 IMMEDIATE_STARTS = {"discord_plugin", "signal_plugin"}
 JOINING_PLUGINS = {
@@ -294,7 +301,8 @@ class LoopResponsivenessTest(unittest.IsolatedAsyncioTestCase):
         module, plugin = load("actr_memory_plugin")
         cls = getattr(module, CLASSES["actr_memory_plugin"])
         methods = [name for name in vars(cls) if name.endswith("_async")]
-        self.assertEqual(len(methods), 31)
+        # The vector population action adds populate_memory_vectors_async to the facade.
+        self.assertEqual(len(methods), 32)
         for method in methods:
             arguments = {
                 key: {"ids": ["memory-1"], "compacted_event_count": 2, "params": {"parameters": {}}, "state": {"session_id": "session", "flow_id": "flow"}}.get(key, f"argument-{key}") for key, parameter in inspect.signature(getattr(plugin, method)).parameters.items() if parameter.default is inspect.Parameter.empty

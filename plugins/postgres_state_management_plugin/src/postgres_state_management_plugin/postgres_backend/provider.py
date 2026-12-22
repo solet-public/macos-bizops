@@ -19,6 +19,7 @@ from ananta.interfaces.state_provider_interface import (
 )
 from ananta.types.column_types import ColumnType
 from ananta.types.schema_types import ColumnDefinition, SchemaDefinition
+from ananta.utils.postgres_text import sanitize_postgres_text
 from psycopg import sql
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
@@ -79,11 +80,9 @@ def _strip_nul_chars(value: Any) -> Any:
     (Codex 2026-06-20 BLOCKER).
     """
     if isinstance(value, str):
-        return value.replace("\x00", "")
+        return sanitize_postgres_text(value)
     if isinstance(value, dict):
-        return {
-            _strip_nul_chars(k): _strip_nul_chars(v) for k, v in value.items()
-        }
+        return {_strip_nul_chars(k): _strip_nul_chars(v) for k, v in value.items()}
     if isinstance(value, list):
         return [_strip_nul_chars(item) for item in value]
     if isinstance(value, tuple):
@@ -111,7 +110,7 @@ def _serialize_value_for_sql(value: Any) -> Any:
     elif isinstance(value, str):
         # PostgreSQL TEXT columns cannot contain NUL (0x00) bytes.
         # Parallel to the session_ledger repository-seam strip (merge 35bc88ac).
-        return value.replace("\x00", "") if "\x00" in value else value
+        return sanitize_postgres_text(value)
     elif isinstance(value, int | float | bool):
         return value
     elif isinstance(value, datetime | date):
@@ -125,7 +124,7 @@ def _serialize_value_for_sql(value: Any) -> Any:
         return json.dumps(_serialize_for_json(_strip_nul_chars(value)))
     else:
         rendered = str(value)
-        return rendered.replace("\x00", "") if "\x00" in rendered else rendered
+        return sanitize_postgres_text(rendered)
 
 
 def serialize_value_for_txn(value: Any) -> Any:
@@ -180,17 +179,14 @@ def _build_dict_op_clause(
         return sql.SQL("{} IS NOT NULL").format(ident), []
     if op in _COMPARISON_OPERATORS:
         if "value" not in val:
-            raise ValueError(
-                f"filter op {op!r} for column {col!r} requires a 'value'"
-            )
+            raise ValueError(f"filter op {op!r} for column {col!r} requires a 'value'")
         clause = sql.SQL("{} {} {}").format(
-            ident, _COMPARISON_OPERATORS[op], sql.Placeholder(),
+            ident,
+            _COMPARISON_OPERATORS[op],
+            sql.Placeholder(),
         )
         return clause, [ser(val["value"])]
-    raise ValueError(
-        f"unsupported filter op {op!r} for column {col!r}; expected "
-        "'is_null', 'is_not_null', 'lt', 'lte', 'gt', or 'gte'"
-    )
+    raise ValueError(f"unsupported filter op {op!r} for column {col!r}; expected 'is_null', 'is_not_null', 'lt', 'lte', 'gt', or 'gte'")
 
 
 # Sanctioned single-scalar aggregate keywords for ``build_aggregate_query``.
@@ -221,9 +217,7 @@ def _build_aggregate_expr(op: str, column: str | None) -> sql.Composable:
         return sql.SQL("COUNT(*)")
     keyword = _AGGREGATE_KEYWORDS.get(op)
     if keyword is None:
-        raise ValueError(
-            f"unsupported aggregate op {op!r}; expected 'count', 'max', or 'min'"
-        )
+        raise ValueError(f"unsupported aggregate op {op!r}; expected 'count', 'max', or 'min'")
     if not isinstance(column, str) or not column:
         raise ValueError(f"{op} aggregate requires a non-empty 'column'")
     return sql.SQL("{}({})").format(keyword, sql.Identifier(column))
@@ -264,11 +258,7 @@ class PostgresProvider(StateProviderInterface):
         # Mapping of full_table_name -> id_prefix for ID generation
         self._table_id_prefixes: dict[str, str] = {}
 
-        logger.debug(
-            f"PostgresProvider created (not yet initialized) with host={config.host}, "
-            f"port={config.port}, database={config.database}, pg_schema={config.pg_schema}, "
-            f"_initialized={self._initialized}"
-        )
+        logger.debug(f"PostgresProvider created (not yet initialized) with host={config.host}, port={config.port}, database={config.database}, pg_schema={config.pg_schema}, _initialized={self._initialized}")
 
     def _get_connection_string(self) -> str:
         """
@@ -279,15 +269,7 @@ class PostgresProvider(StateProviderInterface):
         """
         # Set search_path to include the configured schema so unqualified table references work
         search_path = f"{self.config.schema_name},public"
-        return (
-            f"host={self.config.host} "
-            f"port={self.config.port} "
-            f"dbname={self.config.database} "
-            f"user={self.config.user} "
-            f"password={self.config.password} "
-            f"connect_timeout={self.config.connection_timeout} "
-            f"options=-csearch_path={search_path}"
-        )
+        return f"host={self.config.host} port={self.config.port} dbname={self.config.database} user={self.config.user} password={self.config.password} connect_timeout={self.config.connection_timeout} options=-csearch_path={search_path}"
 
     def initialize(self) -> None:
         """
@@ -296,9 +278,7 @@ class PostgresProvider(StateProviderInterface):
         Raises:
             psycopg.OperationalError: If connection fails
         """
-        logger.debug(
-            f"PostgresProvider.initialize() called, current _initialized={self._initialized}"
-        )
+        logger.debug(f"PostgresProvider.initialize() called, current _initialized={self._initialized}")
         if self._initialized:
             return
 
@@ -363,11 +343,7 @@ class PostgresProvider(StateProviderInterface):
     def _create_schema(self) -> None:
         """Create schema if not exists."""
         with self.get_connection() as conn, conn.cursor() as cur:
-            cur.execute(
-                sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(
-                    sql.Identifier(self.config.schema_name)
-                )
-            )
+            cur.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(self.config.schema_name)))
             # Autocommit enabled - no explicit commit needed
             logger.debug(f"Schema '{self.config.schema_name}' ensured")
 
@@ -408,9 +384,7 @@ class PostgresProvider(StateProviderInterface):
             raise RuntimeError("PostgresProvider not initialized. Call initialize() first.")
 
         if not self._pool:
-            raise RuntimeError(
-                "PostgreSQL connection pool not available. PostgreSQL server may not be running."
-            )
+            raise RuntimeError("PostgreSQL connection pool not available. PostgreSQL server may not be running.")
 
         conn = self._pool.getconn()
         try:
@@ -445,9 +419,7 @@ class PostgresProvider(StateProviderInterface):
             raise RuntimeError("PostgresProvider not initialized. Call initialize() first.")
 
         if not self._pool:
-            raise RuntimeError(
-                "PostgreSQL connection pool not available. PostgreSQL server may not be running."
-            )
+            raise RuntimeError("PostgreSQL connection pool not available. PostgreSQL server may not be running.")
 
         conn = self._pool.getconn()
         try:
@@ -500,9 +472,7 @@ class PostgresProvider(StateProviderInterface):
         full_table_name = build_table_name(namespace, table)
         col_parts = self._build_column_definitions(columns, table)
 
-        create_sql = sql.SQL("CREATE TABLE IF NOT EXISTS {} ({})").format(
-            sql.Identifier(self.config.schema_name, full_table_name), sql.SQL(", ").join(col_parts)
-        )
+        create_sql = sql.SQL("CREATE TABLE IF NOT EXISTS {} ({})").format(sql.Identifier(self.config.schema_name, full_table_name), sql.SQL(", ").join(col_parts))
 
         with self.get_connection() as conn, conn.cursor() as cur:
             cur.execute(create_sql)
@@ -596,10 +566,7 @@ class PostgresProvider(StateProviderInterface):
         """
         with self.get_connection() as conn, conn.cursor() as cur:
             cur.execute(_OWNERSHIP_TABLE_DDL)
-            cur.execute(
-                "SELECT plugin_namespace, table_name, schema_snapshot_json "
-                "FROM platform__plugin_schema_ownership WHERE status = 'active'"
-            )
+            cur.execute("SELECT plugin_namespace, table_name, schema_snapshot_json FROM platform__plugin_schema_ownership WHERE status = 'active'")
             rows = cur.fetchall()
 
         for row in rows:
@@ -618,9 +585,7 @@ class PostgresProvider(StateProviderInterface):
             len(rows),
         )
 
-    def _build_column_definitions(
-        self, columns: dict[str, ColumnType | str | ColumnDefinition], table: str
-    ) -> list[sql.Composed]:
+    def _build_column_definitions(self, columns: dict[str, ColumnType | str | ColumnDefinition], table: str) -> list[sql.Composed]:
         """Build SQL column definitions from column specs."""
         col_parts = []
         for col_name, col_definition in columns.items():
@@ -631,9 +596,7 @@ class PostgresProvider(StateProviderInterface):
             col_parts.append(sql.SQL("{} {}").format(sql.Identifier(col_name), sql.SQL(column_sql)))  # type: ignore[arg-type]
         return col_parts
 
-    def _resolve_column_sql(
-        self, col_name: str, col_definition: ColumnType | str | ColumnDefinition
-    ) -> str:
+    def _resolve_column_sql(self, col_name: str, col_definition: ColumnType | str | ColumnDefinition) -> str:
         """Resolve a column definition to SQL type string."""
         if isinstance(col_definition, ColumnType):
             return self._column_type_to_sql(col_name, col_definition)
@@ -666,11 +629,7 @@ class PostgresProvider(StateProviderInterface):
         parts = column_sql.split(None, 1)
         column_sql = parts[1] if len(parts) > 1 else self._fallback_type_sql(col_def)
 
-        if (
-            col_def.type == ColumnType.DATETIME
-            and col_name in {"created_at", "updated_at"}
-            and col_def.default is None
-        ):
+        if col_def.type == ColumnType.DATETIME and col_name in {"created_at", "updated_at"} and col_def.default is None:
             return f"{get_postgres_type(col_def.type)} DEFAULT (NOW() AT TIME ZONE 'UTC')"
         return column_sql
 
@@ -820,9 +779,7 @@ class PostgresProvider(StateProviderInterface):
             # Serialize datetime objects for JSON compatibility
             return [_serialize_for_json(row) for row in results]
 
-    def _build_cursor_clause(
-        self, order_columns: tuple[str, ...], direction: str
-    ) -> sql.Composable:
+    def _build_cursor_clause(self, order_columns: tuple[str, ...], direction: str) -> sql.Composable:
         """Row-value comparison clause for the ``after`` cursor.
 
         The comparison operator (``>`` ascending, ``<`` descending) is a
@@ -831,12 +788,8 @@ class PostgresProvider(StateProviderInterface):
         ``sql.Identifier``. The caller appends the ``after`` values to
         ``params`` in ``order_columns`` order to match the placeholders here.
         """
-        cols_csv = sql.SQL(", ").join(
-            sql.Identifier(col) for col in order_columns
-        )
-        placeholders = sql.SQL(", ").join(
-            sql.Placeholder() for _ in order_columns
-        )
+        cols_csv = sql.SQL(", ").join(sql.Identifier(col) for col in order_columns)
+        placeholders = sql.SQL(", ").join(sql.Placeholder() for _ in order_columns)
         if direction == "asc":
             return sql.SQL("({}) > ({})").format(cols_csv, placeholders)
         return sql.SQL("({}) < ({})").format(cols_csv, placeholders)
@@ -878,9 +831,7 @@ class PostgresProvider(StateProviderInterface):
         Every column is rendered via ``sql.Identifier``; every value via
         ``sql.Placeholder``; the operator keywords are compile-time literals.
         """
-        ser: Callable[[Any], Any] = (
-            serialize if serialize is not None else (lambda value: value)
-        )
+        ser: Callable[[Any], Any] = serialize if serialize is not None else (lambda value: value)
         clauses: list[sql.Composable] = []
         params: list[Any] = []
         for col, val in conditions.items():
@@ -890,14 +841,10 @@ class PostgresProvider(StateProviderInterface):
                 clauses.append(clause)
                 params.extend(extra)
             elif isinstance(val, (list, tuple)):
-                clauses.append(
-                    sql.SQL("{} = ANY({})").format(ident, sql.Placeholder())
-                )
+                clauses.append(sql.SQL("{} = ANY({})").format(ident, sql.Placeholder()))
                 params.append([ser(item) for item in val])
             else:
-                clauses.append(
-                    sql.SQL("{} = {}").format(ident, sql.Placeholder())
-                )
+                clauses.append(sql.SQL("{} = {}").format(ident, sql.Placeholder()))
                 params.append(ser(val))
         return clauses, params
 
@@ -929,11 +876,7 @@ class PostgresProvider(StateProviderInterface):
         """
         full_table_name = build_table_name(namespace, table)
 
-        select_parts: list[sql.Composable] = [
-            sql.SQL("SELECT * FROM {}").format(
-                sql.Identifier(self.config.schema_name, full_table_name)
-            )
-        ]
+        select_parts: list[sql.Composable] = [sql.SQL("SELECT * FROM {}").format(sql.Identifier(self.config.schema_name, full_table_name))]
         params: list[Any] = []
         where_clauses: list[sql.Composable] = []
 
@@ -942,14 +885,10 @@ class PostgresProvider(StateProviderInterface):
         params.extend(condition_params)
 
         if not include_deleted:
-            where_clauses.append(
-                sql.SQL("{} = 0").format(sql.Identifier("is_deleted"))
-            )
+            where_clauses.append(sql.SQL("{} = 0").format(sql.Identifier("is_deleted")))
 
         if after is not None:
-            where_clauses.append(
-                self._build_cursor_clause(order_columns, direction)
-            )
+            where_clauses.append(self._build_cursor_clause(order_columns, direction))
             params.extend(after)
 
         if where_clauses:
@@ -957,10 +896,7 @@ class PostgresProvider(StateProviderInterface):
             select_parts.append(sql.SQL(" AND ").join(where_clauses))
 
         direction_kw = sql.SQL("ASC") if direction == "asc" else sql.SQL("DESC")
-        order_sql = sql.SQL(", ").join(
-            sql.SQL("{} {}").format(sql.Identifier(col), direction_kw)
-            for col in order_columns
-        )
+        order_sql = sql.SQL(", ").join(sql.SQL("{} {}").format(sql.Identifier(col), direction_kw) for col in order_columns)
         select_parts.append(sql.SQL(" ORDER BY "))
         select_parts.append(order_sql)
         select_parts.append(sql.SQL(" LIMIT {}").format(sql.Literal(limit)))
@@ -1027,15 +963,8 @@ class PostgresProvider(StateProviderInterface):
         generic; this exec-wrapper owns the single-row cardinality contract.
         """
         if not isinstance(filters.get("id"), str):
-            raise ValueError(
-                "acquire_lease requires 'filters' to identify a single row by a "
-                "scalar string 'id' (the primary key); a broad/empty filter, a "
-                "list-valued id (= ANY), or an op-valued id is rejected "
-                f"(got id={filters.get('id')!r})"
-            )
-        composed, params = self.build_acquire_lease_returning(
-            namespace, table, filters, lease_column, now, set_values
-        )
+            raise ValueError(f"acquire_lease requires 'filters' to identify a single row by a scalar string 'id' (the primary key); a broad/empty filter, a list-valued id (= ANY), or an op-valued id is rejected (got id={filters.get('id')!r})")
+        composed, params = self.build_acquire_lease_returning(namespace, table, filters, lease_column, now, set_values)
         with self.get_connection() as conn, conn.cursor() as cur:
             cur.execute(composed, params)
             return cur.fetchone() is not None
@@ -1065,16 +994,12 @@ class PostgresProvider(StateProviderInterface):
         serializes, exactly as ``select`` serializes while txn ``query_state``
         keeps raw rows.
         """
-        composed, params = self.build_aggregate_query(
-            namespace, table, op, column, filters
-        )
+        composed, params = self.build_aggregate_query(namespace, table, op, column, filters)
         with self.get_connection() as conn, conn.cursor() as cur:
             cur.execute(composed, params)
             row = cur.fetchone()
         if row is None:
-            raise RuntimeError(
-                f"aggregate {op!r} returned no row for {namespace}.{table}"
-            )
+            raise RuntimeError(f"aggregate {op!r} returned no row for {namespace}.{table}")
         return _serialize_for_json(row["value"])
 
     # ------------------------------------------------------------------
@@ -1118,13 +1043,9 @@ class PostgresProvider(StateProviderInterface):
         set_clauses: list[sql.Composable] = []
         params: list[Any] = []
         for col, val in updates.items():
-            set_clauses.append(
-                sql.SQL("{} = {}").format(sql.Identifier(col), sql.Placeholder())
-            )
+            set_clauses.append(sql.SQL("{} = {}").format(sql.Identifier(col), sql.Placeholder()))
             params.append(serialize(val))
-        where_clauses, where_params = self._build_filter_clauses(
-            conditions, serialize=serialize
-        )
+        where_clauses, where_params = self._build_filter_clauses(conditions, serialize=serialize)
         params.extend(where_params)
         composed = sql.SQL("UPDATE {} SET {} WHERE {}").format(
             sql.Identifier(self.config.schema_name, full_table_name),
@@ -1149,16 +1070,10 @@ class PostgresProvider(StateProviderInterface):
         ``serialize_value_for_txn`` so its WHERE honors the F1 seam.
         """
         full_table_name = build_table_name(namespace, table)
-        select_parts: list[sql.Composable] = [
-            sql.SQL("SELECT * FROM {}").format(
-                sql.Identifier(self.config.schema_name, full_table_name)
-            )
-        ]
+        select_parts: list[sql.Composable] = [sql.SQL("SELECT * FROM {}").format(sql.Identifier(self.config.schema_name, full_table_name))]
         params: list[Any] = []
         if conditions:
-            where_clauses, where_params = self._build_filter_clauses(
-                conditions, serialize=serialize
-            )
+            where_clauses, where_params = self._build_filter_clauses(conditions, serialize=serialize)
             params.extend(where_params)
             select_parts.append(sql.SQL(" WHERE "))
             select_parts.append(sql.SQL(" AND ").join(where_clauses))
@@ -1188,13 +1103,9 @@ class PostgresProvider(StateProviderInterface):
         the BEFORE-UPDATE trigger maintains it.
         """
         full_table_name = build_table_name(namespace, table)
-        where_clauses, where_params = self._build_filter_clauses(
-            filters, serialize=serialize
-        )
+        where_clauses, where_params = self._build_filter_clauses(filters, serialize=serialize)
         column_ident = sql.Identifier(column)
-        composed = sql.SQL(
-            "UPDATE {} SET {} = {} + {} WHERE {} RETURNING {}"
-        ).format(
+        composed = sql.SQL("UPDATE {} SET {} = {} + {} WHERE {} RETURNING {}").format(
             sql.Identifier(self.config.schema_name, full_table_name),
             column_ident,
             column_ident,
@@ -1249,20 +1160,12 @@ class PostgresProvider(StateProviderInterface):
         set_clauses: list[sql.Composable] = []
         params: list[Any] = []
         for col, val in set_values.items():
-            set_clauses.append(
-                sql.SQL("{} = {}").format(sql.Identifier(col), sql.Placeholder())
-            )
+            set_clauses.append(sql.SQL("{} = {}").format(sql.Identifier(col), sql.Placeholder()))
             params.append(serialize(val))
-        where_clauses, where_params = self._build_filter_clauses(
-            filters, serialize=serialize
-        )
+        where_clauses, where_params = self._build_filter_clauses(filters, serialize=serialize)
         params.extend(where_params)
         lease_ident = sql.Identifier(lease_column)
-        where_clauses.append(
-            sql.SQL("({} IS NULL OR {} < {})").format(
-                lease_ident, lease_ident, sql.Placeholder()
-            )
-        )
+        where_clauses.append(sql.SQL("({} IS NULL OR {} < {})").format(lease_ident, lease_ident, sql.Placeholder()))
         params.append(serialize(now))
         composed = sql.SQL("UPDATE {} SET {} WHERE {} RETURNING id").format(
             sql.Identifier(self.config.schema_name, full_table_name),
@@ -1298,16 +1201,10 @@ class PostgresProvider(StateProviderInterface):
         """
         expr = _build_aggregate_expr(op, column)
         full_table_name = build_table_name(namespace, table)
-        select_parts: list[sql.Composable] = [
-            sql.SQL("SELECT {} AS value FROM {}").format(
-                expr, sql.Identifier(self.config.schema_name, full_table_name)
-            )
-        ]
+        select_parts: list[sql.Composable] = [sql.SQL("SELECT {} AS value FROM {}").format(expr, sql.Identifier(self.config.schema_name, full_table_name))]
         params: list[Any] = []
         if filters:
-            where_clauses, where_params = self._build_filter_clauses(
-                filters, serialize=serialize
-            )
+            where_clauses, where_params = self._build_filter_clauses(filters, serialize=serialize)
             params.extend(where_params)
             select_parts.append(sql.SQL(" WHERE "))
             select_parts.append(sql.SQL(" AND ").join(where_clauses))
@@ -1332,13 +1229,9 @@ class PostgresProvider(StateProviderInterface):
         delete passes an identity serializer to retain its raw scalar binding.
         """
         if soft_delete:
-            return self.build_update_sql(
-                namespace, table, conditions, {"is_deleted": 1}, serialize=serialize
-            )
+            return self.build_update_sql(namespace, table, conditions, {"is_deleted": 1}, serialize=serialize)
         full_table_name = build_table_name(namespace, table)
-        where_clauses, where_params = self._build_filter_clauses(
-            conditions, serialize=serialize
-        )
+        where_clauses, where_params = self._build_filter_clauses(conditions, serialize=serialize)
         composed = sql.SQL("DELETE FROM {} WHERE {}").format(
             sql.Identifier(self.config.schema_name, full_table_name),
             sql.SQL(" AND ").join(where_clauses),
@@ -1372,7 +1265,10 @@ class PostgresProvider(StateProviderInterface):
             # The shared builder compiles dict/list predicates instead of
             # passing operator dictionaries through to the driver.
             delete_sql, params = self.build_delete_sql(
-                namespace, table, conditions, soft_delete=False,
+                namespace,
+                table,
+                conditions,
+                soft_delete=False,
                 serialize=lambda value: value,
             )
 
@@ -1382,9 +1278,7 @@ class PostgresProvider(StateProviderInterface):
                 row_count: int = cur.rowcount
                 return row_count
 
-    def execute_query(
-        self, sql_query: str, params: tuple[object, ...] | None = None
-    ) -> list[list[object]]:
+    def execute_query(self, sql_query: str, params: tuple[object, ...] | None = None) -> list[list[object]]:
         """
         Execute arbitrary SQL query.
 
@@ -1471,10 +1365,7 @@ class PostgresProvider(StateProviderInterface):
             # NEW RECORD: Generate ID using table's id_prefix
             id_prefix = self._table_id_prefixes.get(full_table_name)
             if not id_prefix:
-                raise ValueError(
-                    f"Cannot generate ID for table '{full_table_name}': "
-                    f"id_prefix not registered. Table must be created via create_table() first."
-                )
+                raise ValueError(f"Cannot generate ID for table '{full_table_name}': id_prefix not registered. Table must be created via create_table() first.")
             data = {**data, "id": self.generate_id(id_prefix)}
             logger.debug(f"Generated new ID for {full_table_name}: {data['id']}")
 
@@ -1516,11 +1407,7 @@ class PostgresProvider(StateProviderInterface):
         if "id" not in data:
             id_prefix = self._table_id_prefixes.get(full_table_name)
             if not id_prefix:
-                raise ValueError(
-                    f"Cannot generate ID for table '{full_table_name}': "
-                    f"id_prefix not registered. Table must be created via "
-                    f"create_table() first."
-                )
+                raise ValueError(f"Cannot generate ID for table '{full_table_name}': id_prefix not registered. Table must be created via create_table() first.")
             data = {**data, "id": self.generate_id(id_prefix)}
 
         columns = list(data.keys())
@@ -1566,9 +1453,7 @@ class PostgresProvider(StateProviderInterface):
         placeholders = [sql.Placeholder() for _ in columns]
         col_ids = [sql.Identifier(col) for col in columns]
         conflict_ids = [sql.Identifier(col) for col in conflict_columns]
-        insert_head = sql.SQL(
-            "INSERT INTO {} ({}) VALUES ({}) ON CONFLICT ({})"
-        ).format(
+        insert_head = sql.SQL("INSERT INTO {} ({}) VALUES ({}) ON CONFLICT ({})").format(
             sql.Identifier(self.config.schema_name, full_table_name),
             sql.SQL(", ").join(col_ids),
             sql.SQL(", ").join(placeholders),
@@ -1577,31 +1462,20 @@ class PostgresProvider(StateProviderInterface):
 
         if on_conflict_do_nothing:
             if conflict_predicate_sql is not None:
-                return sql.SQL("{} WHERE {} DO NOTHING RETURNING id").format(
-                    insert_head, conflict_predicate_sql
-                )
+                return sql.SQL("{} WHERE {} DO NOTHING RETURNING id").format(insert_head, conflict_predicate_sql)
             return sql.SQL("{} DO NOTHING RETURNING id").format(insert_head)
 
         update_columns = [col for col in columns if col not in conflict_columns]
         update_set = self._build_update_set(update_columns, conflict_columns)
-        return sql.SQL("{} DO UPDATE SET {} RETURNING id").format(
-            insert_head, update_set
-        )
+        return sql.SQL("{} DO UPDATE SET {} RETURNING id").format(insert_head, update_set)
 
-    def _build_update_set(
-        self, update_columns: list[str], conflict_columns: list[str]
-    ) -> sql.Composed:
+    def _build_update_set(self, update_columns: list[str], conflict_columns: list[str]) -> sql.Composed:
         """Build the SET clause for upsert."""
         if update_columns:
-            return sql.SQL(", ").join(
-                sql.SQL("{} = EXCLUDED.{}").format(sql.Identifier(col), sql.Identifier(col))
-                for col in update_columns
-            )
+            return sql.SQL(", ").join(sql.SQL("{} = EXCLUDED.{}").format(sql.Identifier(col), sql.Identifier(col)) for col in update_columns)
         # All columns are conflict columns - use dummy update for RETURNING to work
         dummy_col = conflict_columns[0]
-        return sql.SQL("{} = EXCLUDED.{}").format(
-            sql.Identifier(dummy_col), sql.Identifier(dummy_col)
-        )
+        return sql.SQL("{} = EXCLUDED.{}").format(sql.Identifier(dummy_col), sql.Identifier(dummy_col))
 
     @staticmethod
     def _build_conflict_predicate(
@@ -1623,16 +1497,11 @@ class PostgresProvider(StateProviderInterface):
         clauses: list[sql.Composable] = []
         for entry in predicate:
             if not isinstance(entry, dict):
-                raise ValueError(
-                    "conflict_predicate entry must be a dict with 'column'/'op'"
-                    f"[/'value'], got {type(entry).__name__}"
-                )
+                raise ValueError(f"conflict_predicate entry must be a dict with 'column'/'op'[/'value'], got {type(entry).__name__}")
             column = entry.get("column")
             op = entry.get("op")
             if not isinstance(column, str):
-                raise ValueError(
-                    f"conflict_predicate entry 'column' must be a str, got {column!r}"
-                )
+                raise ValueError(f"conflict_predicate entry 'column' must be a str, got {column!r}")
             ident = sql.Identifier(column)
             if op == "is_null":
                 clauses.append(sql.SQL("{} IS NULL").format(ident))
@@ -1640,18 +1509,10 @@ class PostgresProvider(StateProviderInterface):
                 clauses.append(sql.SQL("{} IS NOT NULL").format(ident))
             elif op == "eq":
                 if "value" not in entry:
-                    raise ValueError(
-                        f"conflict_predicate 'eq' entry for column {column!r} "
-                        "requires a 'value'"
-                    )
-                clauses.append(
-                    sql.SQL("{} = {}").format(ident, sql.Literal(entry["value"]))
-                )
+                    raise ValueError(f"conflict_predicate 'eq' entry for column {column!r} requires a 'value'")
+                clauses.append(sql.SQL("{} = {}").format(ident, sql.Literal(entry["value"])))
             else:
-                raise ValueError(
-                    f"unsupported conflict-predicate op {op!r} for column "
-                    f"{column!r}; expected 'is_null', 'is_not_null', or 'eq'"
-                )
+                raise ValueError(f"unsupported conflict-predicate op {op!r} for column {column!r}; expected 'is_null', 'is_not_null', or 'eq'")
         return sql.SQL(" AND ").join(clauses)
 
     # StateProviderInterface implementation

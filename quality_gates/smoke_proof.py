@@ -354,17 +354,16 @@ def _end_of_proofs(proofs: SmokePassStore, root: Path, principal: str) -> None:
     print(f"recorded reads: kept {reads['kept']} certificates, removed {reads['removed']}", file=sys.stderr, flush=True)
 
 
-def run_selected_smokes(root: Path, request: Mapping[str, Any], *, principal: str, store: SmokePassStore | None = None, executor: Callable[[list[str]], dict[str, Any]] | None = None, only: Sequence[str] | None = None, record_reads: bool = False) -> dict[str, Any]:
+def run_selected_smokes(root: Path, request: Mapping[str, Any], *, principal: str, store: SmokePassStore | None = None, executor: Callable[[list[str]], dict[str, Any]] | None = None, only: Sequence[str] | None = None, record_reads: bool = False, jobs: int | None = None) -> dict[str, Any]:
     """Recompute selection, claim current clean rows, run every miss, append.
 
     Using a certificate is always on. Making one is the caller's choice (``record_reads``):
     each miss then runs under the recorder's worker, whose per-call instrumentation made a
     two-minute CPU-bound smoke run for more than fourteen minutes without finishing when
     measured, so a check-in does not pay it until its cost is measured. A miss run by an
-    injected executor records nothing and leaves no certificate either way.
+    injected executor records nothing and leaves no certificate either way. Only
+    the canonical runner consumes an explicit ``jobs`` setting.
     """
-    from quality_gates.run_smokes import execute_selected
-
     proofs = store or SmokePassStore()
     proofs._authorize(principal)
     selection, full_rows = _select(root, request, proofs, only)
@@ -378,7 +377,7 @@ def run_selected_smokes(root: Path, request: Mapping[str, Any], *, principal: st
     _begin_proofs(proofs, runtime_rows, principal)
     with capture_directory(record_reads) as scratch:
         capture = capture_plan(runtime_rows, scratch, selection["profile_sha256"], record=record_reads)
-        observed = (executor or execute_selected)(Misses(pending, capture))
+        observed = _execute_misses(Misses(pending, capture), executor, jobs)
         verify_worktree(root, candidate, paths)
         current_profile = tool_profile(root, candidate, read_sources(root, candidate))
         if digest(current_profile) != selection["profile_sha256"]:
@@ -397,6 +396,14 @@ def run_selected_smokes(root: Path, request: Mapping[str, Any], *, principal: st
         "proofs": rows,
         "counts": _proof_counts(rows),
     }
+
+
+def _execute_misses(misses: Misses, executor: Callable[[list[str]], dict[str, Any]] | None, jobs: int | None) -> dict[str, Any]:
+    from quality_gates.run_smokes import execute_selected
+
+    if executor is None and jobs is not None:
+        return execute_selected(misses, jobs=jobs)
+    return (executor or execute_selected)(misses)
 
 
 def _proof_counts(rows: Sequence[Mapping[str, Any]]) -> dict[str, int]:
@@ -703,7 +710,7 @@ def _register_restriction(register: Path | None) -> tuple[str, ...] | None:
 def run_request_cli(args: argparse.Namespace, root: Path) -> int:
     only = _register_restriction(getattr(args, "register", None))
     with redirect_stdout(sys.stderr):
-        proof = run_selected_smokes(root, json.loads(args.proof_request.read_bytes()), principal=f"local-uid:{os.getuid()}", only=only, record_reads=getattr(args, "record_reads", False))
+        proof = run_selected_smokes(root, json.loads(args.proof_request.read_bytes()), principal=f"local-uid:{os.getuid()}", only=only, record_reads=getattr(args, "record_reads", False), jobs=getattr(args, "jobs", None))
     encoded = json.dumps(proof, indent=2, sort_keys=True) + "\n"
     if args.proof_output:
         args.proof_output.write_text(encoded, encoding="utf-8")
@@ -715,7 +722,7 @@ def run_request_cli(args: argparse.Namespace, root: Path) -> int:
 _PROOF_RUN_LOCK = threading.Lock()
 
 
-def execute_registered(entries: list[str], runner: Any) -> dict[str, Any]:
+def execute_registered(entries: list[str], runner: Any, *, jobs: int | None = None) -> dict[str, Any]:
     """Run registered misses through the real runner, including explicit empty.
 
     Focused runs do not consume full-battery receipts. Serial host exclusion
@@ -731,7 +738,7 @@ def execute_registered(entries: list[str], runner: Any) -> dict[str, Any]:
     if not entries:
         return {"status": "no_tests", "reason": "empty computed selection reached canonical runner", "exit_code": 0, "smoke_results": {}, "selected_count": 0, "harness_defects": []}
     runner._require_solet_name()
-    args = argparse.Namespace(jobs=runner._DEFAULT_JOBS, fail_on_skip=False)
+    args = argparse.Namespace(jobs=runner._DEFAULT_JOBS if jobs is None else jobs, fail_on_skip=False)
     if capture := getattr(entries, "capture", None):
         args.read_capture = capture
     results = SmokeObservations(entries, runner._initial_smoke_results(entries))

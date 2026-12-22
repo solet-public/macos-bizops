@@ -1,0 +1,2 @@
+# A session waiting on its own question reads needs input until it is answered or ends.
+plugins/agent_messaging_plugin/tests/session_needs_input_smoke.py

@@ -23,10 +23,13 @@ from _deploy_by_rule_fixture_support import (  # noqa: E402
     CLOCK,
     NOTICE,
     OLD,
+    READ,
     RECORD,
     RELEASE,
     TARGET,
     Fixture,
+    assert_production_bridge_trace,
+    bridge_trace,
     envelope,
     load,
     writes,
@@ -58,10 +61,12 @@ def test_docs_landing_no_swap() -> None:
     f.s.delta = "".join(f"M\0{p}\0" for p in ("docs/x", "quality_gates/x", "ananta/tests/x", "plugins/p/knowledge_base/x", ".claude/x", "workbench/x"))
     result = f.run()
     assert result["decision"] == "skipped_nonproduction" and not writes(f) and "notice" not in result and "REACHED_NOTICE" not in f.log, "DOCS_LANDING_NO_SWAP"
+    assert bridge_trace(f) == [("call", READ)] and "full_battery" not in result, "DOCS_LANDING_BRIDGE_TRACE"
     f = Fixture()
     f.s.delta = ""
     result = f.run()
     assert result["decision"] == "skipped_nonproduction" and not writes(f) and "notice" not in result and "REACHED_NOTICE" not in f.log, "EMPTY_DELTA_LANDING_NO_SWAP"
+    assert bridge_trace(f) == [("call", READ)] and "full_battery" not in result, "EMPTY_DELTA_LANDING_BRIDGE_TRACE"
     for path in ("ananta/src/x", "plugins/p/src/x", "profile/config/x"):
         assert f.m.production(path)
         assert path in f.m.changed_paths(f"R100\0{path}\0docs/x\0")
@@ -75,6 +80,7 @@ def test_production_deploy_recorded() -> None:
     assert f.log.index("REACHED_VERIFY") < f.log.index("REACHED_RECORD")
     assert f.s.polls == 2, "DRAIN_BEFORE_RECORD"
     _assert_recorded_through_the_verb(f, result)
+    assert_production_bridge_trace(f, result)
 
 
 def _assert_recorded_through_the_verb(f: Fixture, result: dict[str, object]) -> None:

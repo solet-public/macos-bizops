@@ -11,28 +11,47 @@ guard in ``persist_summary`` is recomputed in Python from an in-txn read (the
 state-interface grammar cannot emit ``COALESCE((SELECT MAX(...)))``); it is
 equivalent under single-writer-per-session (the serial action-queue / cron
 summarize path — same fence the ingest slice documents).
+
+Summary state: every writer of a summary row or of the trivial sentinel sets
+``__session.summary_state`` in the same write as the fact it records
+(``persist_summary`` → ``summarized``, ``mark_session_summary_text`` with a
+state → that state, ``overwrite_summary_text_for_codex_stage1`` → ``NULL``), so
+the drain's pending read (``list_pending_summary_sessions``) only meets the
+sessions still undecided. ``park_session_summary_error`` and
+``reset_errored_summary_states`` set a session aside after a failed summary
+attempt and return it to pending once a day.
 """
 
 from __future__ import annotations
 
-from datetime import datetime
+import logging
+from datetime import datetime, timedelta
 from typing import cast
 
+from ananta.core.domain.enums import ActionStatus
 from ananta.interfaces.state_service_protocol import StateServiceProtocol
-from ananta.llm.session_ledger.base import SessionLedgerRepositoryBase
+from ananta.llm.session_ledger.base import LedgerRepositoryError, SessionLedgerRepositoryBase
 from ananta.llm.session_ledger.schema import (
     ID_PREFIX_SUMMARY,
     NAMESPACE,
     TABLE_SESSION,
     TABLE_SUMMARY,
+    SessionSummaryState,
 )
 from ananta.llm.session_ledger.shared import _new_id, _strip_nuls
 
 RELOAD_SAFE = True
 
+logger = logging.getLogger(__name__)
+
+# Key-value key (namespace ``session_ledger``) holding when the errored sessions
+# were last returned to pending; an absent key counts as older than a day.
+_ERRORED_RESET_KEY = "ledger_summarize_errored_reset_at"
+_ERRORED_RESET_INTERVAL = timedelta(hours=24)
+
 
 class SessionLedgerSummarizeMixin(SessionLedgerRepositoryBase):
-    """Summarize domain mixin (4 summary-write/read paths)."""
+    """Summarize domain mixin: the summary write and read paths and the summary-state writes."""
 
     __slots__ = ()
 
@@ -57,13 +76,18 @@ class SessionLedgerSummarizeMixin(SessionLedgerRepositoryBase):
         verb. The UPDATE keeps the original ``is_deleted = 0`` guard; the hard
         DELETE matches the original ``WHERE session_id AND chunk_index = 0`` (no
         ``is_deleted`` filter — chunk0 is removed whether live or soft-deleted).
+
+        The UPDATE also clears ``summary_state`` to ``NULL`` (pending): the
+        caller's chunk0 re-push sets it back to ``summarized`` through
+        ``persist_summary``. A crash between the two writes leaves a pending
+        session beside a live chunk0, which the drain's pending read heals.
         """
         clean_summary = _strip_nuls(new_summary_text)
         now = self._clock()
         self._update(
             TABLE_SESSION,
             {"id": session_id, "is_deleted": 0},
-            {"summary_text": clean_summary, "updated_at": now},
+            {"summary_text": clean_summary, "summary_state": None, "updated_at": now},
         )
         self._delete(
             TABLE_SUMMARY,
@@ -94,6 +118,10 @@ class SessionLedgerSummarizeMixin(SessionLedgerRepositoryBase):
         NOT change the boolean — its ``chunk_index`` value is exactly
         ``chunk_index``, so ``chunk_index >= MAX`` reduces to ``chunk_index >=
         MAX(existing)`` either way. Equivalent under single-writer-per-session.
+
+        The same transaction sets ``summary_state`` to ``summarized`` for every
+        chunk, in the one session update: with the denorm when it fires, alone
+        when it does not (a lower chunk arriving after a higher one).
         """
         summary_id = _new_id(ID_PREFIX_SUMMARY)
         now = self._clock()
@@ -141,12 +169,14 @@ class SessionLedgerSummarizeMixin(SessionLedgerRepositoryBase):
                 {"table": TABLE_SESSION, "filters": {"id": session_id}},
             )
             summary_text_is_null = bool(sessions) and sessions[0].get("summary_text") is None
+            updates: dict[str, object] = {"summary_state": SessionSummaryState.SUMMARIZED.value, "updated_at": now}
             if summary_text_is_null or chunk_index >= max_chunk:
-                txn.update_state(
-                    NAMESPACE,
-                    {"table": TABLE_SESSION, "filters": {"id": session_id}},
-                    {"summary_text": clean_summary_text, "updated_at": now},
-                )
+                updates["summary_text"] = clean_summary_text
+            txn.update_state(
+                NAMESPACE,
+                {"table": TABLE_SESSION, "filters": {"id": session_id}},
+                updates,
+            )
         return summary_id
 
     def list_summaries_by_external_ids(
@@ -173,6 +203,7 @@ class SessionLedgerSummarizeMixin(SessionLedgerRepositoryBase):
         *,
         session_id: str,
         summary_text: str,
+        summary_state: SessionSummaryState | None = None,
     ) -> None:
         """Force-set ``session.summary_text`` without inserting a summary chunk.
 
@@ -182,17 +213,75 @@ class SessionLedgerSummarizeMixin(SessionLedgerRepositoryBase):
         KB-article 03 coherence — ``summary_text`` is a Summarize-domain
         concept across all four origin paths.
 
-        The original guard ``WHERE id = %s AND summary_text IS NULL`` maps to the
-        ``{"op": "is_null"}`` filter grammar (a write-once compare-and-set: a row
-        whose ``summary_text`` is already set matches 0 rows and is left
-        untouched). The rows-affected count is discarded.
+        Without ``summary_state`` the original guard ``WHERE id = %s AND
+        summary_text IS NULL`` maps to the ``{"op": "is_null"}`` filter grammar
+        (a write-once compare-and-set: a row whose ``summary_text`` is already
+        set matches 0 rows and is left untouched) and no state is written. With
+        it (the drain passes ``trivial``) the same update writes the state, and
+        the write-once guard moves to ``summary_state IS NULL``: the decision
+        lands over a seeded ``summary_text`` and never over a decided session.
+        The rows-affected count is discarded.
         """
         now = self._clock()
-        self._update(
+        filters: dict[str, object] = {"id": session_id, "summary_text": {"op": "is_null"}}
+        updates: dict[str, object] = {"summary_text": _strip_nuls(summary_text), "updated_at": now}
+        if summary_state is not None:
+            filters = {"id": session_id, "summary_state": {"op": "is_null"}}
+            updates["summary_state"] = summary_state.value
+        self._update(TABLE_SESSION, filters, updates)
+
+    def park_session_summary_error(self, session_id: str) -> int:
+        """Set a pending session aside as ``errored`` after its summary attempt raised.
+
+        One update under ``summary_state IS NULL``, so a decided session is
+        never overwritten. The pending read skips an errored session until
+        :meth:`reset_errored_summary_states` returns it to pending. Returns the
+        rows changed (0 when the session was already decided).
+        """
+        return self._update(
             TABLE_SESSION,
-            {"id": session_id, "summary_text": {"op": "is_null"}},
-            {"summary_text": _strip_nuls(summary_text), "updated_at": now},
+            {"id": session_id, "summary_state": {"op": "is_null"}},
+            {"summary_state": SessionSummaryState.ERRORED.value, "updated_at": self._clock()},
         )
+
+    def reset_errored_summary_states(self) -> int:
+        """Return every ``errored`` session to pending, at most once a day.
+
+        Does nothing while the key-value key ``ledger_summarize_errored_reset_at``
+        is under 24 hours old; an absent or unreadable stamp counts as older, so
+        the first drain resets. Otherwise one update moves every ``errored``
+        session to ``NULL``, then the key is written, so a failed update leaves
+        the key as it was. Returns the sessions moved (0 when not yet due).
+        """
+        now = self._clock()
+        stamp = self._read_errored_reset_stamp()
+        if stamp is not None and now - stamp < _ERRORED_RESET_INTERVAL:
+            return 0
+        moved = self._update(
+            TABLE_SESSION,
+            {"summary_state": SessionSummaryState.ERRORED.value},
+            {"summary_state": None, "updated_at": now},
+        )
+        result = self._state.set_key_value(namespace=NAMESPACE, key=_ERRORED_RESET_KEY, value=now.isoformat())
+        if result.get("action_status") != ActionStatus.COMPLETED.value:
+            raise LedgerRepositoryError(f"errored summary reset: key write failed: {result.get('error')!r}")
+        logger.info("errored summary reset: %d session(s) returned to pending", moved)
+        return moved
+
+    def _read_errored_reset_stamp(self) -> datetime | None:
+        """When the errored sessions were last reset, or ``None`` when absent or unreadable."""
+        result = self._state.get_key_value(namespace=NAMESPACE, key=_ERRORED_RESET_KEY)
+        if result.get("action_status") != ActionStatus.COMPLETED.value:
+            raise LedgerRepositoryError(f"errored summary reset: key read failed: {result.get('error')!r}")
+        data = result.get("data")
+        value = data.get("value") if isinstance(data, dict) else None
+        try:
+            stamp = datetime.fromisoformat(value) if isinstance(value, str) else None
+        except ValueError:
+            stamp = None
+        if stamp is None and value is not None:
+            logger.warning("errored summary reset: unreadable stamp %r counts as older than a day", value)
+        return stamp
 
 
 __all__ = ["RELOAD_SAFE", "SessionLedgerSummarizeMixin"]

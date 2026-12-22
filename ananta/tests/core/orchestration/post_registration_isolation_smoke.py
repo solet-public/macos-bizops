@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """No-database post-registration isolation and served degraded-health contract."""
+
 from __future__ import annotations
 
 import json
@@ -35,27 +36,27 @@ class PostRegistrationTests(unittest.TestCase):
                 raise RuntimeError("injected " + name)
 
         orch = SimpleNamespace(
-            plugin_manager=SimpleNamespace(plugins={"openai_embeddings_plugin": SimpleNamespace(
-                start_post_registration_qualification=lambda: step("embeddings_qualification"),
-                wait_for_post_registration_qualification=lambda: None,
-            )}),
+            plugin_manager=SimpleNamespace(
+                plugins={
+                    "openai_embeddings_plugin": SimpleNamespace(
+                        start_post_registration_qualification=lambda: step("embeddings_qualification"),
+                        wait_for_post_registration_qualification=lambda: None,
+                    )
+                }
+            ),
             action_coordinator=SimpleNamespace(
                 populate_discovery_after_registration=lambda: step("discovery"),
             ),
         )
         with ExitStack() as stack:
-            for function, name in (("_seed_identity_memories", "identity_seed"),
-                                   ("_reindex_orphaned_memories", "memory_reindex"),
-                                   ("_auto_install_knowledge_bases", "knowledge_auto_install")):
-                stack.enter_context(patch.object(startup, function,
-                    side_effect=lambda _orch, name=name: step(name)))
+            for function, name in (("_seed_identity_memories", "identity_seed"), ("_reindex_orphaned_memories", "memory_reindex"), ("_auto_install_knowledge_bases", "knowledge_auto_install")):
+                stack.enter_context(patch.object(startup, function, side_effect=lambda _orch, name=name: step(name)))
 
             def inference(_orch: Any) -> dict[str, Any]:
                 step("inference_start")
                 return {"state": "started", "provider": "fixture"}
 
-            stack.enter_context(patch.object(startup, "_start_selected_inference_work",
-                                            side_effect=inference))
+            stack.enter_context(patch.object(startup, "_start_selected_inference_work", side_effect=inference))
             startup._run_post_registration_work(orch)
         return orch, calls
 
@@ -65,9 +66,12 @@ class PostRegistrationTests(unittest.TestCase):
         self.assertIn("knowledge_auto_install", calls)
         self.assertIn("inference_start", calls)
         self.assertEqual(orch.post_registration_work_status["state"], "degraded")
-        self.assertEqual(orch.post_registration_work_status["failed_steps"], [
-            {"step": "memory_reindex", "error": "injected memory_reindex"},
-        ])
+        self.assertEqual(
+            orch.post_registration_work_status["failed_steps"],
+            [
+                {"step": "memory_reindex", "error": "injected memory_reindex"},
+            ],
+        )
         self.assertIn("memory_reindex", " ".join(logs.output))
         self.assertTrue(any(record.exc_info for record in logs.records))
 
@@ -77,9 +81,14 @@ class PostRegistrationTests(unittest.TestCase):
         self.assertEqual(calls, ["embeddings_qualification", "discovery", "inference_start"])
         self.assertEqual(orch.post_registration_work_status["state"], "degraded")
         skipped = orch.post_registration_work_status["skipped_steps"]
-        self.assertEqual([item["step"] for item in skipped], [
-            "identity_seed", "memory_reindex", "knowledge_auto_install",
-        ])
+        self.assertEqual(
+            [item["step"] for item in skipped],
+            [
+                "identity_seed",
+                "memory_reindex",
+                "knowledge_auto_install",
+            ],
+        )
         self.assertTrue(all("embeddings_qualification" in item["reason"] for item in skipped))
 
     def test_each_other_step_failure_is_isolated(self) -> None:
@@ -96,37 +105,44 @@ class PostRegistrationTests(unittest.TestCase):
         self.assertEqual(orch.post_registration_work_status, {"state": "started", "provider": "fixture"})
 
     def test_partial_reindex_result_is_not_successful_startup(self) -> None:
-        orch = SimpleNamespace(memory_service=SimpleNamespace(reindex_orphaned_vectors=lambda: {
-            "action_status": "completed", "data": {"reindex_count": 1, "failed_records": [
-                {"memory_id": "too-long", "token_count": 3074, "error": "too long"},
-            ]},
-        }))
+        orch = SimpleNamespace(
+            memory_service=SimpleNamespace(
+                reindex_orphaned_vectors=lambda: {
+                    "action_status": "completed",
+                    "data": {
+                        "reindex_count": 1,
+                        "failed_records": [
+                            {"memory_id": "too-long", "token_count": 3074, "error": "too long"},
+                        ],
+                    },
+                }
+            )
+        )
         with self.assertRaisesRegex(startup.StartupError, "too-long"):
             startup._reindex_orphaned_memories(orch)
 
     def test_real_plugin_serves_degraded_and_recovery_without_restart(self) -> None:
         plugin = AgentMessagingPlugin()
-        orch = SimpleNamespace(post_registration_work_status={
-            "state": "degraded", "failed_steps": [{"step": "memory_reindex", "error": "too long"}],
-        })
+        orch = SimpleNamespace(
+            post_registration_work_status={
+                "state": "degraded",
+                "failed_steps": [{"step": "memory_reindex", "error": "too long"}],
+            }
+        )
         plugin.orchestrator_ref = orch
         config = _BridgeRuntimeConfig(streamable_enabled=False)
         with ExitStack() as stack:
-            for name in ("_require_service", "_get_state_service", "_maybe_get_session_ledger_service",
-                         "_maybe_get_vault_oauth_registry"):
+            for name in ("_require_service", "_get_state_service", "_maybe_get_session_ledger_service", "_maybe_get_vault_oauth_registry"):
                 stack.enter_context(patch.object(plugin, name, return_value=None))
-            for name in ("_register_bridge_lifecycle_routes", "_register_platform_surface_routes",
-                         "_register_direct_read_routes", "_register_peer_routes"):
+            for name in ("_register_bridge_lifecycle_routes", "_register_platform_surface_routes", "_register_direct_read_routes", "_register_peer_routes"):
                 stack.enter_context(patch.object(http_routes, name))
-            app = plugin._build_fastapi_app(bridge_manager=Mock(), peer_registry=Mock(),
-                                           platform_surface=Mock(), bridge_config=config)
+            app = plugin._build_fastapi_app(bridge_manager=Mock(), peer_registry=Mock(), platform_surface=Mock(), bridge_config=config)
             with TestClient(app) as client:
                 response = client.get("/api/v1/bridge/health")
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(response.json()["status"], "degraded")
                 self.assertEqual(response.json()["post_registration_work"], orch.post_registration_work_status)
-                with patch.object(bridge_cli, "resolve_base_url", return_value="http://fixture"), \
-                     patch.object(bridge_cli, "BridgeClient") as client_type:
+                with patch.object(bridge_cli, "resolve_base_url", return_value="http://fixture"), patch.object(bridge_cli, "BridgeClient") as client_type:
                     client_type.return_value.health.return_value = response.json()
                     output = CliRunner().invoke(bridge_cli.cli, ["health"])
                 self.assertEqual(output.exit_code, 0)

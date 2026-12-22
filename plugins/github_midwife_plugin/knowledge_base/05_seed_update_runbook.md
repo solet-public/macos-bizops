@@ -154,7 +154,7 @@ the `solet-manager` command. `solet inspect` is a different, active probe.
 **A pre-Manager plain clone (a `git clone` of the seed, not `solet create`), r64.**
 The Manager proves a plain clone only at a seed commit it lists: the
 channel's own release, or a stable seed in its reviewed anchor table (every
-`supported_predecessors` row, r43 `8207c151` through r73 `9af3e784`).
+`supported_predecessors` row, r43 `8207c151` through r74 `1d54a6a2`).
 `git -C <clone> rev-parse HEAD` tells you which case you have:
 
 1. HEAD is a listed seed commit: run the six commands below unchanged.
@@ -1534,6 +1534,31 @@ capture, both unconditional —
 no matcher), which is what survives that exact policy for a plugin already
 listed in the operator's `strictKnownMarketplaces` (§43.1/#8's Case C
 already proved this route for this plugin's other hooks).
+
+**Case C with a re-hosted copy.** If managed policy excludes the solet
+marketplace and Claude loads one copy of `coordination-hooks` from an allowed
+marketplace, update can record that copy in the ownership receipt. The loaded
+cache must match the shipped hooks and their documented instance Python pin.
+The receipt keeps the solet selector and records the loaded hook root so wake
+and context watch can verify ownership.
+
+On an enrolled instance, `solet-manager doctor <name>` names the loaded
+marketplace. The finding blocks while the selected cache lacks a current
+ownership receipt and becomes advisory once the receipt owns it. When Claude
+loads the configured solet copy, this finding clears.
+
+1. Run `solet-manager repair-coordination-receipt <name> --dry-run` with the
+   receipt-capable Manager and target release.
+2. If it returns a receipt approval fingerprint, run
+   `solet-manager repair-coordination-receipt <name> --yes --approval-fingerprint <receipt-fingerprint>`.
+3. If the update is active at `doctor_incomplete`, resume it after receipt
+   readback with
+   `solet-manager update <name> --yes --approval-fingerprint <recorded-runtime-fingerprint>`.
+   An idle instance can recheck with `solet-manager doctor <name>` after repair.
+
+The repair writes the receipt for the copy Claude already loaded. It uses the
+existing interpreter pin and preserves marketplace registration, plugin
+installation, and update journal state.
 
 **This is a plugin-cache update like any other — Step 6's bump/fire/verify
 sequence applies as written, target version `0.8.0`.** After pulling this

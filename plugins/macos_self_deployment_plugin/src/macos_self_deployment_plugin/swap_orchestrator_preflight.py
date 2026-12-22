@@ -8,13 +8,14 @@ This module performs no deployment activation or durable finisher handoff.
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 from typing import Any, Final
 
 from ananta.core.plugins.profile_manifest import load_manifest_plugin_set
 from ananta.interfaces.lifecycle_result_types import RestartResult, RestartStatus
 
-from macos_self_deployment_plugin.constants import RestartReasonCode, is_valid_color, opposite_color, resolve_project_root
+from macos_self_deployment_plugin.constants import ENV_SOLET_RELEASE_ID, RestartReasonCode, is_valid_color, opposite_color, resolve_project_root
 from macos_self_deployment_plugin.preflight_probe_runner import CHECK_ROOT_MANIFEST, PROBE_ERROR_HARNESS, ProbeOutcome
 from macos_self_deployment_plugin.release_manager import VENV_BIN_DIRNAME, VENV_PYTHON_BASENAME, VENV_SUBTREE, VERSION_FILENAME, CandidatePaths, ReleaseManagerError
 from macos_self_deployment_plugin.router_client import RouterClient, RouterClientError
@@ -23,6 +24,16 @@ from macos_self_deployment_plugin.swap_executor import build_failed_result
 from macos_self_deployment_plugin.swap_orchestrator_types import PreflightFailureFn, PreflightProbeFn, ReleaseManagerProtocol, SchemaPreflightFn, _SwapPlan
 
 PRE_BUILD_PROBE_RELEASE_ID: Final[str] = "pre-build-source-tree"
+
+
+def release_pointer_diverges(serving_release_id: str, current_release_id: str | None) -> bool:
+    return current_release_id is not None and serving_release_id != current_release_id
+
+
+def describe_release_pointer_divergence(serving_release_id: str, current_release_id: str | None) -> str:
+    if not release_pointer_diverges(serving_release_id, current_release_id):
+        return ""
+    return f"The serving release is {serving_release_id or 'none'} and the current pointer names {current_release_id}, the release used for the diff above, so a stale pointer may explain the refusal even if the roster is unchanged."
 
 
 def _contained_probe_outcome(
@@ -308,6 +319,21 @@ def _derive_next_color(
     return opposite_color(self_color)
 
 
+def describe_active_binding_mismatch(status_snap: dict[str, Any], self_color: str, self_instance_id: str) -> str:
+    """Describe the first failed authority check in _derive_next_color's order."""
+    active_color = status_snap.get("active_color")
+    active_instance_id = status_snap.get("active_instance_id")
+    if not isinstance(active_color, str) or not isinstance(active_instance_id, str):
+        return f"the router reported no usable active binding (active_color={active_color!r}, active_instance_id={active_instance_id!r})"
+    if active_color != self_color:
+        return f"this instance is {self_color} but the router's active color is {active_color} (active instance {active_instance_id})"
+    if active_instance_id != self_instance_id:
+        return f"the router's active color is this instance's color {self_color}, but its active instance id is {active_instance_id}, not this instance's {self_instance_id}; an older process, for example one started before a solet rename, may still hold the active binding"
+    if not is_valid_color(self_color):
+        return f"this instance's color {self_color!r} is not a valid color"
+    return ""
+
+
 def _provenance_kwargs(
     reconciliation_provenance: dict[str, str] | None,
 ) -> dict[str, dict[str, str]]:
@@ -386,10 +412,11 @@ def prepare_swap(
         logger,
     )
     if next_color is None:
+        detail = describe_active_binding_mismatch(status_snap, self_color, self_instance_id)
         return failure(
             reason=reason,
             expected_etag=expected_etag,
-            message=("router status() did not show this instance as the active color; refusing to spawn a parallel green from a non-active blue."),
+            message=(f"router status() did not show this instance as the active color ({detail}); refusing to spawn a parallel green from a non-active blue."),
             reason_code=RestartReasonCode.NOT_ACTIVE_INSTANCE,
         )
     # Root-manifest drift needs no built release (iss_aca2ea39).
@@ -456,10 +483,14 @@ def prepare_swap(
         current_release_exists=release_manager.current_release is not None,
     )
     if not verdict.is_additive:
+        message = f"schema preflight refused deploy — durable rollback only protects code over an additive schema. {verdict.summary()}"
+        divergence = describe_release_pointer_divergence(os.environ.get(ENV_SOLET_RELEASE_ID, ""), release_manager.current_release)
+        if divergence:
+            message = f"{message} {divergence}"
         return failure(
             reason=reason,
             expected_etag=expected_etag,
-            message=(f"schema preflight refused deploy — durable rollback only protects code over an additive schema. {verdict.summary()}"),
+            message=message,
             reason_code=RestartReasonCode.SCHEMA_PREFLIGHT_REFUSED,
         )
     # GTE-06 L2 fresh-source probe — the LAST pre-spawn gate (design

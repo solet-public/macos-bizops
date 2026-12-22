@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import shlex
+from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
@@ -21,6 +24,7 @@ from .coordination_hook_installation import (
     publish_receipt,
     receipt_matches_hook_root,
     receipt_path,
+    surface_payload,
 )
 from .setup_adapter_contract import AdapterRequest, JsonObject, JsonValue, planned_action, result
 from .setup_adapter_runtime import CommandOutcome, Runtime, read_json_object, resolve_executable
@@ -48,11 +52,16 @@ def plugin_install(request: AdapterRequest, runtime: Runtime) -> JsonObject:
     manifest = request.target / (_CLAUDE_HOOKS if is_claude else _CODEX_HOOKS)
     selector = f"coordination-hooks@{marketplace}"
     if request.phase == "probe":
-        return _plugin_install_probe(
-            request, runtime, cli, executable, marketplace, selector, manifest
-        )
+        return _plugin_install_probe(request, runtime, cli, executable, marketplace, selector, manifest)
     return _apply_plugin_install(
-        request, runtime, is_claude, cli, executable, marketplace, selector, manifest,
+        request,
+        runtime,
+        is_claude,
+        cli,
+        executable,
+        marketplace,
+        selector,
+        manifest,
     )
 
 
@@ -76,17 +85,15 @@ def _apply_plugin_install(
     )
     if not add.ok:
         return _failed_outcome(request, add, f"{cli}_marketplace_failed")
-    install_vector = (
-        (executable, "plugin", "install", selector)
-        if is_claude
-        else (executable, "plugin", "add", selector)
-    )
-    installed = runtime.run(
-        install_vector, timeout_seconds=request.timeout_seconds, cwd=request.target
-    )
+    install_vector = (executable, "plugin", "install", selector) if is_claude else (executable, "plugin", "add", selector)
+    installed = runtime.run(install_vector, timeout_seconds=request.timeout_seconds, cwd=request.target)
     if is_claude and installed.ok:
         receipt_error = _publish_claude_receipt(
-            request, runtime, executable, marketplace, selector,
+            request,
+            runtime,
+            executable,
+            marketplace,
+            selector,
         )
         if receipt_error is not None:
             return _blocked(request, "coordination_receipt_invalid", receipt_error)
@@ -109,7 +116,11 @@ def _plugin_install_probe(
     visible = rows is not None and any(plugin_row_visible(cli, row, selector) for row in rows)
     interpreter_ok = _manifest_has_absolute_python(manifest, request.target)
     receipt_ok = not is_claude_plugin(cli) or _claude_receipt_is_current(
-        request, runtime, executable, marketplace, selector,
+        request,
+        runtime,
+        executable,
+        marketplace,
+        selector,
     )
     if visible and interpreter_ok and receipt_ok:
         return _verified(request, f"{cli}_plugin", f"{cli} plugin is visible and bound", str(manifest))
@@ -157,13 +168,15 @@ def _plugin_actions(
         ),
     ]
     if is_claude_plugin(cli):
-        actions.append(planned_action(
-            action_id="claude.publish_coordination_receipt",
-            title="Publish verified coordination hook ownership receipt",
-            mutation_kind="coordination_receipt_write",
-            target=str(receipt_path(request.target / "profile")),
-            evidence_ref="coordination_receipt_missing_or_drifted",
-        ))
+        actions.append(
+            planned_action(
+                action_id="claude.publish_coordination_receipt",
+                title="Publish verified coordination hook ownership receipt",
+                mutation_kind="coordination_receipt_write",
+                target=str(receipt_path(request.target / "profile")),
+                evidence_ref="coordination_receipt_missing_or_drifted",
+            )
+        )
     return actions
 
 
@@ -175,20 +188,31 @@ def _publish_claude_receipt(
     selector: str,
 ) -> str | None:
     """Publish only after the supported CLI/registry readback identifies cache bytes."""
-    root = _selected_claude_cache_root(runtime, executable, marketplace, selector)
-    if isinstance(root, str):
-        return root
+    selected = _selected_claude_cache(request, runtime, executable, marketplace, selector)
+    if isinstance(selected, str):
+        return selected
+    if isinstance(selected, RehostedClaudeCache) and request.operation_ref == "existing::runtime.plugin_cache_refresh":
+        return publish_approved_rehosted_receipt(request, selector, selected)
+    root = selected.root if isinstance(selected, RehostedClaudeCache) else selected
+    return publish_claude_cache_receipt(request, selector, root)
+
+
+def publish_claude_cache_receipt(request: AdapterRequest, selector: str, root: Path, *, expected_proof: str | None = None) -> str | None:
+    """Publish the selected cache only while it has the intended hook bytes."""
     intended = request.target / "plugins/github_midwife_plugin/claude_plugin/coordination-hooks/hooks"
     if not hook_root_matches_expected(root / "hooks", intended):
         return "selected Claude cache bytes do not match the intended coordination hook source"
     try:
-        publish_receipt(build_receipt(
+        receipt = build_receipt(
             solet_name=request.name,
             app_home=request.target / "profile",
             plugin_selector=selector,
             default_hook_root=root / "hooks",
             surfaces=_receipt_surfaces(request, root),
-        ))
+        )
+        if expected_proof is not None and _surface_proof(cast(list[object], receipt["surfaces"])[0]) != expected_proof:
+            return "the selected re-hosted cache proof changed before publication"
+        publish_receipt(receipt)
     except (OSError, ValueError) as exc:
         return f"could not verify/publish coordination receipt: {exc}"
     return None
@@ -205,28 +229,148 @@ def _claude_receipt_is_current(
     marketplace: str,
     selector: str,
 ) -> bool:
-    root = _selected_claude_cache_root(runtime, executable, marketplace, selector)
-    if not isinstance(root, Path):
+    selected = _selected_claude_cache(request, runtime, executable, marketplace, selector)
+    if isinstance(selected, str):
         return False
+    root = selected.root if isinstance(selected, RehostedClaudeCache) else selected
     intended = request.target / "plugins/github_midwife_plugin/claude_plugin/coordination-hooks/hooks"
-    return hook_root_matches_expected(root / "hooks", intended) and receipt_matches_hook_root(
-        receipt_path(request.target / "profile"),
-        root / "hooks",
+    return hook_root_matches_expected(root / "hooks", intended) and claude_cache_receipt_is_current(request, selector, root)
+
+
+def claude_cache_receipt_is_current(
+    request: AdapterRequest,
+    selector: str,
+    root: Path,
+    *,
+    require_default: bool = False,
+) -> bool:
+    path = receipt_path(request.target / "profile")
+    hooks = root / "hooks"
+    current = receipt_matches_hook_root(
+        path,
+        hooks,
         solet_name=request.name,
         app_home=request.target / "profile",
         plugin_selector=selector,
         interpreter=request.target / ".venv/bin/python3",
     )
+    if not current or not require_default:
+        return current
+    try:
+        payload = read_json_object(path)
+        return payload is not None and payload.get("default_hook_root") == str(hooks.resolve(strict=True))
+    except (OSError, ValueError):
+        return False
 
 
-def _selected_claude_cache_root(
-    runtime: Runtime, executable: str, marketplace: str, selector: str,
-) -> Path | str:
+def _selected_claude_cache(
+    request: AdapterRequest,
+    runtime: Runtime,
+    executable: str,
+    marketplace: str,
+    selector: str,
+) -> Path | RehostedClaudeCache | str:
     _vector, listed = run_plugin_list(runtime, "claude", marketplace, executable)
     rows = plugin_list_rows("claude", listed)
-    if rows is None or not any(plugin_row_visible("claude", row, selector) for row in rows):
+    if rows is None:
         return "supported Claude plugin-list readback did not confirm the selected installation"
-    entries = _claude_registry_entries(runtime, selector)
+    if any(plugin_row_visible("claude", row, selector) for row in rows):
+        return registered_claude_cache_root(runtime, selector)
+    return rehosted_claude_cache(request, runtime, rows, selector)
+
+
+@dataclass(frozen=True, slots=True)
+class RehostedClaudeCache:
+    """The already-loaded cache and the bytes covered by approval."""
+
+    selector: str
+    root: Path
+    proof: str
+
+    def selection_inputs(self) -> JsonObject:
+        return {"selected_selector": self.selector, "selected_root": str(self.root), "hook_proof": self.proof}
+
+
+class RehostedReceiptApprovalError(RuntimeError):
+    """The loaded alternate lacks approval for this exact receipt write."""
+
+
+def publish_approved_rehosted_receipt(request: AdapterRequest, configured: str, selected: RehostedClaudeCache) -> str | None:
+    """Check the receipt-specific inputs before an existing-install publication."""
+    inputs = request.public_inputs
+    expected: JsonObject = {"receipt_only": True, **selected.selection_inputs()}
+    # The dedicated repair sends the selected facts with its receipt-specific
+    # fingerprint. Ordinary runtime approval binds an explicit write bit too.
+    if inputs.get("receipt_write_approved") is True:
+        expected["receipt_write_approved"] = True
+    if request.phase != "apply" or request.approval_fingerprint is None or inputs.get("receipt_only") is not True or inputs != expected:
+        raise RehostedReceiptApprovalError
+    return publish_claude_cache_receipt(request, configured, selected.root, expected_proof=selected.proof)
+
+
+_COORDINATION_SELECTOR = re.compile(r"coordination-hooks@[A-Za-z0-9][A-Za-z0-9_.-]*")
+
+
+def _rehosted_identity(row: JsonObject, configured: str) -> str | None:
+    identity = row.get("id")
+    if isinstance(identity, str) and _COORDINATION_SELECTOR.fullmatch(identity) and identity != configured and row.get("enabled") is True:
+        return identity
+    return None
+
+
+def rehosted_claude_cache(
+    request: AdapterRequest,
+    runtime: Runtime,
+    rows: list[JsonObject],
+    configured: str,
+) -> RehostedClaudeCache | str:
+    alternatives = [(identity, row) for row in rows if (identity := _rehosted_identity(row, configured)) is not None]
+    if not alternatives:
+        return "no enabled re-hosted coordination-hooks installation"
+    if len(alternatives) != 1:
+        return "multiple enabled re-hosted coordination-hooks installations"
+    selector, row = alternatives[0]
+    root = registered_claude_cache_root(runtime, selector)
+    if isinstance(root, str):
+        return root
+    if "installPath" in row and not _runtime_install_path_matches(row["installPath"], root):
+        return "Claude plugin-list installPath disagrees with the registry cache root"
+    proof = _rehosted_hook_proof(request, root)
+    return RehostedClaudeCache(selector, root, proof) if proof.startswith("sha256:") else proof
+
+
+def _runtime_install_path_matches(value: JsonValue, root: Path) -> bool:
+    if not isinstance(value, str) or not Path(value).is_absolute():
+        return False
+    try:
+        return Path(value).resolve(strict=True) == root
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _rehosted_hook_proof(request: AdapterRequest, root: Path) -> str:
+    manifest = request.target / _CLAUDE_HOOKS
+    if not hook_root_matches_expected(root / "hooks", manifest.parent):
+        return "selected Claude cache bytes do not match the intended coordination hook source"
+    if not _manifest_has_absolute_python(manifest, request.target):
+        return "re-hosted Claude cache requires the documented interpreter pin"
+    try:
+        surface = surface_payload(_receipt_surfaces(request, root)[0])
+    except (OSError, ValueError) as exc:
+        return f"could not prove the re-hosted Claude cache: {exc}"
+    return _surface_proof(surface)
+
+
+def _surface_proof(surface: object) -> str:
+    encoded = json.dumps(surface, sort_keys=True, separators=(",", ":")).encode()
+    return f"sha256:{hashlib.sha256(encoded).hexdigest()}"
+
+
+def registered_claude_cache_root(runtime: Runtime, selector: str) -> Path | str:
+    try:
+        entries = _claude_registry_entries(runtime, selector)
+    except UnicodeDecodeError:
+        return "Claude installed-plugin registry is not valid UTF-8"
     if entries is None:
         return "Claude installed-plugin registry has no selected installation path"
     roots = _registry_roots(entries)
@@ -243,22 +387,14 @@ def _claude_registry_entries(runtime: Runtime, selector: str) -> list[JsonValue]
 
 
 def _registry_roots(entries: list[JsonValue]) -> list[Path]:
-    roots = [
-        Path(value)
-        for row in entries
-        if isinstance(row, dict)
-        for value in [row.get("installPath")]
-        if isinstance(value, str) and Path(value).is_dir()
-    ]
+    roots = [Path(value) for row in entries if isinstance(row, dict) for value in [row.get("installPath")] if isinstance(value, str) and Path(value).is_dir()]
     return roots
 
 
 def _receipt_surfaces(request: AdapterRequest, root: Path) -> tuple[ReceiptSurface, ReceiptSurface]:
     interpreter = request.target / ".venv/bin/python3"
     cache = ReceiptSurface("plugin_cache", root / "hooks", interpreter, root / "hooks/hooks.json")
-    shipped_checkout_root = (
-        request.target / "plugins/github_midwife_plugin/claude_plugin/coordination-hooks/hooks"
-    )
+    shipped_checkout_root = request.target / "plugins/github_midwife_plugin/claude_plugin/coordination-hooks/hooks"
     checkout_root = request.target / ".claude/hooks"
     checkout = ReceiptSurface(
         "checkout",
@@ -298,9 +434,7 @@ def _missing_cli(request: AdapterRequest, cli: str) -> JsonObject:
             "stdout_truncated": False,
             "stderr_truncated": False,
         },
-        repair=(
-            f"Install the selected {cli} CLI through its provisioning operation, then run a fresh preview."
-        ),
+        repair=(f"Install the selected {cli} CLI through its provisioning operation, then run a fresh preview."),
     )
 
 
@@ -310,11 +444,7 @@ def command_output_truncated(outcome: CommandOutcome) -> bool:
 
 def truncated_output_repair(vector: tuple[str, ...], outcome: CommandOutcome) -> str:
     command = " ".join(vector)
-    return (
-        f"{command} output was truncated: stdout {outcome.stdout_bytes} bytes "
-        f"(truncated={outcome.stdout_truncated}), stderr {outcome.stderr_bytes} bytes "
-        f"(truncated={outcome.stderr_truncated})."
-    )
+    return f"{command} output was truncated: stdout {outcome.stdout_bytes} bytes (truncated={outcome.stdout_truncated}), stderr {outcome.stderr_bytes} bytes (truncated={outcome.stderr_truncated})."
 
 
 def post_apply_repair(
@@ -324,16 +454,8 @@ def post_apply_repair(
     visible: bool,
 ) -> str:
     command = " ".join(vector)
-    observation = (
-        f"plugin {selector!r} not listed by {command}"
-        if not visible
-        else f"plugin {selector!r} listed by {command}, but its hook interpreter is not bound"
-    )
-    return (
-        f"Post-apply probe observed {observation}; stdout {outcome.stdout_bytes} bytes, "
-        f"truncated={outcome.stdout_truncated}; stderr {outcome.stderr_bytes} bytes, "
-        f"truncated={outcome.stderr_truncated}."
-    )
+    observation = f"plugin {selector!r} not listed by {command}" if not visible else f"plugin {selector!r} listed by {command}, but its hook interpreter is not bound"
+    return f"Post-apply probe observed {observation}; stdout {outcome.stdout_bytes} bytes, truncated={outcome.stdout_truncated}; stderr {outcome.stderr_bytes} bytes, truncated={outcome.stderr_truncated}."
 
 
 def plugin_list_rows(cli: str, outcome: CommandOutcome) -> list[JsonObject] | None:
@@ -352,11 +474,7 @@ def plugin_list_rows(cli: str, outcome: CommandOutcome) -> list[JsonObject] | No
 
 def plugin_row_visible(cli: str, row: JsonObject, selector: str) -> bool:
     if cli == "codex":
-        return (
-            row.get("pluginId") == selector
-            and row.get("installed") is True
-            and row.get("enabled") is True
-        )
+        return row.get("pluginId") == selector and row.get("installed") is True and row.get("enabled") is True
     return row.get("id") == selector and row.get("enabled") is True
 
 
@@ -366,13 +484,8 @@ def _manifest_has_absolute_python(path: Path, target: Path) -> bool:
     except (OSError, HookManifestError):
         return False
     expected = instance_interpreter(target)
-    python_commands = [
-        command for command in commands if "python3" in command
-    ]
-    return bool(python_commands) and all(
-        command == expected or command.startswith(shlex.quote(expected) + " ")
-        for command in python_commands
-    )
+    python_commands = [command for command in commands if "python3" in command]
+    return bool(python_commands) and all(command == expected or command.startswith(shlex.quote(expected) + " ") for command in python_commands)
 
 
 def _patch_hook_manifest(path: Path, target: Path, runtime: Runtime) -> str | None:

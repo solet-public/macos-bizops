@@ -30,6 +30,7 @@ _NOISY_LOGGERS = (
     "apscheduler",
     "slack_sdk",
     "discord",
+    "websockets",
 )
 for _logger_name in _NOISY_LOGGERS:
     logging.getLogger(_logger_name).setLevel(logging.WARNING)
@@ -176,9 +177,7 @@ def create_app_log_directory(app_home: str) -> str:
     return create_log_directory(log_dir)
 
 
-def purge_old_logs(
-    log_dir: str, retention_days: int = DEFAULT_LOG_RETENTION_DAYS
-) -> tuple[int, int]:
+def purge_old_logs(log_dir: str, retention_days: int = DEFAULT_LOG_RETENTION_DAYS) -> tuple[int, int]:
     """Delete every file under ``log_dir`` (recursively) whose mtime is older
     than ``retention_days``.
 
@@ -277,16 +276,12 @@ def _setup_file_handler(
 
     try:
         log_path = _determine_log_file_path(app_home, log_dir, log_file, plugin_name)
-        _add_file_handler_if_needed(
-            root_logger, log_path, log_level, formatter, max_size, backup_count
-        )
+        _add_file_handler_if_needed(root_logger, log_path, log_level, formatter, max_size, backup_count)
     except Exception as e:
         _handle_file_handler_error(e, add_console_handler, logger)
 
 
-def _determine_log_file_path(
-    app_home: str | None, log_dir: str | None, log_file: str | None, plugin_name: str
-) -> str:
+def _determine_log_file_path(app_home: str | None, log_dir: str | None, log_file: str | None, plugin_name: str) -> str:
     """Determine the full path for the log file."""
     effective_app_home = _get_effective_app_home(app_home, log_dir, plugin_name)
     directory_path = _get_directory_path(effective_app_home, log_dir)
@@ -294,9 +289,7 @@ def _determine_log_file_path(
     return str(Path(directory_path) / log_filename)
 
 
-def _get_effective_app_home(
-    app_home: str | None, log_dir: str | None, plugin_name: str
-) -> str | None:
+def _get_effective_app_home(app_home: str | None, log_dir: str | None, plugin_name: str) -> str | None:
     """Get effective app home, checking environment if needed."""
     if app_home is not None or log_dir is not None:
         return app_home
@@ -341,9 +334,7 @@ def _add_file_handler_if_needed(
     root_logger.addHandler(file_handler)
 
 
-def _get_existing_file_handler(
-    root_logger: logging.Logger, log_path: str
-) -> RotatingFileHandler | None:
+def _get_existing_file_handler(root_logger: logging.Logger, log_path: str) -> RotatingFileHandler | None:
     """Get existing file handler for this path, if any."""
     abs_log_path = os.path.abspath(log_path)
     for handler in root_logger.handlers:
@@ -353,9 +344,7 @@ def _get_existing_file_handler(
     return None
 
 
-def _handle_file_handler_error(
-    error: Exception, add_console_handler: bool, logger: logging.Logger
-) -> None:
+def _handle_file_handler_error(error: Exception, add_console_handler: bool, logger: logging.Logger) -> None:
     """Handle errors during file handler setup."""
     if add_console_handler:
         logger.error(f"Failed to set up file logging: {error}")
@@ -433,6 +422,7 @@ def setup_logging(
         "openai",
         "anthropic",
         "asyncio",
+        "websockets",
     ]
     for logger_name in noisy_loggers:
         logging.getLogger(logger_name).setLevel(logging.WARNING)

@@ -83,6 +83,7 @@ _REGISTERED_JOB_OPERATIONS: Final[dict[str, frozenset[str]]] = {
     "context_service": frozenset({"assemble_agent_context"}),
     "discovery_service": frozenset({"get_service_health", "query_process_registry", "execute_embeddings_search"}),
     "embedding_service": frozenset({"generate_embeddings"}),
+    "flow_service": frozenset({"archive_closed_action_history", "prune_archived_action_history"}),
     "inference_service": frozenset({"qualify", "process_error", "process_results", "propose_name"}),
     "memory_service": frozenset(
         {
@@ -105,6 +106,7 @@ _REGISTERED_JOB_OPERATIONS: Final[dict[str, frozenset[str]]] = {
             "memorize",
             "memorize_by_tag",
             "memory_stats",
+            "populate_memory_vectors",
             "process_memorization_queue",
             "process_memorization_queue_cron",
             "purge_memories",
@@ -191,7 +193,10 @@ _REGISTERED_JOB_OPERATIONS: Final[dict[str, frozenset[str]]] = {
             "backfill_first_last_event_at_repair",
             "backfill_orphan_running_batches_for_source",
             "backfill_session_source_kinds",
+            "backfill_session_summary_states",
             "backfill_summary_embedding_vector_ids",
+            "get_event_embedding_exclusions",
+            "set_event_embedding_exclusions",
             "embed_missing_event_content",
             "ensure_periodic_embed_schedule",
             "ensure_periodic_poll_schedule",

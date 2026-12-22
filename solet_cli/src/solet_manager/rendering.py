@@ -50,6 +50,8 @@ def _doctor_lines(data: dict[str, JsonValue]) -> list[str]:
             check = cast(dict[str, JsonValue], item)
             suffix = "" if check.get("reason_code") is None else f" ({check['reason_code']}; repair: {check.get('repair_code')})"
             lines.append(f"  {check['status']:<15} {check['check_id']}{suffix}")
+            if check["check_id"] in {"coordination_receipt_missing_loaded_copy", "coordination_receipt_rehosted_copy"}:
+                lines.append(f"    {check['summary']}")
     counts = cast(dict[str, JsonValue], data.get("counts", {}))
     lines.append(f"Counts: required={json.dumps(counts.get('required'), sort_keys=True)} advisory={json.dumps(counts.get('advisory'), sort_keys=True)}")
     lines.append(f"Preservation: {json.dumps(data.get('preservation'), sort_keys=True)}")

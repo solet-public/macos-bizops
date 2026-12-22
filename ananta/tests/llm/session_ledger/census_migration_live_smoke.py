@@ -39,21 +39,26 @@ Run::
 
 from __future__ import annotations
 
-import json
 import os
 import sys
 from contextlib import contextmanager
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any, LiteralString, cast
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
+sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 sys.path.insert(
-    0, str(REPO_ROOT / "plugins" / "postgres_state_management_plugin" / "src"),
+    0,
+    str(REPO_ROOT / "plugins" / "postgres_state_management_plugin" / "src"),
 )
 
-from ananta.constants import SOLET_NAME_ENV_VAR  # noqa: E402
+from ananta.core.domain.types import ActionResult  # noqa: E402
+from ananta.interfaces.state_management_interface import StateManagementInterface  # noqa: E402
+from ananta.llm.session_ledger.base import count_rows  # noqa: E402
+from ananta.llm.session_ledger.read import _census_min_value  # noqa: E402
 from ananta.llm.session_ledger.read_support import (  # noqa: E402
     _CensusAggregator,
     _OrderedReader,
@@ -64,17 +69,21 @@ from ananta.llm.session_ledger.repository import (  # noqa: E402
 )
 from ananta.llm.session_ledger.schema import (  # noqa: E402
     TABLE_EVENT,
+    TABLE_IMPORT_BATCH,
     TABLE_SESSION,
     TABLE_SOURCE,
 )
+from ananta.llm.session_ledger.session_failures import TABLE_SESSION_FAILURE  # noqa: E402
 from ananta.llm.session_ledger.types import (  # noqa: E402
     EventType,
+    ImportBatchStatus,
     IngestSourceKind,
     SourceVendor,
 )
 from ananta.services.state_service.ordered_query import (  # noqa: E402
     parse_ordered_query,
 )
+from postgres_state_management_plugin.aggregate_ops import run_aggregate  # noqa: E402
 from postgres_state_management_plugin.plugin import (  # noqa: E402
     _PostgresStateTransaction,
 )
@@ -85,7 +94,7 @@ from postgres_state_management_plugin.postgres_backend.provider import (  # noqa
     PostgresProvider,
 )
 
-_SCHEMA = os.environ[SOLET_NAME_ENV_VAR]
+from quality_gates.private_test_pg import PG_SCHEMA, ledger_fixture, load_fixture  # noqa: E402
 
 _passed = 0
 _failed: list[str] = []
@@ -101,14 +110,8 @@ def _check(condition: object, label: str) -> None:
         print(f"  FAIL  {label}")
 
 
-_PROFILE_PG_CONFIG = (
-    REPO_ROOT / "profile" / "config" / "plugins"
-    / "postgres_state_management_plugin.json"
-)
-
-
 def _load_pg_config() -> PostgresConfig:
-    return PostgresConfig(**json.loads(_PROFILE_PG_CONFIG.read_text(encoding="utf-8")))
+    return PostgresConfig.model_validate(load_fixture("ledger_ingest").connection_config(PG_SCHEMA))
 
 
 def _envelope(data: dict[str, Any]) -> dict[str, Any]:
@@ -155,6 +158,26 @@ class _LiveStateAdapter:
         )
         return _envelope({"records": rows, "count": len(rows)})
 
+    def count(self, namespace: str, data: dict[str, object]) -> ActionResult:
+        return run_aggregate(
+            self._provider,
+            namespace,
+            data,
+            op="count",
+            requires_column=False,
+            error_ns="count",
+        )
+
+    def min_value(self, namespace: str, data: dict[str, object]) -> ActionResult:
+        return run_aggregate(
+            self._provider,
+            namespace,
+            data,
+            op="min",
+            requires_column=True,
+            error_ns="min_value",
+        )
+
     @contextmanager
     def transactional(self) -> Any:
         with self._provider.get_transactional_connection() as conn:
@@ -177,7 +200,7 @@ def _naive(value: datetime) -> datetime:
 def _hard_delete_by_id(provider: PostgresProvider, table: str, row_id: str) -> None:
     delete_sql: LiteralString = cast(
         LiteralString,
-        f'DELETE FROM "{_SCHEMA}"."session_ledger__{table}" WHERE "id" = %s',
+        f'DELETE FROM "{PG_SCHEMA}"."session_ledger__{table}" WHERE "id" = %s',
     )
     with provider.get_transactional_connection() as conn, conn.cursor() as cur:
         cur.execute(delete_sql, (row_id,))
@@ -248,26 +271,98 @@ def _event_row(
     }
 
 
+def _seed_failures(provider: PostgresProvider, tracker: list[tuple[str, str]]) -> None:
+    common = {
+        "namespace": "session_ledger",
+        "source_id": _SRC_ID,
+        "created_at": _naive(_NOW),
+        "updated_at": _naive(_NOW),
+    }
+    for suffix, status, current, deleted in (
+        ("failed_a", "failed", True, 0),
+        ("failed_b", "failed", True, 0),
+        ("cleared", "cleared", True, 0),
+        ("superseded", "failed", False, 0),
+        ("deleted", "failed", True, 1),
+    ):
+        _insert(
+            provider,
+            tracker,
+            TABLE_SESSION_FAILURE,
+            {
+                **common,
+                "id": f"{_PREFIX}receipt_{suffix}",
+                "external_session_id": f"ext-{suffix}",
+                "parser_version": "fixture",
+                "content_fingerprint": {"fixture": suffix},
+                "status": status,
+                "advisory_raised": False,
+                "notice_sent": False,
+                "is_current": current,
+                "is_deleted": deleted,
+            },
+        )
+    for suffix, status, deleted in (
+        ("failed", ImportBatchStatus.FAILED, 0),
+        ("deleted", ImportBatchStatus.FAILED, 1),
+        ("complete", ImportBatchStatus.COMPLETED, 0),
+        ("running", ImportBatchStatus.RUNNING, 0),
+    ):
+        _insert(
+            provider,
+            tracker,
+            TABLE_IMPORT_BATCH,
+            {
+                **common,
+                "id": f"{_PREFIX}batch_{suffix}",
+                "started_at": _naive(_NOW),
+                "status": status.value,
+                "is_deleted": deleted,
+            },
+        )
+
+
 def _seed(provider: PostgresProvider, tracker: list[tuple[str, str]]) -> None:
     _insert(provider, tracker, "source", _source_row())
-    _insert(provider, tracker, "session",
-            _session_row(row_id=_SESS_CANON, canonical=None))
-    _insert(provider, tracker, "session",
-            _session_row(row_id=_SESS_SIB, canonical="ext-shared"))
+    _insert(provider, tracker, "session", _session_row(row_id=_SESS_CANON, canonical=None))
+    _insert(provider, tracker, "session", _session_row(row_id=_SESS_SIB, canonical="ext-shared"))
     # 5 live events (3 under canonical, 2 under sibling) + 1 soft-deleted.
-    _insert(provider, tracker, "event",
-            _event_row(suffix="e01", session_id=_SESS_CANON, sequence=1, blob=None))
-    _insert(provider, tracker, "event",
-            _event_row(suffix="e02", session_id=_SESS_CANON, sequence=2, blob="b02"))
-    _insert(provider, tracker, "event",
-            _event_row(suffix="e03", session_id=_SESS_CANON, sequence=3, blob="b03"))
-    _insert(provider, tracker, "event",
-            _event_row(suffix="e04", session_id=_SESS_SIB, sequence=1, blob=None))
-    _insert(provider, tracker, "event",
-            _event_row(suffix="e05", session_id=_SESS_SIB, sequence=2, blob="b05"))
-    _insert(provider, tracker, "event",
-            _event_row(suffix="e06", session_id=_SESS_CANON, sequence=4,
-                       blob="b06", is_deleted=1))
+    _insert(
+        provider,
+        tracker,
+        "event",
+        _event_row(suffix="e01", session_id=_SESS_CANON, sequence=1, blob=None),
+    )
+    _insert(
+        provider,
+        tracker,
+        "event",
+        _event_row(suffix="e02", session_id=_SESS_CANON, sequence=2, blob="b02"),
+    )
+    _insert(
+        provider,
+        tracker,
+        "event",
+        _event_row(suffix="e03", session_id=_SESS_CANON, sequence=3, blob="b03"),
+    )
+    _insert(
+        provider,
+        tracker,
+        "event",
+        _event_row(suffix="e04", session_id=_SESS_SIB, sequence=1, blob=None),
+    )
+    _insert(
+        provider,
+        tracker,
+        "event",
+        _event_row(suffix="e05", session_id=_SESS_SIB, sequence=2, blob="b05"),
+    )
+    _insert(
+        provider,
+        tracker,
+        "event",
+        _event_row(suffix="e06", session_id=_SESS_CANON, sequence=4, blob="b06", is_deleted=1),
+    )
 
 
 def _floored_ordered_reader(real: _OrderedReader) -> _OrderedReader:
@@ -285,11 +380,12 @@ def _floored_ordered_reader(real: _OrderedReader) -> _OrderedReader:
         filters: dict[str, object],
         order_by: list[list[str]],
         limit: int,
+        after: tuple[object, ...] | None = None,
     ) -> list[dict[str, object]]:
         scoped = dict(filters)
         if "id" not in scoped:
             scoped["id"] = {"op": "gt", "value": _PREFIX}
-        return real(table, filters=scoped, order_by=order_by, limit=limit)
+        return real(table, filters=scoped, order_by=order_by, limit=limit, after=after)
 
     return reader
 
@@ -298,17 +394,20 @@ def _census_for_sentinel(
     repo: SessionLedgerRepository,
     *,
     page_size: int,
+    state: StateManagementInterface,
 ) -> dict[str, object]:
     """Fold the sentinel census via real scoped reads + the real keyset scan."""
     aggregator = _CensusAggregator(
         sources=repo._query(TABLE_SOURCE, {"id": _SRC_ID, "is_deleted": 0}),  # noqa: SLF001
         sessions=repo._query(  # noqa: SLF001
-            TABLE_SESSION, {"source_id": _SRC_ID, "is_deleted": 0},
+            TABLE_SESSION,
+            {"source_id": _SRC_ID, "is_deleted": 0},
         ),
-        tool_calls=[],
-        import_batches=[],
         fingerprint_seeds=_SEEDS,
     )
+    count = partial(count_rows, state)
+    aggregator.tally_batches_via(count, partial(_census_min_value, state))
+    aggregator.tally_failures_via(count)
     fold_census_events(
         aggregator,
         query_ordered=_floored_ordered_reader(repo._query_ordered),  # noqa: SLF001
@@ -319,39 +418,34 @@ def _census_for_sentinel(
     return next(r for r in rows if str(r["source_id"]) == _SRC_ID)
 
 
-def test_census_keyset_paging(repo: SessionLedgerRepository) -> None:
-    paged = _census_for_sentinel(repo, page_size=2)   # multi-page keyset
-    single = _census_for_sentinel(repo, page_size=100)  # one page
+def test_census_keyset_paging(repo: SessionLedgerRepository, state: StateManagementInterface) -> None:
+    paged = _census_for_sentinel(repo, page_size=2, state=state)  # multi-page keyset
+    single = _census_for_sentinel(repo, page_size=100, state=state)  # one page
 
+    _check(paged["failed_session_count"] == 2, "counts current live failed receipts")
+    _check(paged["failed_batch_count"] == 1, "counts live FAILED batches")
+    _check(paged["oldest_running_batch_age_seconds"] == 0, "running batch minimum is retained")
     _check(
         paged["event_count"] == 5,
-        "5 live events folded; the soft-deleted e06 is excluded (is_deleted "
-        "default of query_ordered)",
+        "5 live events folded; the soft-deleted e06 is excluded (is_deleted default of query_ordered)",
     )
     _check(
-        paged["session_count"] == 2
-        and paged["canonical_count"] == 1
-        and paged["sibling_count"] == 1,
+        paged["session_count"] == 2 and paged["canonical_count"] == 1 and paged["sibling_count"] == 1,
         "session counts from real query_state: 2 total, 1 canonical, 1 sibling",
     )
     _check(
-        isinstance(paged["fingerprint_a"], int)
-        and isinstance(paged["fingerprint_b"], int),
+        isinstance(paged["fingerprint_a"], int) and isinstance(paged["fingerprint_b"], int),
         "present two-seed fingerprints over the real event rows",
     )
     _check(
-        paged["event_count"] == single["event_count"]
-        and paged["fingerprint_a"] == single["fingerprint_a"]
-        and paged["fingerprint_b"] == single["fingerprint_b"],
-        "page_size=2 (multi-page) == page_size=100 (single page): the real "
-        "(id,created_at) keyset cursor pages every event exactly once",
+        paged["event_count"] == single["event_count"] and paged["fingerprint_a"] == single["fingerprint_a"] and paged["fingerprint_b"] == single["fingerprint_b"],
+        "page_size=2 (multi-page) == page_size=100 (single page): the real (id,created_at) keyset cursor pages every event exactly once",
     )
 
     # Determinism across runs against real rows (blake2b, not salted hash()).
-    again = _census_for_sentinel(repo, page_size=2)
+    again = _census_for_sentinel(repo, page_size=2, state=state)
     _check(
-        again["fingerprint_a"] == paged["fingerprint_a"]
-        and again["fingerprint_b"] == paged["fingerprint_b"],
+        again["fingerprint_a"] == paged["fingerprint_a"] and again["fingerprint_b"] == paged["fingerprint_b"],
         "fingerprint is deterministic across runs on the real corpus",
     )
 
@@ -369,17 +463,11 @@ def test_event_keyset_read_shape(repo: SessionLedgerRepository) -> None:
     ids = [str(r["id"]) for r in rows if str(r["id"]).startswith(_PREFIX)]
     _check(
         ids == [f"{_PREFIX}e0{n}" for n in (1, 2, 3, 4, 5)],
-        "real query_ordered returns the 5 live sentinel events in id-ascending "
-        "order; the soft-deleted e06 is excluded",
+        "real query_ordered returns the 5 live sentinel events in id-ascending order; the soft-deleted e06 is excluded",
     )
     if rows:
         _check(
-            all(isinstance(r["id"], str) for r in rows)
-            and all(
-                r.get("content_blob_id") is None
-                or isinstance(r.get("content_blob_id"), str)
-                for r in rows
-            ),
+            all(isinstance(r["id"], str) for r in rows) and all(r.get("content_blob_id") is None or isinstance(r.get("content_blob_id"), str) for r in rows),
             "event rows carry str id + str|None content_blob_id (the fold inputs)",
         )
 
@@ -393,38 +481,35 @@ def test_event_keyset_read_shape(repo: SessionLedgerRepository) -> None:
     )
     _check(
         len(first_page) <= 1,
-        "census first-page shape (empty filters, (id,created_at) ASC, limit=1) "
-        "runs on real Postgres and honors the limit",
+        "census first-page shape (empty filters, (id,created_at) ASC, limit=1) runs on real Postgres and honors the limit",
     )
 
 
 def main() -> int:
     if os.environ.get("LEDGER_READ_LIVE_SMOKE") != "1":
         print("=== census_migration_live_smoke ===")
-        print(
-            "  SKIP  set LEDGER_READ_LIVE_SMOKE=1 to run "
-            "(needs the live solet DB)"
-        )
+        print("  SKIP  set LEDGER_READ_LIVE_SMOKE=1 to run (needs a provisioned private PostgreSQL fixture)")
         print('BORN_CLONE_SKIP_WITNESS={"reason":"opt_in_toggle_not_enabled","toggle":"LEDGER_READ_LIVE_SMOKE"}')
         return 77
 
     print("=== census_migration_live_smoke ===")
-    provider = PostgresProvider(_load_pg_config())
-    provider.initialize()
-    repo = SessionLedgerRepository(
-        state_service=cast("Any", _LiveStateAdapter(provider)),
-        clock=lambda: _NOW,
-    )
-    tracker: list[tuple[str, str]] = []
-    try:
-        _seed(provider, tracker)
-        print("test_census_keyset_paging")
-        test_census_keyset_paging(repo)
-        print("test_event_keyset_read_shape")
-        test_event_keyset_read_shape(repo)
-    finally:
-        for table, row_id in reversed(tracker):
-            _hard_delete_by_id(provider, table, row_id)
+    config = _load_pg_config()
+    with ledger_fixture("ledger_ingest"):
+        provider = PostgresProvider(config)
+        provider.initialize()
+        state = cast("StateManagementInterface", _LiveStateAdapter(provider))
+        repo = SessionLedgerRepository(state_service=state, clock=lambda: _NOW)
+        tracker: list[tuple[str, str]] = []
+        try:
+            _seed(provider, tracker)
+            _seed_failures(provider, tracker)
+            print("test_census_keyset_paging")
+            test_census_keyset_paging(repo, state)
+            print("test_event_keyset_read_shape")
+            test_event_keyset_read_shape(repo)
+        finally:
+            for table, row_id in reversed(tracker):
+                _hard_delete_by_id(provider, table, row_id)
 
     print(f"\n{_passed} passed, {len(_failed)} failed")
     for label in _failed:

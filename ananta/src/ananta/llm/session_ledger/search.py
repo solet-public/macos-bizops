@@ -15,12 +15,18 @@ pure window-filter + projection live as module-level helpers
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
+import re
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, cast
 
 from ananta.llm.session_ledger.base import SessionLedgerRepositoryBase, _naive_utc, count_rows
 from ananta.llm.session_ledger.event_embedding_checkpoint import SweepCheckpoint, decode_checkpoint
+from ananta.llm.session_ledger.event_embedding_exclusions import EVENT_EMBEDDING_EXCLUSIONS_KV_KEY, EventEmbeddingExclusions, decode_exclusions
 from ananta.llm.session_ledger.schema import TABLE_EVENT
 from ananta.llm.session_ledger.types import EventType, MessageRole
 
@@ -57,6 +63,143 @@ _EVENT_EMBED_CHUNK_POLICY_KV_KEY = "event_embed_chunk_policy"
 
 # Per-page drain progress (counts and timestamps only): the measured rate behind the coverage read.
 _EVENT_EMBED_PROGRESS_KV_KEY = "event_embed_drain_progress"
+
+
+# The strict writer-side rule for one exclusion-map entry. The drain's reader (``decode_exclusions``) is tolerant on purpose: it
+# must never stop on a bad entry. A writer must never store one, so the verb refuses a malformed entry before it writes.
+_EXCLUSION_KEY = re.compile(r"[0-9a-f]{64}")
+_EXCLUSION_PROBLEMS_SHOWN = 5
+
+
+def _exclusion_counts(entries: Mapping[str, object]) -> dict[str, int]:
+    """Entry totals of one map: every entry, the ones that exclude every copy (null), and the ones that keep one event."""
+    return {
+        "entry_count": len(entries),
+        "null_count": sum(1 for value in entries.values() if value is None),
+        "kept_count": sum(1 for value in entries.values() if isinstance(value, str)),
+    }
+
+
+def _stored_exclusion_entries(stored: object) -> dict[str, object]:
+    """The entries of a stored map, ``{}`` for an absent key or a value that is not an object with an ``entries`` object."""
+    entries = cast("dict[str, object]", stored).get("entries") if isinstance(stored, dict) else None
+    return cast("dict[str, object]", entries) if isinstance(entries, dict) else {}
+
+
+def _stored_exclusion_text(stored: object, field: str) -> str | None:
+    """One text field (``recorded_at`` or ``reason``) of a stored map; ``None`` when it is absent or not text."""
+    value = cast("dict[str, object]", stored).get(field) if isinstance(stored, dict) else None
+    return value if isinstance(value, str) else None
+
+
+def _exclusion_entry_problem(key: object, value: object) -> str | None:
+    """Why one map entry is refused, or ``None`` when it passes: a key of 64 lower-case hex, a value null or a non-empty string."""
+    if not isinstance(key, str) or not _EXCLUSION_KEY.fullmatch(key):
+        return f"entry key {key!r}: key must be 64 lower-case hex characters (the SHA-256 of an event's content_text)"
+    if value is not None and (not isinstance(value, str) or not value):
+        return f"entry key {key!r}: value must be null or a non-empty kept event id, not {value!r}"
+    return None
+
+
+def _exclusion_argument_problems(entries: object, reason: object, expected_recorded_at: object) -> list[str]:
+    """Why the arguments other than the entries' own keys and values are refused (empty when they pass)."""
+    problems: list[str] = []
+    if not isinstance(reason, str) or not reason.strip():
+        problems.append("reason: must be non-blank text saying why the map changes")
+    if expected_recorded_at is not None and not isinstance(expected_recorded_at, str):
+        problems.append("expected_recorded_at: must be the recorded_at text of the map you read, or null when the key is absent")
+    if not isinstance(entries, dict):
+        problems.append(f"entries: must be an object of text hash to null or kept event id, not {type(entries).__name__}")
+    return problems
+
+
+def _strict_exclusion_entries(entries: object, reason: object, expected_recorded_at: object) -> dict[str, str | None]:
+    """The map to store, or a ``ValueError`` naming each offending key or field (the first five, then the count of the rest).
+
+    Pass condition: ``entries`` is an object whose every key is 64 lower-case hex characters and whose every value is null
+    or a non-empty string, ``reason`` is non-blank text and ``expected_recorded_at`` is text or null. It runs inside every
+    set call, dry run or not; a stored bad entry would be ignored by the drain with a warning, so this is the data boundary.
+    """
+    problems = _exclusion_argument_problems(entries, reason, expected_recorded_at)
+    valid: dict[str, str | None] = {}
+    for key, value in cast("dict[object, object]", entries).items() if isinstance(entries, dict) else ():
+        problem = _exclusion_entry_problem(key, value)
+        if problem is None:
+            valid[cast("str", key)] = cast("str | None", value)
+        else:
+            problems.append(problem)
+    if problems:
+        rest = len(problems) - _EXCLUSION_PROBLEMS_SHOWN
+        listed = "; ".join(problems[:_EXCLUSION_PROBLEMS_SHOWN]) + (f"; and {rest} more" if rest > 0 else "")
+        raise ValueError(f"set_event_embedding_exclusions refused, nothing written: {len(problems)} problem(s): {listed}")
+    return valid
+
+
+@dataclass(frozen=True, slots=True)
+class EventEmbeddingExclusionMap:
+    """The operator's read and replace of the exclusion map, over the repository's key-value read and write and its event read by id."""
+
+    read: Callable[[], object]
+    write: Callable[[dict[str, object]], None]
+    list_events_by_ids: Callable[[list[str]], list[dict[str, object]]]
+
+    def report(self) -> dict[str, object]:
+        """What the operator reads: the stored map with its counts, ``present`` false and no entries for an absent key; a failed read raises."""
+        stored = self.read()
+        entries = _stored_exclusion_entries(stored)
+        return {
+            "present": stored is not None,
+            "entries": entries,
+            **_exclusion_counts(entries),
+            "recorded_at": _stored_exclusion_text(stored, "recorded_at"),
+            "reason": _stored_exclusion_text(stored, "reason"),
+        }
+
+    def replace(self, entries: object, reason: object, expected_recorded_at: object, confirm: bool = False) -> dict[str, object]:
+        """Replace the whole exclusion map after the strict check; a dry run unless ``confirm``.
+
+        ``expected_recorded_at`` is the ``recorded_at`` of the map the caller read (``None`` when the key was absent), so every
+        write is made against a read; a stored map with another ``recorded_at`` raises and nothing is written. This guards a
+        sequential caller only: the key-value write has no compare-and-set, so two interleaved sets are not protected.
+        A stored map with no ``recorded_at`` reads as ``None``, so an ``expected_recorded_at`` of ``None`` passes over it.
+        Setting a smaller map deletes entries and setting ``{}`` deletes the map (an empty map reads as an absent key).
+        A kept event id that names no live event is listed in ``unknown_kept_ids``, an advisory and not a refusal.
+        """
+        new_entries = _strict_exclusion_entries(entries, reason, expected_recorded_at)
+        stored = self.read()
+        stored_recorded_at = _stored_exclusion_text(stored, "recorded_at")
+        if stored_recorded_at != expected_recorded_at:
+            raise ValueError(f"set_event_embedding_exclusions refused, nothing written: the stored map has recorded_at {stored_recorded_at!r} but expected_recorded_at is {expected_recorded_at!r}; read it again with get_event_embedding_exclusions and decide against that read")
+        old_entries = _stored_exclusion_entries(stored)
+        result: dict[str, object] = {
+            "confirmed": False,
+            **_exclusion_counts(new_entries),
+            "added": len(new_entries.keys() - old_entries.keys()),
+            "removed": len(old_entries.keys() - new_entries.keys()),
+            "unknown_kept_ids": self._unknown_event_ids(sorted({value for value in new_entries.values() if value is not None})),
+        }
+        if not confirm:
+            return result
+        record: dict[str, object] = {"entries": new_entries, "recorded_at": datetime.now(UTC).isoformat(), "reason": cast("str", reason)}
+        self.write(record)
+        if self.read() != record:
+            raise RuntimeError(f"event embedding exclusion map read back differently from what was written; the stored value is not the one recorded_at {record['recorded_at']!r}")
+        previous_entries = cast("dict[str, object] | None", cast("dict[str, object]", stored).get("entries")) if isinstance(stored, dict) else None
+        return {
+            **result,
+            "confirmed": True,
+            "recorded_at": record["recorded_at"],
+            "read_back_equal": True,
+            "previous": stored,
+            "previous_sha256": hashlib.sha256(json.dumps(previous_entries, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest() if isinstance(previous_entries, dict) else None,
+        }
+
+    def _unknown_event_ids(self, event_ids: list[str]) -> list[str]:
+        """The ids that name no live event row, read in pages of ``_MAX_WINDOW_LIMIT`` through the state interface."""
+        live: set[str] = set()
+        for start in range(0, len(event_ids), _MAX_WINDOW_LIMIT):
+            live.update(str(row["id"]) for row in self.list_events_by_ids(event_ids[start : start + _MAX_WINDOW_LIMIT]))
+        return [event_id for event_id in event_ids if event_id not in live]
 
 
 def _event_at_naive(value: object) -> datetime:
@@ -196,8 +339,8 @@ class SessionLedgerSearchMixin(SessionLedgerRepositoryBase):
         (``event_type = MESSAGE``, ``role = ANY(user, assistant)``,
         ``content_text IS NOT NULL`` — blob-offloaded rows have a NULL
         ``content_text`` so they fall out here by construction); the
-        JSON-subfield leg (the Codex ``reasoning`` subtype exclusion) is
-        outside the flat filter grammar and lives in
+        JSON-subfield leg (the excluded ``content_json.subtype`` values) and the
+        recorded exclusion map are outside the flat filter grammar and live in
         ``event_embeddings.is_embeddable_event``. ``after`` is the previous
         page's last ``(order_column, id)`` row-value cursor; the primitive
         continues STRICTLY in the chosen direction (``> after`` ascending,
@@ -308,6 +451,18 @@ class SessionLedgerSearchMixin(SessionLedgerRepositoryBase):
         """Read typed disposable sweep progress through the existing state service."""
         return decode_checkpoint(self._read_embed_value("event_embed_sweep_checkpoint"))
 
+    def get_event_embedding_exclusions(self) -> EventEmbeddingExclusions:
+        """Read the writer's recorded exclusion map: an absent key is the empty map, a failed read raises naming the key."""
+        return decode_exclusions(self._read_embed_value(EVENT_EMBEDDING_EXCLUSIONS_KV_KEY))
+
+    def event_embedding_exclusion_map(self) -> EventEmbeddingExclusionMap:
+        """The operator's read and replace of the exclusion map, bound to this repository's key-value store and event read."""
+        return EventEmbeddingExclusionMap(
+            read=lambda: self._read_embed_value(EVENT_EMBEDDING_EXCLUSIONS_KV_KEY),
+            write=lambda record: self._write_embed_value(EVENT_EMBEDDING_EXCLUSIONS_KV_KEY, record),
+            list_events_by_ids=self.list_events_by_ids,
+        )
+
     def set_event_embed_checkpoint(
         self,
         checkpoint: SweepCheckpoint | None,
@@ -359,6 +514,7 @@ class SessionLedgerSearchMixin(SessionLedgerRepositoryBase):
 
 __all__ = [
     "RELOAD_SAFE",
+    "EventEmbeddingExclusionMap",
     "SessionLedgerSearchMixin",
     "project_event_window_row",
     "select_events_in_window",

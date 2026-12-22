@@ -32,6 +32,7 @@ BRIDGE_SERVICE_NAME: Final[str] = "bridge"
 API_PREFIX: Final[str] = "/api/v1/bridge"
 
 DEFAULT_REQUEST_TIMEOUT_S: Final[float] = 30.0
+LONG_POLL_REQUEST_TIMEOUT_S: Final[float] = 35.0
 DEFAULT_POLL_TIMEOUT_S: Final[float] = 120.0
 POLL_INTERVAL_S: Final[float] = 0.5
 
@@ -577,6 +578,12 @@ class BridgeClient(_QueueFreePeerReads, _JobWaiter):
         """
         bridge_id = self._require_bridge()
         return self._get(f"{API_PREFIX}/{bridge_id}/events?after={after}")
+
+    def wait_asker_change(self, asker: str, token: dict[str, Any]) -> dict[str, Any]:
+        """Wait for an asker's token to advance without opening a bridge session."""
+        path = f"{API_PREFIX}/wait-asker-change"
+        response = self._client.post(path, json={"asker": asker, "token": token}, timeout=LONG_POLL_REQUEST_TIMEOUT_S)
+        return self._unwrap(response, path)
 
     def peer_register(
         self,

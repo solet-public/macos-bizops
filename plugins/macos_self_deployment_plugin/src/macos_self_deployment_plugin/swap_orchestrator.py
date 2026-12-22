@@ -115,6 +115,7 @@ from macos_self_deployment_plugin.swap_orchestrator_preflight import (
     _root_manifest_restart_result as _root_manifest_restart_result,
 )
 from macos_self_deployment_plugin.swap_orchestrator_preflight import (
+    describe_active_binding_mismatch,
     prepare_swap,
 )
 from macos_self_deployment_plugin.swap_orchestrator_types import (
@@ -574,10 +575,11 @@ class SwapOrchestrator:
             self._logger,
         )
         if next_color is None:
+            detail = describe_active_binding_mismatch(status_snap, self_color, self_instance_id)
             return self._failure(
                 reason=reason,
                 expected_etag=expected_etag,
-                message=("router status() did not show this instance as the active color; refusing to roll back from a non-active instance."),
+                message=(f"router status() did not show this instance as the active color ({detail}); refusing to roll back from a non-active instance."),
                 reason_code=RestartReasonCode.NOT_ACTIVE_INSTANCE,
             )
         # Rehydrate the previous release's spawn paths. A raise means the target

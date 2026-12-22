@@ -37,7 +37,7 @@ from .dispatch_tier_selection import (
     TierSelectionError,
     select_tier,
 )
-from .model_capability_fetch import DiscoveryRun, discover_readings
+from .model_capability_fetch import SOURCE_API, DiscoveryRun, discover_readings
 from .model_capability_harness import HarnessContext, run_process
 from .model_capability_harness_pass import apply_harness_pass
 from .model_capability_reconcile import catalog_models_by_runtime
@@ -172,6 +172,7 @@ def refresh_model_capability_catalog(
             "parameter_invalid",
             f"trigger must be one of {sorted(_VALID_TRIGGERS)}; got {trigger!r}.",
         )
+    started_before = datetime.now(UTC).isoformat()
     run_id = open_refresh_run(state, trigger=trigger)
     known_models = catalog_models_by_runtime(read_cells_page(state, ceiling=None).rows)  # a state fault here propagates as itself, not as a fetch fault
     context = HarnessContext(
@@ -185,7 +186,10 @@ def refresh_model_capability_catalog(
     # The harness pass runs first, so the reconcile below sees a relisted model as accepted again and a withdrawn one as withdrawn.
     harness_pass = apply_harness_pass(state, run_id, run, read_cells_page(state, ceiling=None).rows, now=context.now)
     report = reconcile_discovery(state, run_id, run, now=context.now)
-    note = "; ".join(part for part in (report.note, harness_pass.note()) if part) or None
+    index_version_advisories = _index_version_advisories(state, run, started_before=started_before)
+    for advisory in index_version_advisories:
+        logger.warning("%s", advisory)
+    note = "; ".join(part for part in (report.note, harness_pass.note(), *index_version_advisories) if part) or None
     close_refresh_run(
         state,
         run_id,
@@ -193,6 +197,7 @@ def refresh_model_capability_catalog(
         sources_ok=list(run.sources_ok),
         sources_failed=sources_failed,
         note=note,
+        intelligence_index_version=run.intelligence_index_version,
     )
     return {
         "run_id": run_id,
@@ -200,11 +205,40 @@ def refresh_model_capability_catalog(
         "readings_gathered": len(run.readings),
         "sources_ok": list(run.sources_ok),
         "sources_failed": sources_failed,
+        "intelligence_index_version": run.intelligence_index_version,
         **report.counts,
         **report.result_fields,
         **harness_pass.result_fields(),
-        "advisories": [*report.result_fields["advisories"], *harness_pass.advisories],
+        "advisories": [*report.result_fields["advisories"], *harness_pass.advisories, *index_version_advisories],
     }
+
+
+def _index_version_advisories(state: StateManagementInterface, run: DiscoveryRun, *, started_before: str) -> list[str]:
+    current = run.intelligence_index_version
+    if current is None:
+        return ["Artificial Analysis Intelligence Index version unknown for usable Data API variants."] if SOURCE_API in run.sources_ok else []
+    try:
+        rows = require_records(
+            state.query_ordered(
+                AGENT_ROLE_BINDING_NAMESPACE,
+                {
+                    "table": TABLE_MODEL_CAPABILITY_REFRESH_RUN,
+                    "filters": {
+                        "started_at": {"op": "lt", "value": started_before},
+                        "status": "completed",
+                        "intelligence_index_version": {"op": "is_not_null"},
+                    },
+                    "order_by": [["started_at", "desc"], ["id", "desc"]],
+                    "limit": 1,
+                },
+            ),
+        )
+        previous = rows[0]["intelligence_index_version"] if rows else None
+    except Exception as exc:  # noqa: BLE001 — only the optional advisory history lookup
+        return [f"Artificial Analysis Intelligence Index version comparison unavailable ({exc})."]
+    if previous is None or previous == current:
+        return []
+    return [f"Artificial Analysis Intelligence Index version changed from {previous} to {current}."]
 
 
 def _required_text(raw: object, field: str) -> str:

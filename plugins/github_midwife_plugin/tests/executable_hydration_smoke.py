@@ -625,9 +625,10 @@ def _shell_target_quoting_counterexample(target: Path, runtime: FakeRuntime) -> 
     special_request = AdapterRequest.from_dict(special)
     applied = operation_handlers()[special_request.operation_ref](special_request, runtime)
     _check(applied["checkpoint_status"] == "applied", "special-character target shell apply succeeds")
+    codex_launcher = special_target / "client" / "bin" / "codex-iris"
     launchers = (
         special_target / "client" / "bin" / "claude-iris",
-        special_target / "client" / "bin" / "codex-iris",
+        codex_launcher,
         special_target / "client" / "bin" / "launch-iris",
         special_target / "client" / "iris.zsh",
         runtime.home / ".zshrc",
@@ -641,10 +642,11 @@ def _shell_target_quoting_counterexample(target: Path, runtime: FakeRuntime) -> 
             timeout=10,
         )
         _check(checked.returncode == 0, f"quoted target leaves {launcher.name} parseable")
-        _check(
-            "$(print compromised)" in launcher.read_text(encoding="utf-8"),
-            f"target remains literal in {launcher.name}",
-        )
+        target_is_literal = "$(print compromised)" in launcher.read_text(encoding="utf-8")
+        if launcher == codex_launcher:
+            _check(not target_is_literal, f"target is absent from {launcher.name}")
+        else:
+            _check(target_is_literal, f"target remains literal in {launcher.name}")
 
     rendered = _render_json(
         _PLUGIN_ROOT / "knowledge_base/hydration_templates/marketplace_json.template",

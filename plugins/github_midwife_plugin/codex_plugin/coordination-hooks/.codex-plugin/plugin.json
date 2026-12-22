@@ -1,6 +1,6 @@
 {
   "name": "coordination-hooks",
-  "version": "0.2.0+codex.20261118172015",
+  "version": "0.2.0+codex.20261203184404",
   "description": "Project-orientation and coordination reminders, an async Codex context-status reporter, a synchronous peer-inbox consumer, and working-tree recovery hooks that save uncommitted work before a discarding shell command and at the end of every turn. Live session context (session_start_context.py) observes a register-wide digest, the session principles and peer inbox counts.",
   "author": {
     "name": "seed-factory"

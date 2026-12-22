@@ -190,10 +190,24 @@ def _render_session_observed(
     return observed, mismatch
 
 
+def _total_of(sessions: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Sum every joined session's observed usage, so the total is checkable
+    against the per-session rows it came from."""
+    observed = [item for session in sessions for item in session.get("observed", [])]
+    priced = [item["priced_usd"] for item in observed if item.get("priced_usd") is not None]
+    return {
+        "sessions": len(sessions),
+        "usage": {field: sum(int(item["usage"].get(field) or 0) for item in observed) for field in _USAGE_FIELDS},
+        "priced_usd": sum(priced) if priced else None,
+        "unpriced_tuples": len(observed) - len(priced),
+    }
+
+
 def _empty_unit_answer(advisories: Sequence[str]) -> dict[str, Any]:
     return {
         "coverage": "none",
         "sessions": [],
+        "total": _total_of([]),
         "estimate": {"usd": None, "basis": "none", "cell": None},
         "as_of": None,
         "lag_seconds": None,
@@ -201,18 +215,18 @@ def _empty_unit_answer(advisories: Sequence[str]) -> dict[str, Any]:
     }
 
 
-def _valid_input(params: Mapping[str, Any]) -> tuple[str, str]:
-    # A label is opaque caller text stored verbatim at spawn, so it is matched
-    # exactly as given: only the empty string counts as "not supplied".
-    raw_label = params.get("label")
-    label = raw_label if isinstance(raw_label, str) and raw_label else None
+def _valid_input(params: Mapping[str, Any]) -> dict[str, str]:
+    # Asker, label and kind are opaque caller text stored verbatim at spawn, so
+    # each is matched exactly as given: only the empty string counts as "not
+    # supplied". Supplied selectors are ANDed.
+    selectors = {key: value for key in ("asker", "label", "kind") if isinstance(value := params.get(key), str) and value}
     agent_instance_id = _text(params.get("agent_instance_id"))
-    if (label is None) == (agent_instance_id is None):
+    if (agent_instance_id is None) == (not selectors):
         raise UsageVerbError(
             "parameter_invalid",
-            "provide exactly one of label or agent_instance_id",
+            "provide agent_instance_id alone, or at least one of asker, label, kind",
         )
-    return ("label", label) if label is not None else ("agent_instance_id", agent_instance_id or "")
+    return selectors if agent_instance_id is None else {"agent_instance_id": agent_instance_id}
 
 
 def _assemble_unit_answer(
@@ -266,6 +280,7 @@ def _assemble_unit_answer(
     return {
         "coverage": coverage,
         "sessions": sessions,
+        "total": _total_of(sessions),
         "estimate": estimate,
         "as_of": as_of.isoformat() if as_of else None,
         "lag_seconds": lag,
@@ -280,12 +295,12 @@ def read_label_usage(
     totals_reader: Callable[..., Any] | None,
     now: datetime,
 ) -> dict[str, Any]:
-    """Join each managed session of one label (or one worker) to the existing
-    ledger totals and pricing."""
-    key, identity = _valid_input(params)
+    """Join each managed session matching an asker, label and kind selection
+    (or one worker) to the existing ledger totals and pricing, and sum them."""
+    filters = _valid_input(params)
     if state is None:
         return _empty_unit_answer(["state_service_unavailable"])
-    managed, error = _managed_for_usage(state, key, identity)
+    managed, error = _managed_for_usage(state, filters)
     if error:
         return _empty_unit_answer([error])
     managed.sort(key=lambda row: (str(row.get("created_at") or ""), str(row.get("id") or "")))

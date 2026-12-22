@@ -1,0 +1,2 @@
+# chg_d68cb66c-fd08-4406-9066-aefa8d28ec27 (Disk A5, plan disk-a5-a1): a Claude session's temp folders end with the session; temp-dir root and runtime folder only, offline.
+plugins/agent_messaging_plugin/tests/session_temp_folders_smoke.py

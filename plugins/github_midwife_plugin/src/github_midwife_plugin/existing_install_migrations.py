@@ -39,7 +39,7 @@ from .existing_install_file_locations import migrate_file_locations
 from .export_root_validation import BUSINESS_CONNECTOR_PLUGINS
 from .setup_adapter_contract import AdapterRequest, JsonObject, JsonValue, evidence, planned_action, result
 from .setup_adapter_runtime import CommandOutcome, Runtime, describe_outcome, executable_fallback_directories, resolve_executable
-from .setup_plugin_operations import _claude_receipt_is_current, _manifest_has_absolute_python, _patch_hook_manifest, _publish_claude_receipt, plugin_list_rows, plugin_row_visible, run_plugin_list
+from .setup_plugin_operations import RehostedClaudeCache, RehostedReceiptApprovalError, _manifest_has_absolute_python, _patch_hook_manifest, _publish_claude_receipt, claude_cache_receipt_is_current, plugin_list_rows, plugin_row_visible, publish_approved_rehosted_receipt, rehosted_claude_cache, run_plugin_list
 from .target_reconciliation import PLIST_PARSE_ERRORS
 
 STRUCTURED_OUTPUT_LIMIT = 64 * 1024
@@ -294,6 +294,7 @@ class CacheFacts:
     pinned: bool = False
     #: iss_fa27466f: the coordination receipt reads back against this cache and the checkout (create's probe predicate).
     received: bool = False
+    rehosted: RehostedClaudeCache | None = None
 
     @property
     def settled(self) -> bool:
@@ -308,9 +309,20 @@ def plugin_cache_refresh(request: AdapterRequest, runtime: Runtime) -> JsonObjec
     if executable is None:
         return blocked(request, "claude_cli_missing", REPAIR_CLAUDE_CLI.format(name=request.name, directories=", ".join(executable_fallback_directories(runtime))))
     facts = _cache_facts(request, runtime, executable)
+    try:
+        return _refresh_plugin_cache(request, runtime, facts)
+    except RehostedReceiptApprovalError:
+        return blocked(request, "coordination_receipt_write_not_approved", "The loaded Claude cache has no matching receipt approval. Run the update or receipt-only preview again before approving a write.")
+
+
+def _refresh_plugin_cache(request: AdapterRequest, runtime: Runtime, facts: CacheFacts) -> JsonObject:
+    if request.public_inputs:
+        return _receipt_only_refresh(request, facts)
     if facts.list_failure is not None:
         return blocked(request, "claude_plugin_list_failed", f"`claude plugin list --json` did not answer ({facts.list_failure}); the update never plans a registration off a failed read. Run it yourself, fix what it reports, then run `solet-manager update {request.name} --dry-run` again.")
     items = [facts.evidence()]
+    if facts.rehosted is not None:
+        return _refresh_rehosted_receipt(request, facts, facts.rehosted, items)
     if facts.settled:
         if request.phase == "probe":
             return result(request, status="verified", evidence_items=items)
@@ -318,6 +330,59 @@ def plugin_cache_refresh(request: AdapterRequest, runtime: Runtime) -> JsonObjec
     if not facts.visible:
         return _register_marketplace(request, runtime, facts, items)
     return _settle(request, runtime, facts, items)
+
+
+def _receipt_only_refresh(request: AdapterRequest, facts: CacheFacts) -> JsonObject:
+    selected = facts.rehosted
+    repair = "Inspect the loaded Claude plugin and run the relevant update or receipt-only preview again before approving a write."
+    if request.public_inputs.get("receipt_only") is not True:
+        return blocked(request, "coordination_receipt_mode_invalid", repair)
+    if selected is None:
+        return blocked(request, "coordination_receipt_unavailable", repair)
+    expected: JsonObject = {"receipt_only": True}
+    write_approved = request.public_inputs.get("receipt_write_approved")
+    if isinstance(write_approved, bool):
+        expected["receipt_write_approved"] = write_approved
+    if request.phase == "apply" or isinstance(write_approved, bool):
+        expected.update(selected.selection_inputs())
+    if request.public_inputs != expected:
+        return blocked(request, "coordination_receipt_selection_changed", repair)
+    if write_approved is False and not facts.received:
+        return blocked(request, "coordination_receipt_write_not_approved", repair)
+    return _refresh_rehosted_receipt(request, facts, selected, [facts.evidence()])
+
+
+def _refresh_rehosted_receipt(
+    request: AdapterRequest,
+    facts: CacheFacts,
+    selected: RehostedClaudeCache,
+    items: list[JsonObject],
+) -> JsonObject:
+    items.extend(
+        (
+            evidence(
+                evidence_id="cache.coordination_receipt.rehosted",
+                kind="readiness",
+                status="warning" if facts.received else "blocked",
+                summary="Claude loaded a re-hosted coordination-hooks installation",
+                observed=selected.selector,
+                expected=facts.selector,
+                source=request.operation_ref,
+            ),
+            facts_evidence(
+                "cache.coordination_receipt.selection",
+                {"selected_selector": selected.selector, "selected_root": str(selected.root), "hook_proof": selected.proof},
+                verified=True,
+            ),
+        )
+    )
+    if request.phase == "probe":
+        return _pending_or_verified(request, items, facts.received, "Publish the receipt for the verified loaded cache.", [receipt_action(request.target)])
+    if not facts.received:
+        error = publish_approved_rehosted_receipt(request, facts.selector, selected)
+        if error is not None:
+            return result(request, status="blocked", error_kind="coordination_receipt_invalid", retry_safe=True, repair=error, evidence_items=items)
+    return result(request, status="applied", retry_safe=True, evidence_items=items)
 
 
 def _settle(request: AdapterRequest, runtime: Runtime, facts: CacheFacts, items: list[JsonObject]) -> JsonObject:
@@ -390,10 +455,37 @@ def _cache_facts(request: AdapterRequest, runtime: Runtime, executable: str) -> 
         return CacheFacts(executable, selector, False, None, False, list_failure=_list_failure(listed))
     visible = any(plugin_row_visible("claude", row, selector) for row in rows)
     cache_root = _cache_root(runtime, selector)
-    current = visible and cache_root is not None and hook_root_matches_expected(cache_root / "hooks", request.target / _SHIPPED_HOOKS)
+    if not visible:
+        return _rehosted_cache_facts(request, runtime, executable, selector, rows)
+    current = cache_root is not None and hook_root_matches_expected(cache_root / "hooks", request.target / _SHIPPED_HOOKS)
     pinned = _manifest_has_absolute_python(request.target / HOOK_MANIFEST, request.target)
-    received = current and _claude_receipt_is_current(request, runtime, executable, marketplace, selector)
+    received = current and cache_root is not None and claude_cache_receipt_is_current(request, selector, cache_root)
     return CacheFacts(executable, selector, visible, cache_root, current, pinned=pinned, received=received)
+
+
+def _cache_root(runtime: Runtime, selector: str) -> Path | None:
+    registry = read_json(runtime.home / ".claude/plugins/installed_plugins.json") or {}
+    plugins = registry.get("plugins")
+    entries = cast(JsonObject, plugins).get(selector) if isinstance(plugins, dict) else None
+    if not isinstance(entries, list):
+        return None
+    roots = [Path(str(cast(JsonObject, row)["installPath"])) for row in cast(list[JsonValue], entries) if isinstance(row, dict) and isinstance(cast(JsonObject, row).get("installPath"), str)]
+    roots = [root for root in roots if root.is_dir()]
+    return roots[0] if len(roots) == 1 else None
+
+
+def _rehosted_cache_facts(
+    request: AdapterRequest,
+    runtime: Runtime,
+    executable: str,
+    selector: str,
+    rows: list[JsonObject],
+) -> CacheFacts:
+    selected = rehosted_claude_cache(request, runtime, rows, selector)
+    if isinstance(selected, str):
+        return CacheFacts(executable, selector, False, None, False)
+    received = claude_cache_receipt_is_current(request, selector, selected.root, require_default=True)
+    return CacheFacts(executable, selector, False, selected.root, True, pinned=True, received=received, rehosted=selected)
 
 
 def _list_failure(listed: CommandOutcome) -> str:
@@ -415,17 +507,6 @@ def _cache_reinstall(request: AdapterRequest, runtime: Runtime, facts: CacheFact
     if not installed.ok:
         return blocked(request, "claude_plugin_install_failed", f"The Claude CLI refused the reinstall ({describe_outcome(installed)}); inspect `claude plugin list`, then run `solet-manager update {request.name} --dry-run` again.")
     return None
-
-
-def _cache_root(runtime: Runtime, selector: str) -> Path | None:
-    registry = read_json(runtime.home / ".claude/plugins/installed_plugins.json") or {}
-    plugins = registry.get("plugins")
-    entries = cast(JsonObject, plugins).get(selector) if isinstance(plugins, dict) else None
-    if not isinstance(entries, list):
-        return None
-    roots = [Path(str(cast(JsonObject, row)["installPath"])) for row in cast(list[JsonValue], entries) if isinstance(row, dict) and isinstance(cast(JsonObject, row).get("installPath"), str)]
-    roots = [root for root in roots if root.is_dir()]
-    return roots[0] if len(roots) == 1 else None
 
 
 # --- shared helpers -------------------------------------------------------------------------

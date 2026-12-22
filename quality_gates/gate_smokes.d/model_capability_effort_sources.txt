@@ -1,0 +1,2 @@
+# Artificial Analysis exact-effort sources and refresh version provenance.
+plugins/agent_messaging_plugin/tests/model_capability_effort_sources_smoke.py

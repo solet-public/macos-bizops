@@ -51,7 +51,7 @@ py``'s own module docstring names that contrasting property: ``shutdown()``
 SIGTERM-then-SIGKILLs every tracked headless worker on platform stop,
 unconditionally, including mid-swap).
 
-PROCESS TARGETING: the pane's command is ``sh -c 'SHELL=/bin/bash exec <claude
+PROCESS TARGETING: the pane's command is ``/bin/sh -c 'SHELL=/bin/bash exec <claude
 argv>'`` so the pane's own pid (``#{pane_pid}``) IS the ``claude`` process, not
 an intermediate shell — and, as a fresh tmux pane, that pid is also a process
 group leader. :meth:`terminate` signals the WHOLE group (``os.killpg`` via
@@ -68,6 +68,7 @@ registry (measured live, 2026-08-09/10 restart_session run — see
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -78,12 +79,15 @@ import signal
 import subprocess
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .accepted_turn_record import AcceptedTurnRecordMixin, launch_time, record_launch
 from .channel_support import provider_ignores_dev_channels
 from .claude_hook_commands import optional_hook_command
 from .composer_faint import faint_suggestion_row
+from .delivery_notice import own_notice_row
 from .headless_adapter import (
     WorkerHookResolutionError,
     _announce_managed_policy,
@@ -100,11 +104,11 @@ from .host_end_notice import arm_session_closed_notice
 from .session_workspace import resolve_workspace
 from .solet_cli import (
     WakeCliResolver,
-    expose_worker_cli,
+    managed_worker_path,
     watch_sidecar_argv,
-    worker_path,
 )
 from .submit_conventions import TMUX_CLAUDE_SUBMIT_CONVENTION
+from .tmux_launch_fault import tmux_fault_text
 from .tmux_target import pane_target, session_target
 
 logger = logging.getLogger(__name__)
@@ -320,6 +324,7 @@ def _env_pairs(
     label: str,
     solet_name: str,
     solet_bin: str,
+    path: str,
     allowed_tools: object,
     transport: str,
     context_gauge_reporter_path: Path,
@@ -332,19 +337,6 @@ def _env_pairs(
     2 slice 1, 2026-08-06) -- never hardcoded here, the same declared,
     never-probed FLEET_TRANSPORT contract every consumer reads
     independently."""
-    # Registration-loss fix (2026-08-14): AGENT_WAKE_CLI must be the wake
-    # CLI's own binary, never `solet_name` (the solet INSTANCE name, e.g.
-    # "mysolet") -- that conflation was the 2026-08-08 deaf-wake defect. The
-    # 2026-08-08 fix used the bare command name "solet-bridge", which is only
-    # correct when PATH can resolve it. A tmux pane inherits the tmux
-    # SERVER's environment, not this process's (its PATH is the tmux CLIENT's,
-    # see the PATH entry below), so a worker ran with a
-    # minimal PATH carrying no venv/bin: MEASURED live in a spawned pane, a
-    # coordination subprocess using `solet-bridge` returned "[Errno 2] No such
-    # file or directory", exit 0, silent. Absolute binary + PATH prepend closes
-    # both halves (the same treatment codex_common landed on 2026-08-13).
-    cli_env: dict[str, str] = {"PATH": os.environ.get("PATH", "")}
-    expose_worker_cli(cli_env, solet_bin)
     pairs: list[str] = []
     for key, value in {
         "SOLET_NAME": solet_name,
@@ -355,7 +347,7 @@ def _env_pairs(
         # GAU-01(a): preserve exactly one reporting writer for this spawned
         # worker even when a user-scope plugin-cache hook also fires.
         "AGENT_CONTEXT_GAUGE_REPORTER_PATH": str(context_gauge_reporter_path.resolve()),
-        "AGENT_WAKE_CLI": cli_env["AGENT_WAKE_CLI"],
+        "AGENT_WAKE_CLI": solet_bin,
         "FLEET_TRANSPORT": transport,
         # `new-session -e` is an explicit allowlist boundary -- tmux drops
         # every variable not named here, which is exactly how the managed
@@ -364,7 +356,7 @@ def _env_pairs(
         # not arrive: tmux keeps this value in the session environment but
         # gives the pane process its CLIENT's PATH (measured, tmux 3.7b,
         # prb_e03ec2bb), so `_pane_command` exports the same value again.
-        "PATH": cli_env["PATH"],
+        "PATH": path,
     }.items():
         pairs += ["-e", f"{key}={value}"]
     if isinstance(allowed_tools, (list, tuple)) and allowed_tools:
@@ -386,6 +378,7 @@ def _pane_command(
     *,
     label: str,
     solet_bin: str,
+    path: str,
     transport: str,
 ) -> str:
     """The tag emit MUST run and complete BEFORE ``exec`` replaces this
@@ -420,13 +413,12 @@ def _pane_command(
     emit_script = _emit_role_tag_path()
     parts = [
         "unset GIT_CONTROLLER_NAME; ",
-        f"sh {shlex.quote(str(emit_script))} {shlex.quote(label)}; " if emit_script.exists() else "",
-        # prb_e03ec2bb: tmux gives the pane its client's PATH, not the `-e PATH` value, so export
-        # the same worker_path here: after the clear and emit (they need nothing from it), before
-        # the sidecar and exec (they do). Omitted when solet_bin is unresolved: the pre-fix pane.
-        f"export PATH={shlex.quote(worker_path(solet_bin))}; " if solet_bin else "",
+        f"/bin/sh {shlex.quote(str(emit_script))} {shlex.quote(label)}; " if emit_script.exists() else "",
+        # The pane can start with the tmux client's PATH. Restore the bounded
+        # session value before starting the watcher or replacing the shell.
+        f"export PATH={shlex.quote(path)}; ",
     ]
-    if transport == "watch" and solet_bin:
+    if transport == "watch":
         # spool=True, deliberately UNLIKE codex's --no-spool: wake_waiter.py
         # is a real async Stop hook on this runtime and the spool tee is
         # exactly what it consumes. Arming without it would re-deafen the
@@ -441,7 +433,7 @@ def _pane_command(
         # watcher claims under the id it inherits, as the identity rules
         # require -- exactly one mint, in spawn()).
         parts.append(f"{watch_cmd} --exit-with-parent $$ >/dev/null 2>&1 & ")
-    parts.append(f"SHELL=/bin/bash exec {shlex.join(claude_cmd)}")
+    parts.append(f"CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false SHELL=/bin/bash exec {shlex.join(claude_cmd)}")
     return "".join(parts)
 
 
@@ -504,7 +496,7 @@ def _configure_server_options(tmux_bin: str, session_name: str, run_fn: Any) -> 
                 raise HostCannotSpawnError(f"tmux server capability setup failed (exit {outcome.returncode}): {outcome.stderr.strip()}")
     except (OSError, subprocess.TimeoutExpired) as exc:
         _abort_unconfigured_session(tmux_bin, session_name, run_fn)
-        raise HostCannotSpawnError(f"tmux server capability setup raised: {exc}") from exc
+        raise HostCannotSpawnError(f"tmux server capability setup raised: {tmux_fault_text(exc)}") from None
     except HostCannotSpawnError:
         _abort_unconfigured_session(tmux_bin, session_name, run_fn)
         raise
@@ -1192,13 +1184,21 @@ class _BoundarySendKeysDriverChannel(_TmuxSendKeysDriverChannel):
         vocabulary: delivery notices report ``driver_error`` (durable mail
         retained, ``stored_no_wake``), explicit verbs ``driver_delivery_failed``.
         ``/clear`` and ``/compact`` share this insertion point, so
-        :meth:`verify_cleared` needs no pre-send step of its own."""
+        :meth:`verify_cleared` needs no pre-send step of its own.
+
+        A composer row that is exactly this system's own delivery notice,
+        and not bright-white stranded input, also counts as empty: Claude Code
+        draws the last notice back into an empty composer as a ghost that the
+        classifier reads as occupied. Only this pre-send check accepts it; the
+        classifier and :meth:`verify_driven` are untouched, so a repaint never
+        confirms a read."""
         deadline = self._now_fn() + self._send_boundary_timeout_seconds
         while True:
             captured = self._capture_pane_colored()
             if captured is not None:
                 stranded, populated, is_idle = self._classify_drive_sample(captured, text)
-                if is_idle and not stranded and not populated:
+                ghost = own_notice_row(captured.splitlines(), self._cleared_signature)
+                if (is_idle and not stranded and not populated) or (ghost is not None and self._composer_style_at_content(ghost) != _STRANDED_INPUT_SGR):
                     return
             if self._now_fn() > deadline:
                 break
@@ -1454,29 +1454,35 @@ def _tmux_hook_settings_json(
 
 
 def _launch_tmux_new_session(tmux_bin: str, run_fn: Any, new_session_cmd: list[str]) -> None:
-    """Run one native launch, using stdin only for a definite argv size refusal."""
+    """Select stdin for large launches or a definite pre-dispatch size refusal."""
     from .session_hosts import HostCannotSpawnError  # noqa: PLC0415
 
-    try:
-        result = run_fn(
-            new_session_cmd,
+    def run_stdin() -> Any:
+        return run_fn(
+            [tmux_bin, "start-server", ";", "source-file", "-"],
+            input=shlex.join(new_session_cmd[1:]) + "\n",
             capture_output=True,
             text=True,
             timeout=15,
         )
-        if result.returncode != 0 and result.stderr.strip() == "command too long":
-            # The client refused before dispatch. Native stdin transport
-            # avoids its argv envelope limit without a transient script.
-            logger.warning("tmux new-session exceeded the command envelope; retrying the same argv via source-file stdin")
+
+    packed_bytes = sum(len(os.fsencode(arg)) + 1 for arg in new_session_cmd[1:])
+    try:
+        if packed_bytes >= 16000:
+            logger.warning("tmux new-session selected source-file stdin for %d packed bytes", packed_bytes)
+            result = run_stdin()
+        else:
             result = run_fn(
-                [tmux_bin, "start-server", ";", "source-file", "-"],
-                input=shlex.join(new_session_cmd[1:]) + "\n",
+                new_session_cmd,
                 capture_output=True,
                 text=True,
                 timeout=15,
             )
+            if result.returncode != 0 and result.stderr.strip() == "command too long":
+                logger.warning("tmux new-session exceeded the command envelope; retrying the same argv via source-file stdin")
+                result = run_stdin()
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise HostCannotSpawnError(f"tmux new-session raised: {exc}") from exc
+        raise HostCannotSpawnError(f"tmux new-session raised: {tmux_fault_text(exc)}") from None
     if result.returncode != 0:
         raise HostCannotSpawnError(
             f"tmux new-session failed (exit {result.returncode}): {result.stderr.strip()}",
@@ -1531,7 +1537,7 @@ def _accept_bypass_permissions_prompt(
         )
 
 
-class TmuxHostDriver:
+class TmuxHostDriver(AcceptedTurnRecordMixin):
     """The ``tmux`` driver (§5): preferred-where-declared substrate. One
     detached tmux session per :meth:`spawn` call, running the interactive
     ``claude`` CLI; driven via literal keystrokes over ``send-keys``."""
@@ -1593,25 +1599,7 @@ class TmuxHostDriver:
 
     @property
     def _solet_bin(self) -> str:
-        """The wake CLI, resolved FRESH on every read (R11, 2026-08-17).
-
-        This used to be resolved once in ``__init__`` and stored. The answer
-        depends on the ``current`` symlink's target, which cutover moves under a
-        long-lived process, so a single evaluation is a snapshot of filesystem
-        state masquerading as a constant. Resolving during a cutover skew window
-        correctly declines to rewrite; caching that decline pinned every
-        subsequent spawn to a reapable versioned directory for the process's
-        whole life. Full account in :func:`resolve_solet_bin`.
-
-        KNOWN, BOUNDED RESIDUAL: this resolves per READ, not per spawn, and
-        :meth:`spawn` reads it twice (env pairs, then the pane command). A
-        cutover landing between those two reads yields one stable and one
-        versioned path. Both name a valid executable at the instant they are
-        read, so the worst case is a mixed-but-working spawn — against the
-        pre-fix guarantee of permanent staleness. Resolving once per spawn and
-        threading the value down is the exactly-correct granularity and is
-        recorded as a follow-up, deliberately not folded into this landing.
-        """
+        """Resolve against the current release pointer for each new launch."""
         return self._cli_resolver.resolve()
 
     def _tmux_binary_remedies(self) -> list[str]:
@@ -1781,6 +1769,19 @@ class TmuxHostDriver:
         # driver registry — a module-level import here would be circular.
         from .session_hosts import HostCannotSpawnError  # noqa: PLC0415
 
+        cwd = resolve_workspace(spec.get("workspace"), self._cwd)
+        agent_instance_id = str(spec.get("agent_instance_id") or "")
+        if not agent_instance_id.strip():
+            raise HostCannotSpawnError(
+                "spawn spec is missing agent_instance_id — the tmux driver cannot register the spawned session under the ledger's identity without it.",
+            )
+        # Share the deployment's current bridge and bounded PATH across this launch.
+        solet_bin = self._solet_bin
+        try:
+            path = managed_worker_path(solet_bin, self._claude_bin)
+        except ValueError as exc:
+            raise HostCannotSpawnError(str(exc)) from exc
+
         # Resolved ONCE, here, and threaded into verify_config (the .mcp.json
         # existence gate, transport-scoped since Dax Part 36 §36.3), _env_pairs
         # (FLEET_TRANSPORT) and _spawn_command (the MCP-config argv posture).
@@ -1793,11 +1794,6 @@ class TmuxHostDriver:
         )
         if remedies:
             raise HostCannotSpawnError("; ".join(remedies))
-        agent_instance_id = str(spec.get("agent_instance_id") or "")
-        if not agent_instance_id:
-            raise HostCannotSpawnError(
-                "spawn spec is missing agent_instance_id — the tmux driver cannot register the spawned session under the ledger's identity without it.",
-            )
         _announce_managed_policy(
             degraded_ok,
             agent_instance_id=agent_instance_id,
@@ -1813,23 +1809,30 @@ class TmuxHostDriver:
         # evaluations of an identity expression is two identities).
         agent_session_id = f"ases-{agent_instance_id}"
 
-        cwd = resolve_workspace(spec.get("workspace"), self._cwd)
         try:
             resolved_hooks = _resolve_worker_hook_paths(self._cwd)
         except WorkerHookResolutionError as exc:
             raise HostCannotSpawnError(str(exc)) from exc
-        env_pairs = _env_pairs(agent_instance_id=agent_instance_id, agent_session_id=agent_session_id, label=label, solet_name=self._solet_name, solet_bin=self._solet_bin, allowed_tools=spec.get("allowed_tools") or (), transport=transport, context_gauge_reporter_path=resolved_hooks["rotation_due_watch.py"], cwd=cwd)
+        env_pairs = _env_pairs(
+            agent_instance_id=agent_instance_id,
+            agent_session_id=agent_session_id,
+            label=label,
+            solet_name=self._solet_name,
+            solet_bin=solet_bin,
+            path=path,
+            allowed_tools=spec.get("allowed_tools") or (),
+            transport=transport,
+            context_gauge_reporter_path=resolved_hooks["rotation_due_watch.py"],
+            cwd=cwd,
+        )
         env_pairs = env_pairs + _provider_env_pairs(spec, env_pairs)
-        try:
-            claude_cmd = self._spawn_command(
-                spec,
-                transport=transport,
-                label=label,
-                resolved_hooks=resolved_hooks,
-            )
-        except WorkerHookResolutionError as exc:
-            raise HostCannotSpawnError(str(exc)) from exc
-        pane_command = _pane_command(claude_cmd, label=label, solet_bin=self._solet_bin, transport=transport)
+        claude_cmd = self._spawn_command(
+            spec,
+            transport=transport,
+            label=label,
+            resolved_hooks=resolved_hooks,
+        )
+        pane_command = _pane_command(claude_cmd, label=label, solet_bin=solet_bin, path=path, transport=transport)
         new_session_cmd = [
             self._tmux_bin,
             "new-session",
@@ -1843,13 +1846,15 @@ class TmuxHostDriver:
             *env_pairs,
             "-c",
             str(cwd),
-            "sh",
+            "/bin/sh",
             "-c",
             pane_command,
         ]
+        launched_at = launch_time()
         self._launch_new_session(new_session_cmd)
+        record_launch(agent_instance_id, session_name, "claude", cwd, launched_at)
         _configure_server_options(self._tmux_bin, session_name, self._run_fn)
-        arm_session_closed_notice(tmux=[self._tmux_bin], run_fn=self._run_fn, solet_name=self._solet_name, solet_bin=self._solet_bin)
+        arm_session_closed_notice(tmux=[self._tmux_bin], run_fn=self._run_fn, solet_name=self._solet_name, solet_bin=solet_bin)
         # The launch prompt follows `--`; the flag checks read the options only.
         options = claude_cmd[: len(claude_cmd) - len(_launch_prompt_args(spec))]
         first_turn = _first_turn_text(spec)
@@ -1966,19 +1971,14 @@ class TmuxHostDriver:
             return None
 
     def _kill_session(self, host_ref: str) -> None:
-        """Native-session cleanup on teardown (FINDINGS requirement 4, tmux
-        side) — idempotent: a session already gone is success, not an
-        error, matching ``terminate_session``'s own idempotent contract."""
-        try:
-            with_suppress = self._run_fn(
+        """Clean up the tmux session on teardown, tolerating an already absent session."""
+        with contextlib.suppress(ValueError):
+            self._run_fn(
                 [self._tmux_bin, "kill-session", "-t", session_target(host_ref)],
                 capture_output=True,
                 text=True,
                 timeout=5,
             )
-        except ValueError:
-            return
-        del with_suppress  # non-zero here just means "already gone" — not fatal
 
     def terminate(self, host_ref: str, grace_seconds: int) -> None:
         grace = grace_seconds if grace_seconds > 0 else self._grace_seconds
@@ -2017,7 +2017,117 @@ class TmuxHostDriver:
         )
 
 
+@dataclass(frozen=True)
+class ExactTmuxStop:
+    """What :func:`stop_proven_tmux_session` found, did and then observed.
+
+    ``stopped`` says a signal and kill were sent. ``observation`` is the read made
+    after that, by the pinned tmux session id and process group, never by name.
+    """
+
+    stopped: bool
+    observation: str
+    identity: str
+
+
+def _session_id_for_name(tmux_bin: str, run_fn: Any, name: str) -> tuple[str | None, str]:
+    """The one tmux session id whose name equals ``name`` exactly (list-sessions never prefix-matches)."""
+    try:
+        listed = run_fn([tmux_bin, "list-sessions", "-F", "#{session_id}\t#{session_name}"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, f"tmux list-sessions failed: {exc}"
+    ids = [line.split("\t", 1)[0] for line in (listed.stdout or "").splitlines() if line.split("\t", 1)[-1] == name]
+    if len(ids) != 1:
+        return None, f"{len(ids)} tmux sessions are named {name!r}"
+    return ids[0], ""
+
+
+def _session_pane_pids(tmux_bin: str, run_fn: Any, session_id: str) -> list[int]:
+    """Every pane pid of every window of one session, by its immutable id."""
+    try:
+        listed = run_fn([tmux_bin, "list-panes", "-s", "-t", session_id, "-F", "#{pane_pid}"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if listed.returncode != 0:
+        return []
+    return [int(line) for line in (listed.stdout or "").split() if line.isdigit()]
+
+
+def _process_group(pid: int) -> int | None:
+    try:
+        return os.getpgid(pid)
+    except (ProcessLookupError, PermissionError):
+        return None
+
+
+def _prove_tmux_identity(tmux_bin: str, run_fn: Any, name: str, member_pid: int) -> tuple[str, int, int] | str:
+    """(session id, pane pid, pgid) when ``member_pid`` lives in the only pane of the session named ``name``; else why not."""
+    session_id, why = _session_id_for_name(tmux_bin, run_fn, name)
+    if session_id is None:
+        return why
+    panes = _session_pane_pids(tmux_bin, run_fn, session_id)
+    if len(panes) != 1:
+        return f"tmux session {session_id} named {name!r} has {len(panes)} panes; one pane is required to tie it to the lane"
+    pane_pid = panes[0]
+    pane_group = _process_group(pane_pid)
+    member_group = _process_group(member_pid)
+    if member_group is None:
+        return f"registered parent_pid {member_pid} is not alive; tmux session {session_id} named {name!r} may be a reused name"
+    if pane_group is None or pane_group != member_group:
+        return f"registered parent_pid {member_pid} (group {member_group}) is not in the pane's process group (pane pid {pane_pid}, group {pane_group}) of tmux session {session_id} named {name!r}"
+    return session_id, pane_pid, pane_group
+
+
+def _group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def stop_proven_tmux_session(
+    host_ref: str,
+    member_pid: int,
+    grace_seconds: float,
+    *,
+    tmux_bin: str | None = None,
+    run_fn: Any = subprocess.run,
+) -> ExactTmuxStop:
+    """Stop the tmux session named ``host_ref`` only when ``member_pid`` proves it is the lane's own.
+
+    A name can be reused, so the name only finds a candidate. The proof is the
+    exact session id, a single pane, and ``member_pid`` (the lane's registered
+    parent pid) in that pane's process group. The proof is taken twice and the
+    stop goes to the pinned session id and group, so a session that took the
+    name in between is never signalled. Death is then read by id and group.
+    """
+    binary = _resolve_bin(tmux_bin, "tmux", "tmux")
+    proof = _prove_tmux_identity(binary, run_fn, host_ref, member_pid)
+    if isinstance(proof, str):
+        return ExactTmuxStop(stopped=False, observation="unknown", identity=proof)
+    session_id, pane_pid, pgid = proof
+    if _prove_tmux_identity(binary, run_fn, host_ref, member_pid) != proof:
+        return ExactTmuxStop(stopped=False, observation="unknown", identity=f"tmux session {host_ref!r} changed between the two identity reads")
+    identity = f"tmux session {session_id} named {host_ref!r}, one pane pid {pane_pid}, process group {pgid} holding registered parent_pid {member_pid}"
+    _sigterm_then_kill_process_group(pgid, grace_seconds)
+    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+        run_fn([binary, "kill-session", "-t", session_id], capture_output=True, text=True, timeout=5)
+    try:
+        has = run_fn([binary, "has-session", "-t", session_id], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return ExactTmuxStop(stopped=True, observation="unknown", identity=identity)
+    session_gone = has.returncode != 0
+    group_gone = not _group_alive(pgid)
+    observation = "dead" if session_gone and group_gone else "alive"
+    return ExactTmuxStop(stopped=True, observation=observation, identity=f"{identity}; after the stop: session gone={session_gone}, group gone={group_gone}")
+
+
 __all__ = [
     "DEFAULT_TERMINATE_GRACE_SECONDS",
+    "ExactTmuxStop",
     "TmuxHostDriver",
+    "stop_proven_tmux_session",
 ]

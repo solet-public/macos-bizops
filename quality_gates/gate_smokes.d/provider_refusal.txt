@@ -1,0 +1,2 @@
+# The final Claude provider refusal ends the session and adds one expiring model policy rule.
+plugins/agent_messaging_plugin/tests/provider_refusal_smoke.py

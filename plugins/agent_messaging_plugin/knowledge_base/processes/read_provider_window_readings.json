@@ -1,0 +1,18 @@
+{
+  "process_key": "plugin::agent_messaging_plugin::read_provider_window_readings",
+  "display_name": "Read advisory provider window readings",
+  "description": "Lists the latest provider observation per runtime, provider and window, ordered by those fields. A reading becomes stale at expires_at. Window spend, funding and call status are separate. A spent window with credits available and a working call shows credits_in_use. A refused call without a reset time carries an advisory. These readings do not control admission. Set history=true for immutable snapshots ordered by recorded_at and id. Limit is 1 through 200 and defaults to 50. Pass the previous next_cursor as after_id to continue history.",
+  "embedding_description": "Find a provider-reported usage window, see whether it is spent, whether credits are available or in use, and whether a provider actually refused a call. Read the latest observation or its immutable history.",
+  "processor_policy_category": "edge",
+  "result_processor_customizations": {
+    "action_label": "Provider window readings retrieved",
+    "result_type": "read_provider_window_readings_result",
+    "result_description": "readings by default, or history with next_cursor (null at exhaustion). Rows include the runtime, provider, window, optional percent and reset, three statuses, state current or stale, credits_in_use, optional advisory, timestamps and source identifiers. History also includes the original current-row write outcome.",
+    "presentation_guidance": "Show the window, funding and call statuses separately. Include the reading time, expiry, any known reset and any refusal advisory."
+  },
+  "error_processor_customizations": {
+    "action_context": "A bounded read through the state service.",
+    "error_interpretation": "parameter_invalid indicates an invalid limit or history cursor. state_service_unavailable indicates that the state service is unbound.",
+    "recovery_guidance": "Use a limit from 1 through 200 and pass an id only from a history page's next_cursor. The read can be retried."
+  }
+}

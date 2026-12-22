@@ -1,0 +1,2 @@
+# work root walk: smoke of the solet root walk and its verb; offline, exits 0 when run once under the gate environment.
+ananta/tests/lifecycle_management_service/work_root_walk_smoke.py

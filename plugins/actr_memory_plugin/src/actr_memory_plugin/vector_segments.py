@@ -62,8 +62,8 @@ def split_embedding_input(text: str, budget: TokenBudget | None) -> list[str]:
         ) from exc
 
 
-def missing_external_ids(vector_service: Any, external_ids: Sequence[str]) -> set[str]:
-    """The ids with no ACTIVE vector, via the owning vector service. Fails fast on a missing service or a non-completed envelope."""
+def missing_external_ids(vector_service: Any, external_ids: Sequence[str], *, namespace: str = VECTOR_NAMESPACE) -> set[str]:
+    """The ids with no ACTIVE vector in ``namespace``, via the owning vector service. Fails fast on a missing service or a non-completed envelope."""
     if vector_service is None:
         raise FrameworkError(
             message="Vector service not available for orphan reconcile",
@@ -71,7 +71,7 @@ def missing_external_ids(vector_service: Any, external_ids: Sequence[str]) -> se
         )
     if not external_ids:
         return set()
-    result = vector_service.find_missing_external_ids(namespace=VECTOR_NAMESPACE, candidate_external_ids=list(external_ids))
+    result = vector_service.find_missing_external_ids(namespace=namespace, candidate_external_ids=list(external_ids))
     if result.get("action_status") != ActionStatus.COMPLETED.value:
         raise FrameworkError(
             message=f"find_missing_external_ids failed: {result.get('error')}",
@@ -82,14 +82,14 @@ def missing_external_ids(vector_service: Any, external_ids: Sequence[str]) -> se
     return set(cast(list[str], inner.get("missing", [])))
 
 
-def stored_vector_ids(vector_service: Any, memory_ids: Sequence[str]) -> list[str]:
-    """The memories' own ids plus every ``<id>:<k>`` the store holds, k = 1, 2 ... up to each memory's first absent index."""
+def stored_vector_ids(vector_service: Any, memory_ids: Sequence[str], *, namespace: str = VECTOR_NAMESPACE) -> list[str]:
+    """The memories' own ids plus every ``<id>:<k>`` ``namespace`` holds, k = 1, 2 ... up to each memory's first absent index."""
     ids = list(memory_ids)
     frontier = list(memory_ids)
     index = 1
     while frontier:
         candidates = {memory_id: segment_external_id(memory_id, index) for memory_id in frontier}
-        absent = missing_external_ids(vector_service, list(candidates.values()))
+        absent = missing_external_ids(vector_service, list(candidates.values()), namespace=namespace)
         present = {memory_id: external_id for memory_id, external_id in candidates.items() if external_id not in absent}
         ids.extend(present.values())
         frontier = list(present)
@@ -97,18 +97,18 @@ def stored_vector_ids(vector_service: Any, memory_ids: Sequence[str]) -> list[st
     return ids
 
 
-def delete_memory_vectors(vector_service: Any, memory_ids: Sequence[str], also: Sequence[str] = ()) -> dict[str, Any]:
-    """Delete every vector of ``memory_ids`` (all segments) plus the ``also`` ids; returns the delete envelope.
+def delete_memory_vectors(vector_service: Any, memory_ids: Sequence[str], also: Sequence[str] = (), *, namespace: str = VECTOR_NAMESPACE) -> dict[str, Any]:
+    """Delete every vector of ``memory_ids`` (all segments) plus the ``also`` ids in ``namespace``; returns the delete envelope.
 
     A failed lookup of the segments is returned as an error envelope, so each caller keeps its own
     policy for a failed vector delete (raise, or warn). Deleting an absent id is a no-op.
     """
     try:
-        ids = [*stored_vector_ids(vector_service, memory_ids), *also]
+        ids = [*stored_vector_ids(vector_service, memory_ids, namespace=namespace), *also]
     except FrameworkError as exc:
         logger.error("Could not list the vectors of %d memories to delete: %s", len(memory_ids), exc)
         return build_response(ActionStatus.ERROR.value, {}, {"type": "vector_query_failed", "code": exc.error_code, "message": str(exc)})
-    result: dict[str, Any] = vector_service.delete_by_external_ids(namespace=VECTOR_NAMESPACE, external_ids=list(dict.fromkeys(ids)))
+    result: dict[str, Any] = vector_service.delete_by_external_ids(namespace=namespace, external_ids=list(dict.fromkeys(ids)))
     return result
 
 
@@ -117,8 +117,10 @@ def uncovered_memory_ids(
     memory_ids: Sequence[str],
     text_of: Callable[[str], str],
     budget_of: Callable[[], TokenBudget | None],
+    *,
+    namespace: str = VECTOR_NAMESPACE,
 ) -> list[str]:
-    """The memories whose vectors do not cover them, in input order.
+    """The memories whose vectors in ``namespace`` do not cover them, in input order.
 
     One membership read answers the common case: a memory without a vector under its own id is
     uncovered, and one with a vector but no ``<id>:1`` was embedded whole. A memory that has a
@@ -128,15 +130,15 @@ def uncovered_memory_ids(
     reports the refusal per record instead of this scan failing for everyone.
     """
     second = {memory_id: segment_external_id(memory_id, 1) for memory_id in memory_ids}
-    absent = missing_external_ids(vector_service, [*memory_ids, *second.values()])
+    absent = missing_external_ids(vector_service, [*memory_ids, *second.values()], namespace=namespace)
     uncovered = {memory_id for memory_id in memory_ids if memory_id in absent}
     segmented = [memory_id for memory_id in memory_ids if memory_id not in uncovered and second[memory_id] not in absent]
     if segmented:
-        uncovered |= _memories_missing_a_segment(vector_service, segmented, text_of, budget_of())
+        uncovered |= _memories_missing_a_segment(vector_service, segmented, text_of, budget_of(), namespace)
     return [memory_id for memory_id in memory_ids if memory_id in uncovered]
 
 
-def _memories_missing_a_segment(vector_service: Any, memory_ids: Sequence[str], text_of: Callable[[str], str], budget: TokenBudget | None) -> set[str]:
+def _memories_missing_a_segment(vector_service: Any, memory_ids: Sequence[str], text_of: Callable[[str], str], budget: TokenBudget | None, namespace: str) -> set[str]:
     expected: dict[str, list[str]] = {}
     uncuttable: set[str] = set()
     for memory_id in memory_ids:
@@ -147,5 +149,5 @@ def _memories_missing_a_segment(vector_service: Any, memory_ids: Sequence[str], 
             uncuttable.add(memory_id)
         else:
             expected[memory_id] = [segment_external_id(memory_id, index) for index in range(1, len(windows))]
-    absent = missing_external_ids(vector_service, [external_id for ids in expected.values() for external_id in ids])
+    absent = missing_external_ids(vector_service, [external_id for ids in expected.values() for external_id in ids], namespace=namespace)
     return uncuttable | {memory_id for memory_id, ids in expected.items() if any(external_id in absent for external_id in ids)}

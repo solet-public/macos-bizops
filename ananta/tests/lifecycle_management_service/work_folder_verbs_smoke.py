@@ -41,6 +41,7 @@ import json
 import os
 import sys
 import tempfile
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -53,6 +54,7 @@ from _real_state_fake import (  # noqa: E402
     _STANDARDIZER_COLUMNS,
     RealShapeState,
 )
+from ananta.services.lifecycle_management_service import work_folder_sweep  # noqa: E402
 from ananta.services.lifecycle_management_service.interfaces.public import (  # noqa: E402
     LifecycleManagementAPI,
 )
@@ -71,7 +73,7 @@ from ananta.services.lifecycle_management_service.work_folder_sweep import SWEEP
 
 KB_DIR = REPO_ROOT / "ananta" / "knowledge_base" / "processes" / "lifecycle_management_service"
 PROVIDER_KEY = "service_interface::lifecycle_management_service::"
-VERBS = ("open_work_folder", "read_work_folders", "transition_work_folder", "sweep_work_folders")
+VERBS = ("open_work_folder", "read_work_folders", "transition_work_folder", "sweep_work_folders", "walk_work_roots")
 # The platform overwrites any declared parameter with one of these names with its own value before the verb runs
 # (core/actions/action_processor.py, _inject_session_context), so a verb must not name a caller parameter so.
 INJECTED_PARAMETERS = {"state", "session_id", "flow_id"}
@@ -87,6 +89,7 @@ REFUSAL_CODES: dict[str, tuple[str, ...]] = {
     "read_work_folders": ("invalid_argument", "invalid_field", "unknown_folder", "state_service_unavailable"),
     "transition_work_folder": ("invalid_argument", "stale_version", "unknown_folder", "invalid_transition", "invalid_field", "state_service_unavailable"),
     "sweep_work_folders": ("invalid_field", "unknown_folder", "state_service_unavailable"),
+    "walk_work_roots": ("invalid_field", "state_service_unavailable"),
 }
 
 _passed = 0
@@ -130,8 +133,8 @@ def _make_dir(base: Path, name: str) -> Path:
     return path
 
 
-def _open(svc: LifecycleManagementService, path: Path, *, harvest: str = "evidence_copy", bound: str = BOUND) -> dict[str, Any]:
-    return svc.open_work_folder(path=str(path), purpose="release scratch", bound=bound, harvest=harvest, owner="ases-test", **ACTOR)
+def _open(svc: LifecycleManagementService, path: Path, *, harvest: str = "evidence_copy", bound: str = BOUND, purpose: str = "release scratch") -> dict[str, Any]:
+    return svc.open_work_folder(path=str(path), purpose=purpose, bound=bound, harvest=harvest, owner="ases-test", **ACTOR)
 
 
 def _move(svc: LifecycleManagementService, row: dict[str, Any], action: str, **extra: Any) -> dict[str, Any]:
@@ -315,6 +318,121 @@ def _case_sweep(base: Path) -> None:
     _check((untouched.is_dir(), svc.sweep_work_folders()["data"]["candidates"]) == (True, []), "an open folder is never a candidate and is never removed")
 
 
+def _producer_folder(
+    svc: LifecycleManagementService,
+    base: Path,
+    name: str,
+    size: int,
+    *,
+    purpose: str = "release_run",
+    bound: str = BOUND,
+    harvest: str = "regenerable",
+) -> tuple[Path, datetime]:
+    path = _make_dir(base, name)
+    (path / "scratch.txt").write_bytes(bytes(size))
+    row = _open(svc, path, purpose=purpose, bound=bound, harvest=harvest)["data"]
+    closed = _move(svc, row, "close")["data"]
+    event = _history(svc, closed["folder_id"])[-1]
+    return path, datetime.fromisoformat(event["recorded_at"]).replace(tzinfo=UTC)
+
+
+def _totals(count: int = 0, size: int = 0, age: int = 0) -> dict[str, int]:
+    return {"count": count, "bytes": size, "oldest_age_seconds": age}
+
+
+def _two_sweep_producers(base: Path, *, apply: bool) -> bool:
+    store = _store()
+    svc = _service(store)
+    roots = [base / name for name in ("a", "b")]
+    for root in roots:
+        root.mkdir()
+    first, stamp = _producer_folder(svc, roots[0], "one", 100, bound="release_run:r1")
+    second, later = _producer_folder(svc, roots[1], "two", 40, purpose="release_public_act", bound="process:p")
+    nested = first / "nested"
+    nested.mkdir()
+    (nested / "payload").write_bytes(bytes(250))
+    (nested / "link").symlink_to(second, target_is_directory=True)
+    result = work_folder_sweep.sweep(store, apply=apply, now=max(stamp, later))
+    expected = [
+        {"root": str(roots[0]), "purpose": "release_run", "bound_kind": "release_run", "reclaimed": _totals(1, 350), "unresolved": _totals()},
+        {"root": str(roots[1]), "purpose": "release_public_act", "bound_kind": "process", "reclaimed": _totals(1, 40), "unresolved": _totals()},
+    ]
+    return (result["producers"], first.exists(), second.exists()) == (expected, not apply, not apply)
+
+
+def _unresolved_sweep_producers(base: Path) -> bool:
+    store = _store()
+    svc = _service(store)
+    kept, stamp = _producer_folder(svc, base, "kept", 300, harvest="evidence_copy")
+    changed, later = _producer_folder(svc, base, "changed", 0, purpose="changed")
+    changed.rename(base / "old-inode")
+    changed = _make_dir(base, "changed")
+    (changed / "scratch.txt").write_bytes(bytes(25))
+    result = work_folder_sweep.sweep(store, apply=True, now=max(stamp, later))
+    expected = [
+        {"root": str(base), "purpose": "changed", "bound_kind": "release_run", "reclaimed": _totals(), "unresolved": _totals(1, 25)},
+        {"root": str(base), "purpose": "release_run", "bound_kind": "release_run", "reclaimed": _totals(), "unresolved": _totals(1, 300)},
+    ]
+    return (result["producers"], kept.is_dir(), changed.is_dir()) == (expected, True, True)
+
+
+def _sweep_producer_age(base: Path) -> bool:
+    store = _store()
+    svc = _service(store)
+    _, first = _producer_folder(svc, base, "a", 6)
+    _, second = _producer_folder(svc, base, "b", 9)
+    result = work_folder_sweep.sweep(store, apply=False, now=min(first, second) + timedelta(hours=1))
+    return result["producers"][0]["reclaimed"]["oldest_age_seconds"] == 3600
+
+
+def _aggregate_sweep_producer(base: Path) -> bool:
+    store = _store()
+    svc = _service(store)
+    _, first = _producer_folder(svc, base, "a", 6)
+    _, second = _producer_folder(svc, base, "b", 9)
+    result = work_folder_sweep.sweep(store, apply=False, now=max(first, second))
+    return result["producers"] == [
+        {"root": str(base), "purpose": "release_run", "bound_kind": "release_run", "reclaimed": _totals(2, 15), "unresolved": _totals()},
+    ]
+
+
+def _unreadable_sweep_producer(base: Path) -> bool:
+    store = _store()
+    folder, stamp = _producer_folder(_service(store), base, "blank", 12, purpose="")
+    unreadable = folder / "unreadable"
+    unreadable.mkdir()
+    (unreadable / "hidden").write_bytes(bytes(30))
+    unreadable.chmod(0)
+    try:
+        result = work_folder_sweep.sweep(store, apply=False, now=stamp)
+    finally:
+        unreadable.chmod(0o700)
+    expected = [{"root": str(base), "purpose": "unattributed", "bound_kind": "release_run", "reclaimed": _totals(1, 12), "unresolved": _totals()}]
+    warnings = [notice.get("path") for notice in result["advisories"] if notice["code"] == "bytes_unmeasured"]
+    return (result["producers"], warnings) == (expected, [str(folder)])
+
+
+def _case_sweep_producers(base: Path) -> None:
+    print("sweep_work_folders: producer totals, bytes and age")
+    cases = (
+        ("T1 distinct producers after removal", lambda path: _two_sweep_producers(path, apply=True)),
+        ("T2 dry run measures bytes without removing", lambda path: _two_sweep_producers(path, apply=False)),
+        ("T3 unresolved receipt and identity", _unresolved_sweep_producers),
+        ("T4 oldest close age", _sweep_producer_age),
+        ("T5 aggregate folders for one producer", _aggregate_sweep_producer),
+        ("T6 blank purpose and partial bytes", _unreadable_sweep_producer),
+    )
+    for index, (label, case) in enumerate(cases):
+        path = base / f"producers-{index}"
+        path.mkdir()
+        try:
+            _check(case(path), label)
+        except KeyError as error:
+            if error.args != ("producers",):
+                raise
+            _check(False, f"{label}: KeyError: {error}")
+
+
 def _case_sweep_one(base: Path) -> None:
     print("sweep_work_folders: folder_id limits the run to one folder")
     svc = _service(_store())
@@ -425,6 +543,7 @@ def main() -> int:
         _case_lifecycle_sweep(base)
         _case_reversal(base)
         _case_sweep(base)
+        _case_sweep_producers(base)
         _case_sweep_one(base)
         _case_read_list(base)
         _case_read_show_and_history(base)

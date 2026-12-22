@@ -98,9 +98,10 @@ MEMORIZATION_COMPLETE_REVIEWS: int = 7
 # Vector Storage Namespaces
 # ─────────────────────────────────────────────────────────────────────────────
 
-# Namespace for memory vectors in vector_service
-# Uses the pgvector plugin's namespace where the embeddings table is created
-VECTOR_NAMESPACE: str = "pgvector_service_plugin"
+# Namespace for memory vectors in vector_service: the dimension-typed memory_vectors__embeddings table
+# with its partial HNSW index. Equal to vector_schema.MEMORY_VECTOR_NAMESPACE (memory_vector_flip_smoke.py
+# asserts it); not imported here, so this module stays free of the schema declaration.
+VECTOR_NAMESPACE: str = "memory_vectors"
 
 # NOTE: Memory storage now uses relational tables in the actr_memory_plugin namespace
 # Schema defined in ananta/services/memory_service/schema.py

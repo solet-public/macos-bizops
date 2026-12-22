@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import logging
 import os
@@ -219,6 +220,25 @@ class LoopInvariantSmoke(unittest.TestCase):
         self.assertEqual(declared.snapshot()["violations"]["count"], 1, "a declaration is exact in key and kind")
         default.record(key, "handler")
         self.assertEqual(default.snapshot()["violations"]["count"], 1, "removing a declaration restores observation")
+
+    def test_every_recorded_route_is_declared_dispatch_only(self) -> None:
+        source = (REPO_ROOT / "plugins/agent_messaging_plugin/src/agent_messaging_plugin/http_routes.py").read_text(encoding="utf-8")
+        collected: set[str] = set()
+        for node in ast.walk(ast.parse(source)):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "record_handler_entry"):
+                continue
+            if len(node.args) < 2 or not (isinstance(node.args[1], ast.Constant) and node.args[1].value == "route"):
+                continue
+            first = node.args[0]
+            self.assertTrue(isinstance(first, ast.Constant) and isinstance(first.value, str), f"http_routes.py:{node.lineno}: record_handler_entry key must be a string literal")
+            key = cast(str, first.value)
+            self.assertTrue(key.startswith("route::agent_messaging_plugin::"), f"http_routes.py:{node.lineno}: unexpected route key {key!r}")
+            collected.add(key.removeprefix("route::agent_messaging_plugin::"))
+        self.assertGreaterEqual(len(collected), 21, "the census parser must find the 21 routes that record entries")
+        declared = set(loop_invariant.DISPATCH_ONLY_ROUTES)
+        missing = sorted(collected - declared)
+        stale = sorted(declared - collected)
+        self.assertEqual(collected, declared, f"routes recording an entry but not declared: {missing}; declarations naming no route: {stale}")
 
     def test_default_limits_when_environment_is_unset(self) -> None:
         with patch.dict(os.environ):

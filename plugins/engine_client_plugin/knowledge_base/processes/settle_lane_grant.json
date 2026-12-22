@@ -1,0 +1,19 @@
+{
+  "process_key": "plugin::engine_client_plugin::settle_lane_grant",
+  "display_name": "Settle a lane grant",
+  "description": "The engine settles effect grant E on the developer. Parameters are request_id, grant_id, supplier_id, store_id and generation. Under the same per-grant lock: if E was never applied, settlement records a tombstone and a later apply does nothing. Otherwise it fences further effect reservations, waits while any claim is reserved or open, keeps the workspace when a claim is retained, and removes only the workspace the starter created and left unchanged. Repeating the call resumes an interrupted cleanup.",
+  "embedding_description": "How does the engine settle or retire a lane grant on the developer? What happens when settlement arrives before apply, while a claim is still open, or after the workspace contents changed, and how is an interrupted cleanup resumed?",
+  "processor_policy_category": "edge",
+  "result_processor_customizations": {
+    "action_label": "Settle lane grant",
+    "result_type": "settle_lane_grant_result",
+    "result_description": "data.receipt has state settled when finished, or settling with reason claim_unreconciled while a claim is reserved or open. Reasons on settled: settled_before_apply, claim_retained, changed_contents, none, or the reason a failed apply carried: unapproved_source (the developer's Git config rewrites the approved URL, so no connection was made), workspace_occupied, verify_failed, fetch_interrupted, or init_failed, resolve_failed, fetch_failed, checkout_failed or remote_failed for the Git step that failed. The receipt carries journal_version, supplier_id, store_id, generation, request_id, transmission_id, grant_id, repository_id, approved_https, commit, workspace_id, state, reason, claims (claim_id and state) and resources (kind, origin, state). It carries no local path, raw Git output or credential.",
+    "presentation_guidance": "Show state and reason, and each resource's state: removed, retained or removing.",
+    "output_action_guidance": "On settling, wait for the claim owner's report_lane_effect and call settle again. A retained resource stays in this solet's custody."
+  },
+  "error_processor_customizations": {
+    "action_context": "Settlement is the engine's retirement of the grant. The developer keeps custody of anything it cannot prove it created and left unchanged.",
+    "error_interpretation": "registration_pending, wrong_supplier, wrong_store and stale_generation: the call is not for this registration. unexpected_fields or invalid_identifier: a malformed route. journal_unavailable: a local failure, logged on the developer host; retry later.",
+    "recovery_guidance": "Repeat settle on the current registration; it is idempotent and resumes from the recorded intent. Read the receipt with read_lane_receipt before acting again. A refusal names a portable code only; the rejected value stays on this host."
+  }
+}

@@ -1,0 +1,3 @@
+# prb_dc3ccd84 (chg_6ba17373, upl_028f9cb7eaff4ff1ba46b6f4f2cb899a v10): memory vectors are written, read and deleted in the
+# memory_vectors namespace, and the knowledge tools address its table. Offline; exits 0 under the gate environment.
+plugins/actr_memory_plugin/tests/memory_vector_flip_smoke.py

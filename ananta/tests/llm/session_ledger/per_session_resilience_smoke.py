@@ -343,9 +343,10 @@ def test_repeated_poll_skips_already_persisted_vendor_events() -> None:
     _seed_source_row(state)
     # The smoke's StubStateService doesn't actually persist rows the
     # repository wrote during the first poll, so simulate the "already exists"
-    # path by adding a canned response to find_event_id_by_vendor_id.
+    # path by adding a canned response to find_event_id_by_vendor_id (which
+    # asks the event table for the vendor id as the row's external id).
     state.add_select_response(
-        "FROM session_ledger__event WHERE session_id = %s AND vendor_event_id = %s",
+        "FROM session_ledger__event WHERE session_id = %s AND external_id = %s",
         [{"id": "evt_pre_existing"}],
     )
     importer = _build_importer(state)

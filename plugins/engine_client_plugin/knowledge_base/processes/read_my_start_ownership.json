@@ -1,0 +1,19 @@
+{
+  "process_key": "plugin::engine_client_plugin::read_my_start_ownership",
+  "display_name": "Read my start ownership over REACH",
+  "description": "A local worker calls this process with request_id, store_id and claim_id. The developer solet derives instance_id from the authenticated local caller, checks store_id against its active registration and sends an ownership call to the engine on that same socket. A fresh call_id identifies the reverse call. The wire header contains type, op, request_id, call_id, supplier_id, store_id and generation. The params object contains only claim_id and instance_id.",
+  "embedding_description": "How does a worker read its own start ownership over the developer's authenticated connection? How can I distinguish a pending read, a denied read, a disconnected registration and an unrelated or obsolete ownership reply?",
+  "processor_policy_category": "edge",
+  "result_processor_customizations": {
+    "action_label": "Read diagnostic start ownership",
+    "result_type": "read_my_start_ownership_result",
+    "result_description": "A matching type result frame repeats the six correlation fields. Its result has diagnostic true, the claim_id and instance_id from the call, and state pending, bound or denied. Bound refers to the calling instance. A denied result includes a portable reason. The correlated header supplies request_id. The local read returns the correlation fields and these result fields together.",
+    "presentation_guidance": "Show the engine’s decision for this request and claim. Pending can be read again. Bound identifies the calling instance. For denied, show the portable reason.",
+    "output_action_guidance": "Use the worker's own bridge session. Read again on the current registration after a timeout or disconnect. A reply carrying another request, call, operation, supplier, store or generation cannot settle this call."
+  },
+  "error_processor_customizations": {
+    "action_context": "Only the solet chooses the worker identity. The engine answers a value-only diagnostic ownership call. The developer projects the answer before returning it locally.",
+    "error_interpretation": "registration_pending means the connection has yet to be acknowledged. wrong_store indicates that the expected store differs from the active one. ownership_reply_pending indicates the reply timed out, connection_closed indicates an interrupted read, and ownership_reply_refused indicates an unrecognized or malformed correlated reply. A recognized engine error carries code (different_owner, instance_exited, request_unknown or ownership_unavailable), stage ownership and its logical owner. The local failure preserves this error and the matched correlation in data. unexpected_fields rejects extra local parameters, including a supplied instance_id.",
+    "recovery_guidance": "Read the current registration and compare its store to the original request. Retry the read for the same worker, request and claim on the expected store."
+  }
+}

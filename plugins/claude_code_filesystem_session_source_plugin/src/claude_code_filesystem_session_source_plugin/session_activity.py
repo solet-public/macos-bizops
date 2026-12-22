@@ -35,9 +35,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from ananta.llm.session_ledger.delivery_notice_shape import NOTICE_PREFIX as PANE_PREFIX
+from ananta.llm.session_ledger.delivery_notice_shape import NOTICE_SUFFIX as PANE_SUFFIX
+
 SOURCES = ("person", "peer_report", "job_completion", "result_delivery", "overdue_notice", "rotation_notice", "own_background_task", "scheduled_wake", "other")
-PANE_PREFIX = "delivery waiting from "
-PANE_SUFFIX = " — drain peer_inbox"
 JOB_LABEL = "System (Job Completion)"
 JOB_BODY_PREFIX = "[peer_message] Job "
 DUPLICATE_SECONDS = 300

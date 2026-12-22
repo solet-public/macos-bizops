@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """Real-tmux regressions for exact single-line Codex draft preservation.
 
-Every case drives the PRODUCTION ``_CodexTmuxDriverChannel`` through a real
-tmux server against the deterministic composer in ``composer_tmux_fixture``.
+The composer cases drive the production ``_CodexTmuxDriverChannel`` through
+a real tmux server against the deterministic composer in ``composer_tmux_fixture``.
+The automatic retry cases use the production sweep with the pickup fixture.
 Each fixture is its own ``composer-test-<uuid>`` session on a private
 socket of that name; cleanup kills only that session. Human input and command
 failures are injected only through the channel's subprocess and sleep seams.
 The fixture's raw key, paste and submission log is the evidence.
 
 This measures tmux buffer, key, cursor and capture behavior, not real Codex UI
-compatibility. A host without tmux cannot run any case here, so the smoke
-exits the dedicated skip code, 77, with the born-clone skip witness; it is
+compatibility. When tmux is absent the smoke exits the dedicated skip code,
+77, with the born-clone skip witness; it is
 never a silent pass.
 """
 
@@ -25,6 +26,7 @@ from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 _ROOT = REPO_ROOT
@@ -34,11 +36,13 @@ sys.path.insert(0, str(REPO_ROOT / "plugins" / "agent_messaging_plugin" / "src")
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from ananta.interfaces.state_management_interface import StateManagementInterface  # noqa: E402
+from ananta.llm.agent_messaging.models import PeerInboxRequest  # noqa: E402
+from codex_eventual_pickup_smoke import BUSY, CAPTURED_IDLE, NAMESPACE, _Pane, _PickupFixture  # noqa: E402
 from composer_tmux_fixture import FixtureSession, report_tmux_unmeasured, tmux_missing  # noqa: E402
 
 import agent_messaging_plugin.delivery_drive as drives  # noqa: E402
 import agent_messaging_plugin.session_lifecycle_control as control  # noqa: E402
-from agent_messaging_plugin.codex_tmux import _CodexTmuxDriverChannel  # noqa: E402
+from agent_messaging_plugin.codex_tmux import _CodexTmuxDriverChannel, codex_idle_only_delivery  # noqa: E402
 from agent_messaging_plugin.composer_preservation import (  # noqa: E402
     COMPOSER_RECOVERY_NEEDED,
     DEFERRED_COMPOSER_ADVISORY,
@@ -143,6 +147,24 @@ class _FixtureCase(unittest.TestCase):
 
 
 class RoundTripTests(_FixtureCase):
+    def test_idle_only_defers_proven_drafts_and_resets_for_first_delivery(self) -> None:
+        for draft in (DRAFT, PLACEHOLDER_TEXT, NOTICE):
+            with self.subTest(draft=draft):
+                fixture = self._fixture()
+                fixture.human(draft)
+                seam = _Seam(fixture)
+                channel = _channel(seam)
+                with codex_idle_only_delivery(True):
+                    receipt = channel.send_drain_notice(NOTICE)
+                self.assertEqual(receipt.evidence, "pending_composer_unknown")
+                self.assertIn(DEFERRED_COMPOSER_ADVISORY, receipt.detail())
+                self.assertEqual(seam.mutations(), [])
+                self.assertEqual(fixture.state()["text"], draft)
+                if draft != NOTICE:
+                    self.assertEqual(channel.send_drain_notice(NOTICE).composer, "restored_exact")
+                    _settle(fixture)
+                    self.assertEqual((fixture.submissions(), fixture.state()["text"]), ([NOTICE], draft))
+
     def test_single_line_round_trip(self) -> None:
         fixture = self._fixture()
         fixture.human(DRAFT)
@@ -265,6 +287,18 @@ class IntegrityTests(_FixtureCase):
 
 
 class DeferredAndLifecycleTests(_FixtureCase):
+    def test_idle_only_running_turn_gets_zero_keys(self) -> None:
+        fixture = self._fixture("--busy-seconds", "5")
+        fixture.human("warm")
+        fixture.human_key("Enter")
+        fixture.human(DRAFT)
+        seam = _Seam(fixture)
+        with codex_idle_only_delivery(True):
+            receipt = _channel(seam).send_drain_notice(NOTICE)
+        self.assertEqual(receipt.evidence, "pending_busy")
+        self.assertEqual(seam.mutations(), [])
+        self.assertEqual(fixture.state()["text"], DRAFT)
+
     def test_deferred_states_get_zero_keys(self) -> None:
         cases: list[tuple[str, tuple[str, ...], int, Callable[[FixtureSession], object], str]] = [
             ("busy", ("--busy-seconds", "5"), 200, lambda f: (f.human("warm"), f.human_key("Enter"), f.human(DRAFT)), "pending_busy"),
@@ -347,12 +381,88 @@ class DeferredAndLifecycleTests(_FixtureCase):
         self.assertEqual(seam.mutations(), [], "retargeted pane receives zero keys")
 
 
+class AutomaticRetryTests(_PickupFixture):
+    def test_sweep_resumes_queue_full_row_and_wraps_to_expired_lease(self) -> None:
+        self._send("arm-earlier")
+        self.executor.flush()
+        earlier = self._read("arm-earlier")
+        self.store.change(earlier, lease_until="2999-01-01T00:00:00+00:00")
+        self._role("R", "agi-b", "ases-b")
+        self.panes["pane-b"].visible = BUSY
+        self._send("arm-later", "R")
+        self.executor.flush()
+        self.panes["pane-b"].calls.clear()
+        self.fake.update_state(
+            NAMESPACE,
+            {"table": drives.TABLE_DELIVERY_PICKUP, "filters": {}},
+            {"created_at": "2020-01-01T00:00:00+00:00"},
+        )
+        self.fake.update_state(
+            NAMESPACE,
+            {"table": drives.TABLE_DELIVERY_PICKUP, "filters": {"message_id": "arm-earlier"}},
+            {"id": "dpk_earlier"},
+        )
+        self.fake.update_state(
+            NAMESPACE,
+            {"table": drives.TABLE_DELIVERY_PICKUP, "filters": {"message_id": "arm-later"}},
+            {"id": "dpk_later"},
+        )
+        with patch.object(drives, "PICKUP_PAGE_LIMIT", 1):
+            drives.sweep_codex_pickups(self.state)
+            with patch.object(drives, "DELIVERY_DRIVE_QUEUE_LIMIT", 0):
+                self.assertEqual(drives.sweep_codex_pickups(self.state), 0)
+            self.assertEqual(drives.sweep_codex_pickups(self.state), 1)
+            self.executor.flush()
+            self.assertEqual(self.panes["pane-b"].keys(), [], "busy retry leaves pane untouched")
+            self.assertEqual(self._read("arm-later")["attempts"], 0)
+            self.store.change(self._read("arm-earlier"), lease_until="2000-01-01T00:00:00+00:00")
+            self.panes["pane-a"].visible = CAPTURED_IDLE
+            self.assertEqual(drives.sweep_codex_pickups(self.state), 0, "empty continuation wraps without another page")
+            self.assertEqual(drives.sweep_codex_pickups(self.state), 1)
+            self.executor.flush()
+            self.assertEqual(self.panes["pane-a"].enters, 2)
+
+    def test_sweep_defers_occupied_composer_until_idle(self) -> None:
+        pane = self.panes["pane-a"]
+        pane.visible = BUSY
+        self._send()
+        self.executor.flush()
+        pane.visible = "› Ask Codex to do anything\n? for shortcuts"
+        drives.sweep_codex_pickups(self.state)
+        self.executor.flush()
+        row = self._read("arm-direct")
+        self.assertEqual((row["attempts"], row["lease_until"], pane.keys()), (0, None, []))
+        self.assertIn("pending_composer_unknown", row["reason"])
+        pane.visible = CAPTURED_IDLE
+        drives.sweep_codex_pickups(self.state)
+        self.executor.flush()
+        self.assertEqual(pane.enters, 1)
+
+    def test_sweep_rechecks_inbox_return_and_role_holder_before_input(self) -> None:
+        self._role("R", "agi-b", "ases-b")
+        self.panes["pane-c"] = _Pane()
+        self._managed("agi-c", "ases-c", "pane-c")
+        with patch.object(drives, "DELIVERY_DRIVE_QUEUE_LIMIT", 0):
+            self._send("arm-read")
+            self._send("arm-role", "R")
+        self.assertEqual(drives.sweep_codex_pickups(self.state), 2)
+        request = PeerInboxRequest(recipient_agent_id="codex", recipient_agent_instance_id="agi-a", recipient_agent_session_id="ases-a")
+        page = self._service([self._message("arm-read")]).peer_inbox(request)
+        self.assertEqual([entry.message.id for entry in page.entries], ["arm-read"])
+        self._role("R", "agi-c", "ases-c")
+        self.executor.flush()
+        self.assertEqual(self._read("arm-read")["phase"], "inbox_returned")
+        self.assertEqual(self.panes["pane-a"].keys(), [])
+        self.assertEqual(self.panes["pane-b"].keys(), [])
+        self.assertEqual(self.panes["pane-c"].enters, 1)
+
+
 def run_checks() -> bool:
-    suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(case) for case in (RoundTripTests, IntegrityTests, DeferredAndLifecycleTests))
+    suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(case) for case in (RoundTripTests, IntegrityTests, DeferredAndLifecycleTests, AutomaticRetryTests))
     return unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful()
 
 
 if __name__ == "__main__":
     if tmux_missing():
-        sys.exit(report_tmux_unmeasured("every composer-preservation case drives a real tmux pane, so none ran"))
+        sys.exit(report_tmux_unmeasured("the composer-preservation cases require a real tmux pane, so the suite did not run"))
     sys.exit(0 if run_checks() else 1)

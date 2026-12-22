@@ -49,6 +49,7 @@ from ananta.interfaces.llm_session_source_interface import (
     LLMSessionSourceInterface,
     PullingSourceMixin,
 )
+from ananta.llm.session_ledger.delivery_notice_shape import is_own_notice
 from ananta.llm.session_ledger.root_uri import root_uri_to_path
 from ananta.llm.session_ledger.types import (
     EventType,
@@ -117,8 +118,7 @@ class ClaudeCodeHistorySessionSourcePlugin(
         kind = payload.get("kind")
         if kind != history_vendor.PAYLOAD_KIND_MESSAGE:
             raise ValueError(
-                f"claude_code history: unexpected payload kind {kind!r}; "
-                f"only {history_vendor.PAYLOAD_KIND_MESSAGE!r} is emitted by this source",
+                f"claude_code history: unexpected payload kind {kind!r}; only {history_vendor.PAYLOAD_KIND_MESSAGE!r} is emitted by this source",
             )
         display = payload.get("display")
         if not isinstance(display, str):
@@ -130,7 +130,7 @@ class ClaudeCodeHistorySessionSourcePlugin(
             event_type=EventType.MESSAGE,
             role=MessageRole.USER,
             content_text=display,
-            content_json=None,
+            content_json=({"subtype": "platform_notice", "notice_kind": "delivery"} if is_own_notice(display.strip()) else None),
             event_at=raw.event_at,
             vendor_event_id=raw.vendor_event_id,
             vendor_parent_event_id=raw.vendor_parent_event_id,
@@ -167,25 +167,19 @@ class ClaudeCodeHistorySessionSourcePlugin(
         try:
             handle = file_path.open("rb")
         except OSError as exc:
-            raise ValueError(
-                f"claude_code history: cannot open {file_path}: {exc}"
-            ) from exc
+            raise ValueError(f"claude_code history: cannot open {file_path}: {exc}") from exc
         with handle:
             handle.seek(start_offset)
             for parsed in history_vendor.parse_file_from_offset(handle, start_offset):
                 self._latest_byte_offset = parsed.byte_offset
                 raw = history_vendor.to_raw_event(parsed)
-                self._pending_events_by_session.setdefault(
-                    parsed.external_session_id, []
-                ).append(raw)
+                self._pending_events_by_session.setdefault(parsed.external_session_id, []).append(raw)
                 if parsed.external_session_id not in self._first_seen_by_session:
-                    self._first_seen_by_session[parsed.external_session_id] = (
-                        ExternalSessionRef(
-                            external_session_id=parsed.external_session_id,
-                            vendor_session_label=None,
-                            project_path=parsed.project,
-                            first_seen_at=parsed.event_at,
-                        )
+                    self._first_seen_by_session[parsed.external_session_id] = ExternalSessionRef(
+                        external_session_id=parsed.external_session_id,
+                        vendor_session_label=None,
+                        project_path=parsed.project,
+                        first_seen_at=parsed.event_at,
                     )
         yield from self._first_seen_by_session.values()
 

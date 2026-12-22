@@ -109,6 +109,14 @@ def _stub_worker_hook_files(tmp_dir: Path) -> None:
         (hooks_dir / name).write_text("#!/usr/bin/env python3\n")
 
 
+def _bridge_stub(tmp_dir: Path) -> Path:
+    solet_bin = tmp_dir / "venv" / "bin" / "solet-bridge"
+    solet_bin.parent.mkdir(parents=True, exist_ok=True)
+    solet_bin.write_text("#!/bin/sh\nexit 0\n")
+    solet_bin.chmod(0o755)
+    return solet_bin
+
+
 def _configured_driver(
     tmp_dir: Path,
     *,
@@ -121,10 +129,7 @@ def _configured_driver(
     # presence-sidecar assertions would otherwise pass or fail depending on
     # whether the machine running the gate happens to have a `solet-bridge` on PATH
     # or beside its interpreter.
-    solet_bin = tmp_dir / "venv" / "bin" / "solet-bridge"
-    solet_bin.parent.mkdir(parents=True, exist_ok=True)
-    solet_bin.write_text("#!/bin/sh\nexit 0\n")
-    solet_bin.chmod(0o755)
+    solet_bin = _bridge_stub(tmp_dir)
     kwargs: dict[str, Any] = {
         "claude_bin": _executable_stub(tmp_dir),
         "solet_name": "testhom",
@@ -333,8 +338,11 @@ def test_spawn_refuses_when_a_worker_hook_resolves_at_neither_rung() -> None:
         mcp_config.write_text("{}")
         # Deliberately NOT calling _stub_worker_hook_files -- this is the
         # one test that wants the ladder to find nothing at either rung.
+        solet_bin = _bridge_stub(tmp_dir)
         driver = HeadlessHostDriver(
             claude_bin=_executable_stub(tmp_dir),
+            solet_bin=str(solet_bin),
+            python_executable=str(solet_bin.with_name("python3")),
             solet_name="testhom",
             permission_mode="bypassPermissions",
             mcp_config_path=mcp_config,
@@ -555,10 +563,7 @@ def test_spawn_watch_transport_succeeds_without_mcp_json_present() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
         _stub_worker_hook_files(tmp_dir)
-        solet_bin = tmp_dir / "venv" / "bin" / "solet-bridge"
-        solet_bin.parent.mkdir(parents=True, exist_ok=True)
-        solet_bin.write_text("#!/bin/sh\nexit 0\n")
-        solet_bin.chmod(0o755)
+        solet_bin = _bridge_stub(tmp_dir)
         driver = HeadlessHostDriver(
             claude_bin=_executable_stub(tmp_dir),
             solet_name="testhom",
@@ -631,8 +636,11 @@ def test_spawn_succeeds_via_per_spawn_permission_mode_with_no_env_floor() -> Non
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
         _stub_worker_hook_files(tmp_dir)
+        solet_bin = _bridge_stub(tmp_dir)
         driver = HeadlessHostDriver(
             claude_bin=_executable_stub(tmp_dir),
+            solet_bin=str(solet_bin),
+            python_executable=str(solet_bin.parent / "python3"),
             solet_name="testhom",
             permission_mode="",
             mcp_config_path=tmp_dir / ".mcp.json",
@@ -692,6 +700,87 @@ def test_spawn_workspace() -> None:
             _check(str(missing) in str(exc) and not calls, "missing workspace refused before launch")
         else:
             _check(False, "missing workspace refused before launch")
+
+
+def test_spawn_worker_and_watcher_share_bounded_path() -> None:
+    worker_calls: list[tuple[list[str], dict[str, str]]] = []
+    watcher_calls: list[tuple[list[str], dict[str, str]]] = []
+
+    def capture(cmd: list[str], *, env: dict[str, str], **_kwargs: Any) -> _FakeProc:
+        calls = watcher_calls if cmd[1] == "watch" else worker_calls
+        calls.append((cmd, env))
+        return _FakeProc(pid=54321)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        release = root / "rel-20261129-test"
+        release.mkdir()
+        (root / "current").symlink_to(release, target_is_directory=True)
+        driver = _configured_driver(release, popen_fn=capture)
+        bridge = release / "venv/bin/solet-bridge"
+        runtime = release / "fake-claude"
+        stable_bridge = str(root / "current/venv/bin/solet-bridge")
+        expected = os.pathsep.join((str(Path(stable_bridge).parent), str(runtime.parent), "/usr/bin", "/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/sbin", "/opt/homebrew/opt/postgresql@17/bin", "/usr/local/opt/postgresql@17/bin", "/usr/lib/postgresql/17/bin"))
+        forbidden = (str(root / "foreign-a"), str(root / "foreign-b"))
+        overlay = {"ANTHROPIC_BASE_URL": "https://fixture.invalid", "PROVIDER_FIXTURE": "é"}
+        instance_id = "agi-path-fixture"
+        spec: dict[str, object] = {"agent_instance_id": instance_id, "transport": "watch", "provider_env": overlay}
+
+        prior_path = os.environ.get("PATH")
+        try:
+            for directories in (forbidden, forbidden[::-1]):
+                os.environ["PATH"] = os.pathsep.join(directories)
+                driver.spawn(spec)
+        finally:
+            _restore_env("PATH", prior_path)
+
+        _check(len(worker_calls) == len(watcher_calls) == 2, "both fixture legs reached worker and watcher Popen")
+        for (_, worker), (argv, watcher) in zip(worker_calls, watcher_calls, strict=True):
+            _check(argv[0] == stable_bridge, "watcher argv uses the stable owned bridge")
+            for env in (worker, watcher):
+                _check(env["AGENT_WAKE_CLI"] == stable_bridge, "spawn envelope uses the stable owned bridge")
+                _check(env["AGENT_INSTANCE_ID"] == instance_id, "spawn envelope preserves the registered instance identity")
+                _check(env["AGENT_SESSION_ID"] == f"ases-{instance_id}", "spawn envelope preserves the session identity")
+                _check(os.fsencode(env["PATH"]) == os.fsencode(expected), "spawn PATH bytes match the bounded order")
+                _check(not set(forbidden).intersection(env["PATH"].split(os.pathsep)), "spawn PATH excludes both ambient sentinels")
+            _check(worker == watcher | overlay, "the worker receives exactly the provider overlay over the watcher environment")
+        _check(
+            len({env["PATH"] for _, env in worker_calls + watcher_calls}) == 1,
+            "worker and watcher PATH bytes match across differently ordered ambient PATHs",
+        )
+
+        for executable, name in ((bridge, "bridge"), (runtime, "runtime")):
+            executable.unlink()
+            _check_spawn_refusal_without_popen(driver, spec, worker_calls, watcher_calls, f"missing {name}")
+            executable.write_text("#!/bin/sh\nexit 0\n")
+            executable.chmod(0o644)
+            _check_spawn_refusal_without_popen(driver, spec, worker_calls, watcher_calls, f"non-executable {name}")
+            executable.chmod(0o755)
+        _check_spawn_refusal_without_popen(driver, {**spec, "agent_instance_id": ""}, worker_calls, watcher_calls, "missing identity")
+        for label, invalid_overlay in (
+            ("provider PATH collision", {"PATH": forbidden[0]}),
+            ("provider name validation", {"BAD=KEY": "value"}),
+            ("provider value validation", {"PROVIDER_FIXTURE": "bad\0value"}),
+            ("provider encoding validation", {"PROVIDER_FIXTURE": "\ud800"}),
+        ):
+            _check_spawn_refusal_without_popen(driver, {**spec, "provider_env": invalid_overlay}, worker_calls, watcher_calls, label)
+
+
+def _check_spawn_refusal_without_popen(
+    driver: HeadlessHostDriver,
+    spec: dict[str, object],
+    worker_calls: list[tuple[list[str], dict[str, str]]],
+    watcher_calls: list[tuple[list[str], dict[str, str]]],
+    label: str,
+) -> None:
+    worker_calls.clear()
+    watcher_calls.clear()
+    try:
+        driver.spawn(spec)
+    except HostCannotSpawnError:
+        _check(not worker_calls and not watcher_calls, f"{label} refuses before either Popen")
+    else:
+        _check(False, f"{label} refuses before either Popen")
 
 
 def test_spawn_env_and_command_wiring() -> None:
@@ -877,8 +966,11 @@ def test_spawn_transport_constructor_floor_used_when_spec_omits_it() -> None:
         mcp_config = Path(tmp) / ".mcp.json"
         mcp_config.write_text("{}")
         _stub_worker_hook_files(Path(tmp))
+        solet_bin = _bridge_stub(Path(tmp))
         driver = HeadlessHostDriver(
             claude_bin=_executable_stub(Path(tmp)),
+            solet_bin=str(solet_bin),
+            python_executable=str(solet_bin.parent / "python3"),
             solet_name="testhom",
             permission_mode="bypassPermissions",
             transport="mcp",
@@ -1697,6 +1789,7 @@ def main() -> int:
     test_spawn_succeeds_via_per_spawn_permission_mode_with_no_env_floor()
     test_spawn_refuses_without_agent_instance_id()
     test_spawn_workspace()
+    test_spawn_worker_and_watcher_share_bounded_path()
     test_spawn_env_and_command_wiring()
     test_spawn_transport_mcp_override_uses_real_mcp_config()
     test_spawn_transport_watch_uses_explicit_empty_mcp_config()

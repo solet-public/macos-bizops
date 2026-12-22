@@ -52,6 +52,7 @@ from ananta.services.state_service.read_bounds import (
 )
 from ananta.types.schema_standardizer import SchemaStandardizer
 from ananta.types.schema_types import SchemaDefinition, TableSchema
+from psycopg import sql
 
 from postgres_state_management_plugin.postgres_backend.config import PostgresConfig
 from postgres_state_management_plugin.postgres_backend.provider import (
@@ -154,7 +155,11 @@ _F5_SUBMISSION_LOCK = threading.RLock()
 _f5_in_flight: Future[object] | None = None
 _f5_turn: Future[None] | None = None
 _f5_waiters: deque[Future[None]] = deque()
-logging.getLogger(__name__).info("F5 executor postgres_state_management-f5: workers=%s pending=%s", _F5_WORKERS, _F5_PENDING_BOUND)
+logging.getLogger(__name__).info(
+    "F5 executor postgres_state_management-f5: workers=%s pending=%s",
+    _F5_WORKERS,
+    _F5_PENDING_BOUND,
+)
 
 
 def _release_f5_turn(turn: Future[None]) -> None:
@@ -325,6 +330,28 @@ class _PostgresStateTransaction(StateTransaction):
         with self._conn.cursor() as cur:
             cur.execute(composed, params)
             return cur.rowcount
+
+    def update_state_returning(self, namespace: str, query: dict[str, object], updates: dict[str, object]) -> dict[str, object] | None:
+        table = query.get("table")
+        filters = query.get("filters")
+        if not isinstance(table, str) or not table or not isinstance(filters, dict) or not filters or not updates:
+            raise ValueError("update_state_returning requires a table, nonempty filters and nonempty updates")
+        composed, params = self._provider.build_update_sql(namespace, table, filters, updates, serialize=serialize_value_for_txn)
+        with self._conn.cursor() as cur:
+            # The driver's implicit BEGIN keeps commit with the outer context.
+            cur.execute("SAVEPOINT typed_update_returning")
+            try:
+                cur.execute(composed + sql.SQL(" RETURNING *"), params)
+                rows = cur.fetchmany(2)
+                if len(rows) > 1:
+                    raise RuntimeError(f"update_state_returning matched multiple rows for {namespace}.{table}")
+                row = dict(rows[0]) if rows else None
+            except BaseException:
+                cur.execute("ROLLBACK TO SAVEPOINT typed_update_returning")
+                cur.execute("RELEASE SAVEPOINT typed_update_returning")
+                raise
+            cur.execute("RELEASE SAVEPOINT typed_update_returning")
+        return row
 
     def query_state(self, namespace: str, filters: dict[str, object]) -> list[dict[str, object]]:
         """Non-locking SELECT within the txn, bounded like ``read_state``.
@@ -1311,7 +1338,12 @@ class PostgresStatePlugin(
         return manager.submit_registered_operation(self.name, action_name, parameters, self._run_registered_sql)
 
     def _run_registered_sql(self, parameters: dict[str, object]) -> dict[str, object]:
-        return dict(self.execute_sql(cast(str, parameters["sql_query"]), cast(list[object] | None, parameters.get("sql_params"))))
+        return dict(
+            self.execute_sql(
+                cast(str, parameters["sql_query"]),
+                cast(list[object] | None, parameters.get("sql_params")),
+            )
+        )
 
     @contextmanager
     def transactional(self) -> Generator[StateTransaction]:

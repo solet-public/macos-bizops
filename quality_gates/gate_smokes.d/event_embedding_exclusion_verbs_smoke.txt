@@ -1,0 +1,2 @@
+# prb_9046eec0 (unt_34661f84): the operator verbs that read and replace the ledger event-embedding exclusion map. Offline unittest, a stub key-value store, about 1 s.
+ananta/tests/session_ledger_service/event_embedding_exclusion_verbs_smoke.py

@@ -761,7 +761,7 @@ def main() -> int:
         for launcher in ("claude_launcher.template", "codex_launcher.template"):
             rendered = _render((_TEMPLATES_DIR / launcher).read_text(encoding="utf-8"))
             capture = 'export SOLET_LAUNCH_DIRECTORY="$PWD"'
-            _check(f"{launcher}: capture launch directory before cd", capture in rendered and rendered.index(capture) < rendered.index("\ncd "), "launch directory must be exported before entering the clone")
+            _check(f"{launcher}: capture launch directory and no cd", capture in rendered and "\ncd " not in rendered, "launcher must export the launch directory and preserve the working directory")
         _check_directory_is_flat()
         _check_file_map_matches_disk()
         _check_refresh_classes_match_disk_and_bundle()

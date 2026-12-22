@@ -21,6 +21,7 @@ contained recovery proof uses a disposable real tmux session.
 
 from __future__ import annotations
 
+import json
 import os
 import shlex
 import shutil
@@ -28,10 +29,12 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
@@ -101,6 +104,25 @@ def _executable(path: Path, name: str) -> str:
     return str(target)
 
 
+_real_which = shutil.which
+
+
+def _fixture_node_lookup(node: str, command: str, mode: int = os.F_OK | os.X_OK, path: str | None = None) -> str | None:
+    if command != "node" or path is None:
+        return _real_which(command, mode, path)
+    approved_dirs = (
+        "/usr/bin",
+        "/bin",
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        str(Path.home() / ".local" / "bin"),
+    )
+    entries = path.split(os.pathsep)
+    if entries == list(approved_dirs):
+        return node if os.access(node, os.X_OK) else None
+    return _real_which(command, mode, os.pathsep.join(entry for entry in entries if entry not in approved_dirs))
+
+
 def _codex_home(path: Path, *, plugin_enabled: bool = True) -> Path:
     home = path / "codex-home"
     home.mkdir()
@@ -163,6 +185,7 @@ def test_local_name_reaches_codex_registration_identity_on_both_hosts() -> None:
         label=headless.label,
         solet_name="fixture-solet",
         solet_bin="/bin/true",
+        worker_cli_path="/usr/bin:/bin",
         transport="watch",
     )
     _check(headless.label == "Git-Controller", "F8 Codex headless uses local_name")
@@ -179,7 +202,12 @@ def test_runtime_is_schema_backed_and_carried_by_spawn() -> None:
         column.default == "claude_code" and column.not_null is not True,
         "managed_session.agent_runtime is declarative nullable TEXT with claude_code default",
     )
-    generic = {"model": "fixture-model", "effort": "high", "workspace": "/", "first_message": "fixture first message"}
+    generic = {
+        "model": "fixture-model",
+        "effort": "high",
+        "workspace": "/",
+        "first_message": "fixture first message",
+    }
     request = _spawn_session_request_from_params(
         {**generic, "agent_runtime": "codex"},
         {"call_context": None},
@@ -288,6 +316,7 @@ def test_codex_environment_does_not_adopt_parent_runtime_or_provider() -> None:
             label="child",
             solet_name="testhom",
             solet_bin="/release/venv/bin/solet-bridge",
+            worker_cli_path="/release/venv/bin:/usr/bin:/bin",
             transport="mcp",
         )
     _check(
@@ -316,6 +345,7 @@ def test_codex_environment_exposes_resolved_solet_cli() -> None:
                 label="release-worker",
                 solet_name="testhom",
                 solet_bin=solet_bin,
+                worker_cli_path=f"{venv_bin}:/usr/bin:/bin",
                 transport="watch",
             )
     _check(
@@ -324,7 +354,7 @@ def test_codex_environment_exposes_resolved_solet_cli() -> None:
     )
     _check(
         env["PATH"].split(os.pathsep)[0] == str(venv_bin),
-        "managed Codex can invoke plain solet from the release venv on a minimal PATH",
+        "managed Codex can invoke bare solet-bridge from the release venv on a minimal PATH",
     )
 
 
@@ -543,6 +573,8 @@ class _PaneRun:
 
     def __call__(self, argv: list[str], **_kwargs: Any) -> Any:
         self.calls.append(argv)
+        if "display-message" in argv:
+            return SimpleNamespace(returncode=0, stdout="123:$1:%1 10 0 80 0", stderr="")
         if "capture-pane" in argv:
             value = self.captures.pop(0) if len(self.captures) > 1 else self.captures[0]
             return SimpleNamespace(returncode=0, stdout=value, stderr="")
@@ -586,7 +618,7 @@ def test_tmux_channel_verifies_styled_pickup() -> None:
     text and only ever observe the fail-closed timeout, not a real pickup."""
     idle = "› Ask Codex to do anything"
     composed = "› review this"
-    run = _PaneRun([idle, idle, composed, composed, "Working\n›"])
+    run = _PaneRun([idle, idle, composed, composed, "Working\n› \x1b[2mAsk Codex to do anything\x1b[0m"])
     clock = _Clock()
     channel = _CodexTmuxDriverChannel(
         tmux_bin="tmux",
@@ -607,6 +639,8 @@ def test_tmux_channel_verifies_styled_pickup() -> None:
     )
     _check_channel_exact_targets(run.calls)
     before = len(run.calls)
+    cleared = "› \x1b[2mAsk Codex to do anything\x1b[0m"
+    run.captures = [cleared] * 4 + ["› notice"] * 3 + [cleared]
     channel.send_drain_notice("notice")
     _check_composer_exact_target(run.calls[before:])
 
@@ -620,7 +654,10 @@ def test_tmux_host_uses_exact_targets_and_rejects_invalid_refs() -> None:
 
     driver = CodexTmuxHostDriver(tmux_bin="tmux", solet_name="testhom", run_fn=fake_run)
     _check(driver.alive("codex-test"), "exact host reference remains alive")
-    _check(calls[-1] == ["tmux", "has-session", "-t", "=codex-test"], "has-session uses the exact session target")
+    _check(
+        calls[-1] == ["tmux", "has-session", "-t", "=codex-test"],
+        "has-session uses the exact session target",
+    )
     _check(driver._pane_pid("codex-test") == 12345, "pane lookup returns the named session PID")  # noqa: SLF001
     _check(
         calls[-1] == ["tmux", "list-panes", "-t", "=codex-test:", "-F", "#{pane_pid}"],
@@ -628,7 +665,10 @@ def test_tmux_host_uses_exact_targets_and_rejects_invalid_refs() -> None:
     )
     with patch("agent_messaging_plugin.codex_tmux._pid_alive", return_value=False):
         driver.terminate("codex-test", 1)
-        _check(calls[-1] == ["tmux", "kill-session", "-t", "=codex-test"], "kill-session uses the exact session target")
+        _check(
+            calls[-1] == ["tmux", "kill-session", "-t", "=codex-test"],
+            "kill-session uses the exact session target",
+        )
         for ref in ("", "bad:name", "bad.name", "=bad"):
             before = len(calls)
             try:
@@ -639,7 +679,10 @@ def test_tmux_host_uses_exact_targets_and_rejects_invalid_refs() -> None:
                 absent = not is_alive and pane_pid is None and channel is None
             except ValueError:
                 absent = False
-            _check(absent and len(calls) == before, f"invalid reference {ref!r} reaches no tmux command")
+            _check(
+                absent and len(calls) == before,
+                f"invalid reference {ref!r} reaches no tmux command",
+            )
 
 
 def test_tmux_channel_enter_waits_for_baseline_change() -> None:
@@ -662,7 +705,7 @@ def test_tmux_channel_enter_waits_for_baseline_change() -> None:
     """
     idle = "› Ask Codex to do anything"
     composed = "› a slow paste"
-    submitted = "Working\n›"
+    submitted = "Working\n› \x1b[2mAsk Codex to do anything\x1b[0m"
     render_at_t = 1.0
     submit_confirm_at_t = 3.0
     clock = {"t": 0.0}
@@ -676,6 +719,8 @@ def test_tmux_channel_enter_waits_for_baseline_change() -> None:
         clock["t"] += seconds
 
     def run_fn(cmd: list[str], **_kw: Any) -> Any:
+        if "display-message" in cmd:
+            return SimpleNamespace(returncode=0, stdout="123:$1:%1 10 0 80 0", stderr="")
         if "capture-pane" in cmd:
             if clock["t"] >= submit_confirm_at_t:
                 content = submitted
@@ -736,6 +781,66 @@ def test_tmux_channel_refuses_two_enter_noops() -> None:
         "a composer that never visibly differs from the pre-send baseline refuses BEFORE ever pressing Enter, not after two blind attempts",
     )
     _check(raised, "a pane that never stabilizes past its own baseline fails loud")
+
+
+def test_tmux_submission_requires_cleared_composer_and_safe_retry() -> None:  # noqa: C901
+    placeholder = "› \x1b[2mAsk Codex to do anything\x1b[0m"
+
+    def case(text: str, staged: str, retry: bool, cleared: bool) -> None:
+        calls: list[list[str]] = []
+        state = {"inserted": False, "enters": 0}
+
+        def run(argv: list[str], **_kwargs: Any) -> Any:
+            calls.append(argv)
+            if "display-message" in argv:
+                return SimpleNamespace(returncode=0, stdout="123:$1:%1 10 0 80 0", stderr="")
+            if "-l" in argv:
+                state["inserted"] = True
+            if argv[-1:] == ["Enter"]:
+                state["enters"] += 1
+            if "capture-pane" in argv:
+                if not state["inserted"]:
+                    output = placeholder
+                elif state["enters"] and cleared and (not retry or state["enters"] == 2):
+                    output = placeholder
+                elif state["enters"]:
+                    output = staged + "\nfooter redrawn"
+                else:
+                    output = staged
+                return SimpleNamespace(returncode=0, stdout=output, stderr="")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        clock = _Clock()
+        channel = _CodexTmuxDriverChannel(
+            tmux_bin="tmux",
+            session="codex-test",
+            run_fn=run,
+            sleep_fn=clock.sleep,
+            now_fn=clock.now,
+            stable_samples=1,
+            verify_timeout_seconds=0.5,
+        )
+        sent = True
+        try:
+            channel.send(text)
+        except DriverChannelSendError:
+            sent = False
+        _check(sent == cleared, f"submission requires cleared composer for {text!r}, retry={retry}")
+        _check(
+            state["enters"] == (2 if retry else 1),
+            f"bounded safe Enter count for {text!r}, retry={retry}",
+        )
+        _check(sum("-l" in call for call in calls) == 1, "submission inserts literal text once")
+
+    for arguments in (
+        ("first\nsecond", "› first\n  second", False, True),
+        ("a wrapped prompt", "› a wrapped\n  prompt", False, True),
+        ("first\nsecond", "› first\n  second", False, False),
+        ("original", "› original", True, True),
+        ("original", "› original", True, False),
+        ("original", "› changed", False, False),
+    ):
+        case(*arguments)
 
 
 LIVE_CODEX_BUSY_STATUS_LINE = "\u2022 Working (12m 07s \u00b7 esc to interrupt) \u00b7 Checking peer inbox before ending turn"
@@ -914,7 +1019,7 @@ def test_tmux_channel_ready_check_survives_banner_scroll() -> None:
         "› Ask Codex to do anything",
         "› banner has scrolled off",
     )
-    run = _PaneRun([scrolled_idle, scrolled_idle, composed, composed, "Working\n›"])
+    run = _PaneRun([scrolled_idle, scrolled_idle, composed, composed, "Working\n› \x1b[2mAsk Codex to do anything\x1b[0m"])
     clock = _Clock()
     channel = _CodexTmuxDriverChannel(
         tmux_bin="tmux",
@@ -1033,7 +1138,10 @@ def test_tmux_watch_transport_pane_command_keeps_spool() -> None:
         new_session_call = next(call for call in calls if "new-session" in call)
         expected_ref = f"fleet-testhom-tmux-watch-lane-{'agi-codex-tmux-watch-1'[-8:]}"
         _check(host_ref == expected_ref, "spawned session name contains the solet name")
-        _check(new_session_call[new_session_call.index("-s") + 1] == expected_ref, "new-session receives the recorded name")
+        _check(
+            new_session_call[new_session_call.index("-s") + 1] == expected_ref,
+            "new-session receives the recorded name",
+        )
         pane_command = new_session_call[-1]
         pane_tokens = shlex.split(pane_command)
         release_cli = str(root / "venv" / "bin" / "solet-bridge")
@@ -1088,8 +1196,144 @@ def test_codex_tmux_spawn_arms_the_session_closed_notice() -> None:
             [driver._tmux_bin, "show-hooks", "-g", "session-closed"] in calls,
             "Codex tmux spawn checks the global session-closed hook",
         )
-        hook_call = [driver._tmux_bin, "set-hook", "-ga", "session-closed", session_closed_hook_command("testhom", driver._solet_bin)]
+        hook_call = [
+            driver._tmux_bin,
+            "set-hook",
+            "-ga",
+            "session-closed",
+            session_closed_hook_command("testhom", driver._solet_bin),
+        ]
         _check(calls.count(hook_call) == 1, "Codex tmux spawn arms one session-closed notice")
+
+
+def test_codex_tmux_spawn_forwards_the_native_launch_prompt() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        calls: list[list[str]] = []
+
+        def run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            calls.append(argv)
+            version = "tmux 3.3a\n" if argv[1:] == ["-V"] else ""
+            return subprocess.CompletedProcess(argv, 0, version, "")
+
+        codex = _executable(root, "codex")
+        driver = CodexTmuxHostDriver(
+            **_codex_driver_kwargs(root, codex),
+            tmux_bin=_executable(root, "tmux"),
+            run_fn=run,
+        )
+        spec = {"agent_instance_id": "agi-codex-first-turn", "transport": "mcp"}
+        prompt = "--literal café 雪 '$HOME' `echo inert` \\;\n\tsecond line \n\n"
+        workspace = root.resolve() / "supplier.workspace"
+        workspace.mkdir()
+        with patch.dict(os.environ, {"APP_HOME": str(root)}):
+            driver.spawn(spec)
+            driver.spawn({**spec, "first_turn": prompt})
+            driver.spawn({**spec, "first_turn": prompt, "workspace": str(workspace), "supplier_workspace": workspace})
+            driver.spawn({**spec, "first_turn": prompt, "workspace": str(workspace), "supplier_workspace": workspace.parent})
+
+        launch = [shlex.split(argv[-1]) for argv in calls if argv[1:2] == ["new-session"]]
+        _check(
+            driver.capability_report().get("first_turn_on_launch") is True,
+            "Codex tmux advertises launch handoff",
+        )
+        _check(len(launch) == 4, "Codex tmux makes one direct launch per spec")
+        if len(launch) == 4:
+            without_prompt, with_prompt, supplier_launch, other_workspace = launch
+            codex_args = without_prompt[without_prompt.index(codex) :]
+            _check("--" not in codex_args, "Codex tmux still launches without a prompt tail")
+            _check(
+                with_prompt == [*without_prompt, "--", prompt],
+                "Codex tmux forwards one opaque positional launch prompt",
+            )
+            project_overrides = [arg for arg in supplier_launch if arg.startswith("projects=")]
+            _check(
+                len(project_overrides) == 1 and tomllib.loads(project_overrides[0]) == {"projects": {str(workspace): {"trust_level": "trusted"}}},
+                "Codex receives one launch override for the exact supplier workspace",
+            )
+            _check(
+                all(not arg.startswith("projects=") for arg in with_prompt),
+                "ordinary Codex starts omit the project trust override",
+            )
+            _check(all(not arg.startswith("projects=") for arg in other_workspace), "supplier provenance applies only to the launched workspace")
+            _check(supplier_launch[-2:] == ["--", prompt], "supplier launch preserves the original positional prompt")
+        _check(
+            all(argv[1] in {"-V", "new-session", "set", "show-hooks", "set-hook"} for argv in calls),
+            "Codex launch attempts zero terminal input",
+        )
+
+
+def test_real_tmux_large_native_launch_preserves_argv() -> None:
+    tmux_bin = shutil.which("tmux")
+    if tmux_bin is None:
+        global _real_tmux_tier_skipped
+        _real_tmux_tier_skipped = True
+        print("  SKIP  real-tmux native launch argv proof: no tmux binary on this host")
+        return
+
+    with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory(dir="/tmp") as socket_dir:
+        root = Path(tmp)
+        recorded = root / "argv.json"
+        codex = Path(_executable(root, "codex"))
+        program = "import json, sys; print(json.dumps(sys.argv[1:]))"
+        recorder = shlex.join([sys.executable, "-c", program])
+        pending = shlex.quote(str(recorded.with_suffix(".tmp")))
+        codex.write_text(
+            f'#!/bin/sh\n{recorder} "$@" > {pending} && mv {pending} {shlex.quote(str(recorded))}\n',
+        )
+        private_tmux = [tmux_bin, "-S", str(Path(socket_dir) / "tmux.sock"), "-f", "/dev/null"]
+        calls: list[list[str]] = []
+
+        def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            calls.append(argv)
+            return subprocess.run([*private_tmux, *argv[1:]], **kwargs)
+
+        driver = CodexTmuxHostDriver(
+            **_codex_driver_kwargs(root, str(codex)),
+            tmux_bin=tmux_bin,
+            run_fn=run,
+        )
+        prompt = " \t" + ("café 雪 '$HOME' \"#{}~\" `literal` \\\n%if ;\r\t" * 500) + "\n\n"
+        try:
+            driver.spawn(
+                {"agent_instance_id": "agi-codex-large-turn", "transport": "mcp", "first_turn": prompt},
+            )
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and not recorded.is_file():
+                time.sleep(0.02)
+            observed = json.loads(recorded.read_text()) if recorded.is_file() else []
+            _check(
+                [tmux_bin, "start-server", ";", "source-file", "-"] in calls,
+                "large Codex launch uses tmux source-file",
+            )
+            _check(
+                not any(argv[1:2] == ["new-session"] for argv in calls),
+                "large Codex launch avoids a direct attempt",
+            )
+            _check(
+                observed[-2:] == ["--", prompt],
+                "real tmux delivers the large opaque prompt and final LFs as one argv",
+            )
+        finally:
+            subprocess.run([*private_tmux, "kill-server"], check=False, capture_output=True, timeout=5)
+
+
+def test_codex_tmux_launch_failure_keeps_argv_private() -> None:
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(argv, 1, "", repr((argv, kwargs["input"])))
+
+    driver = CodexTmuxHostDriver(tmux_bin="tmux-fixture", run_fn=run)
+    for operation, size in (("new-session", 1), ("source-file", 17_000)):
+        command = ["tmux-fixture", "new-session", "opaque-prompt-" + "x" * size]
+        try:
+            driver._launch_tmux(command)
+        except HostCannotSpawnError as exc:
+            _check(
+                exc.remedy == f"tmux {operation} failed (exit 1)",
+                f"Codex {operation} failure reports status without tmux echoing argv or source input",
+            )
+        else:
+            _check(False, f"Codex {operation} failure is raised")
 
 
 def test_codex_tmux_spawn_warns_when_solet_name_is_empty() -> None:
@@ -1100,14 +1344,19 @@ def test_codex_tmux_spawn_warns_when_solet_name_is_empty() -> None:
             return SimpleNamespace(returncode=0, stdout="", stderr="")
 
         driver = CodexTmuxHostDriver(
+            codex_bin=_executable(root, "codex"),
             tmux_bin="tmux",
-            solet_bin="solet-bridge",
+            solet_bin=_executable(root / "venv" / "bin", "solet-bridge"),
+            python_executable=str(root / "venv" / "bin" / "python3"),
             solet_name="",
             codex_home=_codex_home(root),
             cwd=root,
             run_fn=fake_run,
         )
-        with patch.object(driver, "verify_config", return_value=[]), patch("logging.Logger.warning", autospec=True) as warning:
+        with (
+            patch.object(driver, "_verify_config", return_value=[]),
+            patch("logging.Logger.warning", autospec=True) as warning,
+        ):
             host_ref = driver.spawn({"agent_instance_id": "agi-empty-12345678", "label": "empty", "transport": "mcp"})
         _check(host_ref == "fleet-empty-12345678", "empty solet name omits the segment")
         _check(
@@ -1132,6 +1381,275 @@ def test_watch_registration_does_not_claim_label() -> None:
         result == {"claimed": False, "reason": "managed_registration_only"},
         "--no-claim returns an explicit non-claim result",
     )
+
+
+def test_managed_path_preflight_and_host_parity() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        runtime = _codex_tree(root, helper="#!/bin/sh\nexit 0\n")
+        common = _codex_driver_kwargs(root, runtime)
+        bridge = common["solet_bin"]
+        node = _executable(root / "approved-node", "node")
+        tmux = _executable(root, "tmux")
+        expected_path = os.pathsep.join(
+            (
+                str(Path(bridge).parent),
+                str(Path(runtime).parent),
+                "/usr/bin",
+                "/bin",
+                str(Path(node).parent),
+                "/opt/homebrew/bin",
+                "/usr/local/bin",
+                "/usr/sbin",
+                "/opt/homebrew/opt/postgresql@17/bin",
+                "/usr/local/opt/postgresql@17/bin",
+                "/usr/lib/postgresql/17/bin",
+            )
+        )
+        calls: list[list[str]] = []
+        watcher_envs: list[dict[str, str]] = []
+
+        def fake_run(argv: list[str], **_kwargs: Any) -> Any:
+            calls.append(argv)
+            return SimpleNamespace(returncode=0, stdout="tmux 3.7" if argv[1:2] == ["-V"] else "", stderr="")
+
+        def fake_popen(argv: list[str], **kwargs: Any) -> _FakeWatcherProcess:
+            calls.append(argv)
+            watcher_envs.append(kwargs["env"])
+            return _FakeWatcherProcess()
+
+        with (
+            patch("shutil.which", side_effect=partial(_fixture_node_lookup, node)),
+            patch("agent_messaging_plugin.codex_app_server._code_mode_host_remedies", return_value=[]) as probe,
+        ):
+            app = CodexAppServerHostDriver(
+                **common,
+                client_factory=_FakeClient,  # pyright: ignore[reportArgumentType]
+                popen_fn=fake_popen,  # pyright: ignore[reportArgumentType]
+            )
+            interactive = CodexTmuxHostDriver(**common, tmux_bin=tmux, run_fn=fake_run)
+            _check_positive_managed_path_cases(app, interactive, bridge, expected_path, calls, watcher_envs)
+            _check_negative_managed_path_cases((app, interactive), runtime, node, bridge, calls, probe)
+
+
+def _check_positive_managed_path_cases(
+    app: CodexAppServerHostDriver,
+    interactive: CodexTmuxHostDriver,
+    bridge: str,
+    expected_path: str,
+    calls: list[list[str]],
+    watcher_envs: list[dict[str, str]],
+) -> None:
+    for ambient in ("/ambient/a:/ambient/b", "/ambient/b:/ambient/a"):
+        for transport in ("watch", "mcp"):
+            spec = {
+                "agent_instance_id": "agi-path-proof",
+                "label": "path-proof",
+                "transport": transport,
+            }
+            with patch.dict(
+                os.environ,
+                {"PATH": ambient, "AGENT_ROLE": "ambient", "ANTHROPIC_AUTH_TOKEN": "fixture"},
+            ):
+                calls.clear()
+                watcher_envs.clear()
+                app.spawn(spec)
+                interactive.spawn(spec)
+            client = _FakeClient.instances[-1]
+            app_env = client.kwargs["env"]
+            pane = next(call for call in calls if "new-session" in call)
+            pane_env = {pane[index + 1].split("=", 1)[0]: pane[index + 1].split("=", 1)[1] for index, arg in enumerate(pane) if arg == "-e"}
+            overrides = [client.kwargs["argv"], shlex.split(pane[-1])]
+            identity = _check_managed_path_identity(app_env, pane_env, overrides, expected_path, bridge, ambient, transport)
+            _check_managed_path_transport(transport, watcher_envs, app_env, expected_path, bridge, calls, identity, overrides)
+
+
+def _check_managed_path_identity(
+    app_env: dict[str, str],
+    pane_env: dict[str, str],
+    overrides: list[list[str]],
+    expected_path: str,
+    bridge: str,
+    ambient: str,
+    transport: str,
+) -> dict[str, str]:
+    toml_path = f"shell_environment_policy.set.PATH={json.dumps(expected_path)}"
+    _check(
+        app_env["PATH"] == pane_env.get("PATH") == expected_path and all(toml_path in args for args in overrides),
+        f"{transport} process, pane launch, and both hook PATHs are exact with ambient {ambient}",
+    )
+    identity = {
+        "SOLET_NAME": "testhom",
+        "AGENT_IDENTITY": "codex",
+        "AGENT_INSTANCE_ID": "agi-path-proof",
+        "AGENT_SESSION_ID": "ases-agi-path-proof",
+        "AGENT_SESSION_LABEL": "path-proof",
+        "AGENT_WAKE_CLI": bridge,
+        "FLEET_TRANSPORT": transport,
+    }
+    _check(
+        all(app_env.get(key) == pane_env.get(key) == value for key, value in identity.items()) and all(key not in env for env in (app_env, pane_env) for key in ("AGENT_ROLE", "ANTHROPIC_AUTH_TOKEN")),
+        f"{transport} preserves testhom fixture identity and filters provider and role env",
+    )
+    return identity
+
+
+def _check_managed_path_transport(
+    transport: str,
+    watcher_envs: list[dict[str, str]],
+    app_env: dict[str, str],
+    expected_path: str,
+    bridge: str,
+    calls: list[list[str]],
+    identity: dict[str, str],
+    overrides: list[list[str]],
+) -> None:
+    if transport == "watch":
+        _check(
+            watcher_envs == [app_env] and app_env["PATH"] == expected_path and [bridge, "watch", "--agent-id", "codex", "--no-claim", "--exit-with-parent", "4242"] in calls,
+            "app-server watch inherits the exact primary PATH and identity",
+        )
+    else:
+        _check(
+            not watcher_envs and all(all(f"mcp_servers.testhom.env.{key}={json.dumps(value)}" in args for key, value in identity.items()) for args in overrides),
+            "both MCP configurations carry the testhom fixture identity",
+        )
+
+
+def _check_negative_managed_path_cases(
+    drivers: tuple[CodexAppServerHostDriver, CodexTmuxHostDriver],
+    runtime: str,
+    node: str,
+    bridge: str,
+    calls: list[list[str]],
+    probe: MagicMock,
+) -> None:
+    shadow = _executable(Path(runtime).parent, "node")
+    valid_spec = {"agent_instance_id": "agi-preflight", "transport": "watch"}
+    for expected, executable in (
+        ("node_shadowed_by_earlier_sibling", shadow),
+        ("node", node),
+        ("bridge", bridge),
+        ("runtime", runtime),
+        ("agent_instance_id", None),
+    ):
+        if executable and executable != shadow:
+            Path(executable).chmod(0o644)
+        for driver in drivers:
+            _check_managed_path_refusal(driver, executable, valid_spec, expected, calls, probe)
+        if executable == shadow:
+            Path(shadow).unlink()
+        elif executable:
+            Path(executable).chmod(0o755)
+
+
+def _check_managed_path_refusal(
+    driver: CodexAppServerHostDriver | CodexTmuxHostDriver,
+    executable: str | None,
+    valid_spec: dict[str, str],
+    expected: str,
+    calls: list[list[str]],
+    probe: MagicMock,
+) -> None:
+    calls.clear()
+    _FakeClient.instances.clear()
+    probe.reset_mock()
+    error = ""
+    try:
+        driver.spawn(valid_spec if executable else {})
+    except HostCannotSpawnError as exc:
+        error = str(exc)
+    _check(
+        expected in error and not calls and not _FakeClient.instances and not probe.called,
+        f"{expected}: {type(driver).__name__} refuses before any host or code-mode call (error={error!r})",
+    )
+
+
+def test_real_tmux_worker_overrides_shell_entry_path() -> None:
+    tmux_bin = shutil.which("tmux")
+    if tmux_bin is None:
+        global _real_tmux_tier_skipped
+        _real_tmux_tier_skipped = True
+        print("  SKIP  real-tmux worker PATH proof: no tmux binary on this host")
+        return
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        tempfile.TemporaryDirectory(dir="/tmp") as socket_dir,
+    ):
+        root = Path(tmp)
+        shell_entry = root / "shell-entry"
+        worker = root / "worker"
+        watcher = root / "watcher"
+        runtime = _executable(root / "runtime", "codex")
+        common = _codex_driver_kwargs(root, runtime)
+        bridge = common["solet_bin"]
+        node = _executable(root / "node-tools", "node")
+        marker = 'printf "%s\\n" "$PATH" "$SOLET_NAME" "$AGENT_INSTANCE_ID" "$AGENT_SESSION_ID" "$AGENT_SESSION_LABEL" "$AGENT_WAKE_CLI"'
+        Path(runtime).write_text(f"#!/bin/sh\n{{ {marker}; printf 'bridge=%s\\n' \"$(command -v solet-bridge)\"; }} > {shlex.quote(str(worker))}\nexec /bin/sleep 20\n")
+        Path(bridge).write_text(f"#!/bin/sh\n{marker} > {shlex.quote(str(watcher))}\n")
+        expected_path = os.pathsep.join(
+            (
+                str(Path(bridge).parent),
+                str(Path(runtime).parent),
+                "/usr/bin",
+                "/bin",
+                str(Path(node).parent),
+                "/opt/homebrew/bin",
+                "/usr/local/bin",
+                "/usr/sbin",
+                "/opt/homebrew/opt/postgresql@17/bin",
+                "/usr/local/opt/postgresql@17/bin",
+                "/usr/lib/postgresql/17/bin",
+            )
+        )
+        sentinel = "/fixture-shell-entry:/usr/bin:/bin"
+        expected_identity = ["testhom", "agi-real-path", "ases-agi-real-path", "real-path", bridge]
+        private_tmux = [tmux_bin, "-S", str(Path(socket_dir) / "tmux.sock"), "-f", "/dev/null"]
+
+        def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if argv[1:2] == ["new-session"]:
+                fixture_prefix = f"export PATH={shlex.quote(sentinel)}; printf '%s\\n' \"$PATH\" > {shlex.quote(str(shell_entry))}; "
+                argv = [*argv[:-1], fixture_prefix + argv[-1]]
+            return subprocess.run([*private_tmux, *argv[1:]], **kwargs)
+
+        driver = CodexTmuxHostDriver(**common, tmux_bin=tmux_bin, run_fn=run)
+        try:
+            with patch("shutil.which", side_effect=partial(_fixture_node_lookup, node)):
+                driver.spawn(
+                    {
+                        "agent_instance_id": "agi-real-path",
+                        "label": "real-path",
+                        "transport": "watch",
+                    }
+                )
+            deadline = time.monotonic() + 10
+            capture_sizes = ((shell_entry, 1), (worker, 7), (watcher, 6))
+            while time.monotonic() < deadline and not all(path.is_file() and path.read_text().count("\n") == size for path, size in capture_sizes):
+                time.sleep(0.02)
+            _check(
+                shell_entry.read_text().splitlines() == [sentinel],
+                "real tmux shell-entry PATH equals the fixture sentinel",
+            )
+            child = worker.read_text().splitlines()
+            watch = watcher.read_text().splitlines()
+            _check(
+                child[0] == expected_path,
+                f"real tmux child PATH equals the bounded PATH (observed {child[0]!r})",
+            )
+            _check(
+                watch[0] == expected_path,
+                f"real tmux watcher PATH equals the bounded PATH (observed {watch[0]!r})",
+            )
+            _check(
+                child[1:-1] == watch[1:] == expected_identity,
+                "real tmux child and watcher preserve the testhom fixture identity",
+            )
+            _check(
+                child[-1] == f"bridge={bridge}",
+                "real tmux worker resolves bare solet-bridge to the owned executable",
+            )
+        finally:
+            subprocess.run([*private_tmux, "kill-server"], check=False, capture_output=True, timeout=5)
 
 
 def test_real_tmux_parked_composer_requires_interrupt_before_drive() -> None:
@@ -1168,10 +1686,13 @@ def test_real_tmux_parked_composer_requires_interrupt_before_drive() -> None:
         _real_tmux_tier_skipped = True
         print("  SKIP  real-tmux parked-composer proof: no tmux binary on this host")
         return
-    with tempfile.TemporaryDirectory() as raw:
+    with (
+        tempfile.TemporaryDirectory() as raw,
+        tempfile.TemporaryDirectory(dir="/tmp") as socket_dir,
+    ):
         root = Path(raw)
         wrapper = root / "private-tmux"
-        wrapper.write_text(f'#!/bin/sh\nexec {shlex.quote(tmux_bin)} -S {shlex.quote(str(root / "tmux.sock"))} "$@"\n')
+        wrapper.write_text(f'#!/bin/sh\nexec {shlex.quote(tmux_bin)} -S {shlex.quote(str(Path(socket_dir) / "tmux.sock"))} "$@"\n')
         wrapper.chmod(0o755)
         tmux_bin = str(wrapper)
         parked_stub = root / "parked-codex-stub.py"
@@ -1209,7 +1730,7 @@ def test_real_tmux_parked_composer_requires_interrupt_before_drive() -> None:
             "                composer += key.decode(errors='replace')\n"
             "                emit('\\x1b[2K\\r› ' + composer)\n"
             "        elif key == b'\\r':\n"
-            "            emit('\\r\\nWorking\\r\\n')\n"
+            "            emit('\\r\\nWorking\\r\\n› \\x1b[2mAsk Codex to do anything\\x1b[0m')\n"
             "        elif key != b'\\n':\n"
             "            composer += key.decode(errors='replace')\n"
             "            emit('\\x1b[2K\\r› ' + composer)\n"
@@ -1289,7 +1810,7 @@ def test_real_tmux_parked_composer_requires_interrupt_before_drive() -> None:
                 "Escape recovery reaches a consumed post-park drive",
             )
             _check(
-                capture.stdout.rstrip().endswith("Working"),
+                capture.stdout.rstrip().endswith("Ask Codex to do anything"),
                 "the recovered drive leaves no active composer text after submission",
             )
         finally:
@@ -1323,14 +1844,20 @@ def main() -> int:
         test_tmux_host_uses_exact_targets_and_rejects_invalid_refs,
         test_tmux_channel_enter_waits_for_baseline_change,
         test_tmux_channel_refuses_two_enter_noops,
+        test_tmux_submission_requires_cleared_composer_and_safe_retry,
         test_tmux_channel_ready_check_survives_banner_scroll,
         test_idle_pane_is_driveable_though_its_transcript_says_working,
         test_ready_gate_reads_the_status_line_not_the_placeholder,
         test_busy_pane_failure_says_busy_not_broken,
+        test_managed_path_preflight_and_host_parity,
+        test_real_tmux_worker_overrides_shell_entry_path,
         test_real_tmux_parked_composer_requires_interrupt_before_drive,
         test_headless_watch_transport_watcher_keeps_spool,
         test_tmux_watch_transport_pane_command_keeps_spool,
         test_codex_tmux_spawn_arms_the_session_closed_notice,
+        test_codex_tmux_spawn_forwards_the_native_launch_prompt,
+        test_real_tmux_large_native_launch_preserves_argv,
+        test_codex_tmux_launch_failure_keeps_argv_private,
         test_codex_tmux_spawn_warns_when_solet_name_is_empty,
         test_watch_registration_does_not_claim_label,
     ]

@@ -17,8 +17,9 @@ nothing in it changes any cache or state outside the process.
   ``fetched_at`` and ``client_version``: the file is last-writer-wins between
   client versions, so it can say a model exists but can never prove one absent.
 * Claude Code: reads the local ``~/.claude/cache/model-catalog/*.json`` files,
-  keeps those whose ``catalog.surface`` is ``cc`` (newest ``fetchedAt``) and
-  reports every other surface it ignored. An age past the file's own
+  keeps those whose ``catalog.surface`` is ``cc`` (newest ``fetchedAt`` that
+  carries parsed effort; see ``read_claude_harness``) and reports every other
+  surface it ignored. An age past the file's own
   ``staleAt`` (or older than the supplied policy window) is an advisory, never a refusal.
 
 Statuses (what a consumer may conclude):
@@ -349,38 +350,90 @@ def _claude_models(chosen: _ClaudeFile) -> tuple[tuple[HarnessModel, ...], tuple
     return tuple(models), tuple(notes)
 
 
-def _claude_pick(files: Sequence[_ClaudeFile]) -> tuple[_ClaudeFile | None, tuple[str, ...]]:
+@dataclass(frozen=True, slots=True)
+class _ClaudeReading:
+    item: _ClaudeFile
+    models: tuple[HarnessModel, ...]
+    notes: tuple[str, ...]
+
+    @property
+    def capable(self) -> bool:
+        """Carries parsed effort: at least one model offers an effort (``non_reasoning`` counts). A list with none cannot answer the effort question."""
+        return any(model.efforts for model in self.models)
+
+
+def _claude_read(item: _ClaudeFile) -> _ClaudeReading:
+    """Read one ``cc`` file; a version or schema fault raises ``HarnessError`` carrying its diagnostic."""
+    version = item.payload.get("version")
+    if version != CLAUDE_CACHE_VERSION:
+        raise HarnessError(f"{item.path}: cache version {version!r} is not understood (expected {CLAUDE_CACHE_VERSION})")
+    models, notes = _claude_models(item)
+    return _ClaudeReading(item, models, notes)
+
+
+def _claude_pick(files: Sequence[_ClaudeFile]) -> tuple[list[_ClaudeFile], tuple[str, ...]]:
+    """The ``cc`` files, newest ``fetchedAt`` first (equal stamps keep file-name order), and the other surfaces ignored."""
     surfaces = [item for item in files if item.surface == CLAUDE_CODE_SURFACE]
-    ignored = [f"{item.surface or 'unknown'}:{item.path.name}" for item in files if item.surface != CLAUDE_CODE_SURFACE]
-    if not surfaces:
-        return None, tuple(ignored)
+    ignored = tuple(f"{item.surface or 'unknown'}:{item.path.name}" for item in files if item.surface != CLAUDE_CODE_SURFACE)
     epoch = datetime.fromtimestamp(0, tz=UTC)
-    ordered = sorted(surfaces, key=lambda item: item.fetched or epoch, reverse=True)
-    ignored.extend(f"{item.surface}:{item.path.name} (older)" for item in ordered[1:])
-    return ordered[0], tuple(ignored)
+    return sorted(surfaces, key=lambda item: item.fetched or epoch, reverse=True), ignored
 
 
 def read_claude_harness(ctx: HarnessContext) -> HarnessList:
-    """List the models Claude Code's local cache offers on the ``cc`` surface."""
+    """List the models Claude Code's local cache offers on the ``cc`` surface.
+
+    The newest ``cc`` file answers, and a version or schema fault in it is returned as unreadable,
+    never guessed past. Claude Code writes ``cc.json`` and ``cc.badges.json`` from one fetch with the
+    same ``fetchedAt``, and the badges file carries no thinking block: when the newest readable file
+    offers no effort options, the newest readable ``cc`` file that does answers instead. Every file
+    passed over is reported in ``ignored_surfaces`` with its reason.
+    """
     directory = ctx.home / ".claude" / "cache" / "model-catalog"
     source = str(directory)
     files, faults = _claude_files(directory)
-    chosen, ignored = _claude_pick(files)
-    if chosen is None:
+    ordered, ignored = _claude_pick(files)
+    if not ordered:
         seen = f"; ignored surfaces: {', '.join(ignored)}" if ignored else ""
         return _unreadable(RUNTIME_CLAUDE_CODE, source, f"no `{CLAUDE_CODE_SURFACE}` surface cache file under {source}{seen}", tuple(faults), ignored)
-    version = chosen.payload.get("version")
-    if version != CLAUDE_CACHE_VERSION:
-        detail = f"{chosen.path}: cache version {version!r} is not understood (expected {CLAUDE_CACHE_VERSION})"
-        return _unreadable(RUNTIME_CLAUDE_CODE, str(chosen.path), detail, tuple(faults), ignored)
     try:
-        models, notes = _claude_models(chosen)
+        newest = _claude_read(ordered[0])
     except HarnessError as exc:
-        return _unreadable(RUNTIME_CLAUDE_CODE, str(chosen.path), str(exc), tuple(faults), ignored)
-    fetched_text = _iso(chosen.fetched) if chosen.fetched is not None else ""
-    age = _age_advisories("Claude Code model cache", chosen.fetched, _timestamp(chosen.payload.get("staleAt")), ctx.now, ctx.list_stale_after)
-    detail = f"{len(models)} models from {chosen.path} (fetched {fetched_text or 'unknown'})"
-    return HarnessList(RUNTIME_CLAUDE_CODE, _status_for(models, True), models, str(chosen.path), detail, "", fetched_text, (*faults, *notes, *age), ignored)
+        return _unreadable(RUNTIME_CLAUDE_CODE, str(ordered[0].path), str(exc), tuple(faults), ignored)
+    chosen, chosen_at, reasons = _claude_choose(newest, ordered, faults)
+    advisories = (f"{chosen.item.path}: no readable cc cache file offers any effort options; the efforts of these Claude Code models are unknown",) if not chosen.capable and chosen.models else ()
+    passed = _claude_passed(ordered, chosen_at, reasons)
+    fetched_text = _iso(chosen.item.fetched) if chosen.item.fetched is not None else ""
+    age = _age_advisories("Claude Code model cache", chosen.item.fetched, _timestamp(chosen.item.payload.get("staleAt")), ctx.now, ctx.list_stale_after)
+    detail = f"{len(chosen.models)} models from {chosen.item.path} (fetched {fetched_text or 'unknown'})"
+    return HarnessList(RUNTIME_CLAUDE_CODE, _status_for(chosen.models, True), chosen.models, str(chosen.item.path), detail, "", fetched_text, (*faults, *chosen.notes, *advisories, *age), (*ignored, *passed))
+
+
+def _claude_choose(newest: _ClaudeReading, ordered: Sequence[_ClaudeFile], faults: list[str]) -> tuple[_ClaudeReading, int, dict[int, str]]:
+    """The reading that answers, its index in ``ordered``, and why each file before it was passed over.
+
+    The newest readable file answers when it carries effort. Otherwise the newest readable file that does
+    answers; a file that cannot be read is passed over with its diagnostic. With no such file, the newest
+    readable list answers with its models kept.
+    """
+    if newest.capable:
+        return newest, 0, {}
+    reasons: dict[int, str] = {0: "no effort"}
+    for index, item in enumerate(ordered[1:], start=1):
+        try:
+            reading = _claude_read(item)
+        except HarnessError as exc:
+            reasons[index] = "unreadable"
+            faults.append(f"cache file skipped: {exc}")
+            continue
+        if reading.capable:
+            return reading, index, reasons
+        reasons[index] = "no effort"
+    return newest, 0, reasons
+
+
+def _claude_passed(ordered: Sequence[_ClaudeFile], chosen_at: int, reasons: Mapping[int, str]) -> tuple[str, ...]:
+    """Each ``cc`` file that did not answer, with its reason; a file after the answer is ``older``."""
+    return tuple(f"cc:{item.path.name} ({reasons.get(index, 'older')})" for index, item in enumerate(ordered) if index != chosen_at)
 
 
 # --------------------------------------------------------------------------- runtime adapters

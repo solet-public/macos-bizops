@@ -42,10 +42,12 @@ A live copy that is merely younger, never rotated, is graded verified and says s
 What this module does NOT claim
 -------------------------------
 It never reads, compares, or emits a secret VALUE.  Keychain attribute reads
-(``security find-generic-password`` without ``-w``) do not touch the secret and do
-not raise the SecurityAgent ACL prompt that a value read would -- a doctor check
-that hung a headless run on a GUI prompt, or that quoted a credential into a
-result document, would be worse than the defect it reports.  The cost of that
+(``security find-generic-password`` without ``-w``) do not read the secret.  They are
+not prompt-free: on an item whose access list does not trust ``/usr/bin/security``
+(the vault item trusts only the Homebrew Pythons) macOS still asks the user, so the
+one spawn site, ``keychain_metadata_probe``, refuses in a test process.  A doctor
+check that quoted a credential into a result document would be worse than the
+defect it reports.  The cost of that
 choice is stated plainly: identical timestamps are consistent with, but do not
 prove, identical values.  This check detects the rotation that strands the offline
 copy; it cannot certify that two copies match.
@@ -60,6 +62,7 @@ from pathlib import Path
 
 from .doctor_advisory_result import advisory_unknown, advisory_verified, advisory_warn
 from .doctor_check_results import result as advisory_result
+from .keychain_metadata_probe import read_keychain_metadata
 from .models import InstanceRecord, JsonValue
 
 _STATE_SERVICE_SUFFIX = "postgres_state_management_plugin"
@@ -73,8 +76,6 @@ _COPY_CHECK_ID = "doctor::offline_credential_copy_current_v1"
 _OFFLINE_CONSUMER = Path("plugins/default_knowledge_plugin/tools/_pg_credentials.py")
 
 _QUOTED_FIELD = re.compile(r'"([^"]*)"')
-
-_PROBE_TIMEOUT_S = 10
 
 # (service, account) -> attribute mapping, or None when no such item exists.
 AttributeReader = Callable[[str, str], dict[str, str] | None]
@@ -94,18 +95,13 @@ def collect_credential_copy_advisories(
 def _read_keychain_attributes(service: str, account: str) -> dict[str, str] | None:
     """Return a Keychain item's attributes WITHOUT reading its secret value.
 
-    Deliberately omits ``-w``: attribute reads do not touch the secret and do not
-    trigger the SecurityAgent ACL prompt that hangs a headless run.
+    Deliberately omits ``-w``: an attribute read does not read the secret, though on an
+    item whose access list does not trust ``/usr/bin/security`` macOS still prompts.  The
+    spawn is ``keychain_metadata_probe``'s, which refuses in a test process.
     """
 
     try:
-        completed = subprocess.run(
-            ["security", "find-generic-password", "-s", service, "-a", account],
-            capture_output=True,
-            text=True,
-            timeout=_PROBE_TIMEOUT_S,
-            check=False,
-        )
+        completed = read_keychain_metadata(service, account)
     except (OSError, subprocess.SubprocessError) as exc:
         raise OSError(f"keychain attribute read failed: {exc}") from exc
     if completed.returncode != 0:

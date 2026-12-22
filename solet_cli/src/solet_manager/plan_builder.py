@@ -17,7 +17,7 @@ from .decision_resolution import (
     normalize_selection_shape,
     unresolved_required_decisions,
 )
-from .errors import ContractError
+from .errors import ContractError, StateConflictError
 from .host_option_binding import host_bound, require_host_available
 from .models import JsonValue
 from .probe_input_retention import retain_probe_inputs
@@ -95,6 +95,7 @@ def build_setup_plan(
         decision_source,
         decision_sources or {},
         resolution_stage_ids,
+        recorded_ids,
     )
     require_host_available(choosing, decision_selections or {})
     default_evidence = apply_reviewed_static_defaults(
@@ -201,6 +202,7 @@ def _apply_explicit_selections(
     default_source: str,
     sources: dict[str, str],
     resolution_stage_ids: set[str] | None,
+    recorded_ids: set[str],
 ) -> None:
     unknown = sorted(set(selections) - set(bundle.decisions))
     if unknown:
@@ -227,6 +229,7 @@ def _apply_explicit_selections(
                 decision_id,
                 sources.get(decision_id, default_source),
                 resolution_stage_ids,
+                recorded_ids,
             )
 
 
@@ -269,6 +272,7 @@ def _apply_one_selection(
     decision_id: str,
     source: str,
     resolution_stage_ids: set[str] | None,
+    recorded_ids: set[str],
 ) -> None:
     definition = bundle.decisions.get(decision_id)
     if definition is None:
@@ -276,6 +280,10 @@ def _apply_one_selection(
     if decision_id in {"setup_profile", "autostart"}:
         raise ContractError(f"decision override {decision_id!r} is reserved")
     if not _resolves_in_stage(definition, resolution_stage_ids):
+        if decision_id in recorded_ids:
+            stage_id = _passed_resolution_stage(bundle, definition, resolution_stage_ids)
+            if stage_id is not None:
+                _check_recorded_selection(decision_id, definition, decisions[decision_id], selections[decision_id], source, stage_id)
         return
     decisions[decision_id] = normalize_selection_shape(
         decision_id,
@@ -285,6 +293,42 @@ def _apply_one_selection(
     )
     evidence[:] = [item for item in evidence if not isinstance(item, dict) or item.get("id") != decision_id]
     evidence.append(_selection_evidence(decision_id, decisions[decision_id], source))
+
+
+def _passed_resolution_stage(
+    bundle: ContractBundle,
+    definition: dict[str, JsonValue],
+    resolution_stage_ids: set[str] | None,
+) -> str | None:
+    stage_id = definition.get("resolution_stage_ref")
+    if not resolution_stage_ids or not isinstance(stage_id, str):
+        return None
+    stages = bundle.stages
+    if stage_id not in stages or not resolution_stage_ids <= stages.keys():
+        return None
+    # The pinned contract validates every stage sequence as an integer.
+    frontier_sequence = min(cast(int, stages[item]["sequence"]) for item in resolution_stage_ids)
+    return stage_id if cast(int, stages[stage_id]["sequence"]) < frontier_sequence else None
+
+
+def _check_recorded_selection(
+    decision_id: str,
+    definition: dict[str, JsonValue],
+    recorded_value: JsonValue,
+    requested_value: JsonValue,
+    source: str,
+    stage_id: str,
+) -> None:
+    recorded = normalize_selection_shape(decision_id, recorded_value, definition, "interactive")
+    requested = normalize_selection_shape(decision_id, requested_value, definition, source)
+    if definition.get("selection_mode") == "multiple" and isinstance(recorded, list) and isinstance(requested, list):
+        recorded = sorted(cast(list[str], recorded))
+        requested = sorted(cast(list[str], requested))
+    if recorded != requested:
+        raise StateConflictError(
+            f"setup decision {decision_id!r} recorded {recorded_value!r}, but {requested_value!r} was requested after {stage_id!r} passed",
+            repair="Resume with the recorded value or omit the selection. Revising a verified decision is not yet supported (Change chg_778fa6e2).",
+        )
 
 
 def _resolves_in_stage(

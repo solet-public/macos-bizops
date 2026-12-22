@@ -33,7 +33,7 @@ sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 sys.path.insert(0, str(REPO_ROOT / "plugins" / "agent_messaging_plugin" / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from _real_state_fake import RealShapeState  # noqa: E402
+from _real_state_fake import RealShapeState, _RealShapeTransaction  # noqa: E402
 from ananta.interfaces.state_management_interface import StateManagementInterface  # noqa: E402
 from ananta.llm.agent_messaging.models import (  # noqa: E402
     AgentMessageRow,
@@ -45,7 +45,7 @@ from ananta.llm.agent_messaging.models import (  # noqa: E402
 from ananta.llm.agent_messaging.repository import AgentMessagingRepository  # noqa: E402
 from ananta.llm.agent_messaging.role_binding import AGENT_ROLE_BINDING_NAMESPACE  # noqa: E402
 from ananta.llm.agent_messaging.service import AgentMessagingConfig  # noqa: E402
-from ananta.llm.agent_messaging.state_results import require_completed, require_records, require_updated  # noqa: E402
+from ananta.llm.agent_messaging.state_results import require_completed, require_updated  # noqa: E402
 
 import agent_messaging_plugin.delivery_drive as drives  # noqa: E402
 import agent_messaging_plugin.plugin as plugin_module  # noqa: E402
@@ -57,24 +57,19 @@ from agent_messaging_plugin.role_binding_store import resolve_role_binding  # no
 
 IDLE = "› \x1b[2mAsk Codex to do anything\x1b[0m\n? for shortcuts"
 BUSY = "• Working (1s · esc to interrupt)\n" + IDLE
+CAPTURED_IDLE = "\x1b[2m  Worked for 2m 20s • 9:03 PM\x1b[0m\n\n\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m\n\n  GPT-6.2-Sol · fixture-host · ~/Workspace/fixture · 87% context · 64% weekly"
 NAMESPACE = AGENT_ROLE_BINDING_NAMESPACE
 
 
-class _Transaction:
-    def __init__(self, state: _State) -> None:
-        self.state = state
-
-    def query_state(self, namespace: str, query: dict[str, Any]) -> list[dict[str, object]]:
-        return require_records(self.state.query_state(namespace, query))
-
+class _Transaction(_RealShapeTransaction):
     def write_state(self, namespace: str, data: dict[str, Any]) -> str:
         record = data["record"]
         assert record.get("id") and record.get("namespace") == namespace, "typed writes must supply platform fields"
-        result = require_completed(self.state.write_state(namespace, data), "transaction insert")
+        result = require_completed(self._state.write_state(namespace, data), "transaction insert")
         return str(cast(dict[str, Any], result["result"])["generated_id"])
 
     def update_state(self, namespace: str, query: dict[str, Any], updates: dict[str, Any]) -> int:
-        return require_updated(self.state.update_state(namespace, query, updates))
+        return require_updated(self._state.update_state(namespace, query, updates))
 
     def increment_and_return(self, namespace: str, data: dict[str, Any]) -> int:
         filters = {key: value for key, value in data["filters"].items() if not isinstance(value, list)}
@@ -113,7 +108,7 @@ class _State(RealShapeState):
             }
 
     @contextmanager
-    def transactional(self) -> Generator[_Transaction]:  # pyright: ignore[reportIncompatibleMethodOverride]
+    def transactional(self) -> Generator[_Transaction]:
         self.open_transactions += 1
         saved = copy.deepcopy(self._rows)  # noqa: SLF001
         try:
@@ -268,6 +263,8 @@ class _PickupFixture(unittest.TestCase):
         return self.panes[str(row["host_ref"])].channel(str(row["host_ref"]))
 
     def _send(self, message: str = "arm-direct", role: str = "") -> str:
+        if role:  # dispatch_role_send's order: the envelope is durable before its pickup
+            self._persist_role(message, role)
         return drives.schedule_drive_on_delivery(
             self.state,
             recipient_agent_instance_id="agi-a",
@@ -298,6 +295,11 @@ class _PickupFixture(unittest.TestCase):
     def _service(self, direct: list[AgentMessageRow]) -> drives.PickupTrackingMessagingService:
         repository = cast(AgentMessagingRepository, SimpleNamespace(list_peer_messages_for=lambda **_kw: (direct, True)))
         return drives.PickupTrackingMessagingService(repository=repository, state_service=self.state, config=AgentMessagingConfig())
+
+    def _persist_role(self, message: str, role: str = "R") -> None:
+        """The production store's idempotent role envelope upsert."""
+        body = (TextPart(type="text", text="exact role body"),)
+        self._service([]).persist_role_message(recipient_kind="role", recipient_key=role, message_id=message, sender_agent_id="codex", sender_agent_instance_id="agi-sender", sender_session_label="Sender", important=True, content=body)  # pyright: ignore[reportArgumentType]
 
 
 class _ClaudeChannel:
@@ -520,6 +522,40 @@ class ClaudePickupTests(_PickupFixture):
 
 
 class EventualPickupTests(_PickupFixture):
+    def _seed_stationary_page(self) -> list[dict[str, object]]:
+        self.fake.update_state(NAMESPACE, {"table": "managed_session", "filters": {"agent_instance_id": "agi-b"}}, {"agent_runtime": "claude_code"})
+        for index in range(drives.PICKUP_PAGE_LIMIT):
+            row = self.store.remember(f"arm-old-{index}", "agi-b", "ases-b", "")
+            self.store.change(row, phase="driver_pending", reason=control.CLAUDE_PICKUP_PENDING, lease_until=None)
+        self.fake.update_state(
+            NAMESPACE,
+            {"table": drives.TABLE_DELIVERY_PICKUP, "filters": {"recipient_instance": "agi-b"}},
+            {"created_at": "2020-01-01T00:00:00+00:00", "checked_at": "2020-01-01T00:00:00+00:00"},
+        )
+        return self.store.pending()
+
+    def test_idle_retry_beyond_stationary_first_page(self) -> None:
+        pane = self.panes["pane-a"]
+        pane.visible = BUSY
+        self.assertEqual(self._send(), "driver_scheduled")
+        self.executor.flush()
+        pending = self._read("arm-direct")
+        self.assertEqual([cast("dict[str, object]", row["evidence"])["phase"] for row in self.store.history("arm-direct")], ["queued", "driver_scheduled", "driver_pending"])
+        self.assertIn("pending_busy", pending["reason"])
+        self.assertEqual((pending["attempts"], pending["lease_until"], pane.keys()), (0, None, []))
+        first_page = self._seed_stationary_page()
+        self.assertEqual(len(first_page), drives.PICKUP_PAGE_LIMIT)
+        self.assertTrue(all(row["recipient_instance"] == "agi-b" for row in first_page))
+        pane.visible = CAPTURED_IDLE
+        for _ in range(2):
+            drives.sweep_codex_pickups(self.state)
+            self.executor.flush()
+            self.assertEqual(self.store.pending(), first_page)
+        self.assertEqual(pane.enters, 1, "idle Codex wake behind a stationary page gets one retry")
+        self.assertEqual([argv[-1] for argv in pane.keys() if "-l" in argv], [drives._pickup_notice(pending)])  # noqa: SLF001
+        self.assertEqual([cast("dict[str, object]", row["evidence"])["phase"] for row in self.store.history("arm-direct")][-2:], ["driver_scheduled", "driver_turn_observed"])
+        self.assertTrue(self._read("arm-direct")["pending"])
+
     def test_scheduled_is_not_consumed(self) -> None:
         self.assertEqual(self._send(), "driver_scheduled")
         self.assertTrue(self._read("arm-direct")["pending"], "W1: scheduling never proves inbox uptake")
@@ -755,6 +791,10 @@ class PickupLifecycleTests(_PickupFixture):
         self.assertTrue(self.store.reopen("arm-direct", int(str(row["version"]))))
         self.assertFalse(self.store.reopen("arm-direct", int(str(row["version"]))))
         self.panes["pane-a"].lost_enters = 0
+        drives.sweep_codex_pickups(self.state)
+        self.executor.flush()
+        self.assertEqual(self.panes["pane-a"].enters, 6, "reopen resets attempts, so the sweep defers the stranded notice")
+        self.panes["pane-a"].visible = IDLE
         drives.sweep_codex_pickups(self.state)
         self.executor.flush()
         self.assertEqual(self.panes["pane-a"].enters, 7)

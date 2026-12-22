@@ -1,0 +1,2 @@
+# spawn_session asker and kind: a start names who asks and the kind of work, and the session record keeps both.
+plugins/agent_messaging_plugin/tests/generic_spawn_start_names_smoke.py

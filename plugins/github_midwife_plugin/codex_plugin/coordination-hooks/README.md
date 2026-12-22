@@ -43,8 +43,11 @@ confirmed live, nine consecutive forced continuations in one test run. So
 `inbox_consumer.py` runs synchronously; `context_status_reporter.py` stays
 async because it only reports and never needs to gate anything.
 
-`inbox_consumer.py` uses `<solet-name> wake --max-wait 0` to observe only its
-already-armed sidecar spool. The paired eight-second Stop registration covers
+The managed launcher sets `AGENT_WAKE_CLI` to the absolute path of its
+release-owned `solet-bridge`. `inbox_consumer.py` uses the supplied session and
+instance identity and runs `"$AGENT_WAKE_CLI" wake --max-wait 0` as an argument
+array without a shell to observe the already-armed sidecar spool. The
+synchronous eight-second Stop registration covers
 the two-second wake and report children plus startup margin. A pending result
 continues the model turn; empty is reported as an empty observation; timeout,
 exception, malformed output, and non-contract exits are unknown and do not
@@ -53,8 +56,8 @@ and bounded reconciliation, not a parked Stop hook. The model reads actual
 message content only in its continued turn.
 
 Because this hook observes it, the wake-hook spool is RE-ARMED for Codex:
-the hydration-rendered launcher no longer passes `--no-spool` to `<name>
-watch`. (It was disabled by codex-0147-dead-spool-retirement, 2026-08-13,
+the interactive hydration launcher starts its watcher through the instance-named
+shell shortcut and no longer passes `--no-spool` to that watcher. (It was disabled by codex-0147-dead-spool-retirement, 2026-08-13,
 specifically because nothing consumed it then — that premise no longer
 holds.) A `spawn_session`-managed worker also still gets
 `drive_on_delivery`'s driver-channel notice, independent of this plugin's

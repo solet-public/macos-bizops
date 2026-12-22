@@ -8,7 +8,7 @@ Fleet coordination hooks for multi-session Claude Code workflows:
   so the hook cannot block on its result. Unconditionally armed — no
   environment variable disarms it, alongside the live-context hook below — so a
   session never silently loses awareness that the mechanism exists.
-- **Live session context** (`session_start_context.py`, SessionStart) — bounded observer inbox counts read through the solet's bridge, and the solet's own approved principle statement read from its knowledge-base file on disk (through the bridge only when no file is found); explicit unavailable lines on failure. See the read and timeout contract below.
+- **Live session context** (`session_start_context.py`, SessionStart) — bounded observer inbox counts read through the solet's bridge, and local ruling articles, with a legacy statement fallback when no collection exists; explicit unavailable lines on failure. See the read and timeout contract below.
 - **Idle-wake waiter** (`Stop`) — opt-in per session (armed by environment
   variables, see Configuration), but the fleet this plugin ships with runs
   on it as the PRIMARY idle-wake mechanism as of 2026-08-06, not a
@@ -66,12 +66,9 @@ Fleet coordination hooks for multi-session Claude Code workflows:
   PATH-resolved `solet-bridge` convention as the rotation-due watch hook.
   See `SECURITY.md` for the full per-file contract.
 - **Spawn-injected worker hooks** (`headless_tool_allowlist_gate.py`,
-  `capture_session_mapping.py`) — NOT wired into this plugin's own
-  `hooks/hooks.json` at all; a spawned headless/tmux worker's own host
-  adapter (`agent_messaging_plugin`) references these files by path in a
-  generated Claude Code `--settings` blob at spawn time, and they ship
-  here purely as the fallback copy a born clone (no `.claude/hooks/` of
-  its own) still carries. `headless_tool_allowlist_gate.py`
+  `capture_session_mapping.py`) — registered in `hooks/hooks.json` and also referenced by the
+  spawned worker host adapter in generated settings; they remain inert without
+  their spawn-supplied environment. `headless_tool_allowlist_gate.py`
   (`PreToolUse`) enforces a spawned worker's spawn-time tool allowlist —
   unarmed by default, and FAIL-CLOSED (blocks on any parse error) when a
   caller does supply one, since this is the actual safety boundary for an
@@ -279,7 +276,7 @@ read by a security reviewer before the code.
 ## Live session context — reviewer due diligence (2026-10-08)
 
 `session_start_context.py` replaces the static message and role reminders on
-SessionStart `startup`, `resume`, `clear`, and `compact`. It performs two read operations:
+SessionStart `startup`, `resume`, `clear`, and `compact`. It reads two kinds of context:
 
 - `[SOLET_BRIDGE, "call", "plugin::agent_messaging_plugin::peer_inbox", JSON]`
   pages the instance and role sections with `observer: true`. `SOLET_BRIDGE`
@@ -288,18 +285,16 @@ SessionStart `startup`, `resume`, `clear`, and `compact`. It performs two read o
   Current bound role names come from `role_read_coverage`, never the local
   label. Forward instance cursors preserve timestamp ties; role cursors are
   independent. The hook never acknowledges a page or advances a covered mark.
-- The article principles_statement.md (knowledge base ananta_platform, folder 24_operator_communication) is read
-  from the solet's own knowledge-base file,
-  `ananta/knowledge_bases/ananta_platform/24_operator_communication/principles_statement.md`, under the first of
-  these roots that holds it as a regular file: `CLAUDE_PROJECT_DIR`, the working directory, the tree the bridge runs
-  from (`<root>` of `<root>/.venv/bin/solet-bridge`, `<release>` of `<release>/venv/bin/solet-bridge`; a bare
-  `SOLET_BRIDGE` name is looked up in `PATH`) and that tree's `code` directory. That is one read of one file, which
-  no host load slows. Only when no root holds the file does the hook run
-  `[SOLET_BRIDGE, "call", "service_interface::knowledge_service::read_file", JSON]` for the same article. Either
-  way the hook emits the text under the `## Approved statement` heading verbatim after one label line naming the
-  article, capped at 8000 UTF-8 bytes; a longer article is clipped at a line
-  boundary with a one-line advisory. A file without that heading gives one typed `StatementMissing` line and no
-  bridge read. The hook neither reads credentials nor prints child stderr.
+- The hook selects the first local ruling collection under `CLAUDE_PROJECT_DIR`,
+  the working directory, the bridge's tree, or its `code` directory. It reads
+  regular `rul_*.md` entries, validates framing and optional identity and hash
+  metadata, and renders PRINCIPLE and optional PURPOSE. Stale or unreadable
+  entries and an empty collection are reported. An unreadable or empty selected
+  collection does not trigger fallback. Only when no collection exists does it
+  read the legacy `principles_statement.md` from the first matching root, or
+  call `service_interface::knowledge_service::read_file` through the bridge
+  when that file is absent. The hook reads no credentials and prints no child
+  stderr.
 
 A session with no launcher identity also gets one line naming the fleet identity
 that the read-only `_session_identity.py` helper found and the CLI claim path.
@@ -315,18 +310,15 @@ Paging produces an observation over an interval, not an atomic cross-page
 snapshot; a binding change, repeated cursor, partial role failure or identity
 mismatch makes the count unavailable.
 
-The principles are read before the inbox. All inbox pages share one 3.5-second
-deadline, and the bridge read of the principles, made only when no statement
-file is found, keeps a 3.5-second timeout of its own, so the worst case is 3.5
-seconds with the file and seven seconds without, under the thirty-second
-manifest timeout. A failed
-read adds one explicit `unavailable (ErrorClass)` line and exits zero; a missing
-identity is `MissingIdentity`, never zero messages. No cache or static reminder
-fallback exists. JSON serialization escapes all observed strings. Inbox context
-is capped at 1000 UTF-8 bytes and the principle text at 8000, leaving room
-for the unchanged knowledge-base reminder. Over-budget inbox output is
-reported as `ByteBudgetExceeded`, never silently clipped into apparent success;
-the principle text is clipped only with its one-line advisory.
+The principles are read before the inbox. All inbox pages share a 3.5-second
+deadline; a legacy bridge article read has its own 3.5-second timeout. Local
+directory and file reads have no fixed total time bound. A failed read adds an
+explicit unavailable line and a missing identity is `MissingIdentity`, not
+zero messages. Inbox context is capped at 1000 UTF-8 bytes; over-budget inbox
+output is reported as `ByteBudgetExceeded`. The complete additionalContext
+fits 10000 UTF-16 code units: ruling entries are retained whole with omission
+counts, and legacy text is clipped by whole lines or code points. An overflow
+warning may use `systemMessage` when there is no room in additionalContext.
 
 This stdlib Python 3.13 hook uses `subprocess.run` with argument arrays and no
 shell. It creates no files, performs no register writes, claims no role. Hook installation/trust is separate from candidate delivery;

@@ -140,7 +140,9 @@ def _lifecycle_row(state: Any, *, last_alive: datetime, window_s: int = 5400) ->
 
 def _registry(*, present: bool) -> PeerRegistry:
     store: Store = open_store(
-        get_peer_binding_schema(), namespace=PEER_BINDING_NAMESPACE, backend="in_memory",
+        get_peer_binding_schema(),
+        namespace=PEER_BINDING_NAMESPACE,
+        backend="in_memory",
     )
     registry = PeerRegistry(bindings_store=store)
     if present:
@@ -174,7 +176,8 @@ def _stalled_fixture(*, watcher_present: bool) -> AgentMessagingPlugin:
 
 def _call(plugin: AgentMessagingPlugin) -> dict[str, Any]:
     return plugin.session_context_status_history(
-        {"parameters": {"agent_instance_id": LEDGER_ID}}, {},
+        {"parameters": {"agent_instance_id": LEDGER_ID}},
+        {},
     )
 
 
@@ -193,10 +196,7 @@ def test_verb_reads_absent_when_no_watcher_binding_exists() -> None:
     data = result["data"]
     _check(
         data["series_state"] == SERIES_ABSENT,
-        f"a stalled series with NO watcher binding reads ABSENT through the "
-        f"live verb (got {data.get('series_state')!r}) — proves peer_registry "
-        "reached the classifier, not just that the classifier can do this "
-        "when called directly",
+        f"a stalled series with NO watcher binding reads ABSENT through the live verb (got {data.get('series_state')!r}) — proves peer_registry reached the classifier, not just that the classifier can do this when called directly",
     )
 
 
@@ -209,8 +209,7 @@ def test_verb_reads_idle_with_caveat_when_watcher_binding_is_live() -> None:
     _check(data["series_state"] == SERIES_IDLE, "a live watcher binding reads IDLE, not ABSENT")
     _check(
         "STILL COVERS TWO SITUATIONS" in data["series_state_reason"],
-        "the mandatory caveat survives through the live verb, not just the "
-        "pure classifier",
+        "the mandatory caveat survives through the live verb, not just the pure classifier",
     )
 
 

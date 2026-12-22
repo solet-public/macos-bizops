@@ -46,6 +46,9 @@ from ananta.llm.session_ledger.search import SessionLedgerSearchMixin
 from ananta.llm.session_ledger.session_source_kind_backfill import (
     SessionLedgerSessionSourceKindBackfillMixin,
 )
+from ananta.llm.session_ledger.session_summary_state_backfill import (
+    SessionLedgerSessionSummaryStateBackfillMixin,
+)
 from ananta.llm.session_ledger.shared import (
     SessionRow,
     SourceRow,
@@ -72,8 +75,6 @@ RELOAD_SAFE = True
 # ``_ORDER_BY_SQL`` + ``_build_list_sessions_filters`` SQL composers were
 # retired when ``list_sessions`` migrated off raw SQL onto the
 # ``session_source_kind`` junction read-then-route + Python window/sort fold.)
-
-
 
 
 # W5.O cycle 1: ``SourceRow`` and ``SessionRow`` relocated to ``shared.py``
@@ -109,6 +110,7 @@ class SessionLedgerRepository(
     SessionLedgerEventExternalIdBackfillMixin,
     SessionLedgerEventSourceDenormBackfillMixin,
     SessionLedgerSessionSourceKindBackfillMixin,
+    SessionLedgerSessionSummaryStateBackfillMixin,
     SessionLedgerSummarizeMixin,
     SessionLedgerDeploymentMixin,
     SessionLedgerSearchMixin,
@@ -156,7 +158,6 @@ class SessionLedgerRepository(
     # Source cursors
     # ------------------------------------------------------------------
 
-
     # ------------------------------------------------------------------
     # Sessions
     # ------------------------------------------------------------------
@@ -171,15 +172,12 @@ class SessionLedgerRepository(
     # Events
     # ------------------------------------------------------------------
 
-
     # ------------------------------------------------------------------
     # Tool-call projection
     # ------------------------------------------------------------------
 
-
     # W5.O cycle 2: ``find_session_id_by_external_session_id`` relocated to
     # ``SessionLedgerReadMixin`` (``read.py``).
-
 
     # W5.O cycle 2: ``iter_all_events_for_session`` (renamed from
     # ``fetch_all_events_for_session`` by the 2026-08-16 read-cap sweep),
@@ -191,11 +189,9 @@ class SessionLedgerRepository(
     # Attachments
     # ------------------------------------------------------------------
 
-
     # ------------------------------------------------------------------
     # Leases
     # ------------------------------------------------------------------
-
 
     # ------------------------------------------------------------------
     # Quarantine lifecycle
@@ -203,10 +199,6 @@ class SessionLedgerRepository(
     # ------------------------------------------------------------------
     # M6 — summaries (spec §17.6)
     # ------------------------------------------------------------------
-
-
-
-
 
     # W5.O cycle 1: ``count_rows_per_table`` relocated to
     # ``SessionLedgerRepositoryBase`` (``base.py``) as cross-cutting
@@ -219,19 +211,13 @@ class SessionLedgerRepository(
     # W5.O cycle 2: ``list_sessions_by_ids`` relocated to
     # ``SessionLedgerReadMixin`` (``read.py``).
 
-
     # ------------------------------------------------------------------
     # Cycle 4b — operator-facing diagnostics (D11 + D13 + D14b)
     # ------------------------------------------------------------------
 
-
-
-
-
     # ------------------------------------------------------------------
     # M5 — deployment / shipper pairing (spec §13)
     # ------------------------------------------------------------------
-
 
     # ------------------------------------------------------------------
     # Reads — session timeline
@@ -241,11 +227,9 @@ class SessionLedgerRepository(
     # ``find_latest_away_summary_for_session`` relocated to
     # ``SessionLedgerReadMixin`` (``read.py``).
 
-
     # ------------------------------------------------------------------
     # Internals
     # ------------------------------------------------------------------
-
 
     # W5.O cycle 1: ``_fetch_all`` relocated to ``SessionLedgerRepositoryBase``
     # (``base.py``) per C1 PRIORITY fold, then RETIRED (SQL-lockdown) when the

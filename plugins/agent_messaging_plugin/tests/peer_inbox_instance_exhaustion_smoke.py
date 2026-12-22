@@ -61,7 +61,9 @@ def _check(condition: object, label: str) -> None:
 
 def _registry() -> PeerRegistry:
     store: Store = open_store(
-        get_peer_binding_schema(), namespace=PEER_BINDING_NAMESPACE, backend="in_memory",
+        get_peer_binding_schema(),
+        namespace=PEER_BINDING_NAMESPACE,
+        backend="in_memory",
     )
     registry = PeerRegistry(bindings_store=store)
     registry.register(

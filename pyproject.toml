@@ -160,6 +160,7 @@ extraPaths = [
     "plugins/default_thinking_plugin/src",
     "plugins/demo_canary_plugin/src",
     "plugins/discord_plugin/src",
+    "plugins/engine_client_plugin/src",
     "plugins/external_postgres_plugin/src",
     "plugins/fleet_maintenance_plugin/src",
     "plugins/g_suite_plugin/src",

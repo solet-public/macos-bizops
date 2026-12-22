@@ -538,8 +538,7 @@ def _subsmoke_reference_use_and_lifecycle() -> None:
     """Known HMAC vector, fresh resolution, terminal deletion and reconnect."""
     assert callable(getattr(VaultServiceProxy, "use", None)), "caller-bound typed use seam is missing"
     from ananta.interfaces.credential_contracts import SignRequest, VaultReference, VerifyRequest
-
-    from agent_messaging_plugin.plugin import _vault_retrieve_value
+    from ananta.services.vault_service.retrieved_value import retrieved_value
 
     vault, values, seen = _use_fixture()
     proxy = VaultServiceProxy(vault, "plugin_A")
@@ -558,7 +557,7 @@ def _subsmoke_reference_use_and_lifecycle() -> None:
     assert denied.status == "denied" and len(seen) == before, "foreign namespace reached credential read"
     assert proxy.use(SignRequest(VaultReference("malformed"), message)).status == "invalid_reference"
     assert "Jefe" not in repr((signed, verified, denied)), "use published the fixture credential"
-    assert _vault_retrieve_value(proxy, reference.key) == values[reference.key], "unchanged C02 migration caller broke"
+    assert retrieved_value(proxy, reference.key) == values[reference.key], "unchanged C02 migration caller broke"
     _assert_use_failure_privacy(vault, proxy, reference, message)
     print("  PASS [reference-use] — sign/verify, rotation, delete/reconnect, authorization and C02 migration")
 

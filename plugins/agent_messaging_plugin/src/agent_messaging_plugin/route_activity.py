@@ -91,6 +91,7 @@ INFRA_ROUTES: frozenset[str] = frozenset(
         f"{_P}/{{bridge_id}}/peer/drain",
         f"{_P}/{{bridge_id}}/peer/delivered",
         f"{_P}/health",
+        f"{_P}/wait-asker-change",
     },
 )
 

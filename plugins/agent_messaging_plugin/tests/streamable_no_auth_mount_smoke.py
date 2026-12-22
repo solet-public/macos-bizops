@@ -36,6 +36,7 @@ import json
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import cast
 from urllib.parse import parse_qs, urlparse
 
 import yaml
@@ -176,9 +177,7 @@ class _PolicyBridgeManager:
                 "bridge_id": "bridge-policy",
                 "closed": False,
                 "client_id": "client-test",
-                "process_export_allowlist": (
-                    "service_interface::knowledge_service::search",
-                ),
+                "process_export_allowlist": ("service_interface::knowledge_service::search",),
             },
         )()
 
@@ -277,7 +276,9 @@ class _FakeVault:
         return True
 
     def verify_oauth_client_credentials(
-        self, client_id: str, client_secret: str,
+        self,
+        client_id: str,
+        client_secret: str,
     ) -> dict[str, object] | None:
         if client_id == self._client["client_id"] and client_secret:
             return self._client
@@ -294,7 +295,8 @@ class _FakeVault:
         return "refresh-test"
 
     def consume_oauth_refresh_token(
-        self, cleartext: str,
+        self,
+        cleartext: str,
     ) -> dict[str, object] | None:
         if cleartext != "refresh-test":
             return None
@@ -305,16 +307,14 @@ class _FakeVault:
         }
 
 
-_TUNNEL_RESOURCE = (
-    "https://tunnel-service.gateway.unified-0.internal.api.openai.org"
-    "/v1/mcp/tunnel_test"
-)
+_TUNNEL_RESOURCE = "https://tunnel-service.gateway.unified-0.internal.api.openai.org/v1/mcp/tunnel_test"
 _BASE_URL = "http://127.0.0.1:43210"
 _REDIRECT_URI = "https://chatgpt.com/connector/oauth/test-callback"
 
 
 def _build_mounted_app(
-    *, no_auth: bool,
+    *,
+    no_auth: bool,
 ) -> tuple[FastAPI, AgentMessagingPlugin, _FakePlatformSurface] | str:
     """Mount the streamable transport on a fresh app; error text on failure."""
     plugin = AgentMessagingPlugin()
@@ -354,7 +354,8 @@ def _build_mounted_app(
 
 
 def _check_mounted_surface(
-    client: TestClient, plugin: AgentMessagingPlugin,
+    client: TestClient,
+    plugin: AgentMessagingPlugin,
 ) -> str | None:
     """A mounted path that 404s must red this check.
 
@@ -392,10 +393,7 @@ def _check_mounted_surface(
     # substitution rather than the bare template string.
     resp = client.get(OAUTH_PROTECTED_RESOURCE_PATH + STREAMABLE_PATH)
     if resp.status_code == 404:
-        return (
-            "mounted path returned 404 (not mounted): GET "
-            f"{OAUTH_PROTECTED_RESOURCE_PATH}/{{resource_path:path}}"
-        )
+        return f"mounted path returned 404 (not mounted): GET {OAUTH_PROTECTED_RESOURCE_PATH}/{{resource_path:path}}"
     resp = client.post(OAUTH_TOKEN_PATH, data={"grant_type": "bogus"})
     if resp.status_code == 404:
         return f"mounted path returned 404 (not mounted): POST {OAUTH_TOKEN_PATH}"
@@ -407,10 +405,7 @@ def _check_mounted_surface(
 def _check_protected_resource_metadata(client: TestClient) -> str | None:
     prmd = client.get(OAUTH_PROTECTED_RESOURCE_PATH + STREAMABLE_PATH)
     if prmd.status_code != 200:
-        return (
-            "path-specific protected-resource metadata returned "
-            f"{prmd.status_code}: {prmd.text}"
-        )
+        return f"path-specific protected-resource metadata returned {prmd.status_code}: {prmd.text}"
     prmd_body = prmd.json()
     if prmd_body.get("resource") != _TUNNEL_RESOURCE:
         return f"path-specific metadata resource mismatch: {prmd_body!r}"
@@ -418,28 +413,19 @@ def _check_protected_resource_metadata(client: TestClient) -> str | None:
         OAUTH_PROTECTED_RESOURCE_PATH + "/v1/mcp/tunnel_test",
     )
     if alias_prmd.status_code != 200:
-        return (
-            "alias path-specific protected-resource metadata returned "
-            f"{alias_prmd.status_code}: {alias_prmd.text}"
-        )
+        return f"alias path-specific protected-resource metadata returned {alias_prmd.status_code}: {alias_prmd.text}"
     bad_prmd = client.get(
         OAUTH_PROTECTED_RESOURCE_PATH + "/api/v1/mcp/not-this-server",
     )
     if bad_prmd.status_code != 404:
-        return (
-            "unrelated path-specific protected-resource metadata returned "
-            f"{bad_prmd.status_code}: {bad_prmd.text}"
-        )
+        return f"unrelated path-specific protected-resource metadata returned {bad_prmd.status_code}: {bad_prmd.text}"
     return None
 
 
 def _check_authorization_metadata(client: TestClient) -> str | None:
     auth_meta = client.get(OAUTH_AUTHORIZATION_SERVER_PATH)
     if auth_meta.status_code != 200:
-        return (
-            "authorization-server metadata returned "
-            f"{auth_meta.status_code}: {auth_meta.text}"
-        )
+        return f"authorization-server metadata returned {auth_meta.status_code}: {auth_meta.text}"
     auth_body = auth_meta.json()
     if auth_body.get("issuer") != _BASE_URL:
         return f"authorization metadata issuer mismatch: {auth_body!r}"
@@ -457,18 +443,12 @@ def _check_implicit_session(client: TestClient) -> str | None:
         },
     )
     if implicit_session.status_code != 200:
-        return (
-            "tools/call without Mcp-Session-Id returned "
-            f"{implicit_session.status_code}: {implicit_session.text}"
-        )
+        return f"tools/call without Mcp-Session-Id returned {implicit_session.status_code}: {implicit_session.text}"
     if not implicit_session.headers.get("Mcp-Session-Id"):
         return "implicit-session tools/call did not echo Mcp-Session-Id"
     implicit_body = implicit_session.json()
     if not implicit_body.get("error"):
-        return (
-            "fixture expected unknown-tool JSON-RPC error body: "
-            f"{implicit_body!r}"
-        )
+        return f"fixture expected unknown-tool JSON-RPC error body: {implicit_body!r}"
     return None
 
 
@@ -488,26 +468,16 @@ def _initialize_management_session(
         },
     )
     if initialize.status_code != 200:
-        return "", "", (
-            "initialize for management surface check returned "
-            f"{initialize.status_code}: {initialize.text}"
-        )
+        return "", "", (f"initialize for management surface check returned {initialize.status_code}: {initialize.text}")
     session_id = initialize.headers.get("Mcp-Session-Id")
     if not session_id:
         return "", "", "initialize did not allocate Mcp-Session-Id"
-    instructions = (
-        initialize.json()
-        .get("result", {})
-        .get("instructions", "")
-    )
+    instructions = initialize.json().get("result", {}).get("instructions", "")
     return session_id, str(instructions), None
 
 
 def _check_management_instructions(instructions: str) -> str | None:
-    if (
-        "peer_send_by_name" not in instructions
-        or "operator control plane" not in instructions
-    ):
+    if "peer_send_by_name" not in instructions or "operator control plane" not in instructions:
         return f"initialize instructions do not prefer role routing: {instructions!r}"
     return None
 
@@ -529,11 +499,7 @@ def _management_tools_by_name(
     if tools.status_code != 200:
         return {}, f"tools/list returned {tools.status_code}: {tools.text}"
     rows = tools.json().get("result", {}).get("tools", [])
-    return {
-        row.get("name"): row
-        for row in rows
-        if isinstance(row, dict) and isinstance(row.get("name"), str)
-    }, None
+    return cast("dict[str, dict[str, object]]", {row.get("name"): row for row in rows if isinstance(row, dict) and isinstance(row.get("name"), str)}), None
 
 
 def _check_management_tool_descriptions(
@@ -549,21 +515,12 @@ def _check_management_tool_descriptions(
         return f"peer_send description does not warn against fan-out: {peer_desc!r}"
     process_call_desc = str(by_name.get("process_call", {}).get("description", ""))
     if "then call `process_result`" not in process_call_desc:
-        return (
-            "process_call description does not guide Streamable clients to "
-            f"process_result polling: {process_call_desc!r}"
-        )
+        return f"process_call description does not guide Streamable clients to process_result polling: {process_call_desc!r}"
     if "do not poll" in process_call_desc:
-        return (
-            "process_call description still exposes stdio-only no-poll guidance: "
-            f"{process_call_desc!r}"
-        )
+        return f"process_call description still exposes stdio-only no-poll guidance: {process_call_desc!r}"
     process_result_desc = str(by_name.get("process_result", {}).get("description", ""))
     if "follow-up read after process_call" not in process_result_desc:
-        return (
-            "process_result description does not describe ChatGPT-compatible "
-            f"follow-up usage: {process_result_desc!r}"
-        )
+        return f"process_result description does not describe ChatGPT-compatible follow-up usage: {process_result_desc!r}"
     return None
 
 
@@ -588,10 +545,7 @@ def _check_tool_error_preserves_request_id(
         },
     )
     if role_send.status_code != 200:
-        return (
-            "peer_send_by_name error probe returned "
-            f"{role_send.status_code}: {role_send.text}"
-        )
+        return f"peer_send_by_name error probe returned {role_send.status_code}: {role_send.text}"
     body = role_send.json()
     if body.get("id") != 103:
         return f"tool-raised JSON-RPC error did not preserve id=103: {body!r}"
@@ -639,10 +593,7 @@ def _check_process_call_structured_poll_contract(
     if structured.get("action_id") != "act-test":
         return f"process_call structuredContent mismatch: {body!r}"
     if platform_surface.last_process_call_deliver_to_bridge is not False:
-        return (
-            "Streamable process_call should suppress bridge delivery; got "
-            f"{platform_surface.last_process_call_deliver_to_bridge!r}"
-        )
+        return f"Streamable process_call should suppress bridge delivery; got {platform_surface.last_process_call_deliver_to_bridge!r}"
     return None
 
 
@@ -666,7 +617,9 @@ def _check_operator_management_surface(
     if request_id_err is not None:
         return request_id_err
     return _check_process_call_structured_poll_contract(
-        client, session_id, platform_surface,
+        client,
+        session_id,
+        platform_surface,
     )
 
 
@@ -675,9 +628,13 @@ def _mint_access_token(
 ) -> tuple[str, dict[str, object], str | None]:
     """Drive the dynamic /authorize -> /oauth/token flow; return the token."""
     code_verifier = "verifier-test-value-with-enough-entropy-for-pkce"
-    code_challenge = base64.urlsafe_b64encode(
-        hashlib.sha256(code_verifier.encode("ascii")).digest(),
-    ).rstrip(b"=").decode("ascii")
+    code_challenge = (
+        base64.urlsafe_b64encode(
+            hashlib.sha256(code_verifier.encode("ascii")).digest(),
+        )
+        .rstrip(b"=")
+        .decode("ascii")
+    )
     authorize = client.get(
         OAUTH_AUTHORIZE_PATH,
         params={
@@ -693,10 +650,7 @@ def _mint_access_token(
         follow_redirects=False,
     )
     if authorize.status_code != 302:
-        return "", {}, (
-            "dynamic /authorize did not redirect: "
-            f"{authorize.status_code}: {authorize.text}"
-        )
+        return "", {}, (f"dynamic /authorize did not redirect: {authorize.status_code}: {authorize.text}")
     location = authorize.headers.get("location", "")
     if not location.startswith(_REDIRECT_URI + "?code="):
         return "", {}, f"dynamic /authorize redirect mismatch: {location!r}"
@@ -713,10 +667,7 @@ def _mint_access_token(
         },
     )
     if token.status_code != 200:
-        return "", {}, (
-            "dynamic /oauth/token rejected tunnel resource: "
-            f"{token.status_code}: {token.text}"
-        )
+        return "", {}, (f"dynamic /oauth/token rejected tunnel resource: {token.status_code}: {token.text}")
     body = token.json()
     access_token = body.get("access_token")
     if not isinstance(access_token, str) or not access_token:
@@ -748,11 +699,7 @@ def _check_access_token_claims(
         return f"access_token missing stable agent_session_id: {claims!r}"
     expires_in = token_body.get("expires_in")
     if expires_in != DEFAULT_TOKEN_TTL_SECONDS:
-        return (
-            "dynamic /oauth/token expires_in should match "
-            f"DEFAULT_TOKEN_TTL_SECONDS={DEFAULT_TOKEN_TTL_SECONDS}, "
-            f"got {expires_in!r}"
-        )
+        return f"dynamic /oauth/token expires_in should match DEFAULT_TOKEN_TTL_SECONDS={DEFAULT_TOKEN_TTL_SECONDS}, got {expires_in!r}"
     issued_at_raw = claims.get("issued_at")
     exp = claims.get("exp")
     if not isinstance(issued_at_raw, str) or not isinstance(exp, int):
@@ -762,10 +709,7 @@ def _check_access_token_claims(
     ).astimezone(UTC)
     jwt_ttl = exp - int(issued_at.timestamp())
     if jwt_ttl != DEFAULT_TOKEN_TTL_SECONDS:
-        return (
-            "access_token JWT exp should be issued_at + "
-            f"{DEFAULT_TOKEN_TTL_SECONDS}s, got {jwt_ttl}s: {claims!r}"
-        )
+        return f"access_token JWT exp should be issued_at + {DEFAULT_TOKEN_TTL_SECONDS}s, got {jwt_ttl}s: {claims!r}"
     return None
 
 
@@ -788,15 +732,13 @@ def _check_enforced_verifier_is_real(plugin: AgentMessagingPlugin) -> str | None
     if verifier is None:
         return "enforced mode: no bearer verifier was installed"
     if isinstance(verifier, PermissiveBearerVerifier):
-        return (
-            "enforced mode: PermissiveBearerVerifier installed despite "
-            "streamable_no_auth=False (enforcement is a no-op)"
-        )
+        return "enforced mode: PermissiveBearerVerifier installed despite streamable_no_auth=False (enforcement is a no-op)"
     return None
 
 
 def _check_enforced_token_interop(
-    client: TestClient, plugin: AgentMessagingPlugin,
+    client: TestClient,
+    plugin: AgentMessagingPlugin,
 ) -> str | None:
     """A token minted by the dynamic surface must pass the REAL verifier.
 
@@ -814,10 +756,7 @@ def _check_enforced_token_interop(
     try:
         claim = verifier.verify(f"Bearer {access_token}")
     except BearerAuthError as exc:
-        return (
-            "enforced mode: real verifier REJECTED a token minted by its own "
-            f"dynamic OAuth surface: {exc.code} {exc.message}"
-        )
+        return f"enforced mode: real verifier REJECTED a token minted by its own dynamic OAuth surface: {exc.code} {exc.message}"
     if claim.client_id != "client-test":
         return f"enforced mode: verified claim client_id mismatch: {claim.client_id!r}"
     # Negative control: enforcement must actually reject a bad token.
@@ -825,10 +764,7 @@ def _check_enforced_token_interop(
         verifier.verify("Bearer not.a.real.token")
     except BearerAuthError:
         return None
-    return (
-        "enforced mode: real verifier ACCEPTED a garbage token — "
-        "enforcement is broken"
-    )
+    return "enforced mode: real verifier ACCEPTED a garbage token — enforcement is broken"
 
 
 def _check_enforced_401_resource_metadata(client: TestClient) -> str | None:
@@ -844,27 +780,18 @@ def _check_enforced_401_resource_metadata(client: TestClient) -> str | None:
         json=request_body,
     )
     if resp.status_code != 401:
-        return (
-            "enforced mode: tokenless streamable POST returned "
-            f"{resp.status_code}, expected 401"
-        )
+        return f"enforced mode: tokenless streamable POST returned {resp.status_code}, expected 401"
     www = resp.headers.get("WWW-Authenticate", "")
     expected = f'resource_metadata="{_BASE_URL}{OAUTH_PROTECTED_RESOURCE_PATH}"'
     if expected not in www:
-        return (
-            "enforced mode: 401 WWW-Authenticate is missing the "
-            f"origin-following resource_metadata pointer: {www!r}"
-        )
+        return f"enforced mode: 401 WWW-Authenticate is missing the origin-following resource_metadata pointer: {www!r}"
     bad = client.post(
         STREAMABLE_PATH,
         headers={"Authorization": "Bearer not.a.real.token"},
         json=request_body,
     )
     if bad.status_code != 401:
-        return (
-            "enforced mode: invalid bearer streamable POST returned "
-            f"{bad.status_code}, expected 401"
-        )
+        return f"enforced mode: invalid bearer streamable POST returned {bad.status_code}, expected 401"
     bad_www = bad.headers.get("WWW-Authenticate", "")
     for expected_part in (
         'error="invalid_token"',
@@ -872,16 +799,10 @@ def _check_enforced_401_resource_metadata(client: TestClient) -> str | None:
         expected,
     ):
         if expected_part not in bad_www:
-            return (
-                "enforced mode: invalid bearer WWW-Authenticate missing "
-                f"{expected_part!r}: {bad_www!r}"
-            )
+            return f"enforced mode: invalid bearer WWW-Authenticate missing {expected_part!r}: {bad_www!r}"
     bad_body = bad.json()
     if bad_body.get("code") != "bearer.invalid_signature":
-        return (
-            "enforced mode: invalid bearer response body lost its code: "
-            f"{bad_body!r}"
-        )
+        return f"enforced mode: invalid bearer response body lost its code: {bad_body!r}"
     return None
 
 
@@ -907,7 +828,8 @@ def _permissive_first_failure(
 
 
 def _enforced_first_failure(
-    app: FastAPI, plugin: AgentMessagingPlugin,
+    app: FastAPI,
+    plugin: AgentMessagingPlugin,
 ) -> str | None:
     # Structural: the dynamic OAuth login surface must mount even under
     # enforcement (red-first — before the fix it was gated on no_auth).
@@ -955,41 +877,20 @@ def _check_runtime_config_token_ttl_default() -> str | None:
     plugin_yaml = yaml.safe_load(
         (REPO_ROOT / "plugins" / "agent_messaging_plugin" / "plugin.yaml").read_text(),
     )
-    metadata_default = (
-        plugin_yaml.get("config", {})
-        .get("oauth_token_ttl_seconds", {})
-        .get("default")
-    )
+    metadata_default = plugin_yaml.get("config", {}).get("oauth_token_ttl_seconds", {}).get("default")
     if metadata_default != DEFAULT_TOKEN_TTL_SECONDS:
-        return (
-            "plugin.yaml oauth_token_ttl_seconds default should be "
-            f"{DEFAULT_TOKEN_TTL_SECONDS}, got {metadata_default!r}"
-        )
-    management_default = (
-        plugin_yaml.get("config", {})
-        .get("oauth_management_client_ids", {})
-        .get("default")
-    )
+        return f"plugin.yaml oauth_token_ttl_seconds default should be {DEFAULT_TOKEN_TTL_SECONDS}, got {metadata_default!r}"
+    management_default = plugin_yaml.get("config", {}).get("oauth_management_client_ids", {}).get("default")
     if management_default != []:
-        return (
-            "plugin.yaml oauth_management_client_ids default should be [], "
-            f"got {management_default!r}"
-        )
+        return f"plugin.yaml oauth_management_client_ids default should be [], got {management_default!r}"
 
     plugin = AgentMessagingPlugin()
     plugin.config_provider = ConfigProvider(plugin.name, {})
     default_config = plugin._build_bridge_runtime_config()  # noqa: SLF001
     if default_config.oauth_token_ttl_seconds != DEFAULT_TOKEN_TTL_SECONDS:
-        return (
-            "runtime config default oauth_token_ttl_seconds should be "
-            f"{DEFAULT_TOKEN_TTL_SECONDS}, "
-            f"got {default_config.oauth_token_ttl_seconds}"
-        )
+        return f"runtime config default oauth_token_ttl_seconds should be {DEFAULT_TOKEN_TTL_SECONDS}, got {default_config.oauth_token_ttl_seconds}"
     if default_config.oauth_management_client_ids != ():
-        return (
-            "runtime config default oauth_management_client_ids should be empty, "
-            f"got {default_config.oauth_management_client_ids!r}"
-        )
+        return f"runtime config default oauth_management_client_ids should be empty, got {default_config.oauth_management_client_ids!r}"
 
     plugin.config_provider = ConfigProvider(
         plugin.name,
@@ -1000,25 +901,16 @@ def _check_runtime_config_token_ttl_default() -> str | None:
     )
     override_config = plugin._build_bridge_runtime_config()  # noqa: SLF001
     if override_config.oauth_token_ttl_seconds != 1234:
-        return (
-            "runtime config explicit oauth_token_ttl_seconds override was not "
-            f"preserved: got {override_config.oauth_token_ttl_seconds}"
-        )
+        return f"runtime config explicit oauth_token_ttl_seconds override was not preserved: got {override_config.oauth_token_ttl_seconds}"
     if override_config.oauth_management_client_ids != ("client-test",):
-        return (
-            "runtime config explicit oauth_management_client_ids override was not "
-            f"preserved: got {override_config.oauth_management_client_ids!r}"
-        )
+        return f"runtime config explicit oauth_management_client_ids override was not preserved: got {override_config.oauth_management_client_ids!r}"
 
     plugin._maybe_get_vault_oauth_registry = lambda: None  # type: ignore[method-assign]
     plugin._maybe_get_session_ledger_service = lambda: None  # type: ignore[method-assign]
     claim = type("Claim", (), {"client_id": "client-test"})()
     policy = plugin._resolve_oauth_session_policy(claim)  # noqa: SLF001
     if policy is not MANAGEMENT_ALLOWLIST:
-        return (
-            "configured oauth management client should receive "
-            f"MANAGEMENT_ALLOWLIST, got {policy!r}"
-        )
+        return f"configured oauth management client should receive MANAGEMENT_ALLOWLIST, got {policy!r}"
     if "service_interface::knowledge_service::search" not in policy:
         return "MANAGEMENT_ALLOWLIST must include knowledge_service::search"
     return _check_management_allowlist_doc_verbs(policy)
@@ -1040,10 +932,7 @@ def _check_management_allowlist_doc_verbs(
         if verb not in policy:
             return f"MANAGEMENT_ALLOWLIST must include {verb}"
     if "service_interface::knowledge_service::delete_file" in policy:
-        return (
-            "MANAGEMENT_ALLOWLIST must NOT include knowledge_service::"
-            "delete_file (archive_file is the retire path)"
-        )
+        return "MANAGEMENT_ALLOWLIST must NOT include knowledge_service::delete_file (archive_file is the retire path)"
     return None
 
 
@@ -1078,10 +967,7 @@ def main() -> int:
         return 1
 
     print(
-        "PASS: streamable transport mounts the dynamic OAuth login surface "
-        "in BOTH permissive (no_auth) and enforced modes; under enforcement "
-        "the real verifier accepts a token minted by that surface and 401s "
-        "carry an origin-following resource_metadata pointer",
+        "PASS: streamable transport mounts the dynamic OAuth login surface in BOTH permissive (no_auth) and enforced modes; under enforcement the real verifier accepts a token minted by that surface and 401s carry an origin-following resource_metadata pointer",
     )
     return 0
 

@@ -245,6 +245,8 @@ TABLE_ALLOWANCE_POOL_READING_HISTORY = "allowance_pool_reading_history"
 ALLOWANCE_POOL_READING_HISTORY_ID_PREFIX = "aprh"
 TABLE_ALLOWANCE_POOL_READING = "allowance_pool_reading"
 ALLOWANCE_POOL_READING_ID_PREFIX = "apr"
+TABLE_PROVIDER_WINDOW_READING = "provider_window_reading"
+TABLE_PROVIDER_WINDOW_READING_HISTORY = "provider_window_reading_history"
 # iss_d9c955a2 (ruling arm-2305256f, transport part (a)): the authoritative
 # retired-role registry. Append-only; a send or claim naming a row here is
 # refused, and list_retired_roles serves the same rows by version.
@@ -961,11 +963,33 @@ def get_managed_session_schema() -> TableSchema:
                 default="",
                 description=("Absolute path of the existing directory a generic spawn runs in, used verbatim as the host's working directory; nothing is created or removed in it. Empty for every other row."),
             ),
+            "asker": ColumnDefinition(
+                type=ColumnType.TEXT,
+                default="",
+                description=("Plain text naming who asked for the session, stored at the start; never parsed and never a grant. Empty when the start named none."),
+            ),
+            "kind": ColumnDefinition(
+                type=ColumnType.TEXT,
+                default="",
+                description=("Plain text naming the kind of work the session is for, stored at the start; never parsed and never a grant. Empty when the start named none."),
+            ),
+            "admitted_by": ColumnDefinition(
+                type=ColumnType.JSON,
+                default="{}",
+                description=("JSON object recording what admitted the session. An empty object on a row that predates admission recording."),
+            ),
             "end_reason": ColumnDefinition(
                 type=ColumnType.TEXT,
                 default="",
                 description=(
                     "Why the session ended: one of END_REASONS (session_end_reason.py). Written only with the transition to terminated, by transition_lifecycle_state, in that one update. Blank on a row that has not ended and on a row that ended before this column existed; end_reason_of reads a blank on an ended row as unknown."
+                ),
+            ),
+            "needs_input_since": ColumnDefinition(
+                type=ColumnType.TEXT,
+                default="",
+                description=(
+                    "UTC ISO time the session was first reported waiting on its own question, through session_needs_input; blank when it is not waiting. A repeat report keeps the first time, and the end of a session writes nothing here: needs_input_of (session_input_state.py) reads an ended record as not waiting."
                 ),
             ),
         },
@@ -976,6 +1000,7 @@ def get_managed_session_schema() -> TableSchema:
             # before dispatch — indexed so the guard costs one index probe
             # rather than a fleet scan on every spawn.
             IndexDefinition(name="idx_managed_session_local_name", columns=["local_name"]),
+            IndexDefinition(name="idx_managed_session_agent_session", columns=["agent_session_id"]),
         ],
     )
 
@@ -2141,6 +2166,7 @@ def get_model_capability_refresh_run_schema() -> TableSchema:
             "cells_conflicted": ColumnDefinition(type=ColumnType.INTEGER, not_null=True, description="Cells left in crosscheck_conflict."),
             "cells_unchanged": ColumnDefinition(type=ColumnType.INTEGER, not_null=True, description="Cells that had a reading this run and were left as they were (an unconfirmed single source, a held manual value, a withdrawn cell)."),
             "note": _text_column("Free-text outcome, e.g. why a run failed.", not_null=False),
+            "intelligence_index_version": _real_column("Authenticated Data API Intelligence Index major/minor for this run; null when unavailable."),
         },
         indexes=[
             IndexDefinition(name="idx_model_capability_refresh_run_started", columns=["started_at"]),
@@ -2189,6 +2215,45 @@ def get_allowance_pool_reading_history_schema() -> TableSchema:
         id_prefix=ALLOWANCE_POOL_READING_HISTORY_ID_PREFIX,
         columns=columns,
         indexes=[IndexDefinition(name="idx_allowance_history_order", columns=["recorded_at", "id"])],
+    )
+
+
+def get_provider_window_reading_schema() -> TableSchema:
+    return TableSchema(
+        table_name=TABLE_PROVIDER_WINDOW_READING,
+        description="Newest advisory provider reading for each runtime, provider and window.",
+        id_prefix="pwr",
+        columns={
+            "runtime": _text_column("Runtime that observed the window."),
+            "provider": _text_column("Provider that reported the window or refused the call."),
+            "window_name": _text_column("Provider window name."),
+            "used_percent": _real_column("Percent of the window used, when known."),
+            "window_status": _text_column("remaining | spent | unknown."),
+            "funding_status": _text_column("credits_available | credits_unavailable | unknown."),
+            "call_status": _text_column("working | refused | unknown."),
+            "as_of": _text_column("ISO-8601 UTC instant of the observation."),
+            "resets_at": _text_column("ISO-8601 UTC reset instant, when supplied.", not_null=False),
+            "expires_at": _text_column("ISO-8601 UTC instant when this reading becomes stale."),
+            "source_session_id": _text_column("Session whose provider event supplied this reading."),
+            "source_event_key": _text_column("Stable key of the originating event."),
+            "recorded_at": _text_column("ISO-8601 UTC instant when the reading was stored."),
+        },
+        indexes=[IndexDefinition(name="idx_provider_window_key", columns=["runtime", "provider", "window_name"], unique=True)],
+    )
+
+
+def get_provider_window_reading_history_schema() -> TableSchema:
+    columns = dict(get_provider_window_reading_schema().columns)
+    columns["current_result"] = _text_column("First write outcome, retained for exact event replay.")
+    return TableSchema(
+        table_name=TABLE_PROVIDER_WINDOW_READING_HISTORY,
+        description="Append-only provider readings, including events that left the current reading unchanged.",
+        id_prefix="pwrh",
+        columns=columns,
+        indexes=[
+            IndexDefinition(name="idx_provider_window_event", columns=["source_event_key"], unique=True),
+            IndexDefinition(name="idx_provider_window_history_order", columns=["recorded_at", "id"]),
+        ],
     )
 
 
@@ -2332,7 +2397,7 @@ def get_session_lifecycle_schema_definition() -> SchemaDefinition:
     D1 is land-able alone)."""
     return SchemaDefinition(
         namespace=AGENT_ROLE_BINDING_NAMESPACE,
-        version="1.20.0",
+        version="1.22.0",
         description=(
             "Fleet session-management Phase B, D1 — L0 schema deltas. "
             "+1.1.0: session_context_status (maintenance-verbs M1). "
@@ -2363,7 +2428,9 @@ def get_session_lifecycle_schema_definition() -> SchemaDefinition:
             "are retired by name (retired_tables), managed_session drops its other "
             "work-model columns and session_dependency drops its lane column; three "
             "managed_session declarations stay as session-origin upgrade "
-            "input until release 75 removes them with their classifier."
+            "input until release 75 removes them with their classifier. "
+            "+1.21.0: provider_window_reading and its append-only history. "
+            "+1.22.0: nullable Artificial Analysis Intelligence Index version on model capability refresh runs."
         ),
         tables={
             TABLE_SESSION_ROLE_CLAIM: get_session_role_claim_schema(),
@@ -2386,6 +2453,8 @@ def get_session_lifecycle_schema_definition() -> SchemaDefinition:
             TABLE_MODEL_CAPABILITY_REFRESH_RUN: get_model_capability_refresh_run_schema(),
             TABLE_ALLOWANCE_POOL_READING: get_allowance_pool_reading_schema(),
             TABLE_ALLOWANCE_POOL_READING_HISTORY: get_allowance_pool_reading_history_schema(),
+            TABLE_PROVIDER_WINDOW_READING: get_provider_window_reading_schema(),
+            TABLE_PROVIDER_WINDOW_READING_HISTORY: get_provider_window_reading_history_schema(),
             TABLE_RETIRED_ROLE: get_retired_role_schema(),
         },
         retired_tables=("session_effect_grant", "managed_dispatch", "managed_dispatch_event", "lane_charter"),

@@ -1,0 +1,18 @@
+{
+  "process_key": "service_interface::session_ledger_service::get_event_embedding_exclusions",
+  "display_name": "Get Event Embedding Exclusions",
+  "description": "Operator-only read of the session ledger's event-embedding exclusion map, the list of event texts the embedding writer must not embed (prb_9046eec0, plan A1). The map lives in the key-value store, namespace `session_ledger`, key `event_embedding_text_exclusions_v1`, as `{entries, recorded_at, reason}`; each entry maps the SHA-256 (64 lower-case hex) of an event's `content_text` to null (never embed that text) or to the one event id that stays embedded. Takes no arguments. Returns `present` (false for an absent key, then `entries` is `{}`), `entries`, `entry_count`, `null_count`, `kept_count`, `recorded_at` (pass it back to `set_event_embedding_exclusions` as `expected_recorded_at`; null when absent) and `reason`. A failed read raises; it is never answered as absent, because a wrong 'empty' would let a clean-up's deleted vectors be embedded again. Use it to verify a write, to take the undo baseline before a change, and to see what is excluded. Operator principal required; reads only.",
+  "embedding_description": "Operator-only read of the session ledger's event-embedding exclusion map: which event texts, by SHA-256 hash, the embedding writer skips. Takes no arguments and returns present, entries, entry_count, null_count, kept_count, recorded_at and reason. An absent key answers present false. A failed read raises.",
+  "result_processor_customizations": {
+    "action_label": "Get Event Embedding Exclusions",
+    "result_type": "ledger_event_embedding_exclusions",
+    "result_description": "The stored exclusion map: `present`, `entries` (text hash to null or kept event id), `entry_count`, `null_count`, `kept_count`, `recorded_at` and `reason`.",
+    "presentation_guidance": "",
+    "output_action_guidance": "Keep `recorded_at`: it is the `expected_recorded_at` of the next `set_event_embedding_exclusions` call. Save `entries` before any change; setting the previous entries back is the undo."
+  },
+  "error_processor_customizations": {
+    "action_context": "Reads one key-value entry (namespace `session_ledger`, key `event_embedding_text_exclusions_v1`) through the state interface; writes nothing.",
+    "error_interpretation": "LedgerAuthorizationError: the caller is not an operator principal. RuntimeError 'event embedding KV read failed': the key-value read failed; the map's state is unknown, not empty.",
+    "recovery_guidance": "Run the call as an operator. After a failed read, check bridge health and retry; do not treat the failure as an empty map."
+  }
+}

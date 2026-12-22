@@ -1,0 +1,2 @@
+# Verify the steering article against the direction reference.
+plugins/agent_messaging_plugin/tests/steering_article_smoke.py

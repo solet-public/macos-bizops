@@ -56,6 +56,7 @@ from ananta.llm.session_ledger.schema import (  # noqa: E402
     TABLE_SOURCE,
     TABLE_TOOL_CALL,
 )
+from ananta.llm.session_ledger.session_failures import TABLE_SESSION_FAILURE  # noqa: E402
 from ananta.services.state_service.read_bounds import MAX_READ_ROWS  # noqa: E402
 
 _passed = 0
@@ -112,14 +113,30 @@ _SOURCES: list[dict[str, object]] = [
 # missing column never noticed. Growing the fixture past the page size surfaced
 # it immediately, which is its own small argument for fixtures that page.
 _SESSIONS: list[dict[str, object]] = [
-    {"id": "s1", "source_id": "src-A", "canonical_external_session_id": None,
-     "created_at": "2026-06-15T00:00:00.000001"},
-    {"id": "s2", "source_id": "src-A", "canonical_external_session_id": "ext-x",
-     "created_at": "2026-06-15T00:00:00.000002"},
-    {"id": "s3", "source_id": "src-B", "canonical_external_session_id": None,
-     "created_at": "2026-06-15T00:00:00.000003"},
-    {"id": "s4", "source_id": "src-C", "canonical_external_session_id": None,
-     "created_at": "2026-06-15T00:00:00.000004"},
+    {
+        "id": "s1",
+        "source_id": "src-A",
+        "canonical_external_session_id": None,
+        "created_at": "2026-06-15T00:00:00.000001",
+    },
+    {
+        "id": "s2",
+        "source_id": "src-A",
+        "canonical_external_session_id": "ext-x",
+        "created_at": "2026-06-15T00:00:00.000002",
+    },
+    {
+        "id": "s3",
+        "source_id": "src-B",
+        "canonical_external_session_id": None,
+        "created_at": "2026-06-15T00:00:00.000003",
+    },
+    {
+        "id": "s4",
+        "source_id": "src-C",
+        "canonical_external_session_id": None,
+        "created_at": "2026-06-15T00:00:00.000004",
+    },
     *(
         {
             "id": f"sE{i:04d}",
@@ -144,16 +161,41 @@ _TOOL_CALLS: list[dict[str, object]] = [
     *({"id": f"tE{i:04d}", "session_id": f"sE{i:04d}"} for i in range(_BULK_SESSIONS)),
 ]
 _IMPORT_BATCHES: list[dict[str, object]] = [
-    {"id": "ib1", "source_id": "src-A", "status": "running",
-     "polling_lease_token": "tok", "started_at": _iso(100)},
-    {"id": "ib2", "source_id": "src-A", "status": "running",
-     "polling_lease_token": None, "started_at": _iso(50)},
-    {"id": "ib3", "source_id": "src-B", "status": "completed",
-     "polling_lease_token": None, "started_at": _iso(999)},
-    {"id": "ib5", "source_id": "src-D", "status": "running",
-     "polling_lease_token": "tokD", "started_at": _iso(300)},
-    {"id": "ib4", "source_id": "src-A", "status": "running",
-     "polling_lease_token": "tok2", "started_at": _iso(200)},  # oldest
+    {
+        "id": "ib1",
+        "source_id": "src-A",
+        "status": "running",
+        "polling_lease_token": "tok",
+        "started_at": _iso(100),
+    },
+    {
+        "id": "ib2",
+        "source_id": "src-A",
+        "status": "running",
+        "polling_lease_token": None,
+        "started_at": _iso(50),
+    },
+    {
+        "id": "ib3",
+        "source_id": "src-B",
+        "status": "completed",
+        "polling_lease_token": None,
+        "started_at": _iso(999),
+    },
+    {
+        "id": "ib5",
+        "source_id": "src-D",
+        "status": "running",
+        "polling_lease_token": "tokD",
+        "started_at": _iso(300),
+    },
+    {
+        "id": "ib4",
+        "source_id": "src-A",
+        "status": "running",
+        "polling_lease_token": "tok2",
+        "started_at": _iso(200),
+    },  # oldest
 ]
 
 
@@ -180,10 +222,7 @@ def _spec_matches(cell: object, spec: object) -> bool:
 
 def _row_matches(row: dict[str, Any], filters: dict[str, object]) -> bool:
     """One row against the census's filter grammar; fails loud on an unknown op."""
-    return all(
-        _spec_matches(row.get(key, 0 if key == "is_deleted" else None), spec)
-        for key, spec in filters.items()
-    )
+    return all(_spec_matches(row.get(key, 0 if key == "is_deleted" else None), spec) for key, spec in filters.items())
 
 
 def _sort_key(row: dict[str, Any], cols: list[str]) -> tuple[str, ...]:
@@ -204,11 +243,7 @@ def _ordered_rows(
     filter would make every row match.
     """
     matched = sorted(
-        (
-            r for r in rows
-            if (include_deleted or int(cast("int", r.get("is_deleted", 0))) == 0)
-            and _row_matches(r, filters)
-        ),
+        (r for r in rows if (include_deleted or int(cast("int", r.get("is_deleted", 0))) == 0) and _row_matches(r, filters)),
         key=lambda r: _sort_key(r, cols),
     )
     op = filters.get("id")
@@ -232,7 +267,9 @@ class _FakeReader:
         self._tables = tables
 
     def query(
-        self, table: str, filters: dict[str, object],
+        self,
+        table: str,
+        filters: dict[str, object],
     ) -> list[dict[str, object]]:
         """Honour the FULL filter grammar the census uses, not just is_deleted.
 
@@ -247,18 +284,8 @@ class _FakeReader:
         """
         for spec in filters.values():
             if isinstance(spec, (list, tuple)) and len(spec) > MAX_READ_ROWS:
-                raise AssertionError(
-                    f"query.unbounded_read_over_cap: `= ANY` filter carried "
-                    f"{len(spec)} values against the {MAX_READ_ROWS}-row cap. "
-                    f"A membership read is bounded by the CALLER's list, so it "
-                    f"must be chunked — without this refusal an unchunked count "
-                    f"passes quietly and the chunking is untested."
-                )
-        return [
-            dict(row)
-            for row in self._tables.get(table, [])
-            if _row_matches(row, filters)
-        ]
+                raise AssertionError(f"query.unbounded_read_over_cap: `= ANY` filter carried {len(spec)} values against the {MAX_READ_ROWS}-row cap. A membership read is bounded by the CALLER's list, so it must be chunked — without this refusal an unchunked count passes quietly and the chunking is untested.")
+        return [dict(row) for row in self._tables.get(table, []) if _row_matches(row, filters)]
 
     def query_ordered(
         self,
@@ -281,7 +308,10 @@ class _FakeReader:
         """
         cols = [pair[0] for pair in order_by]
         rows = _ordered_rows(
-            self._tables.get(table, []), filters, cols, include_deleted=include_deleted,
+            self._tables.get(table, []),
+            filters,
+            cols,
+            include_deleted=include_deleted,
         )
         if after is not None:
             cursor = tuple(str(v) for v in after)
@@ -310,8 +340,12 @@ class _StateServiceShim:
             str(query["table"]),
             cast("dict[str, object]", filters) if isinstance(filters, dict) else {},
         )
-        return {"action_status": "completed", "data": {"records": rows},
-                "actions": [], "error": None}
+        return {
+            "action_status": "completed",
+            "data": {"records": rows},
+            "actions": [],
+            "error": None,
+        }
 
     def count(self, namespace: str, data: dict[str, Any]) -> dict[str, Any]:
         """Scalar COUNT(*) — what the census now uses instead of walking
@@ -323,20 +357,29 @@ class _StateServiceShim:
         exercising ``read._census_count`` / ``_census_min_value`` at all.
         """
         rows = self._reader.query(
-            str(data["table"]), cast("dict[str, object]", data.get("filters") or {}),
+            str(data["table"]),
+            cast("dict[str, object]", data.get("filters") or {}),
         )
-        return {"action_status": "completed", "data": {"result": {"value": len(rows)}},
-                "actions": [], "error": None}
+        return {
+            "action_status": "completed",
+            "data": {"result": {"value": len(rows)}},
+            "actions": [],
+            "error": None,
+        }
 
     def min_value(self, namespace: str, data: dict[str, Any]) -> dict[str, Any]:
         column = str(data["column"])
         rows = self._reader.query(
-            str(data["table"]), cast("dict[str, object]", data.get("filters") or {}),
+            str(data["table"]),
+            cast("dict[str, object]", data.get("filters") or {}),
         )
         values = [r[column] for r in rows if r.get(column) is not None]
-        return {"action_status": "completed",
-                "data": {"result": {"value": min(values) if values else None}},
-                "actions": [], "error": None}
+        return {
+            "action_status": "completed",
+            "data": {"result": {"value": min(cast("list[datetime]", values)) if values else None}},
+            "actions": [],
+            "error": None,
+        }
 
     def query_ordered(self, namespace: str, data: dict[str, Any]) -> dict[str, Any]:
         after_raw = data.get("after")
@@ -348,8 +391,12 @@ class _StateServiceShim:
             after=tuple(cast("list[Any]", after_raw)) if after_raw is not None else None,
             include_deleted=bool(data.get("include_deleted")),
         )
-        return {"action_status": "completed", "data": {"records": rows},
-                "actions": [], "error": None}
+        return {
+            "action_status": "completed",
+            "data": {"records": rows},
+            "actions": [],
+            "error": None,
+        }
 
 
 def _reader() -> _FakeReader:
@@ -386,7 +433,12 @@ def _walker(reader: _FakeReader) -> Any:
             self.drained = False
 
         def __call__(
-            self, table: str, filters: dict[str, Any], *, ceiling: int, reason: str,
+            self,
+            table: str,
+            filters: dict[str, Any],
+            *,
+            ceiling: int,
+            reason: str,
         ) -> Any:
             self.counts[table] = self.counts.get(table, 0) + 1
             yield from (dict(row) for row in reader.query(table, {**filters, "is_deleted": 0}))
@@ -426,12 +478,8 @@ def _aggregates(reader: _FakeReader, walker: Any) -> tuple[Any, Any]:
 
         def min_value(self, table: str, column: str, filters: dict[str, Any]) -> Any:
             self.min_calls.append(table)
-            values = [
-                row[column]
-                for row in reader.query(table, {**filters})
-                if row.get(column) is not None
-            ]
-            return min(values) if values else None
+            values = [row[column] for row in reader.query(table, {**filters}) if row.get(column) is not None]
+            return min(cast("list[datetime]", values)) if values else None
 
     agg = _Aggregates()
     return agg.count, agg.min_value
@@ -483,17 +531,13 @@ def test_per_source_tallies() -> None:
     # gets a census row, which a session-derived source list would drop.
     _check(len(rows) == 5, f"one census row per live source (got {len(rows)})")
     _check(
-        [str(r["source_id"]) for r in rows]
-        == ["src-D", "src-E", "src-A", "src-B", "src-C"],
-        "rows ordered (source_kind, source_id): batches_only, bulk, claude_code, "
-        "codex, zzz_other",
+        [str(r["source_id"]) for r in rows] == ["src-D", "src-E", "src-A", "src-B", "src-C"],
+        "rows ordered (source_kind, source_id): batches_only, bulk, claude_code, codex, zzz_other",
     )
 
     a = by["src-A"]
     _check(
-        a["session_count"] == 2
-        and a["canonical_count"] == 1
-        and a["sibling_count"] == 1,
+        a["session_count"] == 2 and a["canonical_count"] == 1 and a["sibling_count"] == 1,
         "src-A session counts: 2 total, 1 canonical, 1 sibling",
     )
     _check(a["event_count"] == 3, "src-A event_count=3 (e1,e2,e3; e5/s-del dropped)")
@@ -513,22 +557,17 @@ def test_per_source_tallies() -> None:
 
     b = by["src-B"]
     _check(
-        b["session_count"] == 1 and b["canonical_count"] == 1
-        and b["sibling_count"] == 0 and b["event_count"] == 1
-        and b["tool_call_count"] == 1,
+        b["session_count"] == 1 and b["canonical_count"] == 1 and b["sibling_count"] == 0 and b["event_count"] == 1 and b["tool_call_count"] == 1,
         "src-B: 1 canonical session, 1 event, 1 tool_call",
     )
     _check(
-        b["owned_running_batches"] == 0
-        and b["unclaimed_route_batches"] == 0
-        and b["oldest_running_batch_age_seconds"] is None,
+        b["owned_running_batches"] == 0 and b["unclaimed_route_batches"] == 0 and b["oldest_running_batch_age_seconds"] is None,
         "src-B has no running batches → 0/0/None",
     )
 
     c = by["src-C"]
     _check(
-        c["session_count"] == 1 and c["event_count"] == 0
-        and c["tool_call_count"] == 0,
+        c["session_count"] == 1 and c["event_count"] == 0 and c["tool_call_count"] == 0,
         "src-C: 1 session, no events, no tool_calls",
     )
     _check(
@@ -540,11 +579,21 @@ def test_per_source_tallies() -> None:
 def test_expected_output_keys() -> None:
     rows = _census(page_size=100)
     expected = {
-        "source_id", "source_kind", "root_uri",
-        "session_count", "canonical_count", "sibling_count",
-        "event_count", "fingerprint_a", "fingerprint_b", "tool_call_count",
-        "owned_running_batches", "unclaimed_route_batches",
+        "source_id",
+        "source_kind",
+        "root_uri",
+        "session_count",
+        "canonical_count",
+        "sibling_count",
+        "event_count",
+        "fingerprint_a",
+        "fingerprint_b",
+        "tool_call_count",
+        "owned_running_batches",
+        "unclaimed_route_batches",
         "oldest_running_batch_age_seconds",
+        "failed_session_count",
+        "failed_batch_count",
     }
     _check(
         all(set(r.keys()) == expected for r in rows),
@@ -552,13 +601,54 @@ def test_expected_output_keys() -> None:
     )
 
 
+def test_failed_counts_by_source() -> None:
+    failures = [
+        {"source_id": source, "status": status, "is_current": current, "is_deleted": deleted}
+        for source, status, current, deleted in (
+            ("src-A", "failed", True, 0),
+            ("src-A", "failed", True, 0),
+            ("src-A", "cleared", False, 0),
+            ("src-A", "failed", False, 0),
+            ("src-A", "failed", True, 1),
+            ("src-B", "cleared", True, 0),
+            ("src-D", "failed", True, 0),
+            ("src-D", "failed", True, 0),
+        )
+    ]
+    batches = [
+        {"source_id": source, "status": "failed", "is_deleted": deleted}
+        for source, deleted in (
+            ("src-A", 0),
+            ("src-A", 0),
+            ("src-A", 0),
+            ("src-A", 1),
+            ("src-D", 0),
+        )
+    ]
+    reader = _FakeReader(
+        {
+            TABLE_SOURCE: _SOURCES,
+            TABLE_SESSION: _SESSIONS,
+            TABLE_SESSION_FAILURE: failures,
+            TABLE_IMPORT_BATCH: batches,
+        }
+    )
+    rows = _by_source(_census_with(reader))
+    for source, expected in (("src-A", (2, 3)), ("src-B", (0, 0)), ("src-D", (2, 1))):
+        counts = (rows[source].get("failed_session_count"), rows[source].get("failed_batch_count"))
+        _check(
+            counts == expected and all(type(value) is int for value in counts),
+            f"{source} failed session and batch counts: expected {expected}, got {counts}",
+        )
+    _check(rows["src-D"]["session_count"] == 0, "failure-only source has no sessions")
+
+
 def test_determinism_and_paging_invariance() -> None:
     # Build twice — fingerprints must be byte-identical (blake2b, not salted hash()).
     first = _by_source(_census(page_size=100))
     second = _by_source(_census(page_size=100))
     _check(
-        first["src-A"]["fingerprint_a"] == second["src-A"]["fingerprint_a"]
-        and first["src-A"]["fingerprint_b"] == second["src-A"]["fingerprint_b"],
+        first["src-A"]["fingerprint_a"] == second["src-A"]["fingerprint_a"] and first["src-A"]["fingerprint_b"] == second["src-A"]["fingerprint_b"],
         "fingerprint is deterministic across runs (re-baseline-safe)",
     )
     # Page size must not change the result — exercises multi-page keyset paging
@@ -566,12 +656,7 @@ def test_determinism_and_paging_invariance() -> None:
     paged = _by_source(_census(page_size=2))
     single = first
     _check(
-        all(
-            paged[s]["event_count"] == single[s]["event_count"]
-            and paged[s]["fingerprint_a"] == single[s]["fingerprint_a"]
-            and paged[s]["fingerprint_b"] == single[s]["fingerprint_b"]
-            for s in ("src-A", "src-B", "src-C")
-        ),
+        all(paged[s]["event_count"] == single[s]["event_count"] and paged[s]["fingerprint_a"] == single[s]["fingerprint_a"] and paged[s]["fingerprint_b"] == single[s]["fingerprint_b"] for s in ("src-A", "src-B", "src-C")),
         "page_size=2 (multi-page) == page_size=100 (single page): paging is faithful",
     )
 
@@ -592,8 +677,7 @@ def test_source_with_batches_but_no_sessions_still_gets_a_tally() -> None:
     d = by.get("src-D", {})
     _check(
         d.get("owned_running_batches") == 1,
-        f"src-D's running batch is tallied (got {d.get('owned_running_batches')}) "
-        f"— 0 here means the source list came from the sessions index",
+        f"src-D's running batch is tallied (got {d.get('owned_running_batches')}) — 0 here means the source list came from the sessions index",
     )
     _check(
         d.get("session_count") == 0 and d.get("tool_call_count") == 0,
@@ -617,8 +701,7 @@ def test_tool_call_count_chunks_past_the_cap() -> None:
     )
     _check(
         e.get("tool_call_count") == _BULK_SESSIONS,
-        f"src-E's {_BULK_SESSIONS} tool calls counted across chunk boundaries "
-        f"(got {e.get('tool_call_count')})",
+        f"src-E's {_BULK_SESSIONS} tool calls counted across chunk boundaries (got {e.get('tool_call_count')})",
     )
 
 
@@ -631,8 +714,13 @@ def test_fingerprint_order_independence() -> None:
         # never depended on them — only on the session index — so this test is
         # unaffected beyond the signature.
         agg = _CensusAggregator(
-            sources=_SOURCES, sessions=_SESSIONS, fingerprint_seeds=_SEEDS,
+            sources=_SOURCES,
+            sessions=_SESSIONS,
+            fingerprint_seeds=_SEEDS,
         )
+        count, min_value = _aggregates(_reader(), _walker(_reader()))
+        agg.tally_batches_via(count, min_value)
+        agg.tally_failures_via(count)
         for page in pages:
             agg.fold_event_page(page)
         return agg
@@ -644,9 +732,7 @@ def test_fingerprint_order_independence() -> None:
         )
     )
     _check(
-        forward["src-A"]["fingerprint_a"] == reverse["src-A"]["fingerprint_a"]
-        and forward["src-A"]["fingerprint_b"] == reverse["src-A"]["fingerprint_b"]
-        and forward["src-B"]["fingerprint_a"] == reverse["src-B"]["fingerprint_a"],
+        forward["src-A"]["fingerprint_a"] == reverse["src-A"]["fingerprint_a"] and forward["src-A"]["fingerprint_b"] == reverse["src-A"]["fingerprint_b"] and forward["src-B"]["fingerprint_a"] == reverse["src-B"]["fingerprint_a"],
         "fingerprint is order-independent (XOR) across re-ordered pages",
     )
 
@@ -667,9 +753,7 @@ def test_fingerprint_distinguishes_content() -> None:
             TABLE_IMPORT_BATCH: _IMPORT_BATCHES,
         }
     )
-    mutated = _by_source(
-        _census_with(reader)
-    )["src-A"]
+    mutated = _by_source(_census_with(reader))["src-A"]
     _check(
         base["fingerprint_a"] != mutated["fingerprint_a"],
         "changing one event's content_blob_id changes the source fingerprint",
@@ -692,13 +776,11 @@ def test_real_method_clock_normalization() -> None:
     a = by["src-A"]
     _check(
         a["oldest_running_batch_age_seconds"] == 200,
-        "real census_source_rows(): tz-aware clock normalized to naive UTC → "
-        "batch age = 200s (no tz-aware − naive TypeError)",
+        "real census_source_rows(): tz-aware clock normalized to naive UTC → batch age = 200s (no tz-aware − naive TypeError)",
     )
     _check(
         a["event_count"] == 3 and a["fingerprint_a"] is not None,
-        "real census_source_rows() folds events through the base _query_ordered "
-        "envelope seam",
+        "real census_source_rows() folds events through the base _query_ordered envelope seam",
     )
 
 
@@ -740,20 +822,16 @@ def test_session_walk_streams_exactly_once_and_the_big_tables_are_not_read() -> 
     for table in (TABLE_TOOL_CALL, TABLE_IMPORT_BATCH):
         _check(
             walker.counts.get(table) is None,
-            f"{table} is NOT walked at all (got {walker.counts.get(table)}) — "
-            f"it is counted; a reintroduced walk must fail here, not hide behind "
-            f"a correct tally",
+            f"{table} is NOT walked at all (got {walker.counts.get(table)}) — it is counted; a reintroduced walk must fail here, not hide behind a correct tally",
         )
     by = _by_source(rows)
     _check(
-        by["src-A"]["session_count"] > 0,
-        f"session tallies survived streaming (src-A session_count="
-        f"{by['src-A']['session_count']}) — 0 here is the exhausted-iterator bug",
+        cast("int", by["src-A"]["session_count"]) > 0,
+        f"session tallies survived streaming (src-A session_count={by['src-A']['session_count']}) — 0 here is the exhausted-iterator bug",
     )
     _check(
-        by["src-A"]["tool_call_count"] > 0,
-        "tool_call counts are attributed per source — they depend on the session "
-        "index being COMPLETE before any counting runs",
+        cast("int", by["src-A"]["tool_call_count"]) > 0,
+        "tool_call counts are attributed per source — they depend on the session index being COMPLETE before any counting runs",
     )
 
 
@@ -783,11 +861,8 @@ def test_counts_cannot_precede_the_session_index() -> None:
             return len(reader.query(table, {**filters}))
 
         def min_value(self, table: str, column: str, filters: dict[str, Any]) -> Any:
-            values = [
-                r[column] for r in reader.query(table, {**filters})
-                if r.get(column) is not None
-            ]
-            return min(values) if values else None
+            values = [r[column] for r in reader.query(table, {**filters}) if r.get(column) is not None]
+            return min(cast("list[datetime]", values)) if values else None
 
     rec = _Recorder()
     build_census(
@@ -802,8 +877,7 @@ def test_counts_cannot_precede_the_session_index() -> None:
     )
     _check(
         not rec.early,
-        "no count ran before the session walk was drained — the index is "
-        "complete before anything is attributed to a source",
+        "no count ran before the session walk was drained — the index is complete before anything is attributed to a source",
     )
 
 

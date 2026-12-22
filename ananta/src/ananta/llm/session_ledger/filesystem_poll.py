@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import ClassVar
 
 from ananta.interfaces.llm_session_source_interface import PullingSourceMixin
-from ananta.llm.session_ledger.poll_budget import COMPLETED_VERSION_KEY, OVERSIZED_SESSION_BYTES, DiscoveryBudgetYield
+from ananta.llm.session_ledger.poll_budget import COMPLETED_VERSION_KEY, CONTINUATION_VERSION_KEY, OVERSIZED_SESSION_BYTES, DiscoveryBudgetYield
 from ananta.llm.session_ledger.types import ExternalSessionRef, OversizedSelection, PollDiscoveryProgress, PollSessionRef
 
 RELOAD_SAFE = True
@@ -214,7 +214,8 @@ class FilesystemPollingMixin(PullingSourceMixin):
         del root_uri
         if self.snapshot_poll or not isinstance(ref, PollSessionRef) or stored_cursor is None:
             return None
-        if _append_continuation(stored_cursor.get(COMPLETED_VERSION_KEY), ref.selected_version):
+        base = stored_cursor.get(COMPLETED_VERSION_KEY) or stored_cursor.get(CONTINUATION_VERSION_KEY)
+        if _append_continuation(base, ref.selected_version):
             return dict(stored_cursor)
         logger.info("ledger filesystem replay id=%s: legacy, replacement or truncation", ref.external_session_id)
         return None

@@ -427,10 +427,12 @@ def _platform_schemas(dimensions: int) -> list[object]:
     from ananta.config.core_schemas import CoreSchemaDefinitions  # noqa: PLC0415
     from ananta.llm.session_ledger.schema import build_session_ledger_event_embeddings_schema  # noqa: PLC0415
     from ananta.services.discovery_service import get_discovery_schema_definitions  # noqa: PLC0415
+    from ananta.services.memory_service.actr.vector_schema import build_memory_vectors_schema  # noqa: PLC0415
 
     schemas: list[object] = list(CoreSchemaDefinitions.get_all_core_schemas())
     schemas.extend(get_discovery_schema_definitions(dimensions))
     schemas.append(build_session_ledger_event_embeddings_schema(dimensions))
+    schemas.append(build_memory_vectors_schema(dimensions))
     return schemas
 
 

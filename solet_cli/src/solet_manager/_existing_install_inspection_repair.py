@@ -22,6 +22,10 @@ from .existing_install_inspection import (
 )
 
 
+def enrolled_instance_repair(name: str) -> str:
+    return f"Use `solet-manager update {name} --dry-run` for this enrolled instance."
+
+
 def import_refusal_repair(result: ExistingInstallInspectionResult) -> str | None:
     """The repair for a classification that refuses import; ``None`` exactly when import is allowed."""
     if result.classification.import_disposition == "allow":
@@ -51,14 +55,9 @@ def _realign_repair(result: ExistingInstallInspectionResult, target: str, inspec
     if head is None or seed is None or result.facts.repository_relation is not RepositoryRelation.CANONICAL:
         return None
     if seed == head:
-        return (
-            f"HEAD {head} is a listed stable seed commit, but its identity did not verify: the working PROVENANCE.json "
-            f"must be byte-identical to the committed one and HEAD's seal trailers must match it. Run {inspect} and read the failed identity checks."
-        )
+        return f"HEAD {head} is a listed stable seed commit, but its identity did not verify: the working PROVENANCE.json must be byte-identical to the committed one and HEAD's seal trailers must match it. Run {inspect} and read the failed identity checks."
     kept = f"solet-pre-import-{head[:12]}"
-    realign = (
-        f"git -C {target} branch {kept} {head} && git -C {target} reset --mixed {seed} && git -C {target} status --short"
-    )
+    realign = f"git -C {target} branch {kept} {head} && git -C {target} reset --mixed {seed} && git -C {target} status --short"
     return (
         f"HEAD {head} is not a listed seed commit, but the listed stable seed {seed} is in its history (a pre-Manager "
         "clone with local commits or a hand merge on top of it). Realign it without changing any file, then import: "

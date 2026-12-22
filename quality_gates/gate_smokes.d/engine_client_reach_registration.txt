@@ -1,0 +1,2 @@
+# Exercise the engine client's REACH developer registration against an authenticated diagnostic peer.
+plugins/engine_client_plugin/tests/reach_registration_smoke.py

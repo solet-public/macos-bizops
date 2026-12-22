@@ -376,10 +376,9 @@ def _usage_notes(
 
 def _managed_for_usage(
     state: StateManagementInterface,
-    key: str,
-    identity: str,
+    filters: Mapping[str, str],
 ) -> tuple[list[dict[str, Any]], str | None]:
-    rows, error = _try_read(lambda: list_managed_sessions(state, {key: identity}))
+    rows, error = _try_read(lambda: list_managed_sessions(state, dict(filters)))
     return rows or [], f"managed_session_read_unavailable:{type(error).__name__}" if error else None
 
 

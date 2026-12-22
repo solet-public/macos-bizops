@@ -106,7 +106,7 @@ def selected_declarations_and_owner_aliases() -> None:
     for provider in {*_REGISTERED_JOB_OPERATIONS, *_REGISTERED_OWNER_ALIASES}:
         module = importlib.import_module(f"ananta.services.{provider}.interfaces.public")
         scanner._scan_module_classes(module, module.__name__, processes)
-    assert sum(map(len, _REGISTERED_JOB_OPERATIONS.values())) == 186
+    assert sum(map(len, _REGISTERED_JOB_OPERATIONS.values())) == 192
     assert sum(map(len, _REGISTERED_OWNER_ALIASES.values())) == 16
     for provider, names in {**_REGISTERED_JOB_OPERATIONS, **_REGISTERED_OWNER_ALIASES}.items():
         for name in names:
@@ -119,7 +119,7 @@ def selected_declarations_and_owner_aliases() -> None:
         for provider, names in _REGISTERED_OWNER_ALIASES.items():
             for name in names:
                 owner_alias_case(processes, provider, name, names, temporary)
-    print("PASS 186_explicit_framework_entries, 16_bound_owner_alias_contracts, unchanged_point_reader_and_serial_ledger_owner")
+    print("PASS 190_explicit_framework_entries, 16_bound_owner_alias_contracts, unchanged_point_reader_and_serial_ledger_owner")
 
 
 def assert_selected_declaration(entry: Any) -> None:

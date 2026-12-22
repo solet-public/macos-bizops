@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "engine_client_plugin"
+version = "1.0.0"
+description = "Outbound REACH developer registration from this solet to its configured engine"
+license = "Apache-2.0"
+requires-python = "==3.13.*"
+dependencies = [
+    "ananta",
+    "websockets==16.0",
+]
+
+[project.entry-points."ananta.plugins"]
+engine_client_plugin = "engine_client_plugin.plugin:EngineClientPlugin"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["engine_client_plugin*"]

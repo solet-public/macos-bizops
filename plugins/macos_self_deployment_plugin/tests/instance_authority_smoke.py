@@ -21,6 +21,7 @@ Run:
 
 from __future__ import annotations
 
+import logging
 import sys
 import tempfile
 from pathlib import Path
@@ -42,6 +43,10 @@ from macos_self_deployment_plugin.release_manager import (  # noqa: E402
 from macos_self_deployment_plugin.router_client import RouterClient  # noqa: E402
 from macos_self_deployment_plugin.schema_preflight import PreflightVerdict  # noqa: E402
 from macos_self_deployment_plugin.swap_orchestrator import SwapOrchestrator  # noqa: E402
+from macos_self_deployment_plugin.swap_orchestrator_preflight import (  # noqa: E402
+    _derive_next_color,
+    describe_active_binding_mismatch,
+)
 
 
 def _smoke_green_probe(*, candidate: CandidatePaths, app_home: Path) -> ProbeOutcome:
@@ -72,14 +77,15 @@ def _check(condition: object, label: str) -> None:
 
 
 class _StatusRouter:
-    """status() reports a configurable active instance id (same color)."""
+    """status() reports a configurable active color and instance id."""
 
-    def __init__(self, active_instance_id: str) -> None:
+    def __init__(self, active_instance_id: str, active_color: str = COLOR_BLUE) -> None:
+        self._active_color = active_color
         self._active_instance_id = active_instance_id
 
     def status(self) -> dict[str, Any]:
         return {
-            "active_color": COLOR_BLUE,
+            "active_color": self._active_color,
             "active_instance_id": self._active_instance_id,
             "colors": [],
         }
@@ -95,7 +101,9 @@ class _StatusRouter:
 class _RecordingReleaseManager:
     """Records build/cutover — both MUST stay at 0 when the swap is refused pre-build."""
 
-    def __init__(self) -> None:
+    def __init__(self, current: str | None = None, previous: str | None = None) -> None:
+        self._current = current
+        self._previous = previous
         self.build_count = 0
         self.cutover_count = 0
 
@@ -109,8 +117,9 @@ class _RecordingReleaseManager:
         manifest_etag: str = "",
         manifest_plugins: tuple[str, ...] | None = None,
         schema_snapshot_fn: object = None,
+        reconciliation_provenance: dict[str, str] | None = None,
     ) -> CandidatePaths:
-        del manifest_etag, manifest_plugins, schema_snapshot_fn
+        del manifest_etag, manifest_plugins, schema_snapshot_fn, reconciliation_provenance
         self.build_count += 1
         base = Path("/nonexistent/rel-x")
         return CandidatePaths(
@@ -130,11 +139,11 @@ class _RecordingReleaseManager:
 
     @property
     def current_release(self) -> str | None:
-        return None
+        return self._current
 
     @property
     def previous_release(self) -> str | None:
-        return None
+        return self._previous
 
     def current_schema_snapshot(self) -> dict[str, object] | None:
         return None
@@ -171,7 +180,7 @@ def _additive(
     return PreflightVerdict(is_additive=True, breaking_changes=())
 
 
-def _run(active_instance_id: str) -> dict[str, Any]:
+def _run(active_instance_id: str, *, active_color: str = COLOR_BLUE) -> dict[str, Any]:
     """restart() with the router reporting ``active_instance_id`` (self is 'blue-id')."""
     release_mgr = _RecordingReleaseManager()
     action_factory = _RecordingActionFactory()
@@ -189,7 +198,7 @@ def _run(active_instance_id: str) -> dict[str, Any]:
         return 4242
 
     orch = SwapOrchestrator(
-        router_client=cast("RouterClient", _StatusRouter(active_instance_id)),
+        router_client=cast("RouterClient", _StatusRouter(active_instance_id, active_color)),
         action_factory=action_factory,
         session_factory=lambda: "sess",
         solet_name="smoke",
@@ -213,11 +222,72 @@ def _run(active_instance_id: str) -> dict[str, Any]:
     )
     return {
         "status": result.status.value,
+        "message": result.message,
+        "reason_code": result.reason_code,
         "build_count": release_mgr.build_count,
         "cutover_count": release_mgr.cutover_count,
         "spawn_calls": spawn_calls,
         "submissions": action_factory.submissions,
     }
+
+
+def _check_refusal_messages(mismatch: dict[str, Any]) -> None:
+    _check(
+        mismatch["reason_code"] == "not_active_instance" and "a-different-active-id" in mismatch["message"] and "blue-id" in mismatch["message"] and "older process" in mismatch["message"],
+        "T1 same-color mismatch names both ids and the older process",
+    )
+    other_color = _run("green-id", active_color="green")
+    _check(
+        "active color is green" in other_color["message"] and "older process" not in other_color["message"],
+        "T2 color mismatch names the active color",
+    )
+
+
+def _check_binding_details() -> None:
+    invalid = {"active_color": "purple", "active_instance_id": "x"}
+    _check(
+        "no usable active binding" in describe_active_binding_mismatch({}, "blue", "x") and "not a valid color" in describe_active_binding_mismatch(invalid, "purple", "x"),
+        "T3 missing binding and invalid color have distinct details",
+    )
+    cases: tuple[tuple[dict[str, Any], str], ...] = (
+        ({"active_color": "blue", "active_instance_id": "x"}, "blue"),
+        ({}, "blue"),
+        ({"active_color": "green", "active_instance_id": "x"}, "blue"),
+        ({"active_color": "blue", "active_instance_id": "other"}, "blue"),
+        (invalid, "purple"),
+    )
+    logger = logging.getLogger(__name__)
+    _check(
+        all((_derive_next_color(snapshot, color, "x", logger) is None) == bool(describe_active_binding_mismatch(snapshot, color, "x")) for snapshot, color in cases),
+        "T4 mismatch details agree with the authority decision",
+    )
+
+
+def _check_rollback_refusal() -> None:
+    orch = SwapOrchestrator(
+        router_client=cast("RouterClient", _StatusRouter("a-different-active-id")),
+        action_factory=_RecordingActionFactory(),
+        session_factory=lambda: "sess",
+        solet_name="smoke",
+        release_manager=_RecordingReleaseManager(current="rel-x", previous="rel-w"),
+        schema_preflight=_additive,
+        preflight_probe=_smoke_green_probe,
+        set_color_active=lambda _active: None,
+        runtime_dir=Path(_RUNTIME.name),
+    )
+    result = orch.rollback_release(
+        reason="instance-authority-smoke",
+        expected_etag="etag-x",
+        expected_current_release="rel-x",
+        app_home=Path("/nonexistent/profile"),
+        self_instance_id="blue-id",
+        self_color=COLOR_BLUE,
+        set_active_targets=[],
+    )
+    _check(
+        result.reason_code == "not_active_instance" and "a-different-active-id" in result.message and "blue-id" in result.message,
+        "T5 rollback refusal names both ids",
+    )
 
 
 def run_smoke() -> int:
@@ -230,6 +300,10 @@ def run_smoke() -> int:
     _check(mismatch["spawn_calls"] == [], "mismatch → NO spawn")
     _check(mismatch["cutover_count"] == 0, "mismatch → NO cutover")
     _check(mismatch["submissions"] == [], "mismatch → NO complete_swap enqueued")
+
+    _check_refusal_messages(mismatch)
+    _check_binding_details()
+    _check_rollback_refusal()
 
     # CONTROL: the authoritative instance (id matches) proceeds to build.
     match = _run("blue-id")

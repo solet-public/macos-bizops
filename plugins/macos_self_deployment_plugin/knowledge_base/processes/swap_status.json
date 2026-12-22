@@ -6,7 +6,7 @@
   "result_processor_customizations": {
     "action_label": "swap_status job queued",
     "result_type": "local_blue_green_swap_status",
-    "result_description": "Immediate receipt: job_id (string), status (queued). The original result described below is available only after job completion. active_color, known colors, color → bridge_port map, drain entries, swap_in_progress flag.",
+    "result_description": "Immediate receipt: job_id (string), status (queued). The original result described below is available only after job completion. active_color, known colors, color → bridge_port map, drain entries, swap_in_progress flag. The result also includes serving_release_id (empty if unknown), current_release_id (null if absent), and release_pointer_stale (true when a current release exists and differs from the serving release).",
     "presentation_guidance": "Retain job_id; poll service_interface::job_service::get_job until completed/error/cancelled. Do not infer completion from the receipt. Read the former result from the terminal job. Lead with active_color. Surface drain entries if any (operator may be in a swap window). Surface swap_in_progress=true if mid-cycle. Otherwise terse: just the active_color + registered colors.",
     "output_action_guidance": "Dependent steps must wait for terminal job.result and then consume job.result.data. Handle terminal errors before continuing."
   },

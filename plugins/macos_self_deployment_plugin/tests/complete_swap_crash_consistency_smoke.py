@@ -56,6 +56,7 @@ from macos_self_deployment_plugin.constants import (  # noqa: E402
 )
 from macos_self_deployment_plugin.heartbeat_lifecycle import (  # noqa: E402
     _CONVERGED_OUTCOMES,
+    RECONCILE_SKIPPED_IDENTITY_UNAVAILABLE,
     RECONCILE_SKIPPED_NOT_ACTIVE,
     RECONCILE_SKIPPED_NOT_DURABLE,
     RECONCILE_SKIPPED_SELF,
@@ -110,8 +111,11 @@ def _rec(
     token: str | None = "tok-blue",
 ) -> PendingFinisher:
     return PendingFinisher(
-        prior_pid=pid, prior_instance_id=iid, prior_color=color,
-        candidate_release_id=candidate, prior_start_token=token,
+        prior_pid=pid,
+        prior_instance_id=iid,
+        prior_color=color,
+        candidate_release_id=candidate,
+        prior_start_token=token,
     )
 
 
@@ -132,15 +136,25 @@ class _Spy:
 
 
 def _reconcile(
-    rec: PendingFinisher, *, spy: _Spy, token: str | None = "tok-blue",
-    self_iid: str = "example-green-2", active: str | None = "example-green-2",
+    rec: PendingFinisher,
+    *,
+    spy: _Spy,
+    token: str | None = "tok-blue",
+    exited: bool = False,
+    self_iid: str = "example-green-2",
+    active: str | None = "example-green-2",
     current: str | None = _CANDIDATE_REL,
 ) -> str:
     """Drive reconcile with the happy defaults; each case overrides one knob."""
     return reconcile_pending_finisher(
-        record=rec, self_instance_id=self_iid, active_instance_id=active,
+        record=rec,
+        self_instance_id=self_iid,
+        active_instance_id=active,
         current_release=current,
-        start_token=lambda _p: token, terminate=spy.terminate, unregister=spy.unregister,
+        start_token=lambda _p: token,
+        process_exited=lambda _p: exited,
+        terminate=spy.terminate,
+        unregister=spy.unregister,
     )
 
 
@@ -148,7 +162,9 @@ class _RaisingActionFactory:
     """submit_action_definition raises — models a StateService failure."""
 
     def submit_action_definition(
-        self, action_definition: dict[str, object], context: dict[str, object] | None = None,
+        self,
+        action_definition: dict[str, object],
+        context: dict[str, object] | None = None,
     ) -> str:
         del action_definition, context
         msg = "injected StateService failure after a durable cutover"
@@ -163,8 +179,11 @@ class _FakeRouter:
     """Configurable router for the production-wrapper tests."""
 
     def __init__(
-        self, *, status_payload: dict[str, Any],
-        status_raises: bool = False, unregister_raises: bool = False,
+        self,
+        *,
+        status_payload: dict[str, Any],
+        status_raises: bool = False,
+        unregister_raises: bool = False,
     ) -> None:
         self._status_payload = status_payload
         self._status_raises = status_raises
@@ -214,9 +233,13 @@ def _make_executor(runtime_dir: Path, solet_name: str) -> SwapExecutor:
 def _fake_candidate() -> CandidatePaths:
     base = Path("/scratch") / _CANDIDATE_REL
     return CandidatePaths(
-        release_id=_CANDIDATE_REL, release_dir=base, code_root=base / "code",
-        venv_python=base / "venv" / "bin" / "python3", version_file=base / "VERSION",
-        missing_pth_targets=(), schema_snapshot=None,
+        release_id=_CANDIDATE_REL,
+        release_dir=base,
+        code_root=base / "code",
+        venv_python=base / "venv" / "bin" / "python3",
+        version_file=base / "VERSION",
+        missing_pth_targets=(),
+        schema_snapshot=None,
     )
 
 
@@ -238,7 +261,7 @@ def test_module_round_trip(tmp: Path) -> None:
 
 
 def test_reconcile_matrix() -> None:
-    print("scenario 2: reconcile decision matrix (all 8 outcomes + clear-decision)")
+    print("scenario 2: reconcile decision matrix and clear-decision")
     spy = _Spy()
     out = _reconcile(_rec(), spy=spy)
     _check(out == RECONCILE_TERMINATED_ORPHAN, "verified live orphan → terminated_orphan")
@@ -286,8 +309,8 @@ def test_reconcile_matrix() -> None:
     )
 
     spy = _Spy()
-    out = _reconcile(_rec(), spy=spy, token=None)
-    _check(out == RECONCILE_UNREGISTERED_DEAD, "live token None (dead) → unregistered_dead")
+    out = _reconcile(_rec(), spy=spy, token=None, exited=True)
+    _check(out == RECONCILE_UNREGISTERED_DEAD, "missing live token and observed exit → unregistered_dead")
     _check(not spy.terminated and spy.unregistered == ["example-blue-1"], "dead → unregister only, NO SIGTERM")
 
     spy = _Spy()
@@ -301,27 +324,42 @@ def test_reconcile_matrix() -> None:
 
     print("  -- clear-decision (record dropped ONLY on converged outcomes) --")
     _check(
-        _CONVERGED_OUTCOMES == frozenset({
-            RECONCILE_TERMINATED_ORPHAN, RECONCILE_UNREGISTERED_DEAD,
-            RECONCILE_UNREGISTERED_PID_REUSED,
-        }),
+        _CONVERGED_OUTCOMES
+        == frozenset(
+            {
+                RECONCILE_TERMINATED_ORPHAN,
+                RECONCILE_UNREGISTERED_DEAD,
+                RECONCILE_UNREGISTERED_PID_REUSED,
+            }
+        ),
         "converged set = {terminated, dead, pid_reused}",
     )
     for non_converged in (
-        RECONCILE_SKIPPED_SELF, RECONCILE_SKIPPED_NOT_ACTIVE,
-        RECONCILE_SKIPPED_NOT_DURABLE, RECONCILE_TERMINATE_FAILED,
+        RECONCILE_SKIPPED_SELF,
+        RECONCILE_SKIPPED_NOT_ACTIVE,
+        RECONCILE_SKIPPED_NOT_DURABLE,
+        RECONCILE_SKIPPED_IDENTITY_UNAVAILABLE,
+        RECONCILE_TERMINATE_FAILED,
     ):
         _check(non_converged not in _CONVERGED_OUTCOMES, f"{non_converged} keeps the record (no clear)")
 
 
 def _reconcile_real(
-    rec: PendingFinisher, *, terminate: Callable[[int], bool], unregister: Callable[[str], None],
+    rec: PendingFinisher,
+    *,
+    terminate: Callable[[int], bool],
+    unregister: Callable[[str], None],
 ) -> str:
-    """Reconcile with the REAL ps-backed start_token + happy fixed gates."""
+    """Reconcile with real identity and exit probes and eligible safety gates."""
     return reconcile_pending_finisher(
-        record=rec, self_instance_id="example-green-2", active_instance_id="example-green-2",
+        record=rec,
+        self_instance_id="example-green-2",
+        active_instance_id="example-green-2",
         current_release=_CANDIDATE_REL,
-        start_token=process_identity.start_token, terminate=terminate, unregister=unregister,
+        start_token=process_identity.start_token,
+        process_exited=process_identity.process_exited,
+        terminate=terminate,
+        unregister=unregister,
     )
 
 
@@ -339,7 +377,9 @@ def test_reconcile_real_process() -> None:
             return True
 
         out = _reconcile_real(
-            _rec(pid=sleeper.pid, token=real_token), terminate=_real_kill, unregister=spy_un.append,
+            _rec(pid=sleeper.pid, token=real_token),
+            terminate=_real_kill,
+            unregister=spy_un.append,
         )
         _check(out == RECONCILE_TERMINATED_ORPHAN, "real token match → terminated_orphan")
         sleeper.wait(timeout=5)
@@ -353,7 +393,8 @@ def test_reconcile_real_process() -> None:
     spy = _Spy()
     out = _reconcile_real(
         _rec(pid=os.getpid(), token="Thu Jan  1 00:00:00 1970"),
-        terminate=spy.terminate, unregister=spy.unregister,
+        terminate=spy.terminate,
+        unregister=spy.unregister,
     )
     _check(out == RECONCILE_UNREGISTERED_PID_REUSED, "real mismatch on my own live pid → pid_reused")
     _check(not spy.terminated, "smoke process (the 'reused' pid) was NOT SIGTERM'd")
@@ -376,8 +417,10 @@ def test_wrapper_resilience(tmp: Path) -> None:
     write_pending_finisher(path, _rec())
     _run_pending_finisher_backstop(
         client=cast("RouterClient", _FakeRouter(status_payload={}, status_raises=True)),
-        self_instance_id="example-green-2", pending_finisher_file=path,
-        current_release_lookup=lambda: _CANDIDATE_REL, logger=_LOGGER,
+        self_instance_id="example-green-2",
+        pending_finisher_file=path,
+        current_release_lookup=lambda: _CANDIDATE_REL,
+        logger=_LOGGER,
     )
     _check(read_pending_finisher(path) is not None, "router status() raise → no crash, record kept")
 
@@ -386,10 +429,11 @@ def test_wrapper_resilience(tmp: Path) -> None:
         raise RuntimeError("lookup boom")
 
     _run_pending_finisher_backstop(
-        client=cast("RouterClient", _FakeRouter(
-            status_payload=_router_status(active="example-green-2", known=("example-blue-1",)))),
-        self_instance_id="example-green-2", pending_finisher_file=path,
-        current_release_lookup=_boom, logger=_LOGGER,
+        client=cast("RouterClient", _FakeRouter(status_payload=_router_status(active="example-green-2", known=("example-blue-1",)))),
+        self_instance_id="example-green-2",
+        pending_finisher_file=path,
+        current_release_lookup=_boom,
+        logger=_LOGGER,
     )
     _check(read_pending_finisher(path) is not None, "lookup raise → no crash, record kept")
 
@@ -400,8 +444,11 @@ def test_wrapper_resilience(tmp: Path) -> None:
         write_pending_finisher(path, _rec(pid=sleeper.pid, token=token))
         router = _FakeRouter(status_payload=_router_status(active="example-green-2", known=("example-blue-1",)))
         _run_pending_finisher_backstop(
-            client=cast("RouterClient", router), self_instance_id="example-green-2",
-            pending_finisher_file=path, current_release_lookup=lambda: _CANDIDATE_REL, logger=_LOGGER,
+            client=cast("RouterClient", router),
+            self_instance_id="example-green-2",
+            pending_finisher_file=path,
+            current_release_lookup=lambda: _CANDIDATE_REL,
+            logger=_LOGGER,
         )
         sleeper.wait(timeout=5)
         _check(sleeper.poll() is not None, "wrapper end-to-end SIGTERM'd the real orphan")
@@ -422,8 +469,11 @@ def test_wrapper_resilience(tmp: Path) -> None:
         unregister_raises=True,
     )
     _run_pending_finisher_backstop(
-        client=cast("RouterClient", router), self_instance_id="example-green-2",
-        pending_finisher_file=path, current_release_lookup=lambda: _CANDIDATE_REL, logger=_LOGGER,
+        client=cast("RouterClient", router),
+        self_instance_id="example-green-2",
+        pending_finisher_file=path,
+        current_release_lookup=lambda: _CANDIDATE_REL,
+        logger=_LOGGER,
     )
     _check(read_pending_finisher(path) is None, "unregister raise on converged → no crash, record cleared")
 
@@ -447,8 +497,11 @@ def _wrapper_oskill_raise_safety(path: Path) -> None:
 
     def _run() -> None:
         _run_pending_finisher_backstop(
-            client=cast("RouterClient", router), self_instance_id="example-green-2",
-            pending_finisher_file=path, current_release_lookup=lambda: _CANDIDATE_REL, logger=_LOGGER,
+            client=cast("RouterClient", router),
+            self_instance_id="example-green-2",
+            pending_finisher_file=path,
+            current_release_lookup=lambda: _CANDIDATE_REL,
+            logger=_LOGGER,
         )
 
     try:
@@ -475,9 +528,15 @@ def test_executor_writes_record_before_swap(tmp: Path) -> None:
     swap = executor._swap_or_compensate(  # noqa: SLF001
         candidate=_fake_candidate(),
         symlink_swap=lambda _c: SwapResult(current=_CANDIDATE_REL, previous="rel-old"),
-        prior_color="blue", self_instance_id="example-blue-1", instance_id="example-green-2",
-        prior_pid=prior_pid, prior_start_token=prior_start_token,
-        pid=999, start_token=None, reason="b2-smoke", expected_etag="etag",
+        prior_color="blue",
+        self_instance_id="example-blue-1",
+        instance_id="example-green-2",
+        prior_pid=prior_pid,
+        prior_start_token=prior_start_token,
+        pid=999,
+        start_token=None,
+        reason="b2-smoke",
+        expected_etag="etag",
         compensation_codes=("confirmed", "unconfirmed"),
         finisher_escalation=FINISHER_ESCALATION_NEEDS_INTERVENTION,
     )
@@ -504,13 +563,19 @@ def test_executor_enqueue_failure_is_non_fatal(tmp: Path) -> None:
     record = _rec(pid=os.getpid())
     write_pending_finisher(path, record)
     result = executor._finish_queued(  # noqa: SLF001
-        next_color="green", next_instance_id="example-green-2",
+        next_color="green",
+        next_instance_id="example-green-2",
         candidate_release_id=record.candidate_release_id,
-        pid=999, prior_pid=record.prior_pid,
-        prior_instance_id=record.prior_instance_id, prior_color=record.prior_color,
-        prior_start_token=record.prior_start_token, poller_gate="local_service_quiesced",
+        pid=999,
+        prior_pid=record.prior_pid,
+        prior_instance_id=record.prior_instance_id,
+        prior_color=record.prior_color,
+        prior_start_token=record.prior_start_token,
+        poller_gate="local_service_quiesced",
         set_active_targets=[],
-        activate_result={}, reason="b2-smoke", expected_etag="etag",
+        activate_result={},
+        reason="b2-smoke",
+        expected_etag="etag",
     )
     _check(result.status is RestartStatus.QUEUED, "enqueue raised, cutover still QUEUED (not failed)")
     _check(result.restart_action_id == "", "no action id when the enqueue failed")
@@ -536,7 +601,12 @@ def test_complete_swap_normal_path(runtime_dir: Path) -> None:
             if plugin_module._runtime_dir().resolve() != runtime_dir.resolve():
                 raise AssertionError("complete_swap resolved outside its temporary runtime")
             data = plugin.complete_swap(prior_pid=os.getpid(), prior_instance_id="example-blue-1", prior_color="blue")
-        _check("pending_finisher_absent_noop" in data["steps_completed"], "absent record → no-op (no bare-pid kill)")
+        _check(data["prior_exit_observed"] is False, "absent record reports exit evidence")
+        _check(data["status"] == "completed", "absent record reports completed cleanup")
+        _check(
+            "pending_finisher_absent_noop" in data["steps_completed"],
+            "absent record → no-op (no bare-pid kill)",
+        )
 
         # (b) identity MISMATCH on my own live pid (stale token) → never SIGTERM the smoke.
         write_pending_finisher(path, _rec(pid=os.getpid(), token="Thu Jan  1 00:00:00 1970"))
@@ -551,6 +621,8 @@ def test_complete_swap_normal_path(runtime_dir: Path) -> None:
             "prior_pid_reused_skip_sigterm" in data["steps_completed"],
             "token mismatch → skip SIGTERM (the live smoke process is not killed)",
         )
+        _check(data["prior_exit_observed"] is True, "reused PID reports exit evidence")
+        _check(data["status"] == "completed", "reused PID reports completed cleanup")
         _check(read_pending_finisher(path) is None, "complete_swap cleared the record after handling")
 
         # (c) real subprocess prior + matching token → real SIGTERM kills it.
@@ -567,13 +639,136 @@ def test_complete_swap_normal_path(runtime_dir: Path) -> None:
                 data = plugin.complete_swap(prior_pid=sleeper.pid, prior_instance_id="example-blue-1", prior_color="blue")
             sleeper.wait(timeout=5)
             _check(sleeper.poll() is not None, "complete_swap SIGTERM'd the real prior")
-            _check("pending_finisher_cleared" in data["steps_completed"], "record cleared on the real path")
+            _check(data["prior_exit_observed"] is True, "SIGTERM exit reports exit evidence")
+            _check(data["status"] == "completed", "SIGTERM exit reports completed cleanup")
+            _check(
+                "pending_finisher_cleared" in data["steps_completed"],
+                "record cleared on the real path",
+            )
         finally:
             if sleeper.poll() is None:
                 sleeper.kill()
                 sleeper.wait(timeout=5)
     finally:
         clear_pending_finisher(path)
+
+
+def test_complete_swap_unavailable_identity(runtime_dir: Path) -> None:
+    print("scenario 8: complete_swap retains a live prior whose identity probe timed out")
+    plugin = MacosSelfDeploymentPlugin()
+    plugin._solet_name = "b2identitytimeout"  # noqa: SLF001
+    path = pending_finisher_path(runtime_dir, "b2identitytimeout")
+    with _spawn_sleeper() as sleeper:
+        try:
+            token = process_identity.start_token(sleeper.pid)
+            _check(token is not None, "captured the live prior's identity before simulating timeout")
+            record = _rec(pid=sleeper.pid, token=token)
+            write_pending_finisher(path, record)
+            with (
+                patch.object(core_drain_sentinel, "get_runtime_dir", return_value=runtime_dir),
+                patch.object(plugin_module, "_runtime_dir", return_value=runtime_dir),
+                patch.object(process_identity.subprocess, "run", side_effect=subprocess.TimeoutExpired("ps", 5)) as probe,
+                patch.object(plugin, "_signal_and_wait") as terminate,
+            ):
+                data = plugin.complete_swap(record.prior_pid, record.prior_instance_id, record.prior_color)
+                probe.assert_called_once()
+                terminate.assert_not_called()
+                _check(sleeper.poll() is None, "the unverifiable prior is still live")
+                _check(data["status"] == "incomplete_prior_may_be_alive", "live prior with unavailable identity is incomplete")
+                _check(data["prior_exit_observed"] is False, "unavailable identity does not prove exit")
+                recovery = data.get("recovery")
+                _check(isinstance(recovery, str) and bool(recovery.strip()), "unconfirmed exit provides recovery")
+                _check("pending_finisher_kept_identity_unavailable" in data["steps_completed"], "kept step names the unavailable identity")
+                _check(read_pending_finisher(path) == record, "the exact record survives the failed probe")
+
+                sleeper.terminate()
+                sleeper.wait(timeout=5)
+                data = plugin.complete_swap(record.prior_pid, record.prior_instance_id, record.prior_color)
+                terminate.assert_not_called()
+                _check(data["status"] == "completed", "independently observed exit completes despite the unavailable token")
+                _check(data["prior_exit_observed"] is True, "a dead prior reports exit evidence")
+                _check(read_pending_finisher(path) is None, "independently observed exit clears the record")
+        finally:
+            if sleeper.poll() is None:
+                sleeper.kill()
+            clear_pending_finisher(path)
+
+
+def test_complete_swap_missing_stored_token(runtime_dir: Path) -> None:
+    print("scenario 9: complete_swap retains an unverified prior with no stored token")
+    plugin = MacosSelfDeploymentPlugin()
+    plugin._solet_name = "b2missingstoredtoken"  # noqa: SLF001
+    path = pending_finisher_path(runtime_dir, "b2missingstoredtoken")
+    record = _rec(token=None)
+    try:
+        with (
+            patch.object(core_drain_sentinel, "get_runtime_dir", return_value=runtime_dir),
+            patch.object(plugin_module, "_runtime_dir", return_value=runtime_dir),
+            patch.object(process_identity, "start_token", return_value="tok-live"),
+            patch.object(process_identity, "process_exited", return_value=False) as exited,
+            patch.object(plugin, "_signal_and_wait") as terminate,
+        ):
+            write_pending_finisher(path, record)
+            data = plugin.complete_swap(record.prior_pid, record.prior_instance_id, record.prior_color)
+            _check(read_pending_finisher(path) == record, "T6 missing stored token preserves the exact record")
+            _check(data["status"] == "incomplete_prior_may_be_alive", "T6 live prior without stored identity is incomplete")
+            _check(data["prior_exit_observed"] is False, "T6 successful live probe alone does not prove exit")
+            recovery = data.get("recovery", "")
+            _check(
+                isinstance(recovery, str)
+                and "pending-finisher record was kept" in recovery
+                and "heartbeat backstop can independently observe exit" in recovery
+                and "Automatic signalling is unavailable while the stored start token is missing" in recovery
+                and "Operator identity verification or intervention may be needed" in recovery
+                and "re-verify the process and signal it again" not in recovery,
+                "T6 recovery describes retention, exit observation, unavailable signalling and operator intervention",
+            )
+
+            write_pending_finisher(path, record)
+            exited.return_value = True
+            data = plugin.complete_swap(record.prior_pid, record.prior_instance_id, record.prior_color)
+            _check(data["status"] == "completed" and data["prior_exit_observed"] is True, "T6 independently observed exit completes")
+            _check("prior_already_gone" in data["steps_completed"], "T6 clear is based on observed exit")
+            _check(read_pending_finisher(path) is None, "T6 observed exit clears the record")
+            _check(exited.call_count == 2, "T6 both legs check exit independently")
+            terminate.assert_not_called()
+    finally:
+        clear_pending_finisher(path)
+
+
+def test_backstop_unavailable_identity(tmp: Path) -> None:
+    print("scenario 10: the heartbeat backstop retains a prior with unavailable identity")
+    path = pending_finisher_path(tmp, "b2backstopidentity")
+    for stored_token, live_token in ((None, "tok-live"), ("tok-stored", None)):
+        record = _rec(token=stored_token)
+        missing = "stored" if stored_token is None else "live"
+        router = _FakeRouter(
+            status_payload=_router_status(active="example-green-2", known=(record.prior_instance_id,)),
+        )
+        with (
+            patch.object(process_identity, "start_token", return_value=live_token),
+            patch.object(process_identity, "process_exited") as exited,
+            patch.object(os, "kill") as terminate,
+        ):
+            for observed_exit in (False, True):
+                write_pending_finisher(path, record)
+                router.unregistered.clear()
+                exited.return_value = observed_exit
+                _run_pending_finisher_backstop(
+                    client=cast("RouterClient", router),
+                    self_instance_id="example-green-2",
+                    pending_finisher_file=path,
+                    current_release_lookup=lambda: _CANDIDATE_REL,
+                    logger=_LOGGER,
+                )
+                if observed_exit:
+                    _check(read_pending_finisher(path) is None, f"T7 missing {missing} token clears after observed exit")
+                    _check(router.unregistered == [record.prior_instance_id], f"T7 missing {missing} token unregisters on exit")
+                else:
+                    _check(read_pending_finisher(path) == record, f"T7 missing {missing} token preserves the exact record")
+                    _check(not router.unregistered, f"T7 missing {missing} token leaves the binding until exit")
+            _check(exited.call_count == 2, f"T7 missing {missing} token checks exit independently")
+            terminate.assert_not_called()
 
 
 def main() -> int:
@@ -591,6 +786,9 @@ def main() -> int:
         test_executor_writes_record_before_swap(tmp)
         test_executor_enqueue_failure_is_non_fatal(tmp)
         test_complete_swap_normal_path(runtime_dir)
+        test_complete_swap_unavailable_identity(runtime_dir)
+        test_complete_swap_missing_stored_token(runtime_dir)
+        test_backstop_unavailable_identity(tmp)
     finally:
         runtime_dir.rmdir()
         for child in tmp.iterdir():

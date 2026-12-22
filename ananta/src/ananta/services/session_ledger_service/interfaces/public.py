@@ -178,7 +178,9 @@ class SessionLedgerReadAPI(ABC):
                 properties={
                     "sources": ParameterMetadata(
                         type=ParameterType.LIST,
-                        description=("One entry per live source: {source_id, source_kind, root_uri, normalized_root_uri, session_count, canonical_count, sibling_count, event_count, tool_call_count, row_identity_fingerprint, owned_running_batches, unclaimed_route_batches, oldest_running_batch_age_seconds}."),
+                        description=(
+                            "One entry per live source: {source_id, source_kind, root_uri, normalized_root_uri, session_count, canonical_count, sibling_count, event_count, tool_call_count, row_identity_fingerprint, owned_running_batches, unclaimed_route_batches, oldest_running_batch_age_seconds, failed_session_count, failed_batch_count}."
+                        ),
                     ),
                     "source_count": ParameterMetadata(
                         type=ParameterType.INTEGER,
@@ -207,6 +209,14 @@ class SessionLedgerReadAPI(ABC):
                     "total_unclaimed_route_batches": ParameterMetadata(
                         type=ParameterType.INTEGER,
                         description="Unclaimed route batches (orphans once the legacy push survivor is swept).",
+                    ),
+                    "total_failed_sessions": ParameterMetadata(
+                        type=ParameterType.INTEGER,
+                        description="Current ledger parse receipts with status failed. The count may include receipts from an older parser build until the session file changes.",
+                    ),
+                    "total_failed_batches": ParameterMetadata(
+                        type=ParameterType.INTEGER,
+                        description="Import batches that finished FAILED, counted cumulatively across all history.",
                     ),
                 },
             )
@@ -1075,6 +1085,54 @@ class SessionLedgerIngestAPI(ABC):
         Raises ``ValueError`` naming the id when ``source_id`` does not
         resolve to a live (non-soft-deleted) source row — fails loud rather
         than silently no-op-ing on a typo'd id.
+        """
+
+    @service_interface_process(
+        is_async=True,
+        name="get_event_embedding_exclusions",
+        is_discoverable=False,  # operator maintenance verb, not model-discoverable
+        provider=_PROVIDER,
+        processor_policy_category=ProcessorPolicyCategory.EDGE,
+        requires_call_context=True,
+        parameters={},
+        return_value_schema=registered_job_return_schema(ReturnValueSchema(type=ParameterType.OBJECT, description="The stored exclusion map: present, entries, entry_count, null_count, kept_count, recorded_at, reason.")),
+    )
+    @abstractmethod
+    def get_event_embedding_exclusions(self, *, call_context: CallContext | None = None) -> dict[str, Any]:
+        """Read the stored event-embedding exclusion map; operator-only.
+
+        Returns ``present`` (false for an absent key, then ``entries`` is ``{}``), ``entries`` (text hash to null or kept
+        event id), ``entry_count``, ``null_count``, ``kept_count``, ``recorded_at`` (pass it back as
+        ``expected_recorded_at``) and ``reason``. A failed read raises; it is never answered as absent.
+        """
+
+    @service_interface_process(
+        is_async=True,
+        name="set_event_embedding_exclusions",
+        is_discoverable=False,  # operator maintenance verb, not model-discoverable
+        provider=_PROVIDER,
+        processor_policy_category=ProcessorPolicyCategory.EDGE,
+        requires_call_context=True,
+        parameters={
+            "entries": ParameterMetadata(type=ParameterType.OBJECT, required=True, description="The whole new map: 64 lower-case hex SHA-256 of content_text to null (never embed) or a kept event id. {} deletes the map."),
+            "reason": ParameterMetadata(type=ParameterType.STRING, required=True, description="Why the map changes; kept with the map."),
+            "expected_recorded_at": ParameterMetadata(type=ParameterType.STRING, required=True, description="recorded_at of the map you read with get_event_embedding_exclusions, or null when the key was absent. The key is required: pass null for the first write.", validation={"type": ["string", "null"]}),
+            "confirm": ParameterMetadata(type=ParameterType.BOOLEAN, required=False, description="False (default) previews and writes nothing; true replaces the map."),
+        },
+        return_value_schema=registered_job_return_schema(ReturnValueSchema(type=ParameterType.OBJECT, description="Preview or replacement: confirmed, counts, added, removed, unknown_kept_ids; confirmed adds recorded_at, read_back_equal, previous, previous_sha256.")),
+    )
+    @abstractmethod
+    def set_event_embedding_exclusions(self, entries: dict[str, Any], reason: str, expected_recorded_at: str | None, confirm: bool = False, *, call_context: CallContext | None = None) -> dict[str, Any]:
+        """Replace the whole event-embedding exclusion map after a strict check; operator-only, a dry run unless ``confirm``.
+
+        Refuses (``ValueError``, nothing written) a key that is not 64 lower-case hex, a value that is neither null nor a
+        non-empty string, a blank reason, and a stored ``recorded_at`` that differs from ``expected_recorded_at`` (a write
+        made against an old read by a sequential caller; two interleaved sets are not protected). Returns ``confirmed``,
+        ``entry_count``, ``null_count``, ``kept_count``, ``added`` and ``removed`` against the stored map, and
+        ``unknown_kept_ids`` (kept ids naming no live event: advisory, not a refusal). When confirmed it also returns
+        ``recorded_at`` (the next ``expected_recorded_at``), ``read_back_equal``, ``previous`` (the full map stored
+        before, or null: the undo) and ``previous_sha256`` (SHA-256 of its entries as sorted compact JSON). Setting the
+        smaller map deletes entries; setting ``{}`` deletes the map and reads back as no exclusions.
         """
 
 
@@ -2006,7 +2064,7 @@ class SessionLedgerEventSourceDenormBackfillAPI(ABC):
 
 
 class SessionLedgerEventExternalIdBackfillAPI(ABC):
-    """One-shot operator verb: backfill GAP-5 ``external_id`` on legacy events.
+    """Bounded operator verb: backfill GAP-5 ``external_id`` on legacy events.
 
     GAP-5 idempotent-ingest slice 2. Slice 1 added the live ``external_id``
     derivation + the ``(session_id, external_id)`` unique index; rows that
@@ -2015,7 +2073,8 @@ class SessionLedgerEventExternalIdBackfillAPI(ABC):
     then the operator can land the ``external_id`` NOT-NULL constraint (slice 2b).
     Idempotent + fill-only (no ``confirm`` gate); a live-window collision (a
     historical event re-ingested after slice-1 deploy already owns the derived
-    id) is skip-and-counted, never overwritten.
+    id) is skip-and-counted, never overwritten. Each call is one step of at most
+    240 seconds that resumes from a durable checkpoint; call it until ``done``.
     """
 
     @service_interface_process(
@@ -2027,20 +2086,44 @@ class SessionLedgerEventExternalIdBackfillAPI(ABC):
         parameters={},
         return_value_schema=registered_job_return_schema(
             ReturnValueSchema(
-                description="Counts from the one-shot external_id backfill.",
+                description="Counts from one bounded step of the external_id backfill, plus its running totals.",
                 type=ParameterType.OBJECT,
                 properties={
                     "sessions_scanned": ParameterMetadata(
                         type=ParameterType.INTEGER,
-                        description="Number of __session rows visited (id-keyset paged).",
+                        description="Number of __session rows visited this step (id-keyset paged from the checkpoint).",
                     ),
                     "events_stamped": ParameterMetadata(
                         type=ParameterType.INTEGER,
-                        description=("Number of __event rows whose NULL external_id was stamped this run (0 on a converged ledger — re-run to confirm completeness)."),
+                        description=("Number of __event rows whose NULL external_id was stamped this step."),
                     ),
                     "collisions_skipped": ParameterMetadata(
                         type=ParameterType.INTEGER,
-                        description=("Number of legacy null rows whose derived id already belonged to a live-window duplicate; left NULL (the operator disposes of them before the slice-2b NOT-NULL)."),
+                        description=("Number of legacy null rows whose derived id already belonged to a live-window duplicate this step; left NULL (the operator disposes of them before the slice-2b NOT-NULL)."),
+                    ),
+                    "sessions_clean_skipped": ParameterMetadata(
+                        type=ParameterType.INTEGER,
+                        description=("Number of sessions visited this step that had no NULL external_id; skipped after one indexed count without reading their events."),
+                    ),
+                    "last_session_id": ParameterMetadata(
+                        type=ParameterType.STRING,
+                        description=("The last session finished so far (the checkpoint position); null before the first session."),
+                    ),
+                    "done": ParameterMetadata(
+                        type=ParameterType.BOOLEAN,
+                        description=("True once every session has been visited; a further call returns at once. False: call the verb again to continue from last_session_id."),
+                    ),
+                    "total_events_stamped": ParameterMetadata(
+                        type=ParameterType.INTEGER,
+                        description=("Events stamped across every step since the checkpoint was created."),
+                    ),
+                    "total_collisions_skipped": ParameterMetadata(
+                        type=ParameterType.INTEGER,
+                        description=("Collisions skipped across every step since the checkpoint was created."),
+                    ),
+                    "runs": ParameterMetadata(
+                        type=ParameterType.INTEGER,
+                        description=("Number of steps recorded in the checkpoint."),
                     ),
                 },
             )
@@ -2054,14 +2137,18 @@ class SessionLedgerEventExternalIdBackfillAPI(ABC):
     )
     @abstractmethod
     def backfill_event_external_ids(self) -> dict[str, Any]:
-        """Stamp GAP-5 ``external_id`` on pre-slice-1 null-``external_id`` rows.
+        """Stamp GAP-5 ``external_id`` on pre-slice-1 null-``external_id`` rows, one step.
 
         Reproduces the live importer derivation (``vendor_event_id`` ?? a
         content-addressed ``derv:`` hash over the source-order occurrence
         ordinal), fetching offloaded blob content when the stored
         ``content_text`` is NULL. Idempotent, session-keyset paged, skip-and-count
-        on a live-window collision. Returns
-        ``{sessions_scanned, events_stamped, collisions_skipped}``.
+        on a live-window collision. One call runs at most 240 seconds from a
+        durable checkpoint and skips a session with no null after one count.
+        Returns this step's ``sessions_scanned``, ``events_stamped``,
+        ``collisions_skipped`` and ``sessions_clean_skipped`` plus
+        ``last_session_id``, ``done``, ``total_events_stamped``,
+        ``total_collisions_skipped`` and ``runs``.
         """
 
 
@@ -2117,6 +2204,83 @@ class SessionLedgerSessionSourceKindBackfillAPI(ABC):
         (run ``lift_canonical_pointer_for_duplicate_sessions`` first) or a session
         references a missing source. Returns
         ``{sessions_scanned, junction_rows_written}``.
+        """
+
+
+class SessionLedgerSessionSummaryStateBackfillAPI(ABC):
+    """Operator verb: decide every existing session's ``summary_state``.
+
+    ``__session.summary_state`` holds a session's decided summary outcome and
+    NULL means pending; the column starts NULL on every existing row. This verb
+    decides them with precedence summarized (a live ``__summary`` row) over
+    trivial (the drain's trivial sentinel) over excluded (an ``agent_messaging``
+    source), live canonical rows only. Every write moves only NULL to a value,
+    so it is idempotent. Dry run by default; ``undo`` moves the three values
+    back to NULL.
+    """
+
+    @service_interface_process(
+        is_async=True,
+        name="backfill_session_summary_states",
+        is_discoverable=False,  # operator-only; not model-discoverable
+        provider=_PROVIDER,
+        processor_policy_category=ProcessorPolicyCategory.EDGE,
+        parameters={
+            "dry_run": ParameterMetadata(
+                type=ParameterType.BOOLEAN,
+                description=("True (default) writes nothing and returns the rows the same call would move; False writes."),
+                required=False,
+            ),
+            "undo": ParameterMetadata(
+                type=ParameterType.BOOLEAN,
+                description=("False (default) decides pending sessions; True moves every summarized, trivial and excluded value back to NULL."),
+                required=False,
+            ),
+        },
+        return_value_schema=registered_job_return_schema(
+            ReturnValueSchema(
+                description=("Rows moved per summary state by the session summary-state backfill, or the rows a dry run would move."),
+                type=ParameterType.OBJECT,
+                properties={
+                    "dry_run": ParameterMetadata(
+                        type=ParameterType.BOOLEAN,
+                        description="Whether the call only counted.",
+                    ),
+                    "undo": ParameterMetadata(
+                        type=ParameterType.BOOLEAN,
+                        description="Whether the call cleared states instead of deciding them.",
+                    ),
+                    "summarized": ParameterMetadata(
+                        type=ParameterType.INTEGER,
+                        description="Sessions set to (or, with undo, cleared from) summarized.",
+                    ),
+                    "trivial": ParameterMetadata(
+                        type=ParameterType.INTEGER,
+                        description="Sessions set to (or, with undo, cleared from) trivial.",
+                    ),
+                    "excluded": ParameterMetadata(
+                        type=ParameterType.INTEGER,
+                        description="Sessions set to (or, with undo, cleared from) excluded.",
+                    ),
+                },
+            )
+        ),
+        result_processor_customizations=MergeResultProcessorCustomizations(
+            action_label="Backfill Session Summary States",
+            result_type="ledger_session_summary_state_backfill",
+            result_description=("Existing sessions had their summary state decided (summarized, trivial or excluded), or the counts a dry run or undo reports."),
+        ),
+        error_processor_customizations=MergeErrorProcessorCustomizations(retryable=False),
+    )
+    @abstractmethod
+    def backfill_session_summary_states(
+        self,
+        dry_run: bool = True,
+        undo: bool = False,
+    ) -> dict[str, Any]:
+        """Decide (or, with ``undo``, clear) every existing session's summary state.
+
+        Returns ``{dry_run, undo, summarized, trivial, excluded}``.
         """
 
 
@@ -3178,5 +3342,6 @@ __all__ = [
     "SessionLedgerReadAPI",
     "SessionLedgerSearchAPI",
     "SessionLedgerSessionSourceKindBackfillAPI",
+    "SessionLedgerSessionSummaryStateBackfillAPI",
     "SessionLedgerSummarizeAPI",
 ]

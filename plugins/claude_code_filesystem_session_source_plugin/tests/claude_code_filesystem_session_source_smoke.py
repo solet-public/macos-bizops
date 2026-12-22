@@ -25,6 +25,15 @@ Coverage:
   newline-terminated record (partial trailing line stays unconsumed).
 * normalize() produces NormalizedSessionEvent shapes that pass
   ``SessionLedgerRepository._validate_event_shape``.
+* The vendor-declared injection marker (prb_9046eec0): normalize lifts the
+  parser's payload ``subtype`` / ``origin_kind`` into ``content_json`` (T1),
+  and a real isMeta line run through the parser, normalize and
+  ``append_event`` is not embeddable by the ledger writer while a channel
+  line stays embeddable (T7, the end-to-end pin for every layer).
+* The delivery notice (prb_9046eec0, A2): session_activity's PANE_PREFIX and
+  PANE_SUFFIX are the shared core NOTICE_PREFIX and NOTICE_SUFFIX objects (T4;
+  here, not in the core smoke, because the plugin is the consumer and the
+  macos_free_minimal profile does not ship it).
 * Cursor producers: discovery (ISO mtime) and event-read (byte offset).
 * End-to-end acceptance through ``SessionLedgerImporter`` against a stub
   state_service: TOOL_RESULT projection updates the matching tool_call
@@ -44,6 +53,7 @@ import os
 import sys
 import tempfile
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -56,16 +66,22 @@ sys.path.insert(
 )
 sys.path.insert(0, str(REPO_ROOT / "ananta" / "tests" / "llm" / "session_ledger"))
 
+from _stub_state_service import StubStateService  # noqa: E402  # pyright: ignore[reportMissingImports]
 from ananta.core.config.config_provider import ConfigProvider  # noqa: E402
+from ananta.llm.session_ledger.delivery_notice_shape import NOTICE_PREFIX, NOTICE_SUFFIX  # noqa: E402
+from ananta.llm.session_ledger.event_embeddings import is_embeddable_event  # noqa: E402
+from ananta.llm.session_ledger.repository import SessionLedgerRepository  # noqa: E402
 from ananta.llm.session_ledger.types import (  # noqa: E402
     EventType,
     ExternalSessionRef,
     IngestMode,
     IngestSourceKind,
     MessageRole,
+    NormalizedSessionEvent,
     SourceVendor,
 )
 from ananta.llm.session_ledger.vendor.claude_code import parse_line  # noqa: E402
+from claude_code_filesystem_session_source_plugin import session_activity  # noqa: E402
 from claude_code_filesystem_session_source_plugin.plugin import (  # noqa: E402
     ClaudeCodeFilesystemSessionSourcePlugin,
 )
@@ -388,6 +404,73 @@ def test_normalize_tool_result_round_trips_parent_link() -> None:
     _check(n.role is MessageRole.TOOL, "TOOL_RESULT role = TOOL")
 
 
+def test_normalize_lifts_vendor_injected_marker() -> None:
+    """T1 (prb_9046eec0): normalize turns the parser's payload marker into content_json, and gives None without one."""
+    plugin = _make_plugin()
+    raw = parse_line(json.dumps(_line_user_text()))[0]
+    marked = replace(raw, payload={**raw.payload, "subtype": "vendor_injected", "origin_kind": "task-notification"})
+    _check(
+        plugin.normalize(marked).content_json == {"subtype": "vendor_injected", "origin_kind": "task-notification"},
+        "T1 normalize: payload subtype and origin_kind become the MESSAGE event's content_json",
+    )
+    _check(plugin.normalize(raw).content_json is None, "T1 normalize: a payload without the marker gives content_json None")
+
+
+def _stored_message_row(line: dict[str, Any]) -> dict[str, Any]:
+    """One real line through the vendor parser, normalize and the ledger store (append_event)."""
+    raw = parse_line(json.dumps(line))[0]
+    return _store_normalized_message(_make_plugin().normalize(raw))
+
+
+def _store_normalized_message(event: NormalizedSessionEvent) -> dict[str, Any]:
+    state = StubStateService()
+    SessionLedgerRepository(state_service=state).append_event(  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]
+        session_id="les_t7",
+        normalized=event,
+        batch_id="lib_t7",
+        content_blob_id=None,
+        session_vendor=SourceVendor.CLAUDE_CODE,
+        source_kind=IngestSourceKind.CLAUDE_CODE_LOCAL,
+        external_id=str(event.vendor_event_id),
+    )
+    return state.upserts[-1].record
+
+
+def test_vendor_injected_line_end_to_end() -> None:
+    """T7 (prb_9046eec0): the marker survives every layer from a real line to the writer; losing it anywhere fails this."""
+    reminder = {**_line_user_text(), "isMeta": True, "message": {"role": "user", "content": "<system-reminder>injected</system-reminder>"}}
+    _check(not is_embeddable_event(_stored_message_row(reminder)), "T7 an isMeta user line with no origin, stored as ingest stores it, is not embeddable")
+    channel = {**_line_user_text(), "isMeta": True, "origin": {"kind": "channel"}, "message": {"role": "user", "content": "<channel>a real peer message</channel>"}}
+    _check(is_embeddable_event(_stored_message_row(channel)), "T7 an isMeta user line with origin channel, stored the same way, is embeddable")
+
+
+def test_delivery_notice_end_to_end() -> None:
+    notice = "delivery waiting from Fixture Sender — drain peer_inbox"
+    marker = {"subtype": "platform_notice", "notice_kind": "delivery"}
+    for role, text, expected_marker in (
+        ("user", notice, marker),
+        ("user", f" \t{notice} \n", marker),
+        ("user", f"I saw {notice} in my pane", None),
+        ("assistant", notice, None),
+        ("user", notice.replace("Fixture Sender", "Fixture  Sender"), None),
+        ("user", notice.replace("Fixture Sender", "Fixture\nSender"), None),
+    ):
+        line = {**_line_user_text(), "type": role, "message": {"role": role, "content": text}}
+        stored = _stored_message_row(line)
+        _check(stored.get("content_json") == expected_marker, f"T2 stored delivery marker for {role} {text!r}")
+        _check(is_embeddable_event(stored) == (expected_marker is None), f"T2 embedding decision for {role} {text!r}")
+
+    raw = parse_line(json.dumps(_line_user_text()))[0]
+    incomplete = replace(raw, payload={**raw.payload, "subtype": "platform_notice"})
+    _check(_make_plugin().normalize(incomplete).content_json is None, "T2 subtype alone gives no delivery marker")
+
+
+def test_session_activity_uses_shared_notice_constants() -> None:
+    """T4 (prb_9046eec0, A2): one copy of the notice strings, shared by the producer, the ingest and this plugin."""
+    _check(session_activity.PANE_PREFIX is NOTICE_PREFIX, "T4 PANE_PREFIX is the shared NOTICE_PREFIX")
+    _check(session_activity.PANE_SUFFIX is NOTICE_SUFFIX, "T4 PANE_SUFFIX is the shared NOTICE_SUFFIX")
+
+
 # ---------------------------------------------------------------------------
 # Filesystem walking + cursors
 # ---------------------------------------------------------------------------
@@ -398,6 +481,73 @@ def _write_jsonl(target: Path, lines: Sequence[Mapping[str, object]]) -> None:
     with target.open("w", encoding="utf-8") as fh:
         for line in lines:
             fh.write(json.dumps(line) + "\n")
+
+
+def test_queued_delivery_notice_end_to_end() -> None:
+    """Read the queued prompt and its surrounding transcript through the real source.
+
+    The attachment line UUID, nested source UUID, and delivery ID differ in the
+    recorded vendor shape. Only the line UUID belongs in the ledger event identity.
+    The rendered text is a separate field and may differ from the prompt that
+    arrived in the queue.
+    """
+    notice = f"{NOTICE_PREFIX}Fixture Sender{NOTICE_SUFFIX}"
+    notice_uuid = "7d1f1475-e1d0-490e-b4cd-794b7d49b001"
+    parent_uuid = "88794322-7bf4-4bde-92e1-ab80e9f1a001"
+    timestamp = "2026-05-30T12:00:01.000Z"
+    prose = f"I saw {notice} in my pane"
+    attachment = {
+        "type": "queued_command",
+        "prompt": notice,
+        "source_uuid": "9572b068-9550-4338-ba74-7d1f4462a000",
+        "delivery_id": "3de8e77e-3d73-4e81-b377-c67608d0a000",
+        "commandMode": "prompt",
+        "origin": {"kind": "human"},
+        "timestamp": timestamp,
+        "humanTurn": True,
+    }
+    queued = {
+        "type": "attachment",
+        "attachment": attachment,
+        "rendered": "Rendered reminder",
+        "renderedRole": "user",
+        "sessionId": _SID,
+        "uuid": notice_uuid,
+        "parentUuid": parent_uuid,
+        "timestamp": timestamp,
+    }
+    # Claude writes enqueue/remove metadata as well as the attachment. Give
+    # those lines the same notice so duplicate emission fails the ordered check.
+    queue_marker = {"type": "queue-operation", "content": notice, "sessionId": _SID, "timestamp": timestamp}
+    lines = [
+        {**_line_user_text(), "uuid": parent_uuid, "message": {"role": "user", "content": prose}},
+        queued,
+        {**queued, "uuid": "7d1f1475-e1d0-490e-b4cd-794b7d49b002", "attachment": {**attachment, "prompt": "Please continue"}},
+        {**queued, "uuid": "7d1f1475-e1d0-490e-b4cd-794b7d49b003", "attachment": {**attachment, "prompt": prose}},
+        {"type": "attachment", "attachment": "malformed"},
+        {**queue_marker, "operation": "enqueue"},
+        {**queue_marker, "operation": "remove"},
+    ]
+    plugin = _make_plugin()
+    with tempfile.TemporaryDirectory(prefix="claude_queued_notice_") as tmp:
+        _write_jsonl(Path(tmp) / "-Users-alice-Workspace-example" / f"{_SID}.jsonl", lines)
+        ref = next(iter(plugin.discover_sessions(tmp, cursor_payload=None)))
+        events = [plugin.normalize(raw) for raw in plugin.read_events(tmp, ref, cursor_payload=None)]
+
+    event_ids = [event.vendor_event_id for event in events]
+    expected_ids = [parent_uuid, notice_uuid]
+    _check(event_ids == expected_ids, f"only user prose and one queued notice emit events (notices: {event_ids.count(notice_uuid)})")
+    if event_ids != expected_ids:
+        return
+    user, delivery = events
+    _check((user.content_text, user.content_json) == (prose, None), "ordinary prose retains its text without a marker")
+    _check(is_embeddable_event(_store_normalized_message(user)), "ordinary user prose stays embeddable")
+    _check((delivery.event_type, delivery.role) == (EventType.MESSAGE, MessageRole.USER), "queued notice becomes a user MESSAGE")
+    _check(delivery.content_text == notice, "queued notice uses the attachment prompt")
+    _check(delivery.content_json == {"subtype": "platform_notice", "notice_kind": "delivery"}, "queued notice carries the delivery marker")
+    _check(delivery.vendor_parent_event_id == parent_uuid, "queued notice keeps its top-level parent UUID")
+    _check(delivery.event_at == datetime(2026, 5, 30, 12, 0, 1, tzinfo=UTC), "queued notice keeps its top-level timestamp")
+    _check(not is_embeddable_event(_store_normalized_message(delivery)), "stored queued notice is excluded from embeddings")
 
 
 def test_discover_and_read_events_in_tmpdir() -> None:
@@ -658,7 +808,7 @@ def _poll_cut_visits(case: Any) -> None:
     """Recreate plugin and importer after every one-session deadline cut.
 
     Normalization advances only admission time; the admitted session finishes."""
-    from ananta.llm.session_ledger.types import NormalizedSessionEvent, RawSessionEvent
+    from ananta.llm.session_ledger.types import RawSessionEvent
 
     for _ in range(55):
         plugin = _poll_fresh(case)
@@ -1158,6 +1308,11 @@ def main() -> int:
     test_normalize_message_user()
     test_normalize_tool_call_carries_tool_name()
     test_normalize_tool_result_round_trips_parent_link()
+    test_normalize_lifts_vendor_injected_marker()
+    test_vendor_injected_line_end_to_end()
+    test_delivery_notice_end_to_end()
+    test_queued_delivery_notice_end_to_end()
+    test_session_activity_uses_shared_notice_constants()
     test_discover_and_read_events_in_tmpdir()
     test_discover_high_water_skips_unchanged_files()
     test_read_events_resumes_from_offset()

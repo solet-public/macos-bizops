@@ -37,7 +37,7 @@ import io
 import logging
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import patch
 
 import httpx
@@ -114,8 +114,7 @@ def test_contention_is_real_before_anything_is_claimed_about_takeover() -> None:
         out = _outcome(_claim_via_route(h, second))
         _check(
             out.get("code") == "role_held_live",
-            f"LEG1 precondition: a live holder refuses a plain claim with role_held_live "
-            f"(got {out.get('code')!r})",
+            f"LEG1 precondition: a live holder refuses a plain claim with role_held_live (got {out.get('code')!r})",
         )
     finally:
         h.close()
@@ -145,16 +144,12 @@ def test_takeover_via_the_bridge_route_succeeds() -> None:
         out = _outcome(_claim_via_route(h, second, takeover=True))
         _check(
             out.get("action") == "displaced",
-            f"LEG2 (b) an explicit takeover THROUGH THE ROUTE displaces the holder "
-            f"(got action={out.get('action')!r} code={out.get('code')!r})",
+            f"LEG2 (b) an explicit takeover THROUGH THE ROUTE displaces the holder (got action={out.get('action')!r} code={out.get('code')!r})",
         )
         warning = log_stream.getvalue()
         _check(
-            "operator-confirmed role takeover" in warning
-            and "agi-holder" in warning
-            and "agi-claimant" in warning,
-            f"LEG2 binding-3: takeover logs both displaced and claiming identities "
-            f"(log={warning!r})",
+            "operator-confirmed role takeover" in warning and "agi-holder" in warning and "agi-claimant" in warning,
+            f"LEG2 binding-3: takeover logs both displaced and claiming identities (log={warning!r})",
         )
     finally:
         logger.removeHandler(handler)
@@ -184,7 +179,7 @@ def test_takeover_via_the_declared_platform_process_succeeds() -> None:
     A direct shared-helper test stays green under that defect; this process-level
     control turns red, which is why it exists alongside the bridge-route pair.
     """
-    metadata = AgentMessagingPlugin.peer_claim_role._platform_process_metadata  # noqa: SLF001
+    metadata = cast(Any, AgentMessagingPlugin.peer_claim_role)._platform_process_metadata  # noqa: SLF001
     declared = metadata.parameters.get("takeover")
     h = _Harness()
     try:
@@ -208,13 +203,8 @@ def test_takeover_via_the_declared_platform_process_succeeds() -> None:
         )
         data = result.get("data")
         _check(
-            declared is not None
-            and not declared.required
-            and result.get("action_status") == "completed"
-            and isinstance(data, dict)
-            and data.get("action") == "displaced",
-            f"LEG2c binding-1: declared process takeover displaces the live holder "
-            f"(declared={declared!r}, result={result})",
+            declared is not None and not declared.required and result.get("action_status") == "completed" and isinstance(data, dict) and data.get("action") == "displaced",
+            f"LEG2c binding-1: declared process takeover displaces the live holder (declared={declared!r}, result={result})",
         )
     finally:
         h.close()
@@ -231,8 +221,7 @@ def test_takeover_with_no_live_holder_is_a_silent_no_op() -> None:
         out = _outcome(_claim_via_route(h, only, takeover=True))
         _check(
             out.get("action") in ("registered", "claimed", "updated"),
-            f"LEG3 binding-4: takeover with no live holder is an ordinary claim "
-            f"(got action={out.get('action')!r} code={out.get('code')!r})",
+            f"LEG3 binding-4: takeover with no live holder is an ordinary claim (got action={out.get('action')!r} code={out.get('code')!r})",
         )
     finally:
         h.close()
@@ -254,8 +243,7 @@ def test_takeover_fires_the_handover_notice() -> None:
         fired = [n for n in h.notices[before:] if n.get("agi") == "agi-holder"]
         _check(
             fired,
-            f"LEG4 binding-3: the DISPLACED holder gets a handover notice "
-            f"(notices since claim: {h.notices[before:]})",
+            f"LEG4 binding-3: the DISPLACED holder gets a handover notice (notices since claim: {h.notices[before:]})",
         )
     finally:
         h.close()
@@ -277,8 +265,7 @@ def test_refused_reclaim_does_not_revert_the_takeover() -> None:
         back = _outcome(_claim_via_route(h, first))
         _check(
             back.get("code") == "role_held_live",
-            f"LEG5 binding-5(i): the displaced holder's re-claim is REFUSED, not honoured "
-            f"(got action={back.get('action')!r} code={back.get('code')!r})",
+            f"LEG5 binding-5(i): the displaced holder's re-claim is REFUSED, not honoured (got action={back.get('action')!r} code={back.get('code')!r})",
         )
     finally:
         h.close()
@@ -310,9 +297,7 @@ def test_takeover_is_one_shot_and_does_not_persist_into_reclaims() -> None:
         succeeded = again.get("action") in ("registered", "claimed", "updated")
         _check(
             succeeded and again.get("action") != "displaced" and not displaced_again,
-            f"LEG6 binding-2: a follow-up PLAIN claim by the new holder SUCCEEDS and "
-            f"displaces nobody (action={again.get('action')!r} code={again.get('code')!r}, "
-            f"notices={h.notices[before:]})",
+            f"LEG6 binding-2: a follow-up PLAIN claim by the new holder SUCCEEDS and displaces nobody (action={again.get('action')!r} code={again.get('code')!r}, notices={h.notices[before:]})",
         )
     finally:
         h.close()
@@ -335,7 +320,8 @@ def _watch_client_for(h: _Harness, bridge_id: str) -> BridgeClient:
         )
 
     client = BridgeClient(
-        "http://testserver", transport=httpx.MockTransport(route),
+        "http://testserver",
+        transport=httpx.MockTransport(route),
     )
     client._bridge_id = bridge_id  # noqa: SLF001 -- attach to the already-open watcher bridge
     return client
@@ -355,7 +341,9 @@ def test_displaced_watcher_exits_loud_on_its_next_plain_reclaim() -> None:
         first = h.session(agi="agi-holder", session_id="sess-holder", label="Holder")
         h.claim(first)
         second = h.session(
-            agi="agi-claimant", session_id="sess-claimant", label="Claimant",
+            agi="agi-claimant",
+            session_id="sess-claimant",
+            label="Claimant",
         )
         _claim_via_route(h, second, takeover=True)
         watcher = _watch_client_for(h, first)
@@ -375,12 +363,8 @@ def test_displaced_watcher_exits_loud_on_its_next_plain_reclaim() -> None:
         loud = stderr.getvalue()
         still_held = _outcome(_claim_via_route(h, second))
         _check(
-            exit_code is not None
-            and "role_held_live" in loud
-            and "was refused" in loud
-            and still_held.get("action") == "updated",
-            f"LEG7 binding-5(ii): displaced watcher exits LOUD and new holder remains "
-            f"(exit={exit_code!r}, stderr={loud!r}, holder={still_held})",
+            exit_code is not None and "role_held_live" in loud and "was refused" in loud and still_held.get("action") == "updated",
+            f"LEG7 binding-5(ii): displaced watcher exits LOUD and new holder remains (exit={exit_code!r}, stderr={loud!r}, holder={still_held})",
         )
     finally:
         if watcher is not None:
@@ -428,7 +412,10 @@ def test_reconnect_exception_cannot_replay_the_takeover_flag() -> None:
         contextlib.suppress(SystemExit),
     ):
         cli_module._watch_forever(  # noqa: SLF001
-            identity, None, Path("/tmp/a2-unused-marks"), takeover=True,
+            identity,
+            None,
+            Path("/tmp/a2-unused-marks"),
+            takeover=True,
         )
     _check(
         seen == [True, False],
@@ -473,8 +460,7 @@ def test_watch_command_forwards_the_operator_takeover_flag() -> None:
         )
     _check(
         result.exit_code == 0 and seen == [True],
-        f"LEG9 binding-2: shipped watch command forwards takeover=True exactly once "
-        f"(exit={result.exit_code}, seen={seen}, output={result.output!r})",
+        f"LEG9 binding-2: shipped watch command forwards takeover=True exactly once (exit={result.exit_code}, seen={seen}, output={result.output!r})",
     )
 
 

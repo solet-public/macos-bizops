@@ -52,11 +52,7 @@ logger = logging.getLogger(__name__)
 
 
 _DEFERRED_VERTEX_QUEUE_CEILING = 1_000_000
-_DEFERRED_VERTEX_QUEUE_CEILING_REASON = (
-    "the durable deferred-vertex queue is paged for complete sweep, drain, and "
-    "observability reads while the explicit ceiling keeps an unexpected runaway "
-    "queue loud"
-)
+_DEFERRED_VERTEX_QUEUE_CEILING_REASON = "the durable deferred-vertex queue is paged for complete sweep, drain, and observability reads while the explicit ceiling keeps an unexpected runaway queue loud"
 
 
 @runtime_checkable
@@ -70,7 +66,10 @@ class DeferredVertexStore(Protocol):
     def query_ordered(self, namespace: str, data: dict[str, object]) -> object: ...
 
     def update_state(
-        self, namespace: str, query: dict[str, object], updates: dict[str, object],
+        self,
+        namespace: str,
+        query: dict[str, object],
+        updates: dict[str, object],
     ) -> object: ...
 
     def delete_records(self, namespace: str, query: dict[str, object]) -> object: ...
@@ -84,9 +83,7 @@ def require_deferred_vertex_store(state_service: object) -> DeferredVertexStore:
     """
     if not isinstance(state_service, DeferredVertexStore):
         raise FrameworkError(
-            "InferenceService durable deferred-vertex queue requires a "
-            "state_service exposing upsert_state/query_state; got "
-            f"{type(state_service).__name__}",
+            f"InferenceService durable deferred-vertex queue requires a state_service exposing upsert_state/query_state; got {type(state_service).__name__}",
         )
     return state_service
 
@@ -115,9 +112,7 @@ def record_deferred_vertex(
     """
     method = METHOD_PROCESS_ERROR if is_error else METHOD_PROCESS_RESULTS
     logger.warning(
-        "inference vertex DEFERRED (%s): flow=%s bound to role=%r "
-        "instance=%r has no live provider — recording deferral, NOT "
-        "falling back to the default model (Phase 5 ◆R2)",
+        "inference vertex DEFERRED (%s): flow=%s bound to role=%r instance=%r has no live provider — recording deferral, NOT falling back to the default model (Phase 5 ◆R2)",
         method,
         flow_id,
         resolution.role,
@@ -125,9 +120,7 @@ def record_deferred_vertex(
     )
     if flow_id is None:
         logger.warning(
-            "inference vertex DEFERRED with NO flow_id (role=%r instance=%r "
-            "method=%s) — UNRECOVERABLE (no re-drive key), dropped from the "
-            "durable queue; the flow still terminates cleanly",
+            "inference vertex DEFERRED with NO flow_id (role=%r instance=%r method=%s) — UNRECOVERABLE (no re-drive key), dropped from the durable queue; the flow still terminates cleanly",
             resolution.role,
             resolution.agent_instance_id,
             method,
@@ -221,10 +214,7 @@ def record_forwarded_vertex(
     method = METHOD_PROCESS_ERROR if is_error else METHOD_PROCESS_RESULTS
     if flow_id is None:
         raise FrameworkError(
-            "inference vertex FORWARD with NO flow_id "
-            f"(role={role!r} holder={holder_agent_instance_id!r} method={method}) "
-            "— UNRECOVERABLE (no serve-anchor re-drive key); refusing to emit an "
-            "anchorless fire-and-forget forward (INF-06 reliability, N2 analog).",
+            f"inference vertex FORWARD with NO flow_id (role={role!r} holder={holder_agent_instance_id!r} method={method}) — UNRECOVERABLE (no serve-anchor re-drive key); refusing to emit an anchorless fire-and-forget forward (INF-06 reliability, N2 analog).",
         )
     result = store.upsert_state(
         INFERENCE_DEFERRED_VERTEX_NAMESPACE,
@@ -266,15 +256,19 @@ def mint_forwarded_or_degrade(
     """
     try:
         record_forwarded_vertex(
-            store, is_error=is_error, role=resolution.role,
+            store,
+            is_error=is_error,
+            role=resolution.role,
             holder_agent_instance_id=resolution.agent_instance_id,
-            flow_id=flow_id, now_iso=now_iso,
+            flow_id=flow_id,
+            now_iso=now_iso,
         )
     except FrameworkError:
         logger.warning(
-            "INF-06: forwarded-vertex serve-anchor mint FAILED (flow=%s holder=%r) "
-            "— degrading to durable DEFER, NOT an anchorless fire-and-forget forward",
-            flow_id, resolution.agent_instance_id, exc_info=True,
+            "INF-06: forwarded-vertex serve-anchor mint FAILED (flow=%s holder=%r) — degrading to durable DEFER, NOT an anchorless fire-and-forget forward",
+            flow_id,
+            resolution.agent_instance_id,
+            exc_info=True,
         )
         return degrade(is_error=is_error, resolution=resolution, flow_id=flow_id)
     return None
@@ -309,14 +303,17 @@ def forward_with_serve_anchor(
     provider: VertexProvider | None = resolution.provider
     if provider is None:
         raise FrameworkError(
-            "VertexRouting.PROVIDER with no provider — "
-            "InferenceProviderResolver invariant violated",
+            "VertexRouting.PROVIDER with no provider — InferenceProviderResolver invariant violated",
         )
     flow_id_raw = state.get("flow_id")
     flow_id = flow_id_raw if isinstance(flow_id_raw, str) and flow_id_raw else None
     degraded = mint_forwarded_or_degrade(
-        store, resolution=resolution, is_error=is_error, flow_id=flow_id,
-        now_iso=now_iso, degrade=degrade,
+        store,
+        resolution=resolution,
+        is_error=is_error,
+        flow_id=flow_id,
+        now_iso=now_iso,
+        degrade=degrade,
     )
     if degraded is not None:
         return degraded
@@ -373,17 +370,21 @@ def forwarded_before(row: dict[str, object], *, cutoff_iso: str) -> bool:
 
 
 def live_rows_in_state(
-    store: DeferredVertexStore, *, state: str,
+    store: DeferredVertexStore,
+    *,
+    state: str,
 ) -> list[dict[str, object]]:
     """Every live (``is_deleted=0``) row in ``state`` — the sweep/drain input."""
-    return list(iter_table_rows(
-        store,
-        namespace=INFERENCE_DEFERRED_VERTEX_NAMESPACE,
-        table=TABLE_INFERENCE_DEFERRED_VERTEX,
-        filters={COL_STATE: state},
-        ceiling=_DEFERRED_VERTEX_QUEUE_CEILING,
-        reason=_DEFERRED_VERTEX_QUEUE_CEILING_REASON,
-    ))
+    return list(
+        iter_table_rows(
+            store,
+            namespace=INFERENCE_DEFERRED_VERTEX_NAMESPACE,
+            table=TABLE_INFERENCE_DEFERRED_VERTEX,
+            filters={COL_STATE: state},
+            ceiling=_DEFERRED_VERTEX_QUEUE_CEILING,
+            reason=_DEFERRED_VERTEX_QUEUE_CEILING_REASON,
+        )
+    )
 
 
 def increment_attempts(store: DeferredVertexStore, *, flow_id: str) -> None:
@@ -421,7 +422,9 @@ def mark_terminal_failed(store: DeferredVertexStore, *, flow_id: str) -> None:
 
 
 def _read_row(
-    store: DeferredVertexStore, *, flow_id: str,
+    store: DeferredVertexStore,
+    *,
+    flow_id: str,
 ) -> dict[str, object] | None:
     result = store.query_state(
         INFERENCE_DEFERRED_VERTEX_NAMESPACE,

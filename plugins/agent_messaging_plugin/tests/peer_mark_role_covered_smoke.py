@@ -100,7 +100,9 @@ def _check(condition: object, label: str) -> None:
 
 def _registry() -> PeerRegistry:
     store: Store = open_store(
-        get_peer_binding_schema(), namespace=PEER_BINDING_NAMESPACE, backend="in_memory",
+        get_peer_binding_schema(),
+        namespace=PEER_BINDING_NAMESPACE,
+        backend="in_memory",
     )
     return PeerRegistry(bindings_store=store)
 
@@ -142,7 +144,11 @@ def _claim(
 
 
 def _seed_role_msg(
-    state: StateManagementInterface, *, row_id: str, message_id: str, created_at: str,
+    state: StateManagementInterface,
+    *,
+    row_id: str,
+    message_id: str,
+    created_at: str,
 ) -> None:
     state.upsert_state(
         ROLE_NAMESPACE,
@@ -217,7 +223,8 @@ def test_unregistered_route_refused() -> None:
     plugin = _plugin(state, registry)
 
     result = plugin.peer_mark_role_covered(
-        {"name": _ROLE, "message_id": _MESSAGE_ID}, {},
+        {"name": _ROLE, "message_id": _MESSAGE_ID},
+        {},
     )
     _check(result["action_status"] == "failed", "no registered-route identity → refused")
     _check(
@@ -248,8 +255,7 @@ def test_caller_attribution_is_never_consulted_as_a_fallback() -> None:
         },
     )
     _check(
-        result["action_status"] == "failed"
-        and result["error"]["code"] == "unregistered_route",
+        result["action_status"] == "failed" and result["error"]["code"] == "unregistered_route",
         "caller_attribution_* naming a valid holder is NOT consulted as a fallback",
     )
 
@@ -267,15 +273,13 @@ def test_registered_route_can_attest() -> None:
     )
     _check(result["action_status"] == "completed", "registered-route identity can attest")
     _check(
-        result["data"]["covered_message_id"] == _MESSAGE_ID
-        and result["data"]["covered_id"] == "arm-001",
+        result["data"]["covered_message_id"] == _MESSAGE_ID and result["data"]["covered_id"] == "arm-001",
         "the stored mark is the attested ROW's own (created_at, id), not a caller-asserted one",
     )
     row = _mark_row(cast("RealShapeState", state))
     assert row is not None
     _check(
-        row["attested_by_agent_instance_id"] == _INSTANCE_ID
-        and row["attested_by_agent_session_id"] == _SESSION_ID,
+        row["attested_by_agent_instance_id"] == _INSTANCE_ID and row["attested_by_agent_session_id"] == _SESSION_ID,
         "the persisted row's attested_by_* fields are server-sourced, matching the caller",
     )
 
@@ -319,8 +323,7 @@ def test_displaced_holder_cannot_advance_the_mark() -> None:
         {"inference_vertex_session_id": "agi-old"},
     )
     _check(
-        result["action_status"] == "failed"
-        and result["error"]["code"] == "peer_role_not_held",
+        result["action_status"] == "failed" and result["error"]["code"] == "peer_role_not_held",
         "the displaced prior holder is refused — cannot advance the mark for the new holder",
     )
     _check(_mark_row(cast("RealShapeState", state)) is None, "no mark was written by the displaced holder")
@@ -374,7 +377,8 @@ def test_missing_argument_refused() -> None:
     _, state, registry = _fresh()
     plugin = _plugin(state, registry)
     result = plugin.peer_mark_role_covered(
-        {"name": "", "message_id": ""}, {"inference_vertex_session_id": _INSTANCE_ID},
+        {"name": "", "message_id": ""},
+        {"inference_vertex_session_id": _INSTANCE_ID},
     )
     _check(result["action_status"] == "failed", "empty name/message_id refused")
     _check(result["error"]["code"] == "missing_argument", "refusal code is missing_argument")

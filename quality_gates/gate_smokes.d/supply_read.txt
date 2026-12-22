@@ -1,0 +1,2 @@
+# engine-s4 p1 (chg_5048b94a): the supply read, one bounded answer over the cells, limits, lapsed and readings; in-memory state, offline, no file written.
+plugins/agent_messaging_plugin/tests/supply_read_smoke.py

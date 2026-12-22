@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 import tempfile
@@ -70,7 +71,7 @@ class HeadlessEndNoticeSmoke(unittest.TestCase):
             print(f"H1 notice_seconds={elapsed:.3f}", file=sys.stderr)
             self.assertEqual(
                 log.read_text(),
-                f'live-test call --no-wait {host_end_notice.NOTICE_PROCESS_KEY} {{"host": "headless", "host_ref": "{child.pid}"}}\n',
+                f'live-test call --no-wait {host_end_notice.NOTICE_PROCESS_KEY} {{"host": "headless", "host_ref": "{child.pid}", "exit_status": 3}}\n',
             )
             self.assertTrue(any("3" in line and str(child.pid) in line for line in captured.output))
 
@@ -136,6 +137,7 @@ class HeadlessEndNoticeSmoke(unittest.TestCase):
                 claude_bin=base._claude_bin,
                 solet_name=base._solet_name,
                 solet_bin=base._solet_bin,
+                python_executable=str(Path(base._solet_bin).with_name("python3")),
                 permission_mode=base._permission_mode,
                 mcp_config_path=base._mcp_config_path,
                 cwd=base._cwd,
@@ -181,6 +183,31 @@ class HeadlessEndNoticeSmoke(unittest.TestCase):
             registry = session_hosts._build_registry()
             self.assertTrue(registry[("claude_code", "headless")]._end_notice)
             self.assertTrue(registry[("codex", "headless")]._end_notice)
+
+    def test_h7_an_int_exit_status_rides_the_notice_and_nothing_else_does(self) -> None:
+        cases: list[tuple[object, dict[str, object]]] = [
+            (0, {"host": "headless", "host_ref": "42", "exit_status": 0}),
+            (3, {"host": "headless", "host_ref": "42", "exit_status": 3}),
+            (-15, {"host": "headless", "host_ref": "42", "exit_status": -15}),
+            (None, {"host": "headless", "host_ref": "42"}),
+            (True, {"host": "headless", "host_ref": "42"}),
+        ]
+        for returned, expected in cases:
+            with patch.object(host_end_notice, "_run", return_value=subprocess.CompletedProcess([], 0, "", "")) as fake_run:
+                thread = host_end_notice.notify_on_exit(
+                    lambda value=returned: value,
+                    host="headless",
+                    host_ref="42",
+                    solet_name="live-test",
+                    solet_bin="/x/solet-bridge",
+                )
+                assert thread is not None
+                thread.join(timeout=2)
+            self.assertFalse(thread.is_alive(), repr(returned))
+            self.assertEqual(fake_run.call_count, 1, repr(returned))
+            argv = fake_run.call_args.args[0]
+            self.assertEqual(argv[:4], ["/x/solet-bridge", "call", "--no-wait", host_end_notice.NOTICE_PROCESS_KEY])
+            self.assertEqual(json.loads(argv[4]), expected, repr(returned))
 
 
 if __name__ == "__main__":

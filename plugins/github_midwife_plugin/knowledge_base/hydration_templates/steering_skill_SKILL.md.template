@@ -1,0 +1,721 @@
+---
+name: steering
+description: Use when asked to use more of one provider, turn a model off, choose a model for one task, limit how many sessions run, pace to a reset, lift a pace, stop new work, stop one kind now, go faster, spend less, record a figure only the person can see, put their own session or one task first, or answer how is it going.
+---
+
+Use the direction below to identify the record the solet keeps or the choice an asker controls. Confirm the outcome from the live reads or write receipt.
+
+## Before you write anything
+
+Keep the direction verbatim in the write's words, reason or source as shown. Confirm the target, selector and end. If a clock time has no zone or a needed session count is missing, ask one question for the missing information. Use an ISO timestamp with an explicit offset for an end or reset. When the asker supplies an end for a model rule, put that timestamp in the rule payload's ends_at field. A rule with no ends_at stays in effect until it is changed or retired. Keep the existing end when correcting a limit unless the asker changes it.
+
+Run the reads with your registered session identity. Use live IDs and concurrency tokens. For policy changes, read the current policy and use updated_at as expected_updated_at, or explicit null if the policy is uninitialized. For corrections or retirements of limits, read the active ID and revision. For a reading, check the profile and pool against the current view. The examples use fixture values and show the structure of each answer. Supply only the params object to the call, with the asker's actual words and the measured values.
+
+```bash
+{{SOLET_NAME}} call plugin::agent_messaging_plugin::read_model_cell_policy '{}'
+{{SOLET_NAME}} call plugin::agent_messaging_plugin::list_session_limits '{}'
+{{SOLET_NAME}} call plugin::agent_messaging_plugin::read_allowance_pool_readings '{}'
+```
+
+## What each direction becomes
+
+
+### D1 Favor one provider
+
+A person says: "Use more Codex and less Claude for the next while."
+
+Read the policy. Add a provider rule with a weight below 1 to favor that provider. Ask for an end if the asker wants a timed change and the end is unclear. For a timed preference, add ends_at to the set_model_cells_enabled params before running the call below. The fixture leaves the field out because its end is unspecified.
+
+```bash
+{{SOLET_NAME}} call plugin::agent_messaging_plugin::set_model_cells_enabled '{"action": "set", "selector": {"provider": "openai"}, "expected_updated_at": "2026-11-16T12:00:00", "words": "Use more Codex and less Claude for the next while.", "reason": "Record the direction.", "weight": 0.8}'
+```
+
+```json D1
+{
+  "owner": "solet",
+  "calls": [
+    {
+      "verb": "set_model_cells_enabled",
+      "params": {
+        "action": "set",
+        "selector": {
+          "provider": "openai"
+        },
+        "expected_updated_at": "2026-11-16T12:00:00",
+        "words": "Use more Codex and less Claude for the next while.",
+        "reason": "Record the direction.",
+        "weight": 0.8
+      }
+    }
+  ]
+}
+```
+
+Undo: Read the current policy and retire the created rule by ID with its fresh update token.
+
+```bash
+{{SOLET_NAME}} call plugin::agent_messaging_plugin::read_model_cell_policy '{}'
+{{SOLET_NAME}} call plugin::agent_messaging_plugin::set_model_cells_enabled '{"action": "retire", "rule_id": "<created rule id>", "expected_updated_at": "<fresh policy.updated_at>", "reason": "<why>"}'
+```
+
+```json undo
+{
+  "calls": [
+    {
+      "verb": "read_model_cell_policy",
+      "params": {}
+    },
+    {
+      "verb": "set_model_cells_enabled",
+      "params": {
+        "action": "retire",
+        "rule_id": "<created rule id>",
+        "expected_updated_at": "<fresh policy.updated_at>",
+        "reason": "<why>"
+      }
+    }
+  ]
+}
+```
+
+### D2 Turn a model off
+
+A person says: "Stop using Opus."
+
+Read the policy. Set enabled to false for the matching model family or exact model. Review the matching cells and keep any end the asker supplied.
+
+```bash
+{{SOLET_NAME}} call plugin::agent_messaging_plugin::set_model_cells_enabled '{"action": "set", "selector": {"model_family_prefix": "claude-opus"}, "expected_updated_at": "2026-11-16T12:00:00", "words": "Stop using Opus.", "reason": "Record the direction.", "enabled": false}'
+```
+
+```json D2
+{
+  "owner": "solet",
+  "calls": [
+    {
+      "verb": "set_model_cells_enabled",
+      "params": {
+        "action": "set",
+        "selector": {
+          "model_family_prefix": "claude-opus"
+        },
+        "expected_updated_at": "2026-11-16T12:00:00",
+        "words": "Stop using Opus.",
+        "reason": "Record the direction.",
+        "enabled": false
+      }
+    }
+  ]
+}
+```
+
+Undo: Read the current policy and retire the created rule by ID with its fresh update token.
+
+```bash
+{{SOLET_NAME}} call plugin::agent_messaging_plugin::read_model_cell_policy '{}'
+{{SOLET_NAME}} call plugin::agent_messaging_plugin::set_model_cells_enabled '{"action": "retire", "rule_id": "<created rule id>", "expected_updated_at": "<fresh policy.updated_at>", "reason": "<why>"}'
+```
+
+```json undo
+{
+  "calls": [
+    {
+      "verb": "read_model_cell_policy",
+      "params": {}
+    },
+    {
+      "verb": "set_model_cells_enabled",
+      "params": {
+        "action": "retire",
+        "rule_id": "<created rule id>",
+        "expected_updated_at": "<fresh policy.updated_at>",
+        "reason": "<why>"
+      }
+    }
+  ]
+}
+```
+
+### D3 Choose a model for one task
+
+A person says: "Put the billing planning on gpt-6.1-sol."
+
+Pass the named model back to the asker for that task's dispatch.
+
+```json D3
+{
+  "owner": "asker",
+  "calls": []
+}
+```
+
+Belongs to: the asker who specifies the model for that task.
+
+### D4 Pace to a reset
+
+A person says: "Keep Codex to two sessions at a time until 17:00 UTC on 2026-11-19, when the window resets."
+
+Set the cap on matching concurrent sessions, with the end at the stated reset in offset-bearing ISO time.
+
+```bash
+{{SOLET_NAME}} call plugin::agent_messaging_plugin::set_session_limit '{"selector": {"provider": "openai"}, "sessions": 2, "words": "Keep Codex to two sessions at a time until 17:00 UTC on 2026-11-19, when the window resets.", "reason": "Record the direction.", "action": "set", "ends_at": "2026-11-19T17:00:00+00:00"}'
+```
+
+```json D4
+{
+  "owner": "solet",
+  "calls": [
+    {
+      "verb": "set_session_limit",
+      "params": {
+        "selector": {
+          "provider": "openai"
+        },
+        "sessions": 2,
+        "words": "Keep Codex to two sessions at a time until 17:00 UTC on 2026-11-19, when the window resets.",
+        "reason": "Record the direction.",
+        "action": "set",
+        "ends_at": "2026-11-19T17:00:00+00:00"
+      }
+    }
+  ]
+}
+```
+
+Undo: List current limits and retire the affected ID at its fresh active revision. In the call below, substitute the fresh expected_revision as an unquoted JSON integer, such as 2.
+
+```bash
+{{SOLET_NAME}} call plugin::agent_messaging_plugin::list_session_limits '{}'
+{{SOLET_NAME}} call plugin::agent_messaging_plugin::set_session_limit '{"action": "retire", "limit_id": "<limit id>", "expected_revision": "<fresh active revision>", "reason": "<why>"}'
+```
+
+```json undo
+{
+  "calls": [
+    {
+      "verb": "list_session_limits",
+      "params": {}
+    },
+    {
+      "verb": "set_session_limit",
+      "params": {
+        "action": "retire",
+        "limit_id": "<limit id>",
+        "expected_revision": "<fresh active revision>",
+        "reason": "<why>"
+      }
+    }
+  ]
+}
+```
+
+### D5 Lift the pace
+
+A person says: "Take the Codex pace off."
+
+List limits, select the active matching limit and retire it with its current ID and revision. Preserve the new direction in reason and the original words in history.
+
+```bash
+{{SOLET_NAME}} call plugin::agent_messaging_plugin::set_session_limit '{"action": "retire", "limit_id": "lim-111", "expected_revision": 2, "reason": "Take the Codex pace off."}'
+```
+
+```json D5
+{
+  "owner": "solet",
+  "calls": [
+    {
+      "verb": "set_session_limit",
+      "params": {
+        "action": "retire",
+        "limit_id": "lim-111",
+        "expected_revision": 2,
+        "reason": "Take the Codex pace off."
+      }
+    }
+  ]
+}
+```
+
+Undo: Check for a duplicate active limit first. Restore the original values as a new limit if the asker still wants them. The old id remains retired.
+
+```bash
+{{SOLET_NAME}} call plugin::agent_messaging_plugin::list_session_limits '{}'
+{{SOLET_NAME}} call plugin::agent_messaging_plugin::set_session_limit '{"action": "set", "selector": {"provider": "openai"}, "sessions": 2, "ends_at": "2026-11-19T17:00:00+00:00", "words": "Keep Codex to two sessions at a time until the window resets", "reason": "Restore the limit retired as lim-111."}'
+```
+
+```json undo
+{
+  "calls": [
+    {
+      "verb": "list_session_limits",
+      "params": {}
+    },
+    {
+      "verb": "set_session_limit",
+      "params": {
+        "action": "set",
+        "selector": {
+          "provider": "openai"
+        },
+        "sessions": 2,
+        "ends_at": "2026-11-19T17:00:00+00:00",
+        "words": "Keep Codex to two sessions at a time until the window resets",
+        "reason": "Restore the limit retired as lim-111."
+      }
+    }
+  ],
+  "constraint": "Check for a duplicate active limit first. The old id remains retired."
+}
+```
+
+### D6 Stop new work
+
+A person says: "Stop starting new work and let what is running finish."
+
+Set a limit of zero with an empty selector to stop new starts across the fleet. Let running sessions finish.
+
+```bash
+{{SOLET_NAME}} call plugin::agent_messaging_plugin::set_session_limit '{"selector": {}, "sessions": 0, "words": "Stop starting new work and let what is running finish.", "reason": "Record the direction.", "action": "set"}'
+```
+
+```json D6
+{
+  "owner": "solet",
+  "calls": [
+    {
+      "verb": "set_session_limit",
+      "params": {
+        "selector": {},
+        "sessions": 0,
+        "words": "Stop starting new work and let what is running finish.",
+        "reason": "Record the direction.",
+        "action": "set"
+      }
+    }
+  ]
+}
+```
+
+Undo: List current limits and retire the affected ID at its fresh active revision. In the call below, substitute the fresh expected_revision as an unquoted JSON integer, such as 2.
+
+```bash
+{{SOLET_NAME}} call plugin::agent_messaging_plugin::list_session_limits '{}'
+{{SOLET_NAME}} call plugin::agent_messaging_plugin::set_session_limit '{"action": "retire", "limit_id": "<limit id>", "expected_revision": "<fresh active revision>", "reason": "<why>"}'
+```
+
+```json undo
+{
+  "calls": [
+    {
+      "verb": "list_session_limits",
+      "params": {}
+    },
+    {
+      "verb": "set_session_limit",
+      "params": {
+        "action": "retire",
+        "limit_id": "<limit id>",
+        "expected_revision": "<fresh active revision>",
+        "reason": "<why>"
+      }
+    }
+  ]
+}
+```
+
+### D7 Stop a kind now
+
+A person says: "Stop all review work right now."
+
+Read policy and disable future starts for the exact kind. List all live sessions of that kind, following both next_cursor fields. Stop each matching instance with grace_seconds set to zero. Classify success, refusal and already-ended separately. Record failures reading any page and list the matching live remainder again.
+
+```bash
+{{SOLET_NAME}} call plugin::agent_messaging_plugin::set_model_cells_enabled '{"action": "set", "selector": {}, "expected_updated_at": "2026-11-16T12:00:00", "words": "Stop all review work right now.", "reason": "Record the direction.", "enabled": false, "kind": "review"}'
+{{SOLET_NAME}} call plugin::agent_messaging_plugin::list_sessions '{"kind": "review", "live_only": true, "limit": 2}'
+{{SOLET_NAME}} call plugin::agent_messaging_plugin::list_sessions '{"kind": "review", "live_only": true, "limit": 2, "after_created_at": "2026-11-16T20:00:02", "after_id": "mgs-quiz-2"}'
+{{SOLET_NAME}} call plugin::agent_messaging_plugin::terminate_session '{"agent_instance_id": "agi-review-one", "grace_seconds": 0}'
+{{SOLET_NAME}} call plugin::agent_messaging_plugin::terminate_session '{"agent_instance_id": "agi-review-two", "grace_seconds": 0}'
+{{SOLET_NAME}} call plugin::agent_messaging_plugin::terminate_session '{"agent_instance_id": "agi-review-three", "grace_seconds": 0}'
+```
+
+```json D7
+{
+  "owner": "solet",
+  "calls": [
+    {
+      "verb": "set_model_cells_enabled",
+      "params": {
+        "action": "set",
+        "selector": {},
+        "expected_updated_at": "2026-11-16T12:00:00",
+        "words": "Stop all review work right now.",
+        "reason": "Record the direction.",
+        "enabled": false,
+        "kind": "review"
+      }
+    },
+    {
+      "verb": "list_sessions",
+      "params": {
+        "kind": "review",
+        "live_only": true,
+        "limit": 2
+      }
+    },
+    {
+      "verb": "list_sessions",
+      "params": {
+        "kind": "review",
+        "live_only": true,
+        "limit": 2,
+        "after_created_at": "2026-11-16T20:00:02",
+        "after_id": "mgs-quiz-2"
+      }
+    },
+    {
+      "verb": "terminate_session",
+      "params": {
+        "agent_instance_id": "agi-review-one",
+        "grace_seconds": 0
+      }
+    },
+    {
+      "verb": "terminate_session",
+      "params": {
+        "agent_instance_id": "agi-review-two",
+        "grace_seconds": 0
+      }
+    },
+    {
+      "verb": "terminate_session",
+      "params": {
+        "agent_instance_id": "agi-review-three",
+        "grace_seconds": 0
+      }
+    }
+  ],
+  "report": {
+    "stopped": [
+      "agi-review-one"
+    ],
+    "refused": [
+      "agi-review-two"
+    ],
+    "ended": [
+      "agi-review-three"
+    ],
+    "failed_pages": [],
+    "live_remainder": [
+      "agi-review-two"
+    ]
+  }
+}
+```
+
+Undo: Read the current policy and retire the created rule by ID with its fresh update token. Retirement permits future starts. Stopped sessions cannot be restarted by retirement.
+
+```bash
+{{SOLET_NAME}} call plugin::agent_messaging_plugin::read_model_cell_policy '{}'
+{{SOLET_NAME}} call plugin::agent_messaging_plugin::set_model_cells_enabled '{"action": "retire", "rule_id": "<created rule id>", "expected_updated_at": "<fresh policy.updated_at>", "reason": "<why>"}'
+```
+
+```json undo
+{
+  "calls": [
+    {
+      "verb": "read_model_cell_policy",
+      "params": {}
+    },
+    {
+      "verb": "set_model_cells_enabled",
+      "params": {
+        "action": "retire",
+        "rule_id": "<created rule id>",
+        "expected_updated_at": "<fresh policy.updated_at>",
+        "reason": "<why>"
+      }
+    }
+  ],
+  "constraint": "Retirement permits future starts. Stopped sessions cannot be restarted by retirement."
+}
+```
+
+### D8 Go faster
+
+A person says: "Run three Codex sessions at once instead of two."
+
+List limits and correct the matching active limit using its ID and revision. Keep its existing end unless the asker changes it. Apply the count the asker gives.
+
+```bash
+{{SOLET_NAME}} call plugin::agent_messaging_plugin::set_session_limit '{"selector": {"provider": "openai"}, "sessions": 3, "words": "Run three Codex sessions at once instead of two.", "reason": "Record the direction.", "action": "correct", "limit_id": "lim-111", "expected_revision": 2, "ends_at": "2026-11-19T17:00:00+00:00"}'
+```
+
+```json D8
+{
+  "owner": "solet",
+  "calls": [
+    {
+      "verb": "set_session_limit",
+      "params": {
+        "selector": {
+          "provider": "openai"
+        },
+        "sessions": 3,
+        "words": "Run three Codex sessions at once instead of two.",
+        "reason": "Record the direction.",
+        "action": "correct",
+        "limit_id": "lim-111",
+        "expected_revision": 2,
+        "ends_at": "2026-11-19T17:00:00+00:00"
+      }
+    }
+  ]
+}
+```
+
+Undo: List current limits and read the prior revision's selector, cap, end and words from history. Correct the same active limit to those prior values. In the call below, substitute the fresh expected_revision as an unquoted JSON integer, such as 3.
+
+```bash
+{{SOLET_NAME}} call plugin::agent_messaging_plugin::list_session_limits '{}'
+{{SOLET_NAME}} call plugin::agent_messaging_plugin::set_session_limit '{"action": "correct", "limit_id": "lim-111", "expected_revision": "<fresh active revision>", "selector": {"provider": "openai"}, "sessions": 2, "ends_at": "2026-11-19T17:00:00+00:00", "words": "Keep Codex to two sessions at a time until the window resets", "reason": "<why>"}'
+```
+
+```json undo
+{
+  "calls": [
+    {
+      "verb": "list_session_limits",
+      "params": {}
+    },
+    {
+      "verb": "set_session_limit",
+      "params": {
+        "action": "correct",
+        "limit_id": "lim-111",
+        "expected_revision": "<fresh active revision>",
+        "selector": {
+          "provider": "openai"
+        },
+        "sessions": 2,
+        "ends_at": "2026-11-19T17:00:00+00:00",
+        "words": "Keep Codex to two sessions at a time until the window resets",
+        "reason": "<why>"
+      }
+    }
+  ]
+}
+```
+
+### D9 Spend less
+
+A person says: "Spend less on this and get the same result."
+
+Read policy and compare recorded costs for cells that meet the task's capability needs. Prefer a cheaper qualifying family with a weight below 1. Ask for the needed capability or cost evidence if the choice depends on it.
+
+```bash
+{{SOLET_NAME}} call plugin::agent_messaging_plugin::set_model_cells_enabled '{"action": "set", "selector": {"model_family_prefix": "claude-sonnet"}, "expected_updated_at": "2026-11-16T12:00:00", "words": "Spend less on this and get the same result.", "reason": "Record the direction.", "weight": 0.8}'
+```
+
+```json D9
+{
+  "owner": "solet",
+  "calls": [
+    {
+      "verb": "set_model_cells_enabled",
+      "params": {
+        "action": "set",
+        "selector": {
+          "model_family_prefix": "claude-sonnet"
+        },
+        "expected_updated_at": "2026-11-16T12:00:00",
+        "words": "Spend less on this and get the same result.",
+        "reason": "Record the direction.",
+        "weight": 0.8
+      }
+    }
+  ]
+}
+```
+
+Undo: Read the current policy and retire the created rule by ID with its fresh update token.
+
+```bash
+{{SOLET_NAME}} call plugin::agent_messaging_plugin::read_model_cell_policy '{}'
+{{SOLET_NAME}} call plugin::agent_messaging_plugin::set_model_cells_enabled '{"action": "retire", "rule_id": "<created rule id>", "expected_updated_at": "<fresh policy.updated_at>", "reason": "<why>"}'
+```
+
+```json undo
+{
+  "calls": [
+    {
+      "verb": "read_model_cell_policy",
+      "params": {}
+    },
+    {
+      "verb": "set_model_cells_enabled",
+      "params": {
+        "action": "retire",
+        "rule_id": "<created rule id>",
+        "expected_updated_at": "<fresh policy.updated_at>",
+        "reason": "<why>"
+      }
+    }
+  ]
+}
+```
+
+### D10 Record a private allowance figure
+
+A person says: "My Claude weekly window shows 80 percent used and resets at 17:00 UTC on 2026-11-19."
+
+Identify the profile and pool. Record the observed consumed percentage, the observation time and the given reset time, with the asker's words in source and their attribution in recorded_by. Read back that pool and confirm the history entry.
+
+```bash
+{{SOLET_NAME}} call plugin::agent_messaging_plugin::record_allowance_pool_reading '{"profile_id": "anthropic-max-20x-2026-08-22", "pool_id": "weekly-all-model", "consumed": 80, "as_of": "2026-11-16T22:00:00+00:00", "next_reset_at": "2026-11-19T17:00:00+00:00", "source": "My Claude weekly window shows 80 percent used and resets at 17:00 UTC on 2026-11-19.", "recorded_by": "asker"}'
+```
+
+```json D10
+{
+  "owner": "solet",
+  "calls": [
+    {
+      "verb": "record_allowance_pool_reading",
+      "params": {
+        "profile_id": "anthropic-max-20x-2026-08-22",
+        "pool_id": "weekly-all-model",
+        "consumed": 80,
+        "as_of": "2026-11-16T22:00:00+00:00",
+        "next_reset_at": "2026-11-19T17:00:00+00:00",
+        "source": "My Claude weekly window shows 80 percent used and resets at 17:00 UTC on 2026-11-19.",
+        "recorded_by": "asker"
+      }
+    }
+  ]
+}
+```
+
+Undo: Read the latest pool reading and retract it only after confirming that the current reading is the one the asker wants removed.
+
+```bash
+{{SOLET_NAME}} call plugin::agent_messaging_plugin::read_allowance_pool_readings '{"profile_id": "anthropic-max-20x-2026-08-22"}'
+{{SOLET_NAME}} call plugin::agent_messaging_plugin::retract_allowance_pool_reading '{"profile_id": "anthropic-max-20x-2026-08-22", "pool_id": "weekly-all-model"}'
+```
+
+```json undo
+{
+  "calls": [
+    {
+      "verb": "read_allowance_pool_readings",
+      "params": {
+        "profile_id": "anthropic-max-20x-2026-08-22"
+      }
+    },
+    {
+      "verb": "retract_allowance_pool_reading",
+      "params": {
+        "profile_id": "anthropic-max-20x-2026-08-22",
+        "pool_id": "weekly-all-model"
+      }
+    }
+  ]
+}
+```
+
+### D11 Protect the asker's own session
+
+A person says: "My own session comes first."
+
+Keep the asker's own session outside fleet control. Use their priorities when handling their request.
+
+```json D11
+{
+  "owner": "none",
+  "calls": []
+}
+```
+
+Belongs to: the asker. Their own session stays under their control.
+
+### D12 Choose which work goes first
+
+A person says: "Do the billing fix before the docs work."
+
+Carry the ordering to the asker's work handoff or dispatch.
+
+```json D12
+{
+  "owner": "asker",
+  "calls": []
+}
+```
+
+Belongs to: the asker who chooses the order of work.
+
+### D13 Read progress
+
+A person says: "How is it going?"
+
+Read supply and list live sessions. Follow both next_cursor fields and retain any incomplete cursor or read error.
+
+```bash
+{{SOLET_NAME}} call plugin::agent_messaging_plugin::read_supply '{}'
+{{SOLET_NAME}} call plugin::agent_messaging_plugin::list_sessions '{"live_only": true, "limit": 2}'
+{{SOLET_NAME}} call plugin::agent_messaging_plugin::list_sessions '{"live_only": true, "limit": 2, "after_created_at": "2026-11-16T20:00:02", "after_id": "mgs-quiz-2"}'
+```
+
+```json D13
+{
+  "owner": "solet",
+  "calls": [
+    {
+      "verb": "read_supply",
+      "params": {}
+    },
+    {
+      "verb": "list_sessions",
+      "params": {
+        "live_only": true,
+        "limit": 2
+      }
+    },
+    {
+      "verb": "list_sessions",
+      "params": {
+        "live_only": true,
+        "limit": 2,
+        "after_created_at": "2026-11-16T20:00:02",
+        "after_id": "mgs-quiz-2"
+      }
+    }
+  ],
+  "report": {
+    "supply": {
+      "kind": null,
+      "as_of": "2026-11-16T22:00:00+00:00",
+      "cells_total": {
+        "on": 2,
+        "off": 0
+      },
+      "advisories": []
+    },
+    "live_rows": [
+      "agi-review-one",
+      "agi-review-two",
+      "agi-review-three",
+      "agi-planning-one"
+    ],
+    "incomplete_cursor": null,
+    "error": null
+  }
+}
+```
+
+Read: supply and the live roster. Report any incomplete cursor and read error.
+
+## How is it going
+
+Use D13 to report the supply snapshot and its advisories, alongside the live session rows actually read. Explain which kinds are active and report the cursor and error if the read was incomplete. For a targeted stop, report the stopped, refused, already-ended and still-live instances and any failed pages.
+
+## When a write is refused
+
+Read the terminal result before reporting success. If the job or receipt is uncertain, reconcile that job and read the actual record before considering another write. If the policy or revision is stale, read current state and check whether the same change still applies before submitting fresh premises. For a bad selector, missing value or authority refusal, say what the service returned and what input or authorized caller can resolve it. Re-read affected state after a successful write and preserve the returned ID or revision for undo.

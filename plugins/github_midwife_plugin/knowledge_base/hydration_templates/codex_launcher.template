@@ -26,9 +26,9 @@ if [[ -z "$role" ]]; then
   role_defaulted=1
 fi
 
-# Capture the user's folder before entering the clone for project settings.
+# The session stays in the folder the user launched from. Record it for the
+# bridges; clone-owned files are reached by absolute path, never by cd.
 export SOLET_LAUNCH_DIRECTORY="$PWD"
-cd {{CLONE_DIR_ZSH}} || exit 1
 
 codex_bin="${CODEX_BIN:-codex}"
 if ! command -v "$codex_bin" >/dev/null 2>&1; then

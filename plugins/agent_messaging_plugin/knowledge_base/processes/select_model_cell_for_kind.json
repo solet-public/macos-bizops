@@ -9,7 +9,7 @@
     "result_type": "select_model_cell_for_kind_result",
     "result_description": "selected names the runtime, model and effort. grant carries the request kind, deciding enablement rule_id and words. Default enablement has null rule_id and words. The capability answer includes required_score, selection_mode and any shortfall, preference, stale readings or warnings.",
     "presentation_guidance": "Show which cell the kind permits and quote its deciding rule when present. Report capability shortfall and stale readings with the selection.",
-    "output_action_guidance": "Use the selected tuple for the next step. A grant describes selection. Generic spawn separately enforces global enablement and can refuse the granted tuple with model_cell_disabled."
+    "output_action_guidance": "Use the selected tuple for the next step. A grant describes selection. Generic spawn separately enforces global enablement and can refuse the granted tuple with model_off."
   },
   "error_processor_customizations": {
     "action_context": "Reads the catalog and ordered model-cell policy. Legacy rule words can come from policy history. A stale selection may request a catalog refresh.",

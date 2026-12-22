@@ -57,12 +57,12 @@ decide whether that is fatal or merely degrading.
 What matters for correctness is that the returned path does not stay in one
 place. It reaches three surfaces with different lifetimes:
 
-**The spawn environment.** `expose_worker_cli` writes the absolute binary to
-`AGENT_WAKE_CLI` and prepends its directory to `PATH`. The absolute value
-serves consumers that exec the binary directly; the prepend serves consumers
-that invoke a bare command name. Both halves are needed, because a worker's own
-tool-issued shell commands may be initialized from a login profile that rebuilds
-`PATH` and discards the prepend.
+**The spawn environment.** Workers use `solet-bridge` with the identity supplied
+by the launcher. Direct consumers execute the absolute `AGENT_WAKE_CLI` value.
+Shell commands use `PATH` to resolve bare `solet-bridge`. The operator launcher
+uses `expose_worker_cli` to write `AGENT_WAKE_CLI` and prepend its directory to
+the inherited `PATH`. A login profile may rebuild that `PATH`, so the
+absolute value gives direct consumers an independent route.
 
 **The presence sidecar's argv.** `watch_sidecar_argv` puts the same path in
 `argv[0]` of the long-lived watch process — the process that actually holds the
@@ -72,15 +72,25 @@ largest consequence: if it breaks, the worker is not merely un-woken, it
 disappears from the fleet listing entirely and every addressed send to it
 fails to resolve.
 
-**The Codex configuration triple.** A managed Codex worker additionally
-receives the path through `worker_path` as its
-`shell_environment_policy.set.PATH`, and through its MCP server environment as
-`AGENT_WAKE_CLI`. Three surfaces, one resolved value.
+**Managed Codex preflight and hooks.** Before either host starts, the launcher
+checks the managed identity and snapshots the owned bridge. `managed_worker_path`
+builds an ordered, deduplicated `PATH` from the executable bridge directory,
+the Codex runtime directory, `/usr/bin`, `/bin`, and the approved Node
+directory. Node is selected from `/usr/bin`, `/bin`, `/opt/homebrew/bin`,
+`/usr/local/bin`, and the runtime user's `~/.local/bin`, in that order.
+The launcher verifies that bare `node` on the bounded `PATH` resolves to the
+same executable for the installed SessionStart hook. Missing executables or
+a different Node stop the spawn before the host and code-mode probes.
 
-Because all three derive from one function, a correctness property belongs at
-that function. Applying it at the environment builder alone is the tempting
-mistake: it fixes wake and leaves registration broken, which is strictly worse
-than leaving both broken, because the fleet then looks healthy.
+The app-server process and watcher receive that `PATH` directly. The tmux
+launcher sets it on the session and exports it again inside the pane before
+the watcher and worker start. Both drivers supply the same value as
+`shell_environment_policy.set.PATH` for Codex tools and hooks, and expose the
+same snapshot as `AGENT_WAKE_CLI` in the MCP server environment when selected.
+
+The bridge resolver owns release-path stability. Managed launchers pass its
+result through the spawn environment, watcher argv and Codex configuration so
+that a change to bridge resolution reaches registration and wake together.
 
 ## Why a versioned path is not a durable answer
 

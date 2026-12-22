@@ -2120,6 +2120,19 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
         result = self._backend.cleanup_orphaned_vectors(dry_run=dry_run, confirm=confirm)
         return result
 
+    def populate_memory_vectors(self, dry_run: bool = True, max_memories: int = 100) -> dict[str, Any]:
+        """Work at most ``max_memories`` toward filling the memory vector table - interface method.
+
+        Matches MemoryServiceAPI.populate_memory_vectors() signature.
+        """
+        if not self._backend:
+            raise FrameworkError(
+                message="Memory service backend not initialized",
+                error_code="memory.backend_unavailable",
+            )
+        result = self._backend.populate_memory_vectors(dry_run=dry_run, max_memories=max_memories)
+        return result
+
     def store_interaction(
         self,
         session_id: str,
@@ -2375,6 +2388,9 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
 
     async def cleanup_orphaned_vectors_async(self, dry_run: bool = False, confirm: bool = False) -> dict[str, Any]:
         return await _run_f5_blocking(lambda: self.cleanup_orphaned_vectors(dry_run=dry_run, confirm=confirm))
+
+    async def populate_memory_vectors_async(self, dry_run: bool = True, max_memories: int = 100) -> dict[str, Any]:
+        return await _run_f5_blocking(lambda: self.populate_memory_vectors(dry_run=dry_run, max_memories=max_memories))
 
     async def get_recent_memory_async(
         self,

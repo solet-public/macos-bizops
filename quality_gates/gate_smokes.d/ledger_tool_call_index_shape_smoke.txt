@@ -1,0 +1,2 @@
+# chg_562aed7a (unt_35af7d30, upl_3c39d2e326f442099e3afb2acf4d6393 v2): registers the tool-call index shape smoke so the focused gate selects it for changes under the session ledger schema.
+ananta/tests/llm/session_ledger/ledger_tool_call_index_shape_smoke.py

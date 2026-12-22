@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO, cast
 
-from .codex_common import _without_parent_runtime_env  # pyright: ignore[reportPrivateUsage]
+from .codex_common import CODEX_AUTO_COMPACT_TOKEN_LIMIT, _without_parent_runtime_env  # pyright: ignore[reportPrivateUsage]
 from .operator_repository_mapping import OperatorRepositoryTarget, resolve_repository_target
 from .solet_cli import expose_worker_cli
 
@@ -150,6 +150,8 @@ def _codex_argv(spec: LaunchSpec) -> list[str]:
     owned = [
         "-c",
         f"mcp_servers.{spec.solet}.enabled=false",
+        "-c",
+        f"model_auto_compact_token_limit={CODEX_AUTO_COMPACT_TOKEN_LIMIT}",
         "--cd",
         str(spec.cwd.resolve()),
     ]

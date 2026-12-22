@@ -1,21 +1,24 @@
 #!/usr/bin/env python3
-"""Bounded, read-only peer-inbox and principle-statement observation for SessionStart.
+"""Bounded, read-only peer-inbox and ruling-article observation for SessionStart.
 
 Python 3.13. No session claims, display acknowledgements, files or register
-writes. The principle statement is read from the solet's own knowledge-base file, and through its bridge only when no
-file is found; the inbox is read through the bridge. Failures are context,
+writes. Ruling articles are read from the solet's local collection. Without a collection, the seed statement is read
+from its local file or through the bridge; the inbox is read through the bridge. Failures are context,
 never an empty-state assertion or startup veto. It answers startup, resume, clear and compact.
 """
 
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import time
+from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -27,21 +30,45 @@ from typing import Any
 # timeout drops the principles from the session start, which is why the file comes first.
 READ_SECONDS = 3.5
 INBOX_BYTES = 1000
-# The host limits one additionalContext string to 10,000 characters; the principle text, the inbox line and the
-# label together stay under it with this cap.
-PRINCIPLE_BYTES = 8000
+# The host measures the complete additionalContext string in UTF-16 code units.
+HOST_CONTEXT_UNITS = 10_000
+_HOST_OVERFLOW = "SessionStart host limit exceeded; some context was omitted.\n"
 # After a compaction the host runs SessionStart again with source "compact"; the hook answers it as it answers a start, so the
 # principle statement is in the session's context again. Any other source gets no output.
 ACTIVATION_SOURCES = frozenset({"startup", "resume", "clear", "compact"})
 HORIZON = "1970-01-01T00:00:00Z"
 INBOX_PROCESS = "plugin::agent_messaging_plugin::peer_inbox"
 PRINCIPLE_PROCESS = "service_interface::knowledge_service::read_file"
-PRINCIPLE_ARGUMENTS = {"name": "ananta_platform", "path": "24_operator_communication/principles_statement.md"}
+PRINCIPLE_ARGUMENTS = {
+    "name": "ananta_platform",
+    "path": "24_operator_communication/principles_statement.md",
+}
 STATEMENT_FILE = Path("ananta/knowledge_bases", PRINCIPLE_ARGUMENTS["name"], PRINCIPLE_ARGUMENTS["path"])  # where a solet keeps the article, under its root
 PRINCIPLE_HEADING = "## Approved statement"
 PRINCIPLE_LABEL = "Principles (this solet's knowledge base, ananta_platform/24_operator_communication/principles_statement.md):"
-PRINCIPLE_CLIPPED = f"Principles clipped at {PRINCIPLE_BYTES} bytes: the article is longer."
+PRINCIPLE_CLIPPED = "Principles clipped to fit the SessionStart host limit."
 _MARKDOWN_HEADING = re.compile(r"#{1,6}\s")
+
+RULING_DIRECTORY = STATEMENT_FILE.parent.parent / "principles"
+RULING_BEGIN = "BEGIN RULING"
+RULING_END = "END RULING"
+RULING_UNAVAILABLE = "Ruling articles unavailable"
+_CANONICAL_RULING_ID = re.compile(r"rul_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+_NO_RULING_COLLECTION = f"{RULING_UNAVAILABLE} (no collection directory)."
+_RULING_MARKER = re.compile(r"^(BEGIN RULING|END RULING)\r?$", re.MULTILINE)
+_RULING_METADATA = (
+    r"ADDED|COMPANIONS?|CONTEXT|COVERAGE|DEFINITION|DRAFT PURPOSE|DRAFT WORDING|EARLIER(?: USER WORDS)?|"
+    r"INSTANCE|ITS PARTS|RENAMED|SOURCE|SPLIT|STATEMENT|STORY|THE SAME USER, MINUTES EARLIER|"
+    r"USER'S WORDS|USER WORDS THAT LED TO IT"
+)
+# The marked body is verbatim. Historical attribution headings include qualified period and comma forms.
+_RULING_FIELD = re.compile(
+    r"^(?:(PRINCIPLE(?=(?: \(USER\b.*\))?:)|PURPOSE(?=:))"
+    rf"|(?:{_RULING_METADATA})(?::| \(.*\)(?::|\.(?=[ \t]|$)))"
+    r"|(?:ITS PARTS|SOURCE) \(.*\), [^:]+:|THE SAME USER, MINUTES EARLIER, [^:]+:"
+    rf"|#{{1,6}}[ \t]+(?:{_RULING_METADATA}):?(?:[ \t]+#+)?[ \t]*$)"
+)
+_PRINCIPLE_FIELD = re.compile(r"^PRINCIPLE(?: \(USER\b.*\))?:[ \t]*")
 
 
 class ContextReadError(Exception):
@@ -108,21 +135,22 @@ def _approved_statement(article: str) -> str:
     return text
 
 
-def _clipped(text: str) -> tuple[str, bool]:
-    """``text`` within PRINCIPLE_BYTES at a whole-line boundary; one line longer than the cap is cut by bytes."""
-    if len(text.encode("utf-8")) <= PRINCIPLE_BYTES:
-        return text, False
+def _utf16_units(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _clip_statement(text: str, units: int) -> str:
+    """Keep whole lines when possible, or a whole-code-point prefix of a long first line."""
     kept: list[str] = []
-    size = 0
     for line in text.split("\n"):
-        added = len(line.encode("utf-8")) + (1 if kept else 0)
-        if size + added > PRINCIPLE_BYTES:
+        size = _utf16_units(line) + bool(kept)
+        if size > units:
             break
         kept.append(line)
-        size += added
+        units -= size
     if kept:
-        return "\n".join(kept), True
-    return text.encode("utf-8")[:PRINCIPLE_BYTES].decode("utf-8", errors="ignore"), True
+        return "\n".join(kept)
+    return text.encode("utf-16-le")[: units * 2].decode("utf-16-le", errors="ignore")
 
 
 def _bridge_root() -> Path | None:
@@ -131,7 +159,10 @@ def _bridge_root() -> Path | None:
     if os.sep in bridge:
         located: Path | None = Path(bridge)
     else:  # a bare name is the first PATH directory that holds a file of that name
-        located = next((Path(directory) / bridge for directory in os.environ.get("PATH", "").split(os.pathsep) if directory and (Path(directory) / bridge).is_file()), None)
+        located = next(
+            (Path(directory) / bridge for directory in os.environ.get("PATH", "").split(os.pathsep) if directory and (Path(directory) / bridge).is_file()),
+            None,
+        )
     if located is None:
         return None
     parents = located.resolve().parents
@@ -166,13 +197,183 @@ def _bridge_article(timeout: float) -> str:
     return _text(result.get("content"))
 
 
+def _ruling_paths() -> list[Path] | None:
+    """Select one local collection before enumeration, retaining its read failure."""
+    for root in _statement_roots():
+        directory = root / RULING_DIRECTORY
+        try:
+            mode = directory.stat().st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        if stat.S_ISDIR(mode):
+            return sorted(path for path in directory.iterdir() if path.match("rul_*.md"))
+    return None
+
+
+def _ruling_span(article: str) -> tuple[str, str]:
+    markers = list(_RULING_MARKER.finditer(article))
+    if [marker[1] for marker in markers] != [RULING_BEGIN, RULING_END]:
+        raise ContextReadError("StaleRuling")
+    begin, end = markers
+    # Only the framing newlines are excluded. In particular, hash the original CRLF bytes if present.
+    span = article[begin.end() + 1 : end.start()].removesuffix("\n").removesuffix("\r")
+    record = article[: begin.start()] + article[end.end() :]
+    return record, span
+
+
+def _check_ruling_record(record: str, ruling_id: str, span: str) -> None:
+    expected = {
+        "Ruling": ruling_id,
+        "Ruling SHA-256": hashlib.sha256(span.encode("utf-8")).hexdigest(),
+    }
+    for field, value in expected.items():
+        values = re.findall(rf"^{re.escape(field)}:[ \t]*(.*)$", record, re.MULTILINE)
+        if values and [item.rstrip() for item in values] != [value]:
+            raise ContextReadError("StaleRuling")
+
+
+def _ruling_fields(span: str) -> dict[str, list[str]]:
+    fields: dict[str, list[str]] = {}
+    current: list[str] | None = None
+    for line in span.splitlines():
+        boundary = _RULING_FIELD.match(line)
+        if boundary:
+            current = None
+            field = boundary[1]
+            if field in {"PRINCIPLE", "PURPOSE"}:
+                heading = _PRINCIPLE_FIELD.match(line) if field == "PRINCIPLE" else re.match(r"^PURPOSE:[ \t]*", line)
+                if heading is None or field in fields:
+                    raise ContextReadError("StaleRuling")
+                current = fields[field] = [line[heading.end() :]]
+        elif current is not None:
+            current.append(line)
+    return fields
+
+
+def _ruling_entry(path: Path, heading: str) -> str:
+    if not re.fullmatch(r"rul_[a-zA-Z0-9_-]+", path.stem):
+        raise ContextReadError("StaleRuling")
+    record, span = _ruling_span(path.read_bytes().decode("utf-8"))
+    _check_ruling_record(record, path.stem, span)
+    fields = {field: "\n".join(lines).strip() for field, lines in _ruling_fields(span).items()}
+    if not fields.get("PRINCIPLE") or not all(fields.values()):
+        raise ContextReadError("StaleRuling")
+    return "\n".join(
+        [
+            f"Ruling: {heading}",
+            *(f"{field}: {fields[field]}" for field in ("PRINCIPLE", "PURPOSE") if field in fields),
+        ]
+    )
+
+
+def _ruling_omission(omissions: dict[str, tuple[int, str]], reason: str, path: Path) -> None:
+    example = re.sub(r"[^a-zA-Z0-9_-]", "?", path.stem[:44])
+    count, first = omissions.get(reason, (0, example))
+    omissions[reason] = (count + 1, first)
+
+
+def _ruling_section(entries: list[str]) -> str:
+    return f"{RULING_BEGIN}\n" + "\n\n".join(entries) + f"\n{RULING_END}"
+
+
+def _fit_rulings(entries: list[str], advisory: str) -> str:
+    full = _ruling_section(entries + ([advisory] if advisory else []))
+    if _utf16_units(full) <= HOST_CONTEXT_UNITS:
+        return full
+
+    def summary(omitted: int) -> str:
+        overflow = f"Ruling articles truncated: {omitted}"
+        return f"{overflow}; {advisory}" if advisory else overflow
+
+    kept: list[str] = []
+    size = _utf16_units(_HOST_OVERFLOW + _ruling_section([]))
+    for entry in entries:
+        entry_size = _utf16_units(entry) + 2  # includes the separator before the summary
+        remaining = len(entries) - len(kept) - 1
+        if size + entry_size + _utf16_units(summary(remaining)) <= HOST_CONTEXT_UNITS:
+            kept.append(entry)
+            size += entry_size
+    return _HOST_OVERFLOW + _ruling_section([*kept, summary(len(entries) - len(kept))])
+
+
+def _ruling_heading(ruling_id: str, prefixes: Counter[str]) -> str:
+    short = ruling_id[:12]
+    return short if _CANONICAL_RULING_ID.fullmatch(ruling_id) and prefixes[short] == 1 else ruling_id
+
+
+def _read_rulings(paths: list[Path]) -> str:
+    prefixes = Counter(path.stem[:12] for path in paths)
+    entries: list[str] = []
+    omissions: dict[str, tuple[int, str]] = {}
+    for path in paths:
+        try:
+            if not stat.S_ISREG(path.lstat().st_mode):
+                continue
+            entries.append(_ruling_entry(path, _ruling_heading(path.stem, prefixes)))
+        except (OSError, UnicodeError):
+            _ruling_omission(omissions, "Ruling article unreadable", path)
+        except ContextReadError:
+            _ruling_omission(omissions, "Ruling article stale", path)
+    advisory = "; ".join(f"{reason}: {count} (e.g. {example})" for reason, (count, example) in sorted(omissions.items()))
+    if not entries and not advisory:
+        advisory = f"{RULING_UNAVAILABLE} (empty collection)."
+    return _fit_rulings(entries, advisory)
+
+
 def principles_context(timeout: float) -> str:
-    """The solet's own principle statement: from its knowledge-base file on disk, which no host load can slow, and through its bridge within ``timeout`` only when no such file is found."""
+    """Read local ruling articles, using the seed statement only when no collection exists."""
+    try:
+        paths = _ruling_paths()
+    except OSError:
+        return _ruling_section(["Ruling article unreadable: 1 (collection)."])
+    if paths is not None:
+        return _read_rulings(paths)
+    legacy = _observe(lambda: _legacy_statement(timeout), "Principles")
+    return f"{_NO_RULING_COLLECTION}\n{legacy}"
+
+
+def _legacy_statement(timeout: float) -> str:
     path = _statement_file()
     article = path.read_text(encoding="utf-8") if path is not None else _bridge_article(timeout)
-    text, clipped = _clipped(_approved_statement(article))
-    block = f"{PRINCIPLE_LABEL}\n{text}"
-    return f"{block}\n{PRINCIPLE_CLIPPED}" if clipped else block
+    _utf16_units(article)
+    return f"{PRINCIPLE_LABEL}\n{_approved_statement(article)}"
+
+
+def _fit_legacy_statement(principles: str) -> str:
+    prefix = f"{_NO_RULING_COLLECTION}\n{PRINCIPLE_LABEL}\n"
+    suffix = f"\n{PRINCIPLE_CLIPPED}"
+    room = HOST_CONTEXT_UNITS - _utf16_units(_HOST_OVERFLOW + prefix + suffix)
+    return _HOST_OVERFLOW + prefix + _clip_statement(principles.removeprefix(prefix), room) + suffix
+
+
+def _fit_optional_lines(optional_lines: list[str], units: int) -> list[str]:
+    kept: list[str] = []
+    for line in optional_lines:
+        if line and units + (size := _utf16_units(line) + 1) <= HOST_CONTEXT_UNITS:
+            kept.append(line)
+            units += size
+    return kept
+
+
+def _fit_context(principles: str, optional_lines: list[str]) -> tuple[str, str]:
+    if _utf16_units(principles) > HOST_CONTEXT_UNITS:
+        principles = _fit_legacy_statement(principles)
+    body = principles.removeprefix(_HOST_OVERFLOW)
+    warning = _HOST_OVERFLOW if body != principles else ""
+    system_message = ""
+    units = _utf16_units(principles)
+    if not warning:
+        room = HOST_CONTEXT_UNITS - units
+        optional_units = sum(_utf16_units(line) + 1 for line in optional_lines if line)
+        if room < optional_units:
+            warning_units = _utf16_units(_HOST_OVERFLOW)
+            if warning_units <= room:
+                warning = _HOST_OVERFLOW
+                units += warning_units
+            else:
+                system_message = _HOST_OVERFLOW.rstrip("\n")
+    kept = _fit_optional_lines(optional_lines, units)
+    return warning + "\n".join([*kept, body]), system_message
 
 
 def _page(arguments: dict[str, object], timeout: float, instance: str) -> dict[str, Any]:
@@ -309,19 +510,18 @@ def main() -> int:
         return 0
     if event.get("source", "startup") not in ACTIVATION_SOURCES:
         return 0
-    principles = _observe(lambda: principles_context(READ_SECONDS), "Principles")  # first: in hand before the one read that can stall
+    principles = _observe(lambda: principles_context(READ_SECONDS), "Principles")  # read before the inbox can stall
     inbox = _observe(lambda: inbox_context(READ_SECONDS), "peer_inbox count")
-    context = "\n".join((inbox, principles))
-    print(
-        _encode(
-            {
-                "hookSpecificOutput": {
-                    "hookEventName": "SessionStart",
-                    "additionalContext": context,
-                }
-            }
-        )
-    )
+    context, system_message = _fit_context(principles, [inbox])
+    output: dict[str, object] = {
+        "hookSpecificOutput": {
+            "hookEventName": "SessionStart",
+            "additionalContext": context,
+        }
+    }
+    if system_message:
+        output["systemMessage"] = system_message
+    print(_encode(output))
     return 0
 
 

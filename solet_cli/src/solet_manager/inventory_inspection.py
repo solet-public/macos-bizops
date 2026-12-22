@@ -77,6 +77,16 @@ def _enrolled(record: InstanceInventoryRecordV2, target: TargetFilesystemIdentit
     }
 
 
+def matching_enrolled_instance(check: InspectionCheck) -> dict[str, JsonValue] | None:
+    """Return the matching enrollment only when the inspected inventory has exactly one."""
+    observed = check.observed
+    entries = observed.get("enrolled_instances") if isinstance(observed, dict) else None
+    if not isinstance(entries, list):
+        return None
+    matches = [entry for entry in entries if isinstance(entry, dict) and entry.get("target_identity_matches") is True]
+    return matches[0] if len(matches) == 1 else None
+
+
 def inventory_check(paths: ManagerPaths, tracker: InspectionEffectTracker, target: TargetFilesystemIdentity | None) -> InspectionCheck:
     """Absence of the create registry never conceals an enrolled maintenance row."""
     tracker.record_resource_read("manager_inventory")

@@ -9,11 +9,13 @@ import shlex
 import shutil
 import subprocess
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .codex_app_server import _CODE_MODE_HOST_PROBE_SECONDS, CodexAppServerHostDriver
+from .accepted_turn_record import AcceptedTurnRecordMixin, launch_time, record_launch
+from .codex_app_server import _CODE_MODE_HOST_PROBE_SECONDS, _codex_config_remedies
 from .codex_common import (
     _ANSI_ESCAPE_RE,
     _CODEX_AGENT_ID,
@@ -27,6 +29,7 @@ from .codex_common import (
     _codex_home,
     _command_succeeded,
     _identity_env,
+    _managed_codex_path,
     _read_codex_config,
     _refuse_claude_provider_overlay,
     _toml_string,
@@ -37,6 +40,7 @@ from .composer_preservation import (
     ComposerTransaction,
     DrainReceipt,
     TmuxComposerPort,
+    exact_draft,
     pane_lock,
     placeholder_shown,
 )
@@ -53,16 +57,34 @@ from .tmux_adapter import (
     DEFAULT_PANE_HEIGHT,
     DEFAULT_PANE_WIDTH,
     _emit_role_tag_path,
+    _launch_prompt_args,
     _parse_tmux_version,
     _sanitize_session_name,
     _sigterm_then_kill_process_group,
 )
+from .tmux_launch_fault import tmux_fault_text
 from .tmux_target import pane_target, session_target
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Generator, Mapping
 
 logger = logging.getLogger(__name__)
+_IDLE_ONLY_DELIVERY = ContextVar("codex_idle_only_delivery", default=False)
+# Leave room for tmux's framing within its 16 KiB direct command message.
+_TMUX_DIRECT_LAUNCH_LIMIT = 16_000
+_TMUX_CONFIG_ESCAPES = str.maketrans(
+    {"\\": r"\\", '"': r"\"", "$": r"\$", "~": r"\176", "\n": r"\n", "\r": r"\r", "\t": r"\t"},
+)
+
+
+@contextlib.contextmanager
+def codex_idle_only_delivery(enabled: bool) -> Generator[None]:
+    """Restrict one synchronous Codex delivery to a positively empty pane."""
+    token = _IDLE_ONLY_DELIVERY.set(enabled)
+    try:
+        yield
+    finally:
+        _IDLE_ONLY_DELIVERY.reset(token)
 
 
 def _resolve_host_binary(explicit: str | None, name: str) -> str:
@@ -112,6 +134,7 @@ class _CodexTmuxDriverChannel:
         self._stable_samples = stable_samples
         self._verify_timeout_seconds = verify_timeout_seconds
         self._composed: str | None = None
+        self._inserted: str | None = None
 
     convention = TMUX_CODEX_SUBMIT_CONVENTION
 
@@ -135,8 +158,10 @@ class _CodexTmuxDriverChannel:
                     f"tmux literal send failed for Codex session {self._session!r}",
                 )
             self._composed = self._wait_until_stable(baseline)
+            self._inserted = text
         except DriverChannelSendError as exc:
             self._composed = None
+            self._inserted = None
             rollback_detail = self._rollback_failed_insert(text)
             if rollback_detail is None:
                 raise
@@ -147,17 +172,31 @@ class _CodexTmuxDriverChannel:
     def submit(self) -> None:
         from .session_hosts import DriverChannelSendError  # noqa: PLC0415
 
-        if self._composed is None:
+        if self._composed is None or self._inserted is None:
             raise DriverChannelSendError("Codex tmux submit called before a successful insert")
-        if self._submit_and_observe_change(self._composed):
+        if placeholder_shown(self._composed):
+            self._composed = self._inserted = None
+            raise DriverChannelSendError(f"Codex tmux session {self._session!r} submission unconfirmed; the staged composer was empty.")
+        port = TmuxComposerPort(self._run_composer, self._tmux_bin, self._session)
+        before = port.facts()
+        if self._submit_and_observe_change(port, None if before is None else before.pane_key):
+            self._composed = self._inserted = None
             return
-        # A same-burst Enter can be absorbed by the TUI.  One separately
-        # timed retry is allowed; two no-op Enters are evidence of no pickup.
-        if self._submit_and_observe_change(self._composed):
+        if before is not None and self._retry_owned_draft(port, before.pane_key, self._inserted):
+            self._composed = self._inserted = None
             return
+        self._composed = self._inserted = None
         raise DriverChannelSendError(
-            f"Codex tmux session {self._session!r} showed no styled pane-state change after two separate Enter submissions; refusing to call ghost/composed text a delivered turn.",
+            f"Codex tmux session {self._session!r} submission unconfirmed; no positively cleared composer was observed.",
         )
+
+    def _retry_owned_draft(self, port: TmuxComposerPort, pane_key: str, text: str) -> bool:
+        view = port.observe()
+        if view is None or pane_key != view.facts.pane_key or self._drain_busy(view.visible):
+            return False
+        if "\n" in text or view.facts.cursor_x >= view.facts.width or exact_draft(view) != text:
+            return False
+        return self._submit_and_observe_change(port, pane_key)
 
     def send(self, text: str) -> None:
         self.insert(text)
@@ -188,6 +227,8 @@ class _CodexTmuxDriverChannel:
             current = port.facts()
             if current is None or current.pane_key != facts.pane_key:
                 return DrainReceipt("pending_retargeted")
+            if _IDLE_ONLY_DELIVERY.get():
+                return self._drain_idle_only(text)
             return self._drain_serialized(text, port)
         finally:
             lock.release()
@@ -208,6 +249,18 @@ class _CodexTmuxDriverChannel:
                 poll_seconds=self._poll_interval_seconds,
                 timeout_seconds=self._verify_timeout_seconds,
             ).run(text)
+        return self._drain_empty_composer(text, current)
+
+    def _drain_idle_only(self, text: str) -> DrainReceipt:
+        current = self._capture_styled()
+        pending = self._empty_drain_state(current)
+        if pending == "pending_composer":
+            return DrainReceipt("pending_composer_unknown", "unchanged")
+        if pending is not None:
+            return DrainReceipt(pending)
+        return self._drain_empty_composer(text, current)
+
+    def _drain_empty_composer(self, text: str, current: str | None) -> DrainReceipt:
         pending = self._prepare_empty_drain_composer(current) or self._paste_drain_notice(text)
         return DrainReceipt(pending or self._submit_drain_notice(text))
 
@@ -351,8 +404,8 @@ class _CodexTmuxDriverChannel:
             from .session_hosts import DriverChannelSendError  # noqa: PLC0415
 
             raise DriverChannelSendError(
-                f"tmux command failed for Codex session {self._session!r}: {exc}",
-            ) from exc
+                f"tmux command failed for Codex session {self._session!r}: {tmux_fault_text(exc)}",
+            ) from None
 
     def _capture_styled(self) -> str | None:
         result = self._run(
@@ -530,7 +583,7 @@ class _CodexTmuxDriverChannel:
             return False
         return self._active_composer_text(styled) == text
 
-    def _submit_and_observe_change(self, composed: str) -> bool:
+    def _submit_and_observe_change(self, port: TmuxComposerPort, pane_key: str | None) -> bool:
         submit_value = self.convention.submit_value
         if submit_value is None:
             raise RuntimeError("Codex tmux convention has no terminal submit value")
@@ -542,13 +595,15 @@ class _CodexTmuxDriverChannel:
         deadline = self._now_fn() + self._verify_timeout_seconds
         while self._now_fn() <= deadline:
             current = self._capture_styled()
-            if current is not None and current != composed and self._visible_text(current) != self._visible_text(composed):
-                return True
+            if current is not None and placeholder_shown(current) and pane_key is not None:
+                facts = port.facts()
+                if facts is not None and facts.pane_key == pane_key:
+                    return True
             self._sleep_fn(self._poll_interval_seconds)
         return False
 
 
-class CodexTmuxHostDriver:
+class CodexTmuxHostDriver(AcceptedTurnRecordMixin):
     """The ``("codex", "tmux")`` swap-durable interactive driver."""
 
     def __init__(
@@ -572,10 +627,9 @@ class CodexTmuxHostDriver:
         self._tmux_bin = _resolve_host_binary(tmux_bin, "tmux")
         # R11 (2026-08-17): UNRESOLVED override; resolved per read by the
         # `_solet_bin` property. See resolve_solet_bin's own note.
-        self._python_executable = python_executable
         self._cli_resolver = WakeCliResolver(
             solet_bin,
-            python_executable=self._python_executable,
+            python_executable=python_executable,
         )
         self._solet_name = solet_name if solet_name is not None else os.environ.get("SOLET_NAME", "")
         self._codex_home = _codex_home(codex_home)
@@ -609,16 +663,17 @@ class CodexTmuxHostDriver:
         return str(spec.get("transport") or "") or self._transport or "watch"
 
     def verify_config(self, *, transport: str | None = None) -> list[str]:
-        base = CodexAppServerHostDriver(
+        return self._verify_config(transport if transport is not None else (self._transport or "watch"), self._solet_bin)
+
+    def _verify_config(self, transport: str, solet_bin: str) -> list[str]:
+        base = _codex_config_remedies(
             codex_bin=self._codex_bin,
-            solet_bin=self._solet_bin,
+            config_path=self._config_path,
             solet_name=self._solet_name,
-            codex_home=self._codex_home,
-            cwd=self._cwd,
-            python_executable=self._python_executable,
-            transport=self._transport,
+            solet_bin=solet_bin,
+            transport=transport,
             code_mode_probe_seconds=self._code_mode_probe_seconds,
-        ).verify_config(transport=transport)
+        )
         if not (self._tmux_bin and os.access(self._tmux_bin, os.X_OK)):
             base.append("no executable tmux binary found — install tmux>=3.3.")
             return base
@@ -646,16 +701,31 @@ class CodexTmuxHostDriver:
             "topology": "detached-pty",
             "inspectable_via": ["tmux", "codex_thread", "transcript"],
             "driver_channel": "verified-send-keys",
+            "first_turn_on_launch": True,
         }
 
     def spawn(self, spec: Mapping[str, object]) -> str:
+        from .session_hosts import HostCannotSpawnError  # noqa: PLC0415
+
         _refuse_claude_provider_overlay(spec)
-        transport = self._resolve_transport(spec)
-        self._require_ready(transport)
         identity = self._spawn_identity(spec)
+        solet_bin = self._solet_bin
+        worker_cli_path = _managed_codex_path(solet_bin, self._codex_bin)
+        transport = self._resolve_transport(spec)
+        remedies = self._verify_config(transport, solet_bin)
+        if remedies:
+            raise HostCannotSpawnError("; ".join(remedies))
         cwd = resolve_workspace(spec.get("workspace"), self._cwd)
-        env = self._spawn_env(identity, transport, cwd)
-        codex_cmd = self._codex_command(spec, identity, transport, cwd)
+        env = _identity_env(
+            agent_instance_id=identity.agent_instance_id,
+            agent_session_id=identity.agent_session_id,
+            label=identity.label,
+            solet_name=self._solet_name,
+            solet_bin=solet_bin,
+            worker_cli_path=worker_cli_path,
+            transport=transport,
+        )
+        codex_cmd = self._codex_command(spec, identity, transport, cwd, solet_bin=solet_bin, worker_cli_path=worker_cli_path)
         if self._solet_name:
             solet_segment = f"{self._solet_name}-"
         else:
@@ -668,33 +738,35 @@ class CodexTmuxHostDriver:
                 codex_cmd,
                 label=identity.label,
                 transport=transport,
+                solet_bin=solet_bin,
+                worker_cli_path=worker_cli_path,
             ),
             env=env,
             cwd=cwd,
         )
+        launched_at = launch_time()
         self._launch_tmux(command)
+        record_launch(identity.agent_instance_id, session_name, "codex", cwd, launched_at)
         self._run_fn(
             [self._tmux_bin, "set", "-g", "allow-passthrough", "on"],
             capture_output=True,
             text=True,
             timeout=5,
         )
-        arm_session_closed_notice(tmux=[self._tmux_bin], run_fn=self._run_fn, solet_name=self._solet_name, solet_bin=self._solet_bin)
+        arm_session_closed_notice(
+            tmux=[self._tmux_bin],
+            run_fn=self._run_fn,
+            solet_name=self._solet_name,
+            solet_bin=solet_bin,
+        )
         return session_name
-
-    def _require_ready(self, transport: str) -> None:
-        from .session_hosts import HostCannotSpawnError  # noqa: PLC0415
-
-        remedies = self.verify_config(transport=transport)
-        if remedies:
-            raise HostCannotSpawnError("; ".join(remedies))
 
     @staticmethod
     def _spawn_identity(spec: Mapping[str, object]) -> _TmuxSpawnIdentity:
         from .session_hosts import HostCannotSpawnError  # noqa: PLC0415
 
         agent_instance_id = str(spec.get("agent_instance_id") or "")
-        if not agent_instance_id:
+        if not agent_instance_id.strip():
             raise HostCannotSpawnError("spawn spec is missing agent_instance_id for Codex tmux.")
         return _TmuxSpawnIdentity(
             agent_instance_id=agent_instance_id,
@@ -702,28 +774,15 @@ class CodexTmuxHostDriver:
             label=(str(spec.get("local_name") or "") or str(spec.get("label") or "") or agent_instance_id),
         )
 
-    def _spawn_env(
-        self,
-        identity: _TmuxSpawnIdentity,
-        transport: str,
-        cwd: Path | None = None,
-    ) -> dict[str, str]:
-        env = _identity_env(
-            agent_instance_id=identity.agent_instance_id,
-            agent_session_id=identity.agent_session_id,
-            label=identity.label,
-            solet_name=self._solet_name,
-            solet_bin=self._solet_bin,
-            transport=transport,
-        )
-        return env
-
     def _codex_command(
         self,
         spec: Mapping[str, object],
         identity: _TmuxSpawnIdentity,
         transport: str,
         cwd: Path | None = None,
+        *,
+        solet_bin: str,
+        worker_cli_path: str,
     ) -> list[str]:
         config = _read_codex_config(self._config_path)
         overrides = _codex_config_overrides(
@@ -733,11 +792,15 @@ class CodexTmuxHostDriver:
             agent_instance_id=identity.agent_instance_id,
             agent_session_id=identity.agent_session_id,
             label=identity.label,
-            solet_bin=self._solet_bin,
+            solet_bin=solet_bin,
+            worker_cli_path=worker_cli_path,
         )
         effort = str(spec.get("effort") or "")
         if effort:
             overrides.append(f"model_reasoning_effort={_toml_string(effort)}")
+        if cwd is not None and spec.get("supplier_workspace") == cwd:
+            # The inline table keeps dots in the absolute path literal to Codex.
+            overrides.append(f'projects={{{_toml_string(str(cwd))}={{trust_level="trusted"}}}}')
         codex_cmd = [
             self._codex_bin,
             "--dangerously-bypass-approvals-and-sandbox",
@@ -750,7 +813,7 @@ class CodexTmuxHostDriver:
             codex_cmd += ["-m", model]
         for override in overrides:
             codex_cmd += ["-c", override]
-        return codex_cmd
+        return [*codex_cmd, *_launch_prompt_args(spec)]
 
     def _new_session_command(
         self,
@@ -784,30 +847,52 @@ class CodexTmuxHostDriver:
                 "PYTHONPATH",
             }:
                 new_session_cmd += ["-e", f"{key}={value}"]
-        new_session_cmd += ["-c", str(cwd or self._cwd), "sh", "-c", pane_command]
+        new_session_cmd += ["-c", str(cwd or self._cwd), "/bin/sh", "-c", pane_command]
         return new_session_cmd
 
     def _launch_tmux(self, new_session_cmd: list[str]) -> None:
         from .session_hosts import HostCannotSpawnError  # noqa: PLC0415
 
+        if any("\0" in arg for arg in new_session_cmd):
+            raise HostCannotSpawnError("tmux launch arguments cannot contain NUL")
+        packed_bytes = sum(len(os.fsencode(arg)) + 1 for arg in new_session_cmd[1:])
+        operation = "new-session"
+        command = new_session_cmd
+        source_input = None
+        if packed_bytes >= _TMUX_DIRECT_LAUNCH_LIMIT:
+            # tmux config consumes literal line breaks and expands variables.
+            # Encode that layer separately from the pane command's shell quoting.
+            operation = "source-file"
+            command = [self._tmux_bin, "start-server", ";", "source-file", "-"]
+            source_args = (f'"{arg.translate(_TMUX_CONFIG_ESCAPES)}"' for arg in new_session_cmd[1:])
+            source_input = " ".join(source_args) + "\n"
+            logger.info("Codex tmux launch uses source-file stdin for %d packed bytes", packed_bytes)
         try:
             result = self._run_fn(
-                new_session_cmd,
+                command,
+                input=source_input,
                 capture_output=True,
                 text=True,
                 timeout=15,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
-            raise HostCannotSpawnError(f"tmux new-session raised: {exc}") from exc
+            raise HostCannotSpawnError(f"tmux {operation} raised: {tmux_fault_text(exc)}") from None
         if not _command_succeeded(result):
-            raise HostCannotSpawnError(
-                f"tmux new-session failed: {getattr(result, 'stderr', '')}",
-            )
+            raise HostCannotSpawnError(f"tmux {operation} failed (exit {result.returncode})")
 
-    def _pane_command(self, codex_cmd: list[str], *, label: str, transport: str) -> str:
+    def _pane_command(
+        self,
+        codex_cmd: list[str],
+        *,
+        label: str,
+        transport: str,
+        solet_bin: str,
+        worker_cli_path: str,
+    ) -> str:
         emit = _emit_role_tag_path()
         parts = [
-            f"sh {shlex.quote(str(emit))} {shlex.quote(label)}; " if emit.exists() else "",
+            f"/bin/sh {shlex.quote(str(emit))} {shlex.quote(label)}; " if emit.exists() else "",
+            f"export PATH={shlex.quote(worker_cli_path)}; ",
         ]
         if transport == "watch":
             # CDX-06 (2026-08-24): the spool is RE-ARMED. It was disabled by
@@ -824,7 +909,7 @@ class CodexTmuxHostDriver:
             watch_cmd = shlex.join(
                 _without_parent_runtime_env(
                     [
-                        self._solet_bin,
+                        solet_bin,
                         "watch",
                         "--agent-id",
                         _CODEX_AGENT_ID,

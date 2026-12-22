@@ -224,6 +224,7 @@ def close_refresh_run(
     sources_ok: list[str],
     note: str | None,
     sources_failed: list[str] | None = None,
+    intelligence_index_version: float | None = None,
 ) -> None:
     updates: dict[str, Any] = {
         "finished_at": _now_iso(),
@@ -233,6 +234,8 @@ def close_refresh_run(
         "note": note,
         **counts,
     }
+    if intelligence_index_version is not None:
+        updates["intelligence_index_version"] = intelligence_index_version
     require_completed(
         state.update_state(
             AGENT_ROLE_BINDING_NAMESPACE,

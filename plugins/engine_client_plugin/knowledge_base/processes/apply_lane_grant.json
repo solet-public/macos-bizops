@@ -1,0 +1,19 @@
+{
+  "process_key": "plugin::engine_client_plugin::apply_lane_grant",
+  "display_name": "Apply a lane grant to a workspace",
+  "description": "The developer solet applies effect grant E for request R from its engine. Parameters are request_id, grant_id, transmission_id, supplier_id, store_id, generation, repository_id, approved_https, commit and wire_pin. Under the per-grant lock in the allocation store it checks supplier, store and the current connection generation, then records workspace W, its resources and every Git child before any effect, fetches commit C from the approved HTTPS URL with the developer's own Git, and verifies HEAD equals C and origin equals that URL. A retry with the same grant resumes the recorded W. The returned workspace_path is a local path for the local caller only; it must not be forwarded over REACH or placed in any message to the engine.",
+  "embedding_description": "How does the developer solet apply an engine lane grant into one local workspace at the pinned commit? How is a duplicate or retried grant resumed instead of creating a second workspace, and how is an approved HTTPS source fetched and verified?",
+  "processor_policy_category": "edge",
+  "result_processor_customizations": {
+    "action_label": "Apply lane grant",
+    "result_type": "apply_lane_grant_result",
+    "result_description": "data.receipt is the typed receipt for E with state applied, failed, settled (a grant settled before apply) or journaled with reason child_running while an earlier Git child still runs. data.workspace_path is the local path of W when applied, for this solet's own native supply only. The receipt carries journal_version, supplier_id, store_id, generation, request_id, transmission_id, grant_id, repository_id, approved_https, commit, workspace_id, state, reason, claims (claim_id and state) and resources (kind, origin, state). It carries no local path, raw Git output or credential. A failed receipt's reason is unapproved_source (the developer's Git config rewrites the approved URL, so no connection was made), workspace_occupied, verify_failed, fetch_interrupted, or init_failed, resolve_failed, fetch_failed, checkout_failed or remote_failed for the Git step that failed.",
+    "presentation_guidance": "Show the grant, workspace_id, commit and state. Treat workspace_path as local.",
+    "output_action_guidance": "Pass workspace_path only to this solet's native session supply, then reserve the claim with reserve_lane_effect before launching."
+  },
+  "error_processor_customizations": {
+    "action_context": "Only the developer resolves W to a local path. The engine supplies typed identifiers, the approved HTTPS URL and commit C.",
+    "error_interpretation": "registration_pending: no registered connection. wrong_supplier, wrong_store, stale_generation: the grant is not for this registration. unexpected_fields, invalid_identifier, invalid_commit, unapproved_source: a malformed or leaking field. changed_pin: the grant was built against another reach.v1 wire module. grant_conflict: the same grant id arrived with different fields. grant_settled: settlement already fenced this grant. journal_unavailable: a local failure, logged on the developer host; retry later.",
+    "recovery_guidance": "Ask the engine for a fresh grant on the current registration; a repair of a failed grant needs a newly authorized grant. Read the receipt with read_lane_receipt before acting again. A refusal names a portable code only; the rejected value stays on this host."
+  }
+}

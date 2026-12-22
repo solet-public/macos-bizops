@@ -48,6 +48,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 # Preserve the existing global test surface and main() discovery.
 _attend_cases = importlib.import_module("_local_cli_attend_cases")
 globals().update({name: obj for name, obj in vars(_attend_cases).items() if name.startswith("test_")})
+_bounded_inbox_cases = importlib.import_module("_local_cli_bounded_inbox_cases")
+globals().update({name: obj for name, obj in vars(_bounded_inbox_cases).items() if name.startswith("test_")})
 
 from composer_tmux_fixture import report_tmux_unmeasured, tmux_missing
 

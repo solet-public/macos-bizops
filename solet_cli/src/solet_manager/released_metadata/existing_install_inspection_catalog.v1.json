@@ -2,7 +2,7 @@
   "schema_version": 1,
   "channels": [
     {
-      "anchor_table_sha256": "14bffe5c0ce17cab5426c6cec916cfc01df75abdb91e9751aad69e366f2da924",
+      "anchor_table_sha256": "982c072f4d1cb692bc91dad5693cd47f74a611ffb9f8afba2dd2a364e97f783e",
       "channel_id": "stable"
     }
   ]

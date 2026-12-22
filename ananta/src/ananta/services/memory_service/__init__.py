@@ -324,6 +324,9 @@ class MemoryService(BootstrappableServiceInterface, MemoryServiceInterface):
     def cleanup_orphaned_vectors(self, dry_run: bool = False, confirm: bool = False) -> dict[str, Any]:
         return self._get_backend().cleanup_orphaned_vectors(dry_run=dry_run, confirm=confirm)
 
+    def populate_memory_vectors(self, dry_run: bool = True, max_memories: int = 100) -> dict[str, Any]:
+        return self._get_backend().populate_memory_vectors(dry_run=dry_run, max_memories=max_memories)
+
     def reindex_orphaned_vectors(self) -> dict[str, Any]:
         return self._get_backend().reindex_orphaned_vectors()
 

@@ -24,7 +24,7 @@ if TYPE_CHECKING:
 LIST_SESSIONS_DEFAULT_LIMIT: Final = 50
 LIST_SESSIONS_MAX_LIMIT: Final = 250
 
-_FILTER_KEYS: Final = ("label", "host", "lifecycle_state")
+_FILTER_KEYS: Final = ("asker", "kind", "label", "host", "lifecycle_state")
 _LIVE_STATES: Final = (
     LIFECYCLE_SPAWNING,
     LIFECYCLE_LIVE,

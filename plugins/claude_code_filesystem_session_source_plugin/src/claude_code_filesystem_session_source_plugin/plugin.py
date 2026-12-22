@@ -355,7 +355,7 @@ class ClaudeCodeFilesystemSessionSourcePlugin(
                 event_type=EventType.MESSAGE,
                 role=_map_message_role(role_str),
                 content_text=_optional_str(payload.get("text")),
-                content_json=None,
+                content_json=_vendor_injected_marker(payload),
                 event_at=raw.event_at,
                 vendor_event_id=raw.vendor_event_id,
                 vendor_parent_event_id=raw.vendor_parent_event_id,
@@ -557,6 +557,7 @@ class ClaudeCodeFilesystemSessionSourcePlugin(
         except OSError as exc:
             raise ValueError(f"claude_code filesystem: cannot open {jsonl}: {exc}") from exc
         with handle:
+            offset = _start_offset(offset, os.fstat(handle.fileno()).st_size, jsonl)
             handle.seek(offset)
             while True:
                 line = handle.readline()
@@ -744,6 +745,17 @@ def _classify_session_path(
     return None
 
 
+def _start_offset(offset: int, size: int, jsonl: Path) -> int:
+    """A saved offset past the end cannot be a position in this file.
+
+    Re-read the file whole rather than pin the cursor past its end.
+    """
+    if offset <= size:
+        return offset
+    logger.warning("claude_code filesystem: offset %d beyond end %d of %s; reading from 0", offset, size, jsonl)
+    return 0
+
+
 def _augment_with_offset(event: RawSessionEvent, offset: int) -> RawSessionEvent:
     """Return a copy of ``event`` whose payload carries the post-line byte offset.
 
@@ -830,6 +842,18 @@ def _optional_str(value: object) -> str | None:
     if isinstance(value, str):
         return value
     return None
+
+
+def _vendor_injected_marker(payload: dict[str, object]) -> dict[str, Any] | None:
+    """Lift a parser marker on a MESSAGE payload into its ``content_json``.
+
+    The embedding writer uses the subtype. The notice kind or vendor origin preserves why the line was marked.
+    """
+    subtype = _optional_str(payload.get("subtype"))
+    if subtype == "platform_notice":
+        return {"subtype": subtype, "notice_kind": "delivery"} if payload.get("notice_kind") == "delivery" else None
+    origin_kind = _optional_str(payload.get("origin_kind"))
+    return {"subtype": subtype, "origin_kind": origin_kind} if subtype and origin_kind else None
 
 
 def _optional_dict(value: object) -> dict[str, Any] | None:

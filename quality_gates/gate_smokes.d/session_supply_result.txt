@@ -1,0 +1,11 @@
+# submit_session_output and read_session_supply, contract solet.session_supply.v1,
+# terminal half (frq_71a1ccc6, chg_9c9cb1d4): one immutable output or no_output fact
+# per session, settled only after the ledger ends it, and the orphan rule. Registered
+# in its own fragment per quality_gates/gate_smokes.txt's header (prb_ae6d81ea).
+#
+# R01 to R05 and R08 to R10 on in-memory state with a recording host driver. Offline.
+plugins/agent_messaging_plugin/tests/session_supply_result_smoke.py
+# R06 and R07 on private PostgreSQL: forced fact insert races in both directions with
+# every reply equal to the stored row, and the orphan proof, fence and residual cases.
+# Exits 77 (skipped, never a pass) without quality_gates/provision_test_pg.py --exec.
+plugins/agent_messaging_plugin/tests/session_supply_result_pg_smoke.py

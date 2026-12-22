@@ -6,22 +6,16 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import tomllib
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-# Hoisted to the runner-neutral module (2026-08-14, registration-loss RCA):
-# these were never Codex-specific, and every spawned CLAUDE worker needed the
-# identical treatment -- that asymmetry is what left Claude workers
-# unregistered. Aliased to the established private names so no Codex call site
-# moves; `resolve_solet_bin` is now imported from `solet_cli` directly by the
-# drivers that need it, since a re-export through here reads as ownership it
-# no longer has.
-from .solet_cli import expose_worker_cli as _expose_worker_cli
-from .solet_cli import worker_path as _worker_path
+from .solet_cli import managed_worker_path
 
 _CODEX_AGENT_ID = "codex"
+CODEX_AUTO_COMPACT_TOKEN_LIMIT = 150_000
 _COORDINATION_PLUGIN_PREFIX = "coordination-hooks@"
 _DEFAULT_RPC_TIMEOUT_SECONDS = 30.0
 _DEFAULT_TMUX_VERIFY_TIMEOUT_SECONDS = 10.0
@@ -146,16 +140,12 @@ def _coordination_plugin_enabled(config: Mapping[str, object]) -> bool:
     plugins = config.get("plugins")
     if not isinstance(plugins, Mapping):
         return False
-    return any(
-        str(name).startswith(_COORDINATION_PLUGIN_PREFIX)
-        and isinstance(settings, Mapping)
-        and settings.get("enabled") is True
-        for name, settings in plugins.items()
-    )
+    return any(str(name).startswith(_COORDINATION_PLUGIN_PREFIX) and isinstance(settings, Mapping) and settings.get("enabled") is True for name, settings in plugins.items())
 
 
 def _mcp_server_config(
-    config: Mapping[str, object], solet_name: str,
+    config: Mapping[str, object],
+    solet_name: str,
 ) -> Mapping[str, object] | None:
     servers = config.get("mcp_servers")
     if not isinstance(servers, Mapping):
@@ -164,20 +154,47 @@ def _mcp_server_config(
     return server if isinstance(server, Mapping) else None
 
 
+def _managed_codex_path(solet_bin: str, codex_bin: str) -> str:
+    from .session_hosts import HostCannotSpawnError  # noqa: PLC0415
+
+    # The installed SessionStart hook invokes bare node. Select it from the
+    # platform's executable directories before checking what the hook sees.
+    node_search = os.pathsep.join(("/usr/bin", "/bin", "/opt/homebrew/bin", "/usr/local/bin", str(Path.home() / ".local" / "bin")))
+    approved_node = shutil.which("node", path=node_search)
+    if approved_node is None:
+        raise HostCannotSpawnError("node_unavailable: install Node in a supported executable directory for Codex SessionStart.")
+    try:
+        path = managed_worker_path(solet_bin, codex_bin, platform_tools=(approved_node,))
+    except ValueError as exc:
+        raise HostCannotSpawnError(str(exc)) from exc
+    hook_node = shutil.which("node", path=path)
+    if hook_node is None:
+        raise HostCannotSpawnError("node_unavailable: Codex SessionStart cannot find node on the managed worker PATH.")
+    try:
+        same_node = os.path.samefile(approved_node, hook_node)
+    except OSError as exc:
+        raise HostCannotSpawnError(f"node_identity_unverified: cannot compare {approved_node!r} and {hook_node!r}: {exc}") from exc
+    if not same_node:
+        raise HostCannotSpawnError(f"node_shadowed_by_earlier_sibling: managed worker PATH resolves {hook_node!r}; approved Node is {approved_node!r}.")
+    return path
+
+
 def _identity_env(
-    *, agent_instance_id: str, agent_session_id: str, label: str,
-    solet_name: str, solet_bin: str, transport: str,
+    *,
+    agent_instance_id: str,
+    agent_session_id: str,
+    label: str,
+    solet_name: str,
+    solet_bin: str,
+    worker_cli_path: str,
+    transport: str,
 ) -> dict[str, str]:
     env = dict(os.environ)
     # A managed worker is a new logical Codex session, never a continuation of
     # the operator process that happened to launch it.  Claude-only provider
     # and host policy variables are equally outside the Codex runtime contract.
     for key in tuple(env):
-        if (
-            key == _CODEX_PARENT_SESSION_ENV
-            or key in _CLAUDE_ONLY_ENV_NAMES
-            or key.startswith(_CLAUDE_ONLY_ENV_PREFIXES)
-        ):
+        if key == _CODEX_PARENT_SESSION_ENV or key in _CLAUDE_ONLY_ENV_NAMES or key.startswith(_CLAUDE_ONLY_ENV_PREFIXES):
             env.pop(key)
     env.update(
         {
@@ -187,9 +204,10 @@ def _identity_env(
             "AGENT_SESSION_ID": agent_session_id,
             "AGENT_SESSION_LABEL": label,
             "FLEET_TRANSPORT": transport,
+            "AGENT_WAKE_CLI": solet_bin,
+            "PATH": worker_cli_path,
         },
     )
-    _expose_worker_cli(env, solet_bin)
     # role_name is intentionally absent.  spawn_session.role_name authorizes
     # a later claim; it does not itself bind a role or grant AGENT_ROLE.
     env.pop("AGENT_ROLE", None)
@@ -198,12 +216,7 @@ def _identity_env(
 
 def _parent_runtime_env_names_to_unset() -> list[str]:
     """Names that a pre-existing tmux server must not leak into Codex."""
-    inherited = {
-        key
-        for key in os.environ
-        if key in _CLAUDE_ONLY_ENV_NAMES
-        or key.startswith(_CLAUDE_ONLY_ENV_PREFIXES)
-    }
+    inherited = {key for key in os.environ if key in _CLAUDE_ONLY_ENV_NAMES or key.startswith(_CLAUDE_ONLY_ENV_PREFIXES)}
     inherited.update(_CLAUDE_PROVIDER_ENV_NAMES)
     inherited.update({_CODEX_PARENT_SESSION_ENV, "AGENT_ROLE"})
     return sorted(inherited)
@@ -217,14 +230,21 @@ def _without_parent_runtime_env(argv: list[str]) -> list[str]:
 
 
 def _codex_config_overrides(
-    *, config: Mapping[str, object], solet_name: str, transport: str,
-    agent_instance_id: str, agent_session_id: str, label: str, solet_bin: str,
+    *,
+    config: Mapping[str, object],
+    solet_name: str,
+    transport: str,
+    agent_instance_id: str,
+    agent_session_id: str,
+    label: str,
+    solet_bin: str,
+    worker_cli_path: str,
 ) -> list[str]:
     """Return Codex-native ``-c`` overrides and disable account-level Apps."""
     overrides = [
         "features.apps=false",
-        "shell_environment_policy.set.PATH="
-        f"{_toml_string(_worker_path(solet_bin))}",
+        f"model_auto_compact_token_limit={CODEX_AUTO_COMPACT_TOKEN_LIMIT}",
+        f"shell_environment_policy.set.PATH={_toml_string(worker_cli_path)}",
     ]
     server = _mcp_server_config(config, solet_name)
     if server is None:
@@ -238,17 +258,14 @@ def _codex_config_overrides(
         "AGENT_INSTANCE_ID": agent_instance_id,
         "AGENT_SESSION_ID": agent_session_id,
         "AGENT_SESSION_LABEL": label,
-        "AGENT_WAKE_CLI": solet_bin or "solet-bridge",
+        "AGENT_WAKE_CLI": solet_bin,
         "FLEET_TRANSPORT": transport,
         # A managed-session lane label is cosmetic.  Role ownership remains a
         # model-initiated peer_claim_role action after the bootstrap turn.
         _MCP_ROLE_AUTOBIND_ENV: "0",
     }
     overrides.append(f"{prefix}.enabled=true")
-    overrides.extend(
-        f"{prefix}.env.{key}={_toml_string(value)}"
-        for key, value in identity.items()
-    )
+    overrides.extend(f"{prefix}.env.{key}={_toml_string(value)}" for key, value in identity.items())
     return overrides
 
 
@@ -257,9 +274,7 @@ def _refuse_claude_provider_overlay(spec: Mapping[str, object]) -> None:
 
     if str(spec.get("provider") or "").strip() or spec.get("provider_env"):
         raise HostCannotSpawnError(
-            "provider_unsupported_for_runtime: agent_runtime='codex' does not "
-            "accept Claude provider selection or provider_env overlays; omit "
-            "provider, or add a separately reviewed Codex-native provider contract.",
+            "provider_unsupported_for_runtime: agent_runtime='codex' does not accept Claude provider selection or provider_env overlays; omit provider, or add a separately reviewed Codex-native provider contract.",
         )
 
 

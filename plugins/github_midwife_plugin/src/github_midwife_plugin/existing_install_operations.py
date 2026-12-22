@@ -94,7 +94,7 @@ EXISTING_ALLOWED_PUBLIC_INPUTS: dict[str, frozenset[str]] = {
     "existing::migration.plugin_transition": frozenset(),
     "existing::hydration.reconcile": frozenset({"artifact_ids", "planned_destinations"}),
     "existing::autostart.reconcile": frozenset({"artifact_ids", "planned_destinations"}),
-    "existing::runtime.plugin_cache_refresh": frozenset(),
+    "existing::runtime.plugin_cache_refresh": frozenset({"receipt_only", "receipt_write_approved", "selected_selector", "selected_root", "hook_proof"}),
 }
 BUNDLE_PATH = Path("plugins/github_midwife_plugin/knowledge_base/existing_install_flow.json")
 _HARDENED_GIT_ENV = {

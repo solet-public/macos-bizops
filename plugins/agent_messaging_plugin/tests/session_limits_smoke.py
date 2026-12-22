@@ -8,9 +8,14 @@ from __future__ import annotations
 
 import sys
 import unittest
+from collections.abc import Generator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from subprocess import CompletedProcess, TimeoutExpired
+from threading import Event, Lock
 from typing import Any, cast
+from unittest.mock import patch
 
 _ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(_ROOT))
@@ -19,16 +24,26 @@ sys.path.insert(0, str(_ROOT / "ananta/src"))
 sys.path.insert(0, str(_ROOT / "plugins/agent_messaging_plugin/src"))
 
 from _real_state_fake import _STANDARDIZER_COLUMNS, RealShapeState  # noqa: E402
+from ananta.core.state.async_job_manager import AsyncJobManager  # noqa: E402
 from ananta.interfaces.state_management_interface import StateManagementInterface  # noqa: E402
 from ananta.llm.agent_messaging.role_binding import AGENT_ROLE_BINDING_NAMESPACE as NS  # noqa: E402
 from ananta.types.column_types import ColumnType  # noqa: E402
 from ananta.types.schema_standardizer import SchemaStandardizer  # noqa: E402
+from generic_spawn_smoke import _error_code, _Fixture  # noqa: E402
 from session_origin_backfill_smoke import seed_legacy  # noqa: E402
+from session_start_supply_smoke import _LIMIT_WORDS, _dispatch_start, _limit, _operation, _refusal, _seed_counted, _supply_fixture, _unverified  # noqa: E402
 
+from agent_messaging_plugin import host_end_notice, session_end, session_lifecycle_verbs  # noqa: E402
 from agent_messaging_plugin import session_limits as limits  # noqa: E402
+from agent_messaging_plugin.schema import (  # noqa: E402
+    LIFECYCLE_LIVE,  # noqa: E402
+    LIFECYCLE_TERMINATED,
+    get_managed_session_schema,
+    get_model_capability_cell_schema,
+)
 from agent_messaging_plugin.schema import TABLE_MANAGED_SESSION as SESSIONS  # noqa: E402
 from agent_messaging_plugin.schema import TABLE_MODEL_CAPABILITY_CELL as CELLS  # noqa: E402
-from agent_messaging_plugin.schema import get_managed_session_schema, get_model_capability_cell_schema  # noqa: E402
+from agent_messaging_plugin.session_lifecycle_store import read_managed_session, set_host_ref  # noqa: E402
 from agent_messaging_plugin.session_origin_backfill import backfill_session_origins  # noqa: E402
 
 NOW = datetime(2026, 11, 15, 12, 0, tzinfo=UTC)
@@ -296,7 +311,143 @@ class SessionLimitsSmoke(unittest.TestCase):
         active = [limits.SessionLimit(view["limit_id"], view["revision"], view["selector"], view["sessions"], view["words"], None) for view in views]
         providers = {(row["runtime"], row["model"], row["effort"]): row["provider"] for row in state.rows(NS, CELLS)}
         for who in (candidate("codex", "gpt-6-sol"), candidate("codex", "gpt-5.6-luna"), candidate("claude_code", "claude-sonnet-5-5", "xhigh")):
-            self.assertEqual(limits.room_for(who, active, state.rows(NS, SESSIONS), providers, NOW).to_dict(), room(state, who).to_dict())
+            pure = limits.room_for(who, active, state.rows(NS, SESSIONS), providers, NOW)
+            stored = room(state, who)
+            self.assertEqual(pure.to_dict(), stored.to_dict())
+            self.assertEqual(pure, stored)
+
+
+class SessionAdmissionSmoke(unittest.TestCase):
+    def test_exact_tmux_present_keeps_slot(self) -> None:
+        with _supply_fixture() as fx:
+            limit = _limit(fx)
+            first = _seed_counted(fx, "tmux", "counted-exact")
+            with patch.object(host_end_notice, "_run", return_value=CompletedProcess([], 0, "", "")) as probe:
+                data = _refusal(_operation(fx), "limit_reached")
+            assert probe.call_count == 1 and probe.call_args.args[0][-3:] == ["has-session", "-t", "=counted-exact"], probe.call_args_list
+            assert (data["limit"], data["count"], data["in_use"], data["words"]) == (limit, 1, [first], _LIMIT_WORDS), data
+            assert read_managed_session(cast(Any, fx.state), first)["lifecycle_state"] == LIFECYCLE_LIVE
+
+    def test_bare_pid_keeps_slot_without_probe(self) -> None:
+        with _supply_fixture() as fx:
+            _limit(fx)
+            first = _seed_counted(fx, "headless", "9876")
+            state = cast(Any, fx.state)
+            before = dict(read_managed_session(state, first))
+            with patch.object(session_end, "observe_host", side_effect=AssertionError("bare PID reached the probe")):
+                assert _refusal(_operation(fx), "limit_reached")["in_use"] == [first]
+            assert read_managed_session(state, first) == before
+            assert not fx.driver.specs
+
+    def test_timeout_keeps_row_and_reports_exact_detail(self) -> None:
+        with _supply_fixture() as fx:
+            limit = _limit(fx)
+            instance = _seed_counted(fx, "tmux", "counted-timeout")
+            state = cast(Any, fx.state)
+            before = read_managed_session(state, instance)
+            timeout = TimeoutExpired(["tmux", "has-session", "-t", "=counted-timeout"], 5)
+            with patch.object(host_end_notice, "_run", side_effect=timeout):
+                details = _dispatch_start(fx)["result"]["error"]["details"]
+            _assert_timeout_refusal(details, limit, instance, timeout)
+            assert read_managed_session(state, instance) == before and not fx.driver.specs
+
+    def test_accepted_job_refuses_with_timeout_detail(self) -> None:
+        claim = Lock()
+        with _supply_fixture() as fx, patch.object(session_lifecycle_verbs, "_START_CLAIM", claim):
+            limit = _limit(fx)
+            state = cast(Any, fx.state)
+            timeout = TimeoutExpired(["tmux", "has-session", "-t", "=counted-timeout"], 5)
+
+            def time_out(argv: list[str], **_kwargs: object) -> CompletedProcess[str]:
+                assert not claim.locked() and argv[-1] == "=counted-timeout"
+                raise timeout
+
+            with patch.object(host_end_notice, "_run", side_effect=time_out), _accepted_job(fx) as job_id:
+                instance = _seed_counted(fx, "tmux", "counted-timeout")
+                before = read_managed_session(state, instance)
+            result = _failed_job(fx, job_id, "limit_reached")
+            _assert_timeout_refusal(result["data"], limit, instance, timeout)
+            assert read_managed_session(state, instance) == before and not fx.driver.specs
+
+    def test_replacement_rechecked_after_stale_cas(self) -> None:
+        self._check_replacements(churn=False)
+
+    def test_replacements_exhaust_three_off_claim_passes(self) -> None:
+        self._check_replacements(churn=True)
+
+    def _check_replacements(self, *, churn: bool) -> None:
+        claim = Lock()
+        with _supply_fixture() as fx, patch.object(session_lifecycle_verbs, "_START_CLAIM", claim):
+            _limit(fx)
+            state = cast(Any, fx.state)
+            targets: list[str] = []
+
+            def change_during_probe(argv: list[str], **_kwargs: object) -> CompletedProcess[str]:
+                assert not claim.locked()
+                assert read_managed_session(state, instance)["lifecycle_state"] == LIFECYCLE_LIVE
+                targets.append(argv[-1])
+                if churn or len(targets) == 1:
+                    set_host_ref(state, agent_instance_id=instance, host_ref=f"counted-{len(targets)}")
+                return CompletedProcess(argv, 1, "", "can't find session")
+
+            with patch.object(host_end_notice, "_run", side_effect=change_during_probe), _accepted_job(fx) as job_id:
+                instance = _seed_counted(fx, "tmux", "counted-0")
+            row = read_managed_session(state, instance)
+            if not churn:
+                manager = fx.plugin._try_acquire_async_job_manager()
+                assert manager.get_job(job_id)["data"]["job"]["status"] == "completed"
+                assert targets == ["=counted-0", "=counted-1"], targets
+                assert (row["lifecycle_state"], row["host_ref"]) == (LIFECYCLE_TERMINATED, "counted-1"), row
+                assert len(fx.driver.specs) == 1
+                return
+
+            result = _failed_job(fx, job_id, "retry_exhausted")
+            assert result["error"]["message"] == "Counted sessions changed during admission. Retry the start.", result
+            data = result["data"]
+            assert (data["reason"], data["attempts"], data["advisories"]) == ("retry_exhausted", 3, [{"code": "counted_hosts_changed", "count": 1, "in_use": [instance]}]), data
+            assert targets == ["=counted-0", "=counted-1", "=counted-2"], targets
+            assert (row["lifecycle_state"], row["host_ref"]) == (LIFECYCLE_LIVE, "counted-3"), row
+            self.assertEqual(len(fx.rows(SESSIONS)), 1)
+            self.assertFalse(fx.driver.specs)
+
+
+@contextmanager
+def _accepted_job(fx: _Fixture) -> Generator[str]:
+    entered, released = Event(), Event()
+    original = AsyncJobManager.update_job
+
+    def pause(manager: AsyncJobManager, job_id: str, updates: dict[str, object]) -> dict[str, object]:
+        if updates.get("status") == "processing":
+            entered.set()
+            assert released.wait(5), "launch worker processing release"
+        return original(manager, job_id, updates)
+
+    with patch.object(AsyncJobManager, "update_job", new=pause):
+        try:
+            receipt = _dispatch_start(fx)
+            assert receipt["status"] == "completed", receipt
+            job_id = receipt["result"]["data"].get("job_id")
+            assert job_id and entered.wait(5), receipt
+            yield str(job_id)
+        finally:
+            released.set()
+            worker = fx.plugin._launch_jobs.future
+            if worker is not None:
+                worker.result(timeout=5)
+
+
+def _failed_job(fx: _Fixture, job_id: str, code: str) -> dict[str, Any]:
+    manager = fx.plugin._try_acquire_async_job_manager()
+    assert manager.get_job(job_id)["data"]["job"]["status"] == "error"
+    error = manager.get_job_payload(job_id, "error")["data"]["payload"]
+    result = manager.get_job_payload(job_id, "result")["data"]["payload"]
+    assert error["code"] == code and result["action_status"] == "failed" and _error_code(result) == code, (error, result)
+    return cast(dict[str, Any], result)
+
+
+def _assert_timeout_refusal(data: dict[str, Any], limit: str, instance: str, timeout: TimeoutExpired) -> None:
+    assert (data["limit"], data["count"], data["in_use"], data["words"]) == (limit, 1, [instance], _LIMIT_WORDS), data
+    assert data.get("advisories") == [_unverified(instance, f"TimeoutExpired: {timeout}")], data
 
 
 if __name__ == "__main__":

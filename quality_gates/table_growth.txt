@@ -1,0 +1,36 @@
+# Table growth record for the S4 data-access detector (quality_gates/sql_access_gate.py, advisory).
+# One row per table: <namespace>.<table> <grows|bounded> <rows> <YYYY-MM-DD>. Text from '#' is a comment.
+# S4a to S4c skip a table listed bounded (the gate counts what it skipped); a table that is not listed, or
+# whose row is malformed, is unclassified and still reported.
+#
+# Seed, 2026-12-01: the rows column of the static data-access audit hit list (prb_fdc4e7bb; one read of pg_class that day).
+# 10,000 rows or more is grows, fewer is bounded. A row is seeded only when its bare table name maps to
+# exactly one declared <namespace>.<table> in the gate's scope. Not seeded, so unclassified: embeddings
+# (declared in several namespaces); console_aliases (out of scope); and the tables whose SchemaDefinition
+# namespace is not determined in the declaring function or module: agent_role_binding, event,
+# guest_validations, inbox_consumption_status, managed_session, release_locks, release_runs, retired_role,
+# role_binding, session_claude_mapping, session_context_status, session_context_status_history,
+# session_dependency, session_limit, session_role_claim, session_transition.
+# Refresh: measure the table's rows, then edit its row and date.
+core.agent_message grows 49935 2026-12-01
+core.agent_role_message grows 36743 2026-12-01
+core.agent_thread grows 19704 2026-12-01
+default_scheduling_plugin.binding_history bounded 1723 2026-12-01
+agent_messaging_plugin.delivery_pickup grows 56080 2026-12-01
+core.deployment_record bounded 51 2026-12-01
+core.deployment_record_event bounded 51 2026-12-01
+actr_memory_plugin.focus_buffer bounded 0 2026-12-01
+core.inference_completion_request bounded 0 2026-12-01
+core.inference_deferred_vertex bounded 1404 2026-12-01
+core.job grows 704468 2026-12-01
+actr_memory_plugin.memory grows 35750 2026-12-01
+default_scheduling_plugin.schedules bounded 12 2026-12-01
+default_thinking_plugin.thinking_joseki_run bounded 9 2026-12-01
+default_thinking_plugin.thinking_playbook bounded 0 2026-12-01
+default_thinking_plugin.thinking_task bounded 0 2026-12-01
+core.usage_stats bounded 0 2026-12-01
+vetting_runs.vetting_runs bounded 50 2026-12-01
+voice_embeddings_plugin.voice_profile bounded 0 2026-12-01
+voice_embeddings_plugin.voice_sample bounded 0 2026-12-01
+core.work_folder bounded 1552 2026-12-01
+core.work_folder_event bounded 4928 2026-12-01

@@ -52,6 +52,7 @@ reconcile the runbook against it — the dependency runs one way.
 | `claude_settings.json.template` | `~/.claude/settings.json` (USER scope, structural merge — operator ruling 2026-07-22: fleet sessions start in other repos, and project-scope hooks never fire there) | 0644 |
 | `rename_skill_SKILL.md.template` | `~/.claude/skills/rename/SKILL.md` (USER scope, same ruling — the role-reclaim hook invokes it from any repo) | 0644 |
 | `feedback_skill_SKILL.md.template` | `~/.claude/skills/feedback/SKILL.md` (USER scope, same ruling — feedback is filed from wherever the session noticed the defect, which is rarely the deployment directory). Renders `{{SOLET_NAME}}` in exactly one place, the knowledge-search command that points the agent at the feedback runbook; every other command in the body is either plain `git`/`gh` or deliberately unresolved (the channel comes from `git remote get-url origin` at run time, never from a rendered literal, so a moved seed home cannot strand a rendered skill) | 0644 |
+| `steering_skill_SKILL.md.template` | `~/.claude/skills/steering/SKILL.md` (USER scope) | 0644 |
 | `fleet_functions.zsh.template` | `<clone>/client/<name>-fleet.zsh` (ONLY on accepted Step 4a offer — see runbook) | 0644 |
 | `clone_exclude_block.template` | the body of a managed block in `<clone>/.git/info/exclude`, the clone's local ignore file that is never committed. Written only by the existing-install update, never at genesis. It names `client/` so the update can refresh the fleet file that lives there; the block sits under the versioned marker `# BEGIN SOLET <name> v<template-digest8>` … `# END SOLET <name>` and takes no token | 0644 |
 | `marketplace_json.template` | `<clone>/.claude-plugin/marketplace.json` — the plugin catalogue the user-scope `extraKnownMarketplaces` entry points at. **Rendered, not copied:** the seed `copy:` allowlist is `ananta/`, `plugins/`, `disabled_plugins/`, `root_manifest.yaml`, so a `.claude-plugin/` directory committed at the platform repo root would **not ship** — hydration generates it instead, which also keeps this separate from the platform checkout's own root `.claude-plugin/` question (D-5a.4). The `owner` is a **name only, no `email`** (operator ruling 2026-08-01) — the only identity this lane ships, and it is a name with no person attached. ⚠ **The plugin entry's `source` is a plain STRING, relative to the marketplace root (the directory holding `.claude-plugin/`, i.e. `<clone>`) — NOT an object.** Measured 2026-08-02: Claude Code 2.1.220 rejects `{"source":"directory","path":…}` in a *plugin* entry with `Stubbing unparseable marketplace plugin entry … source: Invalid input`, then `Failed to cache plugin … source type your Claude Code version does not support` — **silently, with no operator-visible error outside `--debug`**, so the plugin is simply never installed while everything downstream looks normal. Corroborated independently: in the live `claude-plugins-official` catalogue every local-directory plugin source is a bare string (`./plugins/<name>`, `./external_plugins/<name>`) and object form appears **only** for remote `git-subdir`/`url` sources. 🚨 **Do NOT propagate this fix to `claude_settings.json.template`** — for the *marketplace registration* (`extraKnownMarketplaces` / `known_marketplaces.json`) the object form `{"source":"directory","path":"<absolute>"}` is the CORRECT and measured-working shape. Two different schema positions; the same-looking change breaks the working one | 0644 |
@@ -62,13 +63,15 @@ reconcile the runbook against it — the dependency runs one way.
 
 ## Session launch directory
 
-The Claude and Codex launchers export `SOLET_LAUNCH_DIRECTORY="$PWD"` before
-entering the clone for project settings. This is runtime context, not a render
+The Claude and Codex launchers export `SOLET_LAUNCH_DIRECTORY="$PWD"` and start
+the session in that same folder. This is runtime context, not a render
 token. Start the launcher from your project folder to save there by default.
 Starting from the clone or a folder containing it uses `solet_home` with an
 advisory. Bridges retain the capture only in memory; without the variable they
 mark their own working directory as `cwd_fallback`. Refresh older launchers
-through hydration step 2 to capture the original project folder.
+through hydration step 2 to capture the original project folder. Launchers
+rendered with a `cd` keep it until hydration step 2 is rerun because their
+`managed` refresh class is removal-only.
 
 ## Refresh class on update
 
@@ -92,6 +95,7 @@ artifacts `existing_install_flow.json` declares.
 | `zshrc_block.template` | `managed` | `shell_startup_block`, a marker-delimited block |
 | `user_claude_md_section.template` | `managed` | `user_claude_md_section`, a marker-delimited block |
 | `feedback_skill_SKILL.md.template` | `managed` | `feedback_skill`, refresh-only: an edited copy is reported and left, a missing one is not created |
+| `steering_skill_SKILL.md.template` | `refresh-safe-manual` | user scope; a pure render of the solet name; an existing install re-renders it by hand until the Operator makes it managed |
 | `clone_exclude_block.template` | `managed` | `clone_exclude_block`, a marker-delimited block in `<clone>/.git/info/exclude`; the update adds `client/` there so the clone ignores the fleet file, and the plan no longer refuses it |
 | `fleet_functions.zsh.template` | `managed` | `fleet_launcher`, refreshed above the `# One function per role` line only: an r56 launcher section is replaced with a backup, the operator's role functions are kept byte-for-byte; retired controller assignments are removed, an edited section is reported and left, a missing file is not created; doctor reports it when client/<name>.zsh sources it |
 | `rename_skill_SKILL.md.template` | `refresh-safe-manual` | user scope, but its bytes are identical at r43, r56 and this release, so there is nothing to deliver yet |

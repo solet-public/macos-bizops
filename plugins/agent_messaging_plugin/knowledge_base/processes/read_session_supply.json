@@ -1,0 +1,28 @@
+{
+  "process_key": "plugin::agent_messaging_plugin::read_session_supply",
+  "display_name": "Read the exact snapshot of an ensured managed session (solet.session_supply.v1)",
+  "description": "Reads the exact snapshot of one session started by ensure_session, identified by asker, label, invocation_digest and agent_instance_id (all required and nonblank; asker is stripped, the others are compared byte for byte). Contract solet.session_supply.v1, terminal half. It never allocates a session. Every reply carries contract, kind, supplier {solet, release} (release null for a checkout), observed_at and requested {asker, label, invocation_digest, session_ref}; every reply but not_claimed adds committed {asker, label, invocation_digest, request_digest, decision, session_ref, start_receipt} from the stored claim. Kinds, checked in this order: not_claimed (no claim for asker and label; no claim proof and no fact; re-present ensure_session). conflicting with field invocation_digest (the stored digest differs), committed_value and observed_value. refused: the stored refusal exactly as ensure_session returns it (fact {kind 'refused', fact_id, fact_version 1, payload_canonical, digest, session_ref null} and never_started). conflicting with field session_ref (the claim admitted another instance) or session_row_missing (the admitted instance has no managed_session row; observed_value null). not_terminal {lifecycle_state, host_ref, launch_started_at}: the ledger has not marked the session terminated or retired; no fact, even when the worker already submitted output or a host exit hint arrived. terminal: the ledger ended the session; fact is the one stored row {kind output or no_output, fact_id (prefix sof_), fact_version 1, payload_canonical, digest ('sha256:' over payload_canonical), session_ref, evidence, recorded_by, directed_by}. When the session ended without output, the first such read stores no_output whose payload and evidence are the canonical JSON of {lifecycle_state, end_reason, last_transition_at, directed_by, transition_audit_id or null}; it is then pinned, so every later exact read, also after a restart, returns the same bytes. Every reply is built from the stored row, never from the reader's own candidate. Facts are never corrected or cleared, because consumers settle on them. Orphan rule: a claimed session still spawning with no host_ref whose launch recorded no start is ended FAILED ('host launch never began; launch owner gone') only on positive proof that its launch can no longer run (its bound job is terminal, its owner process is gone, or this process owns it and finished with it), after fencing the claim against a late start; a claim already fenced is ended without a new proof. The solet's start check applies the same rule. Known residual: a launch that recorded its start but never returned a host identity (the host driver raised after creating a host) stays not_terminal until an explicit terminate_session or retire_session ends it; settling it automatically would need the driver to record the host identity before creating it.",
+  "embedding_description": "Poll the exact identity of an ensured managed session for its settled result: not terminal while the ledger shows it running, then one stable output or confirmed no-output fact with end evidence once it has ended, or a conflict when the identity does not match.",
+  "processor_policy_category": "edge",
+  "result_processor_customizations": {
+    "action_label": "Exact session snapshot read",
+    "result_type": "read_session_supply_result",
+    "result_description": "kind is not_claimed, conflicting (field names the mismatch), refused (fact holds the stored refusal), not_terminal (no fact yet) or terminal (fact is the stored output or no_output). requested echoes this call; committed echoes the stored claim.",
+    "presentation_guidance": "Lead with kind. For terminal give fact.kind, fact.fact_id and fact.digest, and for no_output the end_reason inside fact.evidence. For not_terminal give lifecycle_state and state that nothing is settled. For conflicting name the field and both values.",
+    "output_action_guidance": "Only refused and terminal settle an action, and their facts never change. not_terminal, not_claimed, a failure envelope and a transport fault settle nothing: read again later with the same four values. Verify fact.digest over fact.payload_canonical before using it."
+  },
+  "error_processor_customizations": {
+    "action_context": "The four identity fields are shape-checked, then the stored claim for asker and label is read and compared, then the admitted session's ledger row, then the fact table.",
+    "error_interpretation": "session_supply_request_invalid: asker, label, invocation_digest or agent_instance_id is missing or blank; the message names each one and nothing was read. session_supply_failed: a storage read or write failed; nothing is settled by it. state_service_unavailable: the state service or async job manager is not bound.",
+    "recovery_guidance": "Fix a blank field and read again. After session_supply_failed or a transport fault, read again with the same four values; a stored fact is returned unchanged."
+  },
+  "arguments": {
+    "required": [
+      "asker",
+      "label",
+      "invocation_digest",
+      "agent_instance_id"
+    ],
+    "optional": []
+  }
+}

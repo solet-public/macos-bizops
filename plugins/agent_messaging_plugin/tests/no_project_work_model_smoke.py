@@ -1025,7 +1025,7 @@ def _check_turned_off_cell() -> None:
         fx.seed_cell(launch._MODEL, disabled_by=launch._DISABLED_RULE)
         receipt, _envelope = fx.spawn(fx.generic_params(), caller=launch._CALLER)
         error = cast(dict[str, Any], receipt.get("error") or {})
-        _check(error.get("code") == "model_cell_disabled" and launch._DISABLED_RULE in str(error.get("message")), f"a model cell a policy rule turned off is refused naming the rule (got {error.get('code')})")
+        _check(error.get("code") == "model_off" and launch._DISABLED_RULE in str(error.get("message")), f"a model cell a policy rule turned off is refused naming the rule (got {error.get('code')})")
         _check(fx.rows(TABLE_MANAGED_SESSION) == [] and fx.rows("job") == [] and fx.driver.specs == [], "the refusal comes before any row is written or host launched")
 
 

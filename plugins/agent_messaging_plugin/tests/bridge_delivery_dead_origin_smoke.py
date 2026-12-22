@@ -59,10 +59,7 @@ def _assert_terminal_drop(
 ) -> None:
     assert result["action_status"] == "completed", result
     assert result["data"] == {"status": "dropped_bridge_gone"}, result
-    assert result["actions"] == [], (
-        "terminal delivery must return no continuation action; a process_error "
-        "or forwarded vertex would re-open the dead-origin loop"
-    )
+    assert result["actions"] == [], "terminal delivery must return no continuation action; a process_error or forwarded vertex would re-open the dead-origin loop"
     messages = [record.getMessage() for record in records]
     assert len(messages) == 1, messages
     assert event_type in messages[0], messages

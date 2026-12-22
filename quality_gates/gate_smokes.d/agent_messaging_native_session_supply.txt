@@ -1,0 +1,7 @@
+# Native session supply with host acceptance capture (Problem prb_3e201a70, Change
+# chg_b2502714): ensure_session on a host that keeps a durable accepted-turn record,
+# and read_accepted_user_turn's pending, unavailable, accepted and refused replies,
+# across a lost reply, a solet restart, concurrent replays, exit, a stored refusal,
+# an interrupted launch and a lost host reference. N01 to N08 on in-memory state.
+# Offline.
+plugins/agent_messaging_plugin/tests/native_session_supply_smoke.py

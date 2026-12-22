@@ -69,12 +69,14 @@ import signal
 import subprocess
 import threading
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import RLock
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
+from .accepted_turn_record import AcceptedTurnRecordMixin, launch_time, record_launch
 from .claude_hook_commands import optional_hook_command
 from .coordination_receipt import declared_receipt_path, receipt_finding
 from .host_end_notice import notify_on_exit
@@ -82,12 +84,12 @@ from .schema import CAPTURE_SOURCE_INIT_EVENT
 from .session_workspace import resolve_workspace
 from .solet_cli import (
     WakeCliResolver,
-    expose_worker_cli,
+    managed_worker_path,
     watch_sidecar_argv,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping
+    from collections.abc import Callable, Iterator
 
 logger = logging.getLogger(__name__)
 
@@ -545,6 +547,59 @@ def _add_coordination_receipt_env(env: dict[str, str], solet_name: str, reporter
         env["AGENT_COORDINATION_RECEIPT_PATH"] = str(receipt_path)
 
 
+# Worker wiring is reserved even when the corresponding feature is unarmed.
+_MANAGED_WORKER_ENV = frozenset(
+    {
+        "SOLET_NAME",
+        "AGENT_IDENTITY",
+        "AGENT_INSTANCE_ID",
+        "AGENT_SESSION_ID",
+        "AGENT_SESSION_LABEL",
+        "AGENT_CONTEXT_GAUGE_REPORTER_PATH",
+        "AGENT_WAKE_CLI",
+        "PATH",
+        "PYTHONPATH",
+        "FLEET_TRANSPORT",
+        "FLEET_HEADLESS_TOOL_ALLOWLIST",
+        "ANANTA_SESSION_MAPPING_SPOOL_DIR",
+        "AGENT_COORDINATION_RECEIPT_PATH",
+    }
+)
+
+
+def _validate_provider_entry(key: object, value: object) -> tuple[str, str]:
+    from .session_hosts import HostCannotSpawnError  # noqa: PLC0415
+
+    if not isinstance(key, str) or not key or "=" in key or "\0" in key:
+        raise HostCannotSpawnError("provider_env contains an invalid environment name.")
+    if not isinstance(value, str) or "\0" in value:
+        raise HostCannotSpawnError("provider_env contains an invalid environment value.")
+    try:
+        os.fsencode(key)
+        os.fsencode(value)
+    except UnicodeError:
+        raise HostCannotSpawnError("provider_env contains an unencodable environment entry.") from None
+    return key, value
+
+
+def _worker_provider_env(spec: Mapping[str, object], baseline: dict[str, str]) -> dict[str, str]:
+    from .session_hosts import HostCannotSpawnError  # noqa: PLC0415
+
+    overlay = spec.get("provider_env", {})
+    if not isinstance(overlay, Mapping):
+        raise HostCannotSpawnError("spawn spec 'provider_env' must be a mapping of environment variables.")
+    if not overlay:
+        return baseline
+    entries = cast("Mapping[object, object]", overlay)
+    selection = dict(_validate_provider_entry(key, value) for key, value in entries.items())
+    collisions = sorted(_MANAGED_WORKER_ENV.intersection(selection))
+    if collisions:
+        raise HostCannotSpawnError(
+            f"provider_env keys {collisions} name managed worker variables; the overlay may select a provider but may not override worker wiring.",
+        )
+    return baseline | selection
+
+
 def _coerce_allowed_tools(spec: Mapping[str, object]) -> tuple[str, ...]:
     """The spawn spec's ``allowed_tools`` (§6 ruling), tolerant of a missing
     or wrong-shaped value — split out of :meth:`HeadlessHostDriver.spawn`
@@ -828,7 +883,7 @@ class _StreamJsonDriverChannel:
         self.submit()
 
 
-class HeadlessHostDriver:
+class HeadlessHostDriver(AcceptedTurnRecordMixin):
     """The ``headless`` driver (§5): universal floor, no presentation
     layer. One real Claude Code subprocess per :meth:`spawn` call, driven
     over stream-json stdin/stdout."""
@@ -856,9 +911,7 @@ class HeadlessHostDriver:
         # blank override.
         self._claude_bin = claude_bin if claude_bin is not None else shutil.which("claude") or str(Path.home() / ".local" / "bin" / "claude")
         self._solet_name = solet_name if solet_name is not None else os.environ.get("SOLET_NAME") or ""
-        # Wake CLI BINARY (never solet_name). Unresolvable is non-fatal here
-        # -- see _arm_watcher / _spawn_env for why it degrades, not refuses.
-        # R11 (2026-08-17): resolved per read, never once here — see below.
+        # Resolve against the current release on each launch.
         self._cli_resolver = WakeCliResolver(
             solet_bin,
             python_executable=python_executable,
@@ -946,6 +999,8 @@ class HeadlessHostDriver:
         agent_instance_id: str,
         agent_session_id: str,
         label: str,
+        solet_bin: str,
+        path: str,
         allowed_tools: tuple[str, ...],
         transport: str,
         context_gauge_reporter_path: Path,
@@ -958,16 +1013,8 @@ class HeadlessHostDriver:
         env["AGENT_SESSION_ID"] = agent_session_id
         env["AGENT_SESSION_LABEL"] = label
         env["AGENT_CONTEXT_GAUGE_REPORTER_PATH"] = str(context_gauge_reporter_path.resolve())
-        # Deaf-wake fix (2026-08-08): MUST be the wake CLI's own binary,
-        # never self._solet_name (the solet INSTANCE name, e.g. "mysolet") --
-        # `which <instance-name>` fails, `which solet-bridge` resolves.
-        # Registration-loss fix (2026-08-14): the 2026-08-08 fix used the
-        # bare command NAME, which only works when PATH can resolve it. A
-        # materialized blue-green release runs with a minimal PATH excluding
-        # its own venv/bin, so wake_waiter.py's bridge subprocess died with
-        # FileNotFoundError and, being non-fatal by design, died SILENTLY.
-        # Absolute binary + PATH prepend closes both halves.
-        expose_worker_cli(env, self._solet_bin)
+        env["AGENT_WAKE_CLI"] = solet_bin
+        env["PATH"] = path
         # fleet-watch-transport-migration phase 2 slice 1 (2026-08-06):
         # caller-resolved (spec's policy-filled value, or this driver's
         # constructor/shipped-default floor -- see spawn()) -- never
@@ -1188,10 +1235,17 @@ class HeadlessHostDriver:
         if remedies:
             raise HostCannotSpawnError("; ".join(remedies))
         agent_instance_id = str(spec.get("agent_instance_id") or "")
-        if not agent_instance_id:
+        if not agent_instance_id.strip():
             raise HostCannotSpawnError(
                 "spawn spec is missing agent_instance_id — the headless driver cannot register the spawned process under the ledger's identity without it.",
             )
+        solet_bin = self._solet_bin
+        try:
+            path = managed_worker_path(solet_bin, self._claude_bin)
+        except ValueError as exc:
+            raise HostCannotSpawnError(
+                f"{exc} — restore the owned solet-bridge or install Claude Code and pass an absolute claude_bin.",
+            ) from exc
         _announce_managed_policy(
             degraded_ok,
             agent_instance_id=agent_instance_id,
@@ -1208,6 +1262,8 @@ class HeadlessHostDriver:
             agent_instance_id=agent_instance_id,
             agent_session_id=agent_session_id,
             label=label,
+            solet_bin=solet_bin,
+            path=path,
             allowed_tools=_coerce_allowed_tools(spec),
             transport=transport,
             context_gauge_reporter_path=resolved_hooks["rotation_due_watch.py"],
@@ -1220,11 +1276,13 @@ class HeadlessHostDriver:
             resolved_hooks=resolved_hooks,
         )
 
+        worker_env = _worker_provider_env(spec, env)
+        launched_at = launch_time()
         try:
             proc = self._popen_fn(
                 cmd,
                 cwd=str(cwd),
-                env=env,
+                env=worker_env,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -1236,9 +1294,10 @@ class HeadlessHostDriver:
             raise HostCannotSpawnError(f"subprocess.Popen raised: {exc}") from exc
 
         host_ref = str(proc.pid)
+        record_launch(agent_instance_id, host_ref, "claude", cwd, launched_at)
         watcher = _arm_watcher(
             self._popen_fn,
-            self._solet_bin,
+            solet_bin,
             cwd,
             proc.pid,
             env,
@@ -1252,12 +1311,12 @@ class HeadlessHostDriver:
             )
         _drain_stdout_with_init_capture(proc.stdout, agent_instance_id=agent_instance_id)
         _drain_pipe(proc.stderr)
-        self._arm_end_notice(proc, host_ref)
+        self._arm_end_notice(proc, host_ref, solet_bin)
         return host_ref
 
-    def _arm_end_notice(self, proc: subprocess.Popen[str], host_ref: str) -> None:
+    def _arm_end_notice(self, proc: subprocess.Popen[str], host_ref: str, solet_bin: str) -> None:
         if self._end_notice:
-            notify_on_exit(proc.wait, host="headless", host_ref=host_ref, solet_name=self._solet_name, solet_bin=self._solet_bin)
+            notify_on_exit(proc.wait, host="headless", host_ref=host_ref, solet_name=self._solet_name, solet_bin=solet_bin)
 
     def alive(self, host_ref: str) -> bool:
         try:

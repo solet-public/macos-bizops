@@ -81,8 +81,14 @@ def _configured_driver(tmp_dir: Path, *, popen_fn: Any) -> HeadlessHostDriver:
     mcp_config = tmp_dir / ".mcp.json"
     mcp_config.write_text("{}")
     _stub_worker_hook_files(tmp_dir)
+    solet_bin = tmp_dir / "venv" / "bin" / "solet-bridge"
+    solet_bin.parent.mkdir(parents=True, exist_ok=True)
+    solet_bin.write_text("#!/bin/sh\nexit 0\n")
+    solet_bin.chmod(0o755)
     return HeadlessHostDriver(
         claude_bin=_executable_stub(tmp_dir),
+        solet_bin=str(solet_bin),
+        python_executable=str(solet_bin.parent / "python3"),
         solet_name="testhom",
         permission_mode="bypassPermissions",
         mcp_config_path=mcp_config,

@@ -1,0 +1,5 @@
+# A fault from a tmux call (spawn new-session, server capability setup, Codex new-session
+# and Codex send-keys channel) names only its exception type and timeout, never the argv
+# that carries the launch's environment, first turn, workspace path or a dispatched message.
+# Records-only (fake run_fn, no real tmux). Offline.
+plugins/agent_messaging_plugin/tests/tmux_launch_error_text_smoke.py

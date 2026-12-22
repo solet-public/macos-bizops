@@ -83,18 +83,67 @@ Allowlisted findings are ALWAYS printed (prefixed ``[allowlisted]``) so the gate
 stays honest; they do NOT contribute to the exit-1 verdict. Adding entries
 without operator approval defeats the gate (the KB "Gate Allowlist Conventions").
 Removing an entry is the unit of remediation progress.
+
+S4 data-access (ADVISORY; plan s4-data-access-detector, Problem prb_fdc4e7bb):
+a separate registry ``S4_DETECTORS`` beside ``CATEGORIES`` (S0 to S3 are
+untouched). ``collect_findings`` parses every in-scope file once, builds the
+``ProjectIndex`` (``quality_gates/lib/data_access_index.py``: declared tables,
+indexes, VECTOR columns, typed queries, the growth record
+``quality_gates/table_growth.txt``) from the non-test modules, then runs the five
+detectors (``quality_gates/lib/data_access_detectors.py``): S4a no-index /
+order-walk, S4b loop-query, S4c unbounded read, S4d vector-no-index, S4e
+json-marker. S4 is not owner-exempt. Its findings print ``[advisory]`` with their
+fix, are counted in their own totals line and NEVER change the exit code (pass
+path, rul_becb4bed: declare the index, fix the query, or add an allowlist line).
+S4a to S4c skip a table listed ``bounded`` and count it. An input the detector
+cannot read prints one ``S4 <kind>: <path>:<lineno> <detail>`` line. S4 allowlist
+lines live in the same file, key ``S4::<path-suffix>::<lineno>`` with the shared
+``# owner: reason: expires:`` tag (``allowlist_schema``), parsed one line at a
+time; ``--changed-from REF`` keeps S4 lines for the files ``git diff --name-only
+REF`` names (read-only git). The S4 block prints before the S0 to S3 sections, so
+the output still ends with the S0 to S3 per-file summary, SUMMARY and
+--require-clean lines: a reader of the output's tail, such as the code-vetting
+sql_access scanner's 800-character evidence, sees what decides the exit code.
 """
 
 from __future__ import annotations
 
 import argparse
 import ast
+import subprocess
 import sys
+import traceback
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from quality_gates.allowlist_schema import AllowlistEntry, AllowlistEntryError, active_keys, expired_entries, parse_allowlist_line  # noqa: E402
+from quality_gates.git_environment import scrubbed_git_environment  # noqa: E402
+from quality_gates.lib.data_access_detectors import (  # noqa: E402
+    DataAccessFinding,
+    detect_json_marker,
+    detect_loop_query,
+    detect_no_index,
+    detect_unbounded_read,
+    detect_vector_no_index,
+    read_queries,
+)
+from quality_gates.lib.data_access_index import (  # noqa: E402
+    ALLOWLIST_EXPIRED,
+    ALLOWLIST_MALFORMED,
+    BOUNDED,
+    CHANGED_FROM_FAILED,
+    DETECTOR_FAILED,
+    RUN_LEVEL_KINDS,
+    Advisory,
+    ProjectIndex,
+    build_index,
+)
 
 # --- category ids ---
 CAT_DRIVER = "S0"
@@ -629,14 +678,126 @@ def scan_module(module: ast.Module, path: str) -> list[Finding]:
     return findings
 
 
-def collect_findings() -> list[Finding]:
+@dataclass
+class S4Result:
+    """What the S4 pass reports: findings kept, input advisories, findings skipped on bounded tables."""
+
+    findings: list[DataAccessFinding]
+    advisories: list[Advisory]
+    skipped_bounded: int = 0
+    narrowed: str = ""
+    coverage: str = ""
+
+
+@dataclass
+class GateScan:
+    findings: list[Finding]
+    s4: S4Result
+
+
+def collect_findings(changed_from: str | None = None) -> GateScan:
+    """Parse every in-scope file once: S0 to S3 per module, then the S4 index pass and S4 registry."""
     out: list[Finding] = []
+    s4_modules: dict[str, ast.Module] = {}
     for path in _walk_python_files():
         module = _parse_safely(path)
         if module is None:
             continue
-        out.extend(scan_module(module, _rel(path)))
-    return out
+        rel = _rel(path)
+        out.extend(scan_module(module, rel))
+        if _s4_in_scope(rel):
+            s4_modules[rel] = module
+    return GateScan(out, scan_s4(s4_modules, changed_from))
+
+
+# ---------------------------------------------------------------------------
+# S4 data-access (advisory): a separate registry beside CATEGORIES
+# ---------------------------------------------------------------------------
+
+_GROWTH_RECORD = REPO_ROOT / "quality_gates" / "table_growth.txt"
+_S4_ALLOWLIST_PREFIX = "S4::"
+_S4_GROWTH_FILTERED = frozenset({"S4a", "S4b", "S4c"})
+_GIT_TIMEOUT_S = 120
+
+
+@dataclass(frozen=True)
+class S4DetectorDef:
+    detector_id: str
+    label: str
+    detect: Callable[[ast.Module, str, ProjectIndex], Iterable[DataAccessFinding]]
+    is_exempt: Callable[[str], bool]
+
+
+def _never_exempt(path: str) -> bool:
+    """S4 is not owner-exempt (design call 3): the state and pgvector plugins' queries are read too."""
+    del path
+    return False
+
+
+S4_DETECTORS: tuple[S4DetectorDef, ...] = (
+    S4DetectorDef("S4a", "no-index", detect_no_index, _never_exempt),
+    S4DetectorDef("S4b", "loop-query", detect_loop_query, _never_exempt),
+    S4DetectorDef("S4c", "unbounded read", detect_unbounded_read, _never_exempt),
+    S4DetectorDef("S4d", "vector-no-index", detect_vector_no_index, _never_exempt),
+    S4DetectorDef("S4e", "json-marker", detect_json_marker, _never_exempt),
+)
+
+
+def _s4_in_scope(path: str) -> bool:
+    """S4 reads non-test source only, as the prototype did: no tests/ part, no *_smoke.py, no test_*."""
+    parts = PurePosixPath(path).parts
+    return "tests" not in parts and not parts[-1].endswith("_smoke.py") and not parts[-1].startswith("test_")
+
+
+def changed_paths(ref: str) -> set[str] | str:
+    """Root-relative paths ``git diff --name-only REF`` names (read-only), or why it could not be read."""
+    if ref.startswith("-"):
+        return "a ref cannot start with '-'"
+    command = ["git", "-C", str(REPO_ROOT), "diff", "--name-only", "--relative", ref, "--"]
+    try:
+        proc = subprocess.run(command, capture_output=True, text=True, timeout=_GIT_TIMEOUT_S, env=scrubbed_git_environment({"GIT_OPTIONAL_LOCKS": "0"}), check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"{type(exc).__name__}: {exc}"
+    if proc.returncode != 0:
+        return (proc.stderr.strip().splitlines() or [f"git exited {proc.returncode}"])[0]
+    return {line.strip() for line in proc.stdout.splitlines() if line.strip()}
+
+
+def _narrow(findings: list[DataAccessFinding], advisories: list[Advisory], ref: str) -> tuple[list[DataAccessFinding], list[Advisory], str]:
+    """Keep the S4 lines of the changed files; a failed diff reports the whole tree and says so."""
+    changed = changed_paths(ref)
+    if isinstance(changed, str):
+        detail = f"--changed-from {ref}: {changed}; the whole tree is reported, not narrowed"
+        return findings, [*advisories, Advisory(CHANGED_FROM_FAILED, ".", 0, detail)], ""
+    kept = [finding for finding in findings if finding.path in changed]
+    kept_advisories = [advisory for advisory in advisories if advisory.kind in RUN_LEVEL_KINDS or advisory.path in changed]
+    note = f"S4 narrowed by --changed-from {ref} to {len(changed)} changed file(s): {len(findings) - len(kept)} finding(s) and {len(advisories) - len(kept_advisories)} unreadable-input line(s) in other files left out."
+    return kept, kept_advisories, note
+
+
+def scan_s4(modules: dict[str, ast.Module], changed_from: str | None) -> S4Result:
+    """The index pass, then every S4 detector over every module. A defect here is one advisory, not an exit code."""
+    try:
+        index = build_index(modules, _GROWTH_RECORD, _rel(_GROWTH_RECORD), read_queries)
+        found = [finding for path, module in modules.items() for detector in S4_DETECTORS if not detector.is_exempt(path) for finding in detector.detect(module, path, index)]
+    except Exception as exc:  # S4 is advisory by construction: its own defect must not flip the S0 to S3 verdict
+        traceback.print_exc(file=sys.stderr)
+        detail = f"{type(exc).__name__}: {exc}; this run has no S4 results (traceback on stderr)"
+        return S4Result([], [Advisory(DETECTOR_FAILED, _SELF_REL, 0, detail)])
+    advisories = list(index.advisories)
+    narrowed = ""
+    if changed_from is not None:
+        found, advisories, narrowed = _narrow(found, advisories, changed_from)
+    kept = [finding for finding in found if not (finding.code in _S4_GROWTH_FILTERED and finding.shape == BOUNDED)]
+    return S4Result(kept, advisories, len(found) - len(kept), narrowed, _coverage(index))
+
+
+def _coverage(index: ProjectIndex) -> str:
+    """What the index read, so a reader can see the scan was not narrowed (T11 and acceptance 5 compare it)."""
+    declarations = [decl for decls in index.tables.values() for decl in decls]
+    indexes = sum(len(decl.indexes) for decl in declarations)
+    queries = sum(len(found) for found in index.queries.values())
+    return f"S4 index read: {len(index.tables)} declared table names in {len(declarations)} TableSchema declarations, {indexes} readable IndexDefinitions, {queries} typed queries on declared tables."
 
 
 # ---------------------------------------------------------------------------
@@ -668,6 +829,57 @@ def load_allowlist(path: Path) -> Allowlist:
             )
         )
     return Allowlist(tuple(entries))
+
+
+@dataclass(frozen=True)
+class S4Allowlist:
+    """The active ``S4::<path-suffix>::<lineno>`` keys, and the advisories the S4 lines produced."""
+
+    active: frozenset[tuple[str, int]] = frozenset()
+    advisories: tuple[Advisory, ...] = ()
+
+    @classmethod
+    def of(cls, entries: list[AllowlistEntry], advisories: list[Advisory], shown: str) -> S4Allowlist:
+        """Active keys clear findings while ``expires`` is today or later; each expired entry is one advisory."""
+        expired = [Advisory(ALLOWLIST_EXPIRED, shown, entry.lineno, f"{entry.key} expired {entry.expires.isoformat()} (owner {entry.owner}); its finding prints again") for entry in expired_entries(entries)]
+        active = frozenset(key for key in map(_s4_key, active_keys(entries)) if key is not None)
+        return cls(active, (*advisories, *expired))
+
+    def covers(self, path: str, line: int) -> bool:
+        return any(line == entry_line and path.endswith(suffix) for suffix, entry_line in self.active)
+
+
+def _s4_key(key: str) -> tuple[str, int] | None:
+    parts = key.split("::")
+    if len(parts) != 3 or not parts[1] or not parts[2].isdigit():
+        return None
+    return parts[1], int(parts[2])
+
+
+def _s4_entry(raw: str, path: Path, lineno: int, shown: str) -> AllowlistEntry | Advisory:
+    """One ``S4::`` line: its entry, or the one allowlist-malformed advisory that says why it clears nothing."""
+    try:
+        entry = parse_allowlist_line(raw, source=path, lineno=lineno)
+    except AllowlistEntryError as exc:
+        return Advisory(ALLOWLIST_MALFORMED, shown, lineno, f"{exc}; this S4 entry clears nothing")
+    if entry is None or _s4_key(entry.key) is None:
+        return Advisory(ALLOWLIST_MALFORMED, shown, lineno, f"key {raw.partition('#')[0].strip()!r} is not S4::<path-suffix>::<lineno>; this S4 entry clears nothing")
+    return entry
+
+
+def load_s4_allowlist(path: Path | None) -> S4Allowlist:
+    """Parse only the ``S4::`` lines, one at a time, with the shared owner/reason/expires schema.
+
+    The S0 to S3 entries in the same file predate the schema, so the shared whole-file loader is not
+    used. A malformed S4 line and an expired S4 entry are each one advisory; neither changes the exit code.
+    """
+    if path is None or not path.is_file():
+        return S4Allowlist()
+    shown = _rel(path.resolve())
+    lines = enumerate(path.read_text(encoding="utf-8").splitlines(), start=1)
+    parsed = [_s4_entry(raw, path, lineno, shown) for lineno, raw in lines if raw.strip().startswith(_S4_ALLOWLIST_PREFIX)]
+    entries = [item for item in parsed if isinstance(item, AllowlistEntry)]
+    return S4Allowlist.of(entries, [item for item in parsed if isinstance(item, Advisory)], shown)
 
 
 # ---------------------------------------------------------------------------
@@ -717,6 +929,33 @@ def _per_file_summary(findings: list[Finding], allowlist: Allowlist) -> None:
         print(f"  {count:4d}  {path}")
 
 
+def _counts(names: Iterable[str]) -> str:
+    counted = Counter(names)
+    return ", ".join(f"{name} {count}" for name, count in sorted(counted.items())) or "none"
+
+
+def render_s4_report(result: S4Result, allowlist: S4Allowlist) -> None:
+    """Print the S4 block: findings ``[advisory]``, unreadable-input lines, then the S4 totals line."""
+    print("\n=== S4 data-access (advisory: printed with its fix, never counted toward the exit code) ===")
+    cleared = 0
+    for finding in sorted(result.findings, key=lambda f: (f.path, f.line, f.code, f.kind)):
+        covered = allowlist.covers(finding.path, finding.line)
+        cleared += covered
+        print(finding.render() + (" [allowlisted]" if covered else ""))
+    advisories = sorted([*allowlist.advisories, *result.advisories], key=lambda a: (a.path, a.line, a.kind))
+    if advisories:
+        print("--- S4 inputs the detector could not read (each line names what it skips) ---")
+    for advisory in advisories:
+        print(advisory.render() + (" [allowlisted]" if allowlist.covers(advisory.path, advisory.line) else ""))
+    if result.narrowed:
+        print(result.narrowed)
+    if result.coverage:
+        print(result.coverage)
+    by_kind = _counts(f"{finding.code} {finding.kind}" for finding in result.findings)
+    unreadable = _counts(advisory.kind for advisory in advisories)
+    print(f"S4 ADVISORY TOTALS (exit code unaffected): {len(result.findings)} finding(s) ({by_kind}), {cleared} allowlisted, {result.skipped_bounded} skipped on tables listed bounded; {len(advisories)} unreadable input(s) ({unreadable}).")
+
+
 def _require_clean_violations(
     findings: list[Finding],
     allowlist: Allowlist,
@@ -744,6 +983,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--allowlist", type=Path, default=None, help="Path to the category-keyed tracked-debt allowlist.")
     parser.add_argument("--warn-only", action="store_true", help="Always exit 0 (WARN phase); findings still print.")
     parser.add_argument("--require-clean", action="append", default=[], metavar="PREFIX", help="Assert a migrated subtree has zero non-FP findings; repeatable. Fails (exit 1) even under --warn-only.")
+    parser.add_argument("--changed-from", default=None, metavar="REF", help="Print S4 advisories only for the files `git diff --name-only REF` names (read-only); S0 to S3 are unaffected.")
     return parser
 
 
@@ -761,13 +1001,16 @@ def run(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     _resolve_bare_defaults(args)
     allowlist = load_allowlist(args.allowlist) if args.allowlist else Allowlist()
+    s4_allowlist = load_s4_allowlist(args.allowlist)
 
     try:
-        findings = collect_findings()
+        scan = collect_findings(args.changed_from)
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"ERROR: harness failure: {exc}", file=sys.stderr)
         return 2
 
+    findings = scan.findings
+    render_s4_report(scan.s4, s4_allowlist)  # first, so the output still ends with the S0 to S3 lines
     blocking, allowlisted = render_report(findings, allowlist)
     _per_file_summary(findings, allowlist)
 

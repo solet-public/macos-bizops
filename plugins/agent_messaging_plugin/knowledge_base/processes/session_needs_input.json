@@ -1,0 +1,19 @@
+{
+  "process_key": "plugin::agent_messaging_plugin::session_needs_input",
+  "display_name": "Report that a session is waiting on a question",
+  "description": "A session, or any caller on its behalf, reports by agent_instance_id whether the session is waiting on a question it asked (needs_input true) or is no longer waiting because the question was answered (needs_input false). True stores the time of the first report in the record's needs_input_since; a repeat true keeps that first time. False clears it. The report is not a lifecycle transition and never acts on the host. A record that has ended is left as it is and reported as already ended, and an ended record never reads needs input. list_sessions and session_status then show needs_input. Any caller may send it.",
+  "embedding_description": "Tell the solet that a session is blocked waiting for an answer to its own question, or that the question has been answered, so the session reads as needing input in the session list until it is answered or ends.",
+  "processor_policy_category": "edge",
+  "result_processor_customizations": {
+    "action_label": "Session waiting state recorded",
+    "result_type": "session_needs_input_result",
+    "result_description": "agent_instance_id echoes the session. needs_input is true when, after the call, the record has not ended and a report that it is waiting stands. changed is true when this call wrote the record; false when the record already said what was asked or had ended. already_ended is true when the record had ended and was left as it is. lifecycle_state is the record's state, which this report never changes.",
+    "presentation_guidance": "State whether the session now reads as waiting on a question, and whether this call changed that. Quote lifecycle_state. Do not describe the session as stopped, resumed or answered by this call: it records a report and nothing else.",
+    "output_action_guidance": "No follow-up is needed. When the question is answered, send needs_input false for the same session."
+  },
+  "error_processor_customizations": {
+    "action_context": "One read of the session's record, then one write of needs_input_since predicated on the lifecycle state and the needs_input_since that were read; a write that misses reads the record again and decides from it.",
+    "error_interpretation": "parameter_invalid: agent_instance_id is missing or blank, or needs_input is not true or false. session_not_found: no managed-session record exists for that agent_instance_id. write_contended: the record changed under every attempt and nothing was written. state_service_unavailable: the solet's state service is not bound.",
+    "recovery_guidance": "For parameter_invalid or session_not_found, send the agent_instance_id the session was registered with and needs_input as a boolean. For write_contended, send the same report again. For state_service_unavailable, retry once the solet is fully started."
+  }
+}

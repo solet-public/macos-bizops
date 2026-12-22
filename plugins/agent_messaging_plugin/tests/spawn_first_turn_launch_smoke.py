@@ -118,8 +118,9 @@ def test_slow_composer_still_receives_the_first_turn() -> None:
     _check(data.get("first_turn_delivered") is True and data.get("first_turn_error") == "", f"(b) first_turn_delivered is true with no error (got {data.get('first_turn_delivered')!r}, {data.get('first_turn_error')!r})")
     _check(not any("paste-buffer" in c or ("send-keys" in c and "-l" in c) for c in calls), "(b) no paste-buffer and no literal send-keys call was made")
     _check(wall < _MAX_WALL_SECONDS, f"(b) the spawn returned within {_MAX_WALL_SECONDS:.0f}s, without waiting out the 10 s composer boundary (took {wall:.2f}s)")
-    launches = [c for c in calls if "new-session" in c]
-    argv = _extract_claude_argv_from_pane_command(launches[0][-1]) if launches else []
+    launch = next((c for c in calls if "new-session" in c), [])
+    _check(launch[-3:-1] == ["/bin/sh", "-c"], "(b) the first turn launches through the absolute system shell")
+    argv = _extract_claude_argv_from_pane_command(launch[-1]) if launch else []
     _check(argv[-2:] == ["--", _FIRST_MESSAGE], "(b) the launch command's claude argv ends with `--` and the first message")
 
 

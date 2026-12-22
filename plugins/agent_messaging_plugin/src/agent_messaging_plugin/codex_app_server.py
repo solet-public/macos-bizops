@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .accepted_turn_record import AcceptedTurnRecordMixin, launch_time, record_launch
 from .codex_app_client import _CodexAppServerClient, _RpcError
 from .codex_common import (
     _CODEX_AGENT_ID,
@@ -21,6 +22,7 @@ from .codex_common import (
     _codex_home,
     _coordination_plugin_enabled,
     _identity_env,
+    _managed_codex_path,
     _mcp_server_config,
     _read_codex_config,
     _refuse_claude_provider_overlay,
@@ -163,7 +165,30 @@ def _installed_config_remedies(
     return remedies
 
 
-class CodexAppServerHostDriver:
+def _codex_config_remedies(
+    *,
+    codex_bin: str,
+    config_path: Path,
+    solet_name: str,
+    solet_bin: str,
+    transport: str,
+    code_mode_probe_seconds: float,
+) -> list[str]:
+    remedies = _binary_remedies(codex_bin) + _code_mode_host_remedies(codex_bin, probe_seconds=code_mode_probe_seconds) + _solet_name_remedies(solet_name) + _transport_remedies(transport)
+    if not config_path.is_file():
+        remedies.append(
+            f"Codex config is missing at {config_path}; managed Codex spawns require an installed/enabled coordination-hooks plugin.",
+        )
+        return remedies
+    return remedies + _installed_config_remedies(
+        config=_read_codex_config(config_path),
+        solet_name=solet_name,
+        solet_bin=solet_bin,
+        transport=transport,
+    )
+
+
+class CodexAppServerHostDriver(AcceptedTurnRecordMixin):
     """The ``("codex", "headless")`` persistent app-server driver."""
 
     def __init__(
@@ -223,26 +248,16 @@ class CodexAppServerHostDriver:
         return str(spec.get("transport") or "") or self._transport or "watch"
 
     def verify_config(self, *, transport: str | None = None) -> list[str]:
-        resolved_transport = transport if transport is not None else (self._transport or "watch")
-        remedies = (
-            _binary_remedies(self._codex_bin)
-            + _code_mode_host_remedies(
-                self._codex_bin,
-                probe_seconds=self._code_mode_probe_seconds,
-            )
-            + _solet_name_remedies(self._solet_name)
-            + _transport_remedies(resolved_transport)
-        )
-        if not self._config_path.is_file():
-            remedies.append(
-                f"Codex config is missing at {self._config_path}; managed Codex spawns require an installed/enabled coordination-hooks plugin.",
-            )
-            return remedies
-        return remedies + _installed_config_remedies(
-            config=_read_codex_config(self._config_path),
+        return self._verify_config(transport if transport is not None else (self._transport or "watch"), self._solet_bin)
+
+    def _verify_config(self, transport: str, solet_bin: str) -> list[str]:
+        return _codex_config_remedies(
+            codex_bin=self._codex_bin,
+            config_path=self._config_path,
             solet_name=self._solet_name,
-            solet_bin=self._solet_bin,
-            transport=resolved_transport,
+            solet_bin=solet_bin,
+            transport=transport,
+            code_mode_probe_seconds=self._code_mode_probe_seconds,
         )
 
     def capability_report(self) -> dict[str, object]:
@@ -255,38 +270,47 @@ class CodexAppServerHostDriver:
         }
 
     def spawn(self, spec: Mapping[str, object]) -> str:
-        _refuse_claude_provider_overlay(spec)
-        transport = self._resolve_transport(spec)
-        self._require_ready(transport)
-        identity = self._spawn_identity(spec)
-        cwd = resolve_workspace(spec.get("workspace"), self._cwd)
-        env = self._spawn_env(identity, transport, cwd)
-        client = self._build_client(spec, identity, transport, env, cwd)
-        self._start_client(client)
-        watcher = self._watcher_for_transport(client, env, transport, cwd)
-        host_ref = str(client.pid)
-        with self._lock:
-            self._processes[host_ref] = _TrackedCodexProcess(client=client, watcher=watcher)
-        self._arm_end_notice(client, host_ref)
-        return host_ref
-
-    def _arm_end_notice(self, client: _CodexAppServerClient, host_ref: str) -> None:
-        if self._end_notice:
-            notify_on_exit(client.wait_exit, host="headless", host_ref=host_ref, solet_name=self._solet_name, solet_bin=self._solet_bin)
-
-    def _require_ready(self, transport: str) -> None:
         from .session_hosts import HostCannotSpawnError  # noqa: PLC0415
 
-        remedies = self.verify_config(transport=transport)
+        _refuse_claude_provider_overlay(spec)
+        identity = self._spawn_identity(spec)
+        solet_bin = self._solet_bin
+        worker_cli_path = _managed_codex_path(solet_bin, self._codex_bin)
+        transport = self._resolve_transport(spec)
+        remedies = self._verify_config(transport, solet_bin)
         if remedies:
             raise HostCannotSpawnError("; ".join(remedies))
+        cwd = resolve_workspace(spec.get("workspace"), self._cwd)
+        env = _identity_env(
+            agent_instance_id=identity.agent_instance_id,
+            agent_session_id=identity.agent_session_id,
+            label=identity.label,
+            solet_name=self._solet_name,
+            solet_bin=solet_bin,
+            worker_cli_path=worker_cli_path,
+            transport=transport,
+        )
+        client = self._build_client(spec, identity, transport, env, cwd)
+        launched_at = launch_time()
+        self._start_client(client)
+        host_ref = str(client.pid)
+        record_launch(identity.agent_instance_id, host_ref, "codex", cwd, launched_at)
+        watcher = self._watcher_for_transport(client, env, transport, cwd)
+        with self._lock:
+            self._processes[host_ref] = _TrackedCodexProcess(client=client, watcher=watcher)
+        self._arm_end_notice(client, host_ref, solet_bin)
+        return host_ref
+
+    def _arm_end_notice(self, client: _CodexAppServerClient, host_ref: str, solet_bin: str) -> None:
+        if self._end_notice:
+            notify_on_exit(client.wait_exit, host="headless", host_ref=host_ref, solet_name=self._solet_name, solet_bin=solet_bin)
 
     @staticmethod
     def _spawn_identity(spec: Mapping[str, object]) -> _SpawnIdentity:
         from .session_hosts import HostCannotSpawnError  # noqa: PLC0415
 
         agent_instance_id = str(spec.get("agent_instance_id") or "")
-        if not agent_instance_id:
+        if not agent_instance_id.strip():
             raise HostCannotSpawnError(
                 "spawn spec is missing agent_instance_id — the Codex process cannot register against the managed-session lineage without it.",
             )
@@ -295,22 +319,6 @@ class CodexAppServerHostDriver:
             agent_session_id=f"ases-{agent_instance_id}",
             label=(str(spec.get("local_name") or "") or str(spec.get("label") or "") or agent_instance_id),
         )
-
-    def _spawn_env(
-        self,
-        identity: _SpawnIdentity,
-        transport: str,
-        cwd: Path | None = None,
-    ) -> dict[str, str]:
-        env = _identity_env(
-            agent_instance_id=identity.agent_instance_id,
-            agent_session_id=identity.agent_session_id,
-            label=identity.label,
-            solet_name=self._solet_name,
-            solet_bin=self._solet_bin,
-            transport=transport,
-        )
-        return env
 
     def _build_client(
         self,
@@ -328,7 +336,8 @@ class CodexAppServerHostDriver:
             agent_instance_id=identity.agent_instance_id,
             agent_session_id=identity.agent_session_id,
             label=identity.label,
-            solet_bin=self._solet_bin,
+            solet_bin=env["AGENT_WAKE_CLI"],
+            worker_cli_path=env["PATH"],
         )
         effort = str(spec.get("effort") or "")
         if effort:
@@ -394,7 +403,7 @@ class CodexAppServerHostDriver:
             # reason to leave the spool disabled.
             watcher = self._popen_fn(
                 [
-                    self._solet_bin,
+                    env["AGENT_WAKE_CLI"],
                     "watch",
                     "--agent-id",
                     _CODEX_AGENT_ID,

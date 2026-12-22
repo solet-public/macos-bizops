@@ -48,6 +48,14 @@ def _assert_prepared_job_record(table: str, record: dict[str, Any]) -> None:
     _assert_not_null_columns(schema.columns, record)
 
 
+def _returning_update_target(query: dict[str, object], updates: dict[str, object]) -> tuple[str, dict[str, Any]]:
+    table = query.get("table")
+    filters = query.get("filters")
+    if not isinstance(table, str) or not table or not isinstance(filters, dict) or not filters or not updates:
+        raise ValueError("update_state_returning requires a table, nonempty filters and nonempty updates")
+    return table, filters
+
+
 class JobState:
     def __init__(self) -> None:
         self._id_service = StateService.__new__(StateService)
@@ -194,6 +202,20 @@ class JobTransaction(AbstractContextManager["JobTransaction"]):
 
     def update_state(self, namespace: str, query: dict[str, Any], updates: dict[str, Any]) -> int:
         return int(self.state.update_state(namespace, query, updates)["data"]["result"]["updated"])
+
+    def update_state_returning(self, namespace: str, query: dict[str, object], updates: dict[str, object]) -> dict[str, object] | None:
+        table, filters = _returning_update_target(query, updates)
+        if table == self.state.fail_update:
+            raise RuntimeError(f"injected update failure: {table}")
+        matched = [row for row in self.state.rows.get(table, []) if self.state.matches(row, filters)]
+        if len(matched) > 1:
+            raise RuntimeError(f"update_state_returning matched multiple rows for {namespace}.{table}")
+        self.state.update_state_calls.append(deepcopy(updates))
+        if not matched:
+            return None
+        row = matched[0]
+        row.update(deepcopy(updates))
+        return deepcopy(row)
 
     def query_state(self, namespace: str, filters: dict[str, Any]) -> list[dict[str, Any]]:
         return self.state.read_state(namespace, filters)["data"]["records"]

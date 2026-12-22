@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import os
+import signal
+import stat
 import subprocess
 import sys
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from importlib import import_module
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import monotonic
+from typing import Any, cast
 from unittest.mock import patch
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -602,96 +607,250 @@ def _check_delivery_order() -> int:
     return 13
 
 
-def _check_gate_script_resolves_from_candidate_not_invoking_checkout() -> int:
-    """NEGATIVE regression (iss_ec0db9c7 / iss_77fe09ad).
+_BATCH_COMMAND = ("git", "cat-file", "--batch")
+_BATCH_SCOPE = ("add.txt", "delete.txt", "new.txt", "old.txt")
+identity_gate_name = "macos_" + "bizops_identity_gate.py"
+_BATCH_GATE = f"quality_gates/{identity_gate_name}"
 
-    ``--run-identity-gate`` must run the identity-gate SCRIPT from the
-    materialized candidate's own copy, never from whatever happens to sit on
-    disk at ``--repo-root`` — the invoking checkout is routinely a stale or
-    behind-master linked worktree whose on-disk gate code predates the very fix
-    a review is trying to verify.
 
-    A stale stub sits at exactly the on-disk path the old bug read the gate
-    script from; the committed base_ref carries a DIFFERENT stub at the same
-    relative path. This is a real end-to-end run of the actual, current
-    ``candidate_tree.py`` CLI as a subprocess — the same way a reviewer
-    invokes it — so it exercises the real subprocess-command construction,
-    not a mock of it. If the wrong-tree defect ever recurs, the stale stub's
-    sentinel comes back in the output instead of the candidate's.
+def _batch_fixture(repo: Path) -> dict[str, bytes]:
+    """Create a disposable base and return the expected regular-file snapshot.
+
+    Each binary blob carries its own ordinal and the full byte alphabet.
+    The ordinal keeps Git from deduplicating the bulk requests, while the
+    duplicate path verifies that one returned blob can serve two paths.
+
+    Make the deletion and rename only in the worktree, where the overlay
+    must find them. Keep the dirty out-of-scope file and stale gate outside
+    that overlay so their committed bytes are the expected snapshot bytes.
+    The relative link is checked as a link separately from regular files.
     """
+    _git(repo, "init", "-q", "--object-format=sha1")
+    # The commit must finish writing Git bytes before the custody census.
+    _git(repo, "config", "gc.auto", "0")
+    _git(repo, "config", "maintenance.auto", "false")
+    files = {f"binary/{i:04x}.bin": i.to_bytes(4, "big") + bytes(range(256)) * 4 for i in range(4096)}
+    files.update(
+        {
+            "quality_gates/__init__.py": b"",
+            _BATCH_GATE: b'print("BATCH_CANDIDATE_GATE")\n',
+            "delete.txt": b"delete me",
+            "old.txt": b"rename me",
+            "outside.txt": b"committed",
+            "run.sh": b"#!/bin/sh\nexit 0\n",
+            "duplicate.bin": files["binary/0000.bin"],
+        }
+    )
+    (repo / "binary").mkdir()
+    (repo / "quality_gates").mkdir()
+    for name, payload in files.items():
+        (repo / name).write_bytes(payload)
+    (repo / "run.sh").chmod(0o755)
+    (repo / "link").symlink_to("run.sh")
+    _git(repo, "add", "-A")
+    _git(repo, "-c", "user.name=Candidate Smoke", "-c", "user.email=candidate@example.invalid", "commit", "-qm", "base")
+    (repo / "delete.txt").unlink()
+    (repo / "old.txt").rename(repo / "new.txt")
+    files["new.txt"] = files.pop("old.txt")
+    del files["delete.txt"]
+    files["add.txt"] = b"added overlay"
+    (repo / "add.txt").write_bytes(files["add.txt"])
+    _write(repo, "outside.txt", "dirty")
+    _write(repo, _BATCH_GATE, 'print("BATCH_STALE_GATE")\n')
+    return files
 
-    identity_gate_name = "macos_" + "bizops_identity_gate.py"
-    identity_gate_relpath = f"quality_gates/{identity_gate_name}"
-    candidate_sentinel = f"CANDIDATE_TREE_GATE_RAN_{os.urandom(4).hex()}"
-    stale_sentinel = f"STALE_INVOKING_CHECKOUT_GATE_RAN_{os.urandom(4).hex()}"
+
+def _batch_cli_args(repo: Path) -> list[str]:
+    scope = repo.parent / "scope"
+    renames = repo.parent / "renames"
+    scope.write_text("\n".join(_BATCH_SCOPE) + "\n", encoding="utf-8")
+    renames.write_text("old.txt\tnew.txt\n", encoding="utf-8")
+    return ["--repo-root", str(repo), "--base-ref", "HEAD", "--scope-file", str(scope), "--rename-file", str(renames), "--run-identity-gate"]
+
+
+def _run_batch_cli(repo: Path) -> None:
+    """Cover the candidate-local gate regression (iss_ec0db9c7 / iss_77fe09ad).
+
+    The committed script and the dirty worktree copy emit different sentinels.
+    The real CLI must execute the script from the materialized snapshot.
+    The outer deadline serves both the historical pipe-based negative control
+    and the normal smoke run. The dedicated process group gives the fixture
+    ownership of Git and gate descendants if the CLI stalls.
+    """
+    started = monotonic()
+    command = (sys.executable, str(_REPO_ROOT / "quality_gates/candidate_tree.py"), *_batch_cli_args(repo))
+    with subprocess.Popen(command, cwd=repo, env=_fixture_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True) as child:
+        try:
+            stdout, stderr = child.communicate(timeout=45)
+        except subprocess.TimeoutExpired:
+            os.killpg(child.pid, signal.SIGKILL)
+            child.communicate()
+            raise
+    assert child.returncode == 0, (child.returncode, stdout, stderr)
+    assert "BATCH_CANDIDATE_GATE" in stdout and "BATCH_STALE_GATE" not in stdout + stderr
+    assert "candidate_tree snapshot:" in stdout
+    print(f"batch fixture CLI elapsed={monotonic() - started:.3f}s stdout={stdout!r} stderr={stderr!r}")
+
+
+def _worktree_batch_bytes(repo: Path) -> dict[str, bytes]:
+    return {str(path.relative_to(repo)): os.fsencode(os.readlink(path)) if path.is_symlink() else path.read_bytes() for path in repo.rglob("*") if ".git" not in path.relative_to(repo).parts and (path.is_symlink() or path.is_file())}
+
+
+def _assert_batch_candidate(candidate: candidate_tree.CandidateTree, files: dict[str, bytes]) -> None:
+    assert set(candidate.paths) == files.keys() | {"link"}
+    assert candidate_tree.validate_candidate_manifest(candidate.root, candidate.manifest) == candidate.paths
+    for name, payload in files.items():
+        path = candidate.root / name
+        assert path.read_bytes() == payload, name
+        assert bool(path.stat().st_mode & 0o111) == (name == "run.sh"), name
+    assert (candidate.root / "link").is_symlink()
+    assert os.readlink(candidate.root / "link") == "run.sh"
+
+
+def _check_blob_batch_transport() -> int:
+    """Measure the exchange and verify the snapshot built from its response.
+
+    Wrap only the batch command for transport assertions. Listing commands
+    follow their ordinary path, and the measured batch still talks to Git.
+    A separate CLI run drives the candidate-local gate with the same inputs.
+    Compare source and object-store bytes only after both readers finish.
+    """
+    real_run = subprocess.run
+    sizes: list[tuple[int, int]] = []
+
+    def observe(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        if tuple(command) != _BATCH_COMMAND:
+            return real_run(command, **kwargs)
+        assert all(key in kwargs and stat.S_ISREG(os.fstat(kwargs[key].fileno()).st_mode) for key in ("stdin", "stdout", "stderr")), "batch transport needs regular-file descriptors"
+        assert kwargs.get("timeout") == 120, "batch transport needs its 120-second deadline"
+        started = monotonic()
+        result = real_run(command, **kwargs)
+        sizes.append((os.fstat(kwargs["stdin"].fileno()).st_size, os.fstat(kwargs["stdout"].fileno()).st_size))
+        print(f"batch exchange bytes={sizes[-1]} elapsed={monotonic() - started:.3f}s")
+        return result
 
     with TemporaryDirectory() as temporary:
-        repo = Path(temporary).resolve()
+        repo = Path(temporary).resolve() / "repo"
+        repo.mkdir()
+        files = _batch_fixture(repo)
+        before = (_worktree_batch_bytes(repo), _git_snapshot(repo))
+        with patch.object(candidate_tree.subprocess, "run", side_effect=observe):
+            with candidate_tree.build_candidate_tree(repo, _BATCH_SCOPE, base_ref="HEAD", renames=(candidate_tree.Rename(old="old.txt", new="new.txt"),)) as candidate:
+                _assert_batch_candidate(candidate, files)
+        assert len(sizes) == 1 and sizes[0][0] >= 4096 * 41 and sizes[0][1] >= 4 * 1024**2, sizes
+        _run_batch_cli(repo)
+        assert (_worktree_batch_bytes(repo), _git_snapshot(repo)) == before
+    return 1
+
+
+def _assert_batch_git_error(repo: Path, blob: candidate_tree._GitBlob, fragment: str) -> None:
+    try:
+        candidate_tree._git_blob_contents(repo, (blob,))
+    except candidate_tree.CandidateGitError as exc:
+        assert fragment in str(exc), str(exc)
+    else:
+        raise AssertionError(f"expected CandidateGitError containing {fragment!r}")
+
+
+def _assert_batch_timeout(repo: Path, blob: candidate_tree._GitBlob) -> None:
+    """Inject partial output and check the typed exception and CLI exit.
+
+    A parser tripwire detects any attempt to consume the partial response.
+    Empty stdout proves the CLI reached neither its snapshot report nor
+    the fixture's identity-gate sentinel.
+    """
+    real_run = subprocess.run
+
+    def timeout(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        if tuple(command) == _BATCH_COMMAND:
+            raise subprocess.TimeoutExpired(command, 120, output=b"partial header")
+        return real_run(command, **kwargs)
+
+    stdout, stderr = StringIO(), StringIO()
+    with (
+        patch.object(candidate_tree.subprocess, "run", side_effect=timeout),
+        patch.object(candidate_tree, "_read_batch_blob", side_effect=AssertionError("parsed partial output")),
+        redirect_stdout(stdout),
+        redirect_stderr(stderr),
+    ):
+        _assert_batch_git_error(repo, blob, "timed out")
+        assert candidate_tree.main(_batch_cli_args(repo)) == 70
+    assert stdout.getvalue() == ""
+    assert "candidate_tree CRASH: git cat-file --batch timed out" in stderr.getvalue()
+    print(stderr.getvalue(), end="")
+
+
+def _assert_stalled_batch_reaped(repo: Path, blob: candidate_tree._GitBlob) -> None:
+    """Exercise real subprocess timeout cleanup without a 120-second sleep.
+
+    Replace only the child command and the duration. Python still receives
+    the production descriptors and owns the child's kill and wait path.
+    Inspect its recorded return code without polling, which could itself reap
+    the child and hide a cleanup regression.
+    """
+    real_run, real_popen = subprocess.run, subprocess.Popen
+    children: list[subprocess.Popen[bytes]] = []
+    handles: list[Any] = []
+
+    def track(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
+        child = cast("subprocess.Popen[bytes]", real_popen(*args, text=False, **kwargs))
+        children.append(child)
+        return child
+
+    def stall(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        assert tuple(command) == _BATCH_COMMAND
+        handles.extend(kwargs[key] for key in ("stdin", "stdout", "stderr"))
+        kwargs["timeout"] = 0.2
+        return real_run([sys.executable, "-c", "import time; time.sleep(30)"], **kwargs)
+
+    with patch.object(subprocess, "Popen", side_effect=track), patch.object(subprocess, "run", side_effect=stall):
+        _assert_batch_git_error(repo, blob, "timed out")
+    assert len(children) == 1 and children[0].returncode == -signal.SIGKILL
+    assert all(handle.closed for handle in handles)
+
+
+def _assert_failed_batch_reads(repo: Path, blob: candidate_tree._GitBlob) -> None:
+    oid = blob.object_id.encode("ascii")
+    cases = (
+        (1, b"", b"fixture stderr", "fixture stderr"),
+        (0, b"", b"", "omitted a header"),
+        (0, oid + b" missing\n", b"", "malformed"),
+        (0, b"wrong blob 0\n\n", b"", "for blob"),
+        (0, oid + b" tree 0\n\n", b"", "for blob"),
+        (0, oid + b" blob invalid\n", b"", "malformed"),
+        (0, oid + b" blob -1\n", b"", "malformed"),
+        (0, oid + b" blob 3\nX\n", b"", "truncated"),
+        (0, oid + b" blob 1\nX\nextra", b"", "trailing bytes"),
+    )
+
+    for code, stdout, stderr, fragment in cases:
+
+        def respond(command: list[str], *, output: bytes = stdout, diagnostic: bytes = stderr, returncode: int = code, **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            assert tuple(command) == _BATCH_COMMAND
+            kwargs["stdout"].write(output)
+            kwargs["stderr"].write(diagnostic)
+            return subprocess.CompletedProcess(command, returncode)
+
+        with patch.object(candidate_tree.subprocess, "run", side_effect=respond):
+            _assert_batch_git_error(repo, blob, fragment)
+
+
+def _check_blob_batch_failures() -> int:
+    with TemporaryDirectory() as temporary:
+        repo = Path(temporary).resolve() / "repo"
+        repo.mkdir()
         _git(repo, "init", "-q")
-        _write(repo, "quality_gates/__init__.py", "")
-        _write(repo, identity_gate_relpath, f'print("{candidate_sentinel}")\n')
-        _write(repo, "scope.txt", "candidate content\n")
+        _write(repo, _BATCH_GATE, 'print("UNEXPECTED_GATE")\n')
         _git(repo, "add", "-A")
-        subprocess.run(
-            (
-                "git",
-                "-c",
-                "user.name=Candidate Smoke",
-                "-c",
-                "user.email=candidate@example.invalid",
-                "commit",
-                "-qm",
-                "base",
-            ),
-            cwd=repo,
-            env=_fixture_env(),
-            check=True,
-            capture_output=True,
-        )
-        base_ref = subprocess.run(
-            ("git", "rev-parse", "HEAD"),
-            cwd=repo,
-            env=_fixture_env(),
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout.strip()
-
-        # The stale on-disk copy: exactly where the OLD bug ran the gate
-        # from. Left uncommitted, the way a linked worktree's own dirty or
-        # behind-master gate copy differs from the base_ref it is building a
-        # candidate against.
-        _write(repo, identity_gate_relpath, f'print("{stale_sentinel}")\n')
-
-        scope_file = repo / "scope-list.txt"
-        scope_file.write_text("scope.txt\n", encoding="utf-8")
-        rename_file = repo / "renames.txt"
-        rename_file.write_text("", encoding="utf-8")
-
-        result = subprocess.run(
-            (
-                sys.executable,
-                str(_REPO_ROOT / "quality_gates" / "candidate_tree.py"),
-                "--repo-root",
-                str(repo),
-                "--base-ref",
-                base_ref,
-                "--scope-file",
-                str(scope_file),
-                "--rename-file",
-                str(rename_file),
-                "--run-identity-gate",
-            ),
-            cwd=repo,
-            env=_fixture_env(),
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        combined = result.stdout + result.stderr
-        assert stale_sentinel not in combined, f"wrong-tree regression: the invoking checkout's stale gate script ran instead of the candidate's own copy\n{combined}"
-        assert candidate_sentinel in combined, combined
-        assert result.returncode == 0, (result.returncode, combined)
+        _git(repo, "-c", "user.name=Candidate Smoke", "-c", "user.email=candidate@example.invalid", "commit", "-qm", "base")
+        (blob,) = candidate_tree._git_tree_blobs(repo, "HEAD")
+        _assert_batch_timeout(repo, blob)
+        _assert_stalled_batch_reaped(repo, blob)
+        _assert_failed_batch_reads(repo, blob)
+        with patch.object(candidate_tree, "TemporaryFile", side_effect=OSError("fixture spool failure")):
+            _assert_batch_git_error(repo, blob, "fixture spool failure")
+        with patch.object(subprocess, "run", side_effect=OSError("fixture launch failure")):
+            _assert_batch_git_error(repo, blob, "fixture launch failure")
     return 1
 
 
@@ -721,6 +880,8 @@ def _check_hostile_git_environment() -> int:
 
 def main() -> int:
     check_count = _check_hostile_git_environment()
+    check_count += _check_blob_batch_transport()
+    check_count += _check_blob_batch_failures()
     check_count += _check_overlay_and_isolation()
     check_count += _check_explicit_manifest_evaluation()
     check_count += _check_censusable_manifest_excludes_symlinks()
@@ -736,7 +897,6 @@ def main() -> int:
     check_count += _check_staged_snapshot()
     check_count += _check_frozen_entry_composition()
     check_count += _check_nested_identity_candidate()
-    check_count += _check_gate_script_resolves_from_candidate_not_invoking_checkout()
     check_count += _check_delivery_order()
     print(f"candidate_tree_smoke OK: {check_count} checks passed")
     return 0

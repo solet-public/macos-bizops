@@ -116,7 +116,7 @@ def open_readonly(db_path: Path) -> sqlite3.Connection:
     The two together honor the acceptance criterion that fixture mtime
     is preserved across live runs (spec §3.5).
     """
-    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    con = sqlite3.connect(f"{db_path.absolute().as_uri()}?mode=ro", uri=True)
     con.execute("PRAGMA query_only=ON")
     return con
 
@@ -172,6 +172,21 @@ def iter_dynamic_tools(
     sql = f"SELECT {select_columns} FROM thread_dynamic_tools WHERE thread_id = ? ORDER BY position"
     for row in con.execute(sql, (thread_id,)):
         yield _row_to_dynamic_tool_payload(row)
+
+
+def read_dynamic_tools(
+    con: sqlite3.Connection,
+    *,
+    thread_ids: tuple[str, ...],
+) -> dict[str, list[dict[str, Any]]]:
+    """Read tools for one discovery chunk, including empty lists for threads without tools."""
+    tools: dict[str, list[dict[str, Any]]] = {thread_id: [] for thread_id in thread_ids}
+    select_columns = ", ".join(_DYNAMIC_TOOL_KEYS)
+    placeholders = ", ".join("?" for _ in thread_ids)
+    sql = f"SELECT thread_id, {select_columns} FROM thread_dynamic_tools WHERE thread_id IN ({placeholders}) ORDER BY thread_id, position"
+    for row in con.execute(sql, thread_ids):
+        tools[str(row[0])].append(_row_to_dynamic_tool_payload(row[1:]))
+    return tools
 
 
 def build_state_event(

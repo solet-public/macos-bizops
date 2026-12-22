@@ -1,0 +1,4 @@
+# iss_1a94bb2e (prb_310882ad, chg_b492250b, unt_c6d88827): a retained role pickup whose
+# message the current holder's ordinary inbox read cannot return is settled without a
+# doorbell; legitimate role mail still rings. Offline: in-memory state and fixture panes.
+plugins/agent_messaging_plugin/tests/stale_role_pickup_smoke.py

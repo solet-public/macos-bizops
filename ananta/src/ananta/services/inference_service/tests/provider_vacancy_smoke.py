@@ -66,7 +66,9 @@ class _FakeVertexProvider:
         self.error_calls = 0
 
     def process_error(
-        self, params: dict[str, object], state: dict[str, object],
+        self,
+        params: dict[str, object],
+        state: dict[str, object],
     ) -> dict[str, object]:
         del params, state
         self.error_calls += 1
@@ -79,7 +81,9 @@ class _FakeVertexProvider:
         }
 
     def process_results(
-        self, params: dict[str, object], state: dict[str, object],
+        self,
+        params: dict[str, object],
+        state: dict[str, object],
     ) -> dict[str, object]:
         return self.process_error(params, state)
 
@@ -132,7 +136,10 @@ class _FakeState:
         self.deferred_rows: list[dict[str, object]] = []
 
     def read_state(
-        self, *, namespace: str, query: dict[str, object],
+        self,
+        *,
+        namespace: str,
+        query: dict[str, object],
     ) -> dict[str, object]:
         del namespace
         filters = query.get("filters")
@@ -147,26 +154,22 @@ class _FakeState:
         conflict = data.get("conflict_columns")
         if not isinstance(record, dict) or not isinstance(conflict, list):
             return {"action_status": "failed", "data": {}}
-        self.deferred_rows = [
-            row for row in self.deferred_rows
-            if not all(row.get(col) == record.get(col) for col in conflict)
-        ]
-        self.deferred_rows.append({
-            **record,
-            "is_deleted": 0,
-            "created_at": f"2026-09-15T00:00:00.{len(self.deferred_rows):06d}+00:00",
-            "id": f"deferred-{len(self.deferred_rows)}",
-        })
+        self.deferred_rows = [row for row in self.deferred_rows if not all(row.get(col) == record.get(col) for col in conflict)]
+        self.deferred_rows.append(
+            {
+                **record,
+                "is_deleted": 0,
+                "created_at": f"2026-09-15T00:00:00.{len(self.deferred_rows):06d}+00:00",
+                "id": f"deferred-{len(self.deferred_rows)}",
+            }
+        )
         return {"action_status": "completed", "data": {"result": {"upserted": 1}}}
 
     def query_state(self, namespace: str, filters: dict[str, object]) -> dict[str, object]:
         del namespace
         inner = filters.get("filters")
         want = inner if isinstance(inner, dict) else {}
-        rows = [
-            dict(row) for row in self.deferred_rows
-            if all(row.get(key) == value for key, value in want.items())
-        ]
+        rows = [dict(row) for row in self.deferred_rows if all(row.get(key) == value for key, value in want.items())]
         return {"action_status": "completed", "data": {"records": rows}}
 
     def query_ordered(self, namespace: str, data: dict[str, object]) -> dict[str, object]:
@@ -175,7 +178,10 @@ class _FakeState:
         return query_ordered_rows(self.deferred_rows, data)
 
     def update_state(
-        self, namespace: str, query: dict[str, object], updates: dict[str, object],
+        self,
+        namespace: str,
+        query: dict[str, object],
+        updates: dict[str, object],
     ) -> dict[str, object]:
         del namespace
         inner = query.get("filters")
@@ -192,10 +198,7 @@ class _FakeState:
         inner = query.get("filters")
         want = inner if isinstance(inner, dict) else {}
         before = len(self.deferred_rows)
-        self.deferred_rows = [
-            r for r in self.deferred_rows
-            if not all(r.get(k) == v for k, v in want.items())
-        ]
+        self.deferred_rows = [r for r in self.deferred_rows if not all(r.get(k) == v for k, v in want.items())]
         return {
             "action_status": "completed",
             "data": {"result": {"deleted": before - len(self.deferred_rows)}},
@@ -203,7 +206,9 @@ class _FakeState:
 
 
 def _vacant_service(
-    *, plugin: object | None, trigger_by_flow: dict[str, object],
+    *,
+    plugin: object | None,
+    trigger_by_flow: dict[str, object],
 ) -> tuple[InferenceService, _FakeState]:
     state = _FakeState(trigger_by_flow)
     svc = InferenceService(
@@ -265,7 +270,8 @@ def _vertex_routing_cases() -> None:
 def _structural_fault_cases() -> None:
     print("V4 — structural fault edge is LOUD-typed under vacancy, never silent:")
     svc, _ = _vacant_service(
-        plugin=_FakePlugin(raise_autonomic=True), trigger_by_flow={"ff": _UNTAGGED},
+        plugin=_FakePlugin(raise_autonomic=True),
+        trigger_by_flow={"ff": _UNTAGGED},
     )
     try:
         svc.process_error({"model": {}}, {"flow_id": "ff"})
@@ -316,8 +322,7 @@ def _goal_state_cases() -> None:
     out = svc.process_error({"model": {}}, {"flow_id": "fg"})
     data = out.get("data")
     _check(
-        isinstance(data, dict)
-        and data.get("delivered_to_vertex") == "live-autonomic-holder",
+        isinstance(data, dict) and data.get("delivered_to_vertex") == "live-autonomic-holder",
         "V6 organism turn forwards to the live autonomic holder (no raise)",
     )
     _check(holder.error_calls == 1, "V6b holder received exactly one routed call")
@@ -340,9 +345,7 @@ def _vacant_config_cases() -> None:
         "V7 the boot call (:1015 class) receives the ONE vacant-state constant",
     )
     _check(
-        cfg.discovery_min_similarity_threshold == 0.5
-        and cfg.supports_compaction is False
-        and cfg.warming_enabled is False,
+        cfg.discovery_min_similarity_threshold == 0.5 and cfg.supports_compaction is False and cfg.warming_enabled is False,
         "V7b constant carries the platform threshold + honest capability flags",
     )
 
@@ -365,10 +368,7 @@ def _warn_once_cases() -> None:
         _vacant_service(plugin=_FakePlugin(), trigger_by_flow={})
     finally:
         inference_module.logger.removeHandler(handler)
-    vacancy_warnings = [
-        r for r in records
-        if r.levelno == logging.WARNING and "VACANT" in r.getMessage()
-    ]
+    vacancy_warnings = [r for r in records if r.levelno == logging.WARNING and "VACANT" in r.getMessage()]
     _check(
         len(vacancy_warnings) == 1,
         f"V8 exactly one vacancy WARNING across two constructions (got {len(vacancy_warnings)})",

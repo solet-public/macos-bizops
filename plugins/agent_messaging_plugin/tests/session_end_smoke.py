@@ -5,7 +5,7 @@ A host notice is a trigger, never proof: a record ends only after the exact
 host check says gone; a check that cannot be made leaves the record exactly as
 it is and is counted. A session's own report of its end needs no host check.
 
-Checks E0-E17, one test method each. tmux is patched at
+Checks E0-E20, one test method each. tmux is patched at
 ``host_end_notice._run`` and state is in memory: no test touches a real tmux
 server or creates a file.
 
@@ -16,6 +16,7 @@ Run:
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import unittest
@@ -35,9 +36,21 @@ if TYPE_CHECKING:
 from _real_state_fake import RealShapeState  # noqa: E402
 from ananta.llm.agent_messaging.role_binding import AGENT_ROLE_BINDING_NAMESPACE  # noqa: E402
 from ananta.llm.agent_messaging.state_results import require_records  # noqa: E402
+from ananta.services.store import open_store  # noqa: E402
+from fastapi import FastAPI  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
 
 from agent_messaging_plugin import host_end_notice, session_end  # noqa: E402
+from agent_messaging_plugin.bridge_sessions import BridgeSessionManager  # noqa: E402
 from agent_messaging_plugin.host_end_notice import HostObservation, observe_tmux_session  # noqa: E402
+from agent_messaging_plugin.http_routes import _managed_session_registration_backfill, register_routes  # noqa: E402, PLC2701
+from agent_messaging_plugin.ledger_tmux_reconciliation import (  # noqa: E402
+    NativeInventory,
+    Pane,
+    classify_observations,
+    collect_ledger_tmux_report,
+)
+from agent_messaging_plugin.peer_registry import PeerRegistry  # noqa: E402
 from agent_messaging_plugin.plugin import AgentMessagingPlugin  # noqa: E402
 from agent_messaging_plugin.schema import (  # noqa: E402
     CONDITION_SESSION_TERMINAL,
@@ -46,9 +59,11 @@ from agent_messaging_plugin.schema import (  # noqa: E402
     LIFECYCLE_RETIRED,
     LIFECYCLE_SPAWNING,
     LIFECYCLE_TERMINATED,
+    PEER_BINDING_NAMESPACE,
     TABLE_MANAGED_SESSION,
     TABLE_SESSION_DEPENDENCY,
     TABLE_SESSION_TRANSITION,
+    get_peer_binding_schema,
 )
 from agent_messaging_plugin.session_end import (  # noqa: E402
     SessionEndError,
@@ -70,6 +85,7 @@ from agent_messaging_plugin.session_end_reason import (  # noqa: E402
     require_end_reason,
 )
 from agent_messaging_plugin.session_lifecycle_store import (  # noqa: E402
+    BRIDGE_CLOSE_DIRECTED_BY,
     ManagedSessionSpec,
     insert_managed_session,
     read_managed_session,
@@ -364,7 +380,7 @@ class SessionEndSmoke(unittest.TestCase):
             operator = observe_host(_row(state, "agi-op"))
             no_ref = observe_host(_row(state, "agi-noref"))
             self.assertEqual(operator.state, "unknown")
-            self.assertEqual(operator.detail, "host operator has no exact check")
+            self.assertEqual(operator.detail, "host_ref 'x' is not a process id above 1")
             self.assertEqual(no_ref, HostObservation(state="unknown", detail="no host reference recorded"))
 
             def driver_answering(alive: bool | Exception) -> Any:
@@ -556,6 +572,291 @@ class SessionEndReasonSmoke(unittest.TestCase):
         self.assertEqual(refused["action_status"], "failed")
         self.assertEqual(refused["error"]["code"], "parameter_invalid")
         self.assertEqual(_row(state, "agi-pl-bad")["lifecycle_state"], LIFECYCLE_LIVE)
+
+
+def _headless_driver(alive: bool) -> Any:
+    """Patch the headless host driver lookup so its exact check answers ``alive``."""
+    return mock.patch.object(
+        session_end,
+        "resolve_host_driver",
+        return_value=(SimpleNamespace(alive=lambda _host_ref: alive), "headless"),
+    )
+
+
+class SessionExitStatusSmoke(unittest.TestCase):
+    """E18-E20: a headless child's exit status types the reason; the exact check still decides."""
+
+    def test_e18_a_headless_exit_status_types_the_end_reason(self) -> None:
+        state = _state()
+        cases: list[tuple[str, int | None, str]] = [
+            ("agi-x-zero", 0, FINISHED),
+            ("agi-x-three", 3, FAILED),
+            ("agi-x-killed", -15, UNKNOWN),
+            ("agi-x-none", None, UNKNOWN),
+        ]
+        for agent_instance_id, exit_status, expected in cases:
+            _insert(state, agent_instance_id, host="headless", host_ref=f"pid-{agent_instance_id}")
+            with _headless_driver(alive=False):
+                result = on_host_session_closed(
+                    state,
+                    host="headless",
+                    host_ref=f"pid-{agent_instance_id}",
+                    directed_by="headless:test",
+                    exit_status=exit_status,
+                )
+            self.assertEqual(result["ended"], [agent_instance_id])
+            self.assertEqual(_row(state, agent_instance_id)["end_reason"], expected, agent_instance_id)
+            reasons = _reasons(state, agent_instance_id, LIFECYCLE_TERMINATED)
+            self.assertEqual(len(reasons), 1)
+            if exit_status is None:
+                self.assertNotIn("exit status", reasons[0])
+            else:
+                self.assertIn(f"closed (exit status {exit_status});", reasons[0])
+        _insert(state, "agi-x-present", host="headless", host_ref="pid-present")
+        with _headless_driver(alive=True):
+            present = on_host_session_closed(state, host="headless", host_ref="pid-present", directed_by="headless:test", exit_status=0)
+        self.assertEqual((present["ended"], present["present"]), ([], ["agi-x-present"]))
+        self.assertEqual(_row(state, "agi-x-present")["lifecycle_state"], LIFECYCLE_LIVE)
+
+    def test_e19_tmux_reads_unknown_and_a_bad_status_writes_nothing(self) -> None:
+        state = _state()
+        _insert(state, "agi-x-tmux", host_ref="fleet-x-1")
+        with _patched(_FakeRun(1, GONE_STDERR)):
+            on_host_session_closed(state, host="tmux", host_ref="fleet-x-1", directed_by="tmux:test", tmux=TMUX_ARGV, exit_status=0)
+        self.assertEqual(_row(state, "agi-x-tmux")["end_reason"], UNKNOWN, "a tmux notice cannot say why")
+        _insert(state, "agi-x-bad", host_ref="fleet-x-2")
+        _insert(state, "agi-x-bad-hl", host="headless", host_ref="pid-bad")
+        fake = _FakeRun(1, GONE_STDERR)
+        for host, host_ref, agent_instance_id in (("tmux", "fleet-x-2", "agi-x-bad"), ("headless", "pid-bad", "agi-x-bad-hl")):
+            for bad in ("x", True):
+                with _patched(fake), _headless_driver(alive=False), self.assertRaises(SessionEndError, msg=repr(bad)) as refused:
+                    on_host_session_closed(state, host=host, host_ref=host_ref, directed_by="test", tmux=TMUX_ARGV, exit_status=bad)
+                self.assertEqual(refused.exception.code, "parameter_invalid", repr(bad))
+            self.assertEqual(_row(state, agent_instance_id)["lifecycle_state"], LIFECYCLE_LIVE)
+            self.assertEqual(_reasons(state, agent_instance_id, LIFECYCLE_TERMINATED), [])
+        self.assertEqual(fake.calls, [], "a refused status checks no host")
+
+    def test_e20_the_plugin_verb_carries_the_exit_status(self) -> None:
+        state = _state()
+        _insert(state, "agi-x-verb", host="headless", host_ref="pid-verb")
+        _insert(state, "agi-x-verb-bad", host="headless", host_ref="pid-verb-bad")
+        plugin = AgentMessagingPlugin()
+        plugin.orchestrator_ref = _Orchestrator(state)
+        with _headless_driver(alive=False):
+            closed = plugin.session_host_closed({"host": "headless", "host_ref": "pid-verb", "exit_status": 0}, {})
+            refused = plugin.session_host_closed({"host": "headless", "host_ref": "pid-verb-bad", "exit_status": "0"}, {})
+        self.assertEqual(closed["action_status"], "completed")
+        self.assertEqual(closed["data"]["ended"], ["agi-x-verb"])
+        self.assertEqual(end_reason_of(_row(state, "agi-x-verb")), FINISHED)
+        self.assertEqual(refused["error"]["code"], "parameter_invalid")
+        self.assertEqual(_row(state, "agi-x-verb-bad")["lifecycle_state"], LIFECYCLE_LIVE)
+
+
+def _exited_child_pid() -> int:
+    """The pid of a child that has run and been reaped: no process holds it now."""
+    child = subprocess.Popen([sys.executable, "-c", "pass"])  # noqa: S603
+    child.wait()
+    return child.pid
+
+
+class _HarnessWorld:
+    """The real bridge routes over an in-memory peer registry and the test's own state."""
+
+    def __init__(self, state: StateManagementInterface) -> None:
+        self.manager = BridgeSessionManager(session_id_factory=lambda _name: "ses-harness", idle_timeout_s=3600, max_pending_events=50, long_poll_timeout_s=1)
+        self.registry = PeerRegistry(bindings_store=open_store(get_peer_binding_schema(), namespace=PEER_BINDING_NAMESPACE, backend="in_memory"))
+        app = FastAPI()
+        register_routes(
+            app,
+            bridge_manager=self.manager,
+            peer_registry=self.registry,
+            platform_surface=cast("Any", object()),
+            agent_messaging_service=object(),
+            config={"long_poll_timeout_seconds": 1},
+            state_service=state,
+        )
+        self.client = TestClient(app)
+
+    def open(self) -> str:
+        return str(self.client.post("/api/v1/bridge/open", json={}).json()["bridge_id"])
+
+    def register(self, bridge_id: str, agent_instance_id: str, *, harness_pid: int | None = None) -> Any:
+        body: dict[str, Any] = {
+            "agent_id": "claude_code",
+            "agent_instance_id": agent_instance_id,
+            "agent_session_id": f"ases-{agent_instance_id}",
+            "session_label": agent_instance_id,
+            "parent_pid": harness_pid,
+        }
+        if harness_pid is not None:
+            body["harness_pid"] = harness_pid
+        return self.client.post(f"/api/v1/bridge/{bridge_id}/peer/register", json=body)
+
+    def close(self, bridge_id: str, reason: str) -> Any:
+        return self.client.post(f"/api/v1/bridge/{bridge_id}/close", json={"client_reported_reason": reason})
+
+
+class SessionHarnessPidSmoke(unittest.TestCase):
+    """T1-T8: a hand-registered session's record ends when its harness is gone."""
+
+    def test_t1_a_gone_harness_pid_reads_gone(self) -> None:
+        state = _state()
+        pid = _exited_child_pid()
+        _insert(state, "agi-h-gone", host="operator", host_ref=str(pid))
+        observation = observe_host(_row(state, "agi-h-gone"))
+        self.assertEqual(observation.state, "gone", observation.detail)
+
+    def test_t2_a_live_harness_pid_reads_present(self) -> None:
+        state = _state()
+        _insert(state, "agi-h-live", host="operator", host_ref=str(os.getpid()))
+        observation = observe_host(_row(state, "agi-h-live"))
+        self.assertEqual(observation.state, "present", observation.detail)
+
+    def test_t3_a_host_ref_that_is_no_pid_reads_unknown_and_sends_no_signal(self) -> None:
+        state = _state()
+        with mock.patch("os.kill", side_effect=AssertionError("no signal for a ref that is not a pid above 1")):
+            for index, host_ref in enumerate(("", "0", "1", "abc", "-5", "12x")):
+                agent_instance_id = f"agi-h-bad-{index}"
+                _insert(state, agent_instance_id, host="operator", host_ref=host_ref)
+                observation = observe_host(_row(state, agent_instance_id))
+                self.assertEqual(observation.state, "unknown", f"{host_ref!r}: {observation.detail}")
+
+    def test_t4_the_start_check_ends_an_operator_row_whose_harness_is_gone(self) -> None:
+        state = _state()
+        _insert(state, "agi-h-dead", host="operator", host_ref=str(_exited_child_pid()))
+        _insert(state, "agi-h-alive", host="operator", host_ref=str(os.getpid()))
+        result = session_end.check_session_records(state, directed_by="test")
+        self.assertEqual(result["ended"], ["agi-h-dead"])
+        self.assertEqual(result["present"], ["agi-h-alive"])
+        self.assertEqual(_row(state, "agi-h-dead")["lifecycle_state"], LIFECYCLE_TERMINATED)
+        self.assertEqual(_row(state, "agi-h-dead")["end_reason"], UNKNOWN)
+        self.assertEqual(_row(state, "agi-h-alive")["lifecycle_state"], LIFECYCLE_LIVE)
+
+    def test_t5_registration_stores_the_harness_pid_as_the_host_ref(self) -> None:
+        state = _state()
+        pid = os.getpid()
+        _managed_session_registration_backfill(state, agent_instance_id="agi-h-pid", agent_id="claude_code", agent_session_id="ases-h-pid", harness_pid=pid)
+        _managed_session_registration_backfill(state, agent_instance_id="agi-h-none", agent_id="claude_code", agent_session_id="ases-h-none", harness_pid=None)
+        self.assertEqual(_row(state, "agi-h-pid")["host_ref"], str(pid))
+        self.assertFalse(_row(state, "agi-h-none").get("host_ref"), "no harness_pid leaves host_ref unset")
+
+    def test_t6_an_operator_row_is_never_probed_as_a_tmux_name(self) -> None:
+        panes = [
+            Pane(session_id="$1", session_name="worker", pane_id="%1", pane_pid="10", pane_dead="0", pane_current_command="python"),
+            Pane(session_id="$2", session_name="4242", pane_id="%2", pane_pid="11", pane_dead="0", pane_current_command="python"),
+        ]
+        inventory = NativeInventory(started_at="t", panes=panes)
+        rows = [
+            {"agent_instance_id": "agi-h-op", "host": "operator", "host_ref": "4242", "lifecycle_state": "live"},
+            {"agent_instance_id": "agi-h-op-same", "host": "operator", "host_ref": "worker", "lifecycle_state": "live"},
+            {"agent_instance_id": "agi-h-tm", "host": "tmux", "host_ref": "worker", "lifecycle_state": "live"},
+        ]
+        observed = {item["ledger_row"]["agent_instance_id"]: item["reason"] for item in classify_observations(rows, inventory, ledger_complete=True)}
+        self.assertEqual(
+            observed,
+            {"agi-h-op": "host_ref_missing", "agi-h-op-same": "host_ref_missing", "agi-h-tm": "matched_process_present"},
+            "an operator ref neither joins a pane nor makes a tmux row's name a duplicate",
+        )
+        probed: list[list[str]] = []
+
+        def runner(argv: list[str]) -> tuple[int, bytes, str]:
+            probed.append(argv)
+            return 0, b"$1\tworker\t%1\t10\t0\tpython\n", ""
+
+        ledger = _state()
+        _insert(ledger, "agi-h-op2", host="operator", host_ref="4242")
+        _insert(ledger, "agi-h-tm2", host_ref="worker")
+        collect_ledger_tmux_report(ledger, runner=runner)
+        self.assertEqual([argv[3] for argv in probed], ["=worker:"], "only the tmux row's name is probed")
+
+    def test_t7_a_stdio_eof_close_ends_the_bridges_operator_row_and_nothing_else(self) -> None:
+        state = _state()
+        world = _HarnessWorld(state)
+        _insert(state, "agi-h-tmux", host_ref="fleet-h-1")
+        cases: list[tuple[str, str, bool]] = [
+            ("agi-h-eof", "stdio_eof", True),
+            ("agi-h-shutdown", "client_shutdown", False),
+            ("agi-h-error", "stdio_error", False),
+        ]
+        for agent_instance_id, reason, ends in cases:
+            bridge_id = world.open()
+            self.assertEqual(world.register(bridge_id, agent_instance_id, harness_pid=os.getpid()).status_code, 200)
+            self.assertEqual(_row(state, agent_instance_id)["host"], "operator")
+            self.assertEqual(world.close(bridge_id, reason).status_code, 200)
+            row = _row(state, agent_instance_id)
+            self.assertEqual(row["lifecycle_state"], LIFECYCLE_TERMINATED if ends else LIFECYCLE_LIVE, f"{reason}: {row['lifecycle_state']}")
+            if ends:
+                self.assertEqual(row["end_reason"], UNKNOWN)
+                reasons = _reasons(state, agent_instance_id, LIFECYCLE_TERMINATED)
+                self.assertEqual(len(reasons), 1)
+                self.assertIn("the harness closed the bridge's stdin", reasons[0])
+        tmux_bridge = world.open()
+        self.assertEqual(world.register(tmux_bridge, "agi-h-tmux").status_code, 200)
+        self.assertEqual(world.close(tmux_bridge, "stdio_eof").status_code, 200)
+        self.assertEqual(_row(state, "agi-h-tmux")["lifecycle_state"], LIFECYCLE_LIVE, "a tmux row is not ended by its bridge's close")
+        unbound = world.open()
+        before = {key: _row(state, key) for key in ("agi-h-shutdown", "agi-h-error", "agi-h-tmux")}
+        self.assertEqual(world.close(unbound, "stdio_eof").status_code, 200)
+        self.assertEqual({key: _row(state, key) for key in before}, before, "a bridge that registered nobody changes nothing")
+
+    def test_t8_a_second_registration_of_the_same_identity_leaves_a_live_row(self) -> None:
+        state = _state()
+        world = _HarnessWorld(state)
+        first = world.open()
+        self.assertEqual(world.register(first, "agi-h-again", harness_pid=os.getpid()).status_code, 200)
+        self.assertEqual(world.close(first, "stdio_eof").status_code, 200)
+        self.assertEqual(_row(state, "agi-h-again")["lifecycle_state"], LIFECYCLE_TERMINATED, "the first bridge's close ended the row")
+        second = world.open()
+        self.assertEqual(world.register(second, "agi-h-again", harness_pid=os.getpid()).status_code, 200)
+        self.assertIn(_row(state, "agi-h-again")["lifecycle_state"], (LIFECYCLE_LIVE, LIFECYCLE_IDLE), "the identity registered again must read live")
+
+    def test_t8b_the_revival_is_in_the_history_and_clears_the_end(self) -> None:
+        state = _state()
+        world = _HarnessWorld(state)
+        first = world.open()
+        world.register(first, "agi-h-hist", harness_pid=os.getpid())
+        world.close(first, "stdio_eof")
+        self.assertEqual(_row(state, "agi-h-hist")["directed_by"], BRIDGE_CLOSE_DIRECTED_BY, "the stored row names the close that ended it")
+        world.register(world.open(), "agi-h-hist", harness_pid=os.getpid())
+        row = _row(state, "agi-h-hist")
+        self.assertEqual((row["lifecycle_state"], row["directed_by"]), (LIFECYCLE_LIVE, "registration_hook"))
+        self.assertFalse(row.get("end_reason"), "a revived row carries no end reason")
+        self.assertIsNone(end_reason_of(row))
+        live_reasons = _reasons(state, "agi-h-hist", LIFECYCLE_LIVE)
+        self.assertEqual(live_reasons[-1], "revived by registration of the same identity after a bridge close")
+        self.assertEqual(len(_reasons(state, "agi-h-hist", LIFECYCLE_TERMINATED)), 1, "the end stays in the history")
+
+    def _registered_twice_after_end(self, agent_instance_id: str, end_it: Any, *, host: str = "operator") -> str:
+        """Register ``agent_instance_id``'s row, end it by ``end_it``, register the same identity again; return its state."""
+        state = _state()
+        world = _HarnessWorld(state)
+        end_it(state)
+        self.assertEqual(_row(state, agent_instance_id)["lifecycle_state"], LIFECYCLE_TERMINATED, "setup: the row is ended")
+        self.assertEqual(world.register(world.open(), agent_instance_id, harness_pid=os.getpid()).status_code, 200)
+        self.assertEqual(_row(state, agent_instance_id)["host"], host)
+        return str(_row(state, agent_instance_id)["lifecycle_state"])
+
+    def test_t9_a_row_the_session_ended_itself_is_not_revived(self) -> None:
+        def end_it(state: StateManagementInterface) -> None:
+            _insert(state, "agi-h-own", host="operator", host_ref=str(os.getpid()))
+            end_reported_session(state, agent_instance_id="agi-h-own", reason="logout", directed_by="session_ended")
+
+        self.assertEqual(self._registered_twice_after_end("agi-h-own", end_it), LIFECYCLE_TERMINATED)
+
+    def test_t10_a_row_the_pid_check_ended_is_not_revived(self) -> None:
+        def end_it(state: StateManagementInterface) -> None:
+            _insert(state, "agi-h-pidend", host="operator", host_ref=str(_exited_child_pid()))
+            session_end.check_session_records(state, directed_by="start_check")
+
+        self.assertEqual(self._registered_twice_after_end("agi-h-pidend", end_it), LIFECYCLE_TERMINATED)
+
+    def test_t11_a_tmux_row_is_never_revived(self) -> None:
+        def end_it(state: StateManagementInterface) -> None:
+            _insert(state, "agi-h-tmuxend", host_ref="fleet-h-2")
+            with _patched(_FakeRun(1, GONE_STDERR)):
+                on_host_session_closed(state, host="tmux", host_ref="fleet-h-2", directed_by="tmux:test", tmux=TMUX_ARGV)
+
+        self.assertEqual(self._registered_twice_after_end("agi-h-tmuxend", end_it, host="tmux"), LIFECYCLE_TERMINATED)
 
 
 if __name__ == "__main__":

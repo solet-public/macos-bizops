@@ -81,10 +81,10 @@ def persist_normalized_for_session(
 ) -> int:
     """Deduplicate, stage oversized content, and append one normalized event."""
     # vendor_event_id fast-path dedup (bug 2026-05-31): a cursor that failed
-    # to persist re-yields events on the next poll. KEPT alongside the GAP-5
-    # (session_id, external_id) upsert: it still dedups vendor-present
-    # re-ingests of LEGACY rows (null external_id until the slice-2 backfill)
-    # the upsert can't yet catch; for new rows the upsert is authoritative.
+    # to persist re-yields events on the next poll. The vendor id IS the row's
+    # external id (_event_external_id), so the unique (session_id, external_id)
+    # index answers this lookup and the insert is skipped before any blob is
+    # staged; the GAP-5 upsert stays authoritative for a concurrent insert.
     if normalized.vendor_event_id is not None:
         existing_id = repository.find_event_id_by_vendor_id(
             session_id=session_id,

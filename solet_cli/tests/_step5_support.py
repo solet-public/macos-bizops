@@ -795,7 +795,7 @@ def build_fixture(
 def _clone(source: Path, target: Path) -> None:
     """Clone the fixture seed; a clone that fails once (a transient host-side git error) is retried with its stderr surfaced."""
     for attempt in (1, 2):
-        completed = subprocess.run(("git", "clone", "--quiet", str(source), str(target)), check=False, capture_output=True, text=True, env=scrubbed_git_environment())
+        completed = subprocess.run(("git", "clone", "--quiet", "--no-local", str(source), str(target)), check=False, capture_output=True, text=True, env=scrubbed_git_environment())
         if completed.returncode == 0:
             return
         if target.exists():

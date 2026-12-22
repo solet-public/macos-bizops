@@ -394,7 +394,8 @@ def test_inbox_recovers_after_registration_gap() -> None:
     requests: list[tuple[str, dict[str, str]]] = []
     queries: list[dict[str, str]] = []
     refused: set[str] = set()
-    direct = _entry("direct-1", "2026-09-12T00:00:00")
+    direct_created_at = "2026-09-12T00:00:00"
+    direct = _entry("direct-1", direct_created_at)
     clock = _RegistrationClock()
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -410,7 +411,7 @@ def test_inbox_recovers_after_registration_gap() -> None:
             if query.get("observer") == "true":
                 page = _role_addressed_inbox_page()
                 page["entries"] = [] if query.get("after") else [direct]
-                page["next_after_created_at"] = direct["message"]["created_at"]
+                page["next_after_created_at"] = direct_created_at
                 return httpx.Response(200, json=page)
         return base(request)
 
@@ -430,8 +431,10 @@ def test_inbox_recovers_after_registration_gap() -> None:
         {**_entry("role-2", "2026-09-12T00:00:02"), "section": "role"},
     ], payload
     assert (payload["complete"], payload["direct_count"], payload["role_count"]) == (True, 1, 2)
-    assert queries[0] == queries[1] == {"agent_session_id": "ases-gap", "limit": "1", "observer": "true"}
-    assert queries[2]["after"] == "2026-09-12T00:00:00"
+    # The ordinary read walks the direct section forward from its stored
+    # tie-safe cursor; a session with none starts at the fixed 1970 horizon.
+    assert queries[0] == queries[1] == {"agent_session_id": "ases-gap", "limit": "1", "observer": "true", "since": "1970-01-01T00:00:00"}
+    assert "since" not in queries[2] and "observer" not in queries[2], queries[2]
     assert queries[-2] == queries[-1] == {"agent_session_id": "ases-gap", "limit": "1", "role_after": "r-1"}
     assert all(path.endswith(("/open", "/close", "/peer/inbox_for_session", "/process/call", "/process/result/ae-0", "/process/result/ae-1")) for path, _ in requests), requests
     assert (acks, timeline) == (["page-0", "page-1"], ["emit", "flush", "ack:page-0", "ack:page-1"])

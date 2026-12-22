@@ -75,6 +75,19 @@ class StateTransaction(ABC):
         ...
 
     @abstractmethod
+    def update_state_returning(self, namespace: str, query: dict[str, object], updates: dict[str, object]) -> dict[str, object] | None:
+        """Update one guarded row and return its complete persisted values.
+
+        Supply a table and nonempty filters in the usual filter grammar, using
+        equality on a database-enforced unique key plus any additional guards.
+        Updates must be nonempty. A guard miss returns None. If several rows
+        match, the operation rolls back its changes and raises RuntimeError.
+        Treat a returned row as a committed result only after the outer
+        transaction exits successfully.
+        """
+        ...
+
+    @abstractmethod
     def query_state(self, namespace: str, filters: dict[str, object]) -> list[dict[str, object]]:
         """Non-locking SELECT within the txn, ROW-BOUNDED.
 

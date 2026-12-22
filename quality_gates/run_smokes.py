@@ -1680,11 +1680,11 @@ def main() -> int:
         _close_receipt(receipt)
 
 
-def execute_selected(entries: list[str]) -> dict[str, Any]:
+def execute_selected(entries: list[str], *, jobs: int | None = None) -> dict[str, Any]:
     """Run selected misses through this exact canonical runner instance."""
     from quality_gates.smoke_proof import execute_registered
 
-    return execute_registered(entries, sys.modules[__name__])
+    return execute_registered(entries, sys.modules[__name__], jobs=jobs)
 
 
 if __name__ == "__main__":

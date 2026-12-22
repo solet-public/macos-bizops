@@ -21,8 +21,10 @@ HOMEBREW_NO_INSTALL_UPGRADE=1 brew install python@3.13 solet-public/tap/solet
 solet create bizops
 ```
 
-Homebrew prints `Next: run solet create` as a conventional caveat; it does not
-launch the wizard or mutate instance/user state during `brew install`.
+Homebrew prints this caveat during `brew install` without launching the wizard
+or mutating instance or user state.
+
+> Next: run `solet create <name>` for a new solet, or `solet-manager update <name> --dry-run` if you already enrolled one.
 
 ### An enrolled directory has been replaced
 

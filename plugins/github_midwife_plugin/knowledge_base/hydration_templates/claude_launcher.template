@@ -25,9 +25,9 @@ fi
 model="$2"
 effort="$3"
 
-# Capture the user's folder before entering the clone for project settings.
+# The session stays in the folder the user launched from. Record it for the
+# bridges; clone-owned files are reached by absolute path, never by cd.
 export SOLET_LAUNCH_DIRECTORY="$PWD"
-cd {{CLONE_DIR_ZSH}} || exit 1
 
 typeset -a extra_flags
 [[ -n "$model" ]]  && extra_flags+=(--model "$model")

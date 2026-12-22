@@ -86,6 +86,7 @@ from ananta.services.session_ledger_service.interfaces.public import (
     SessionLedgerReadAPI,
     SessionLedgerSearchAPI,
     SessionLedgerSessionSourceKindBackfillAPI,
+    SessionLedgerSessionSummaryStateBackfillAPI,
 )
 from ananta.services.session_ledger_service.periodic_cron import (
     extract_schedule_id,
@@ -103,6 +104,7 @@ from ananta.services.session_ledger_service.selected_sources import (
     qualify_selected_sources as build_selected_sources_qualification,
 )
 from ananta.services.session_ledger_service.summarize import (
+    _AUTO_SUMMARIZE_TRIVIAL_SENTINEL,
     SessionLedgerSummarizeMixin,
 )
 from ananta.services.session_ledger_service.summary_executor import (
@@ -124,6 +126,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 _PollResult = TypeVar("_PollResult")
+# Time budget of one backfill_event_external_ids step: under the 300 s bridge
+# wait, so each call returns with its counts and the checkpoint advances.
+_BACKFILL_STEP_SECONDS = 240
 
 
 class _LedgerPollExecutor:
@@ -261,6 +266,7 @@ class SessionLedgerService(
     SessionLedgerEventExternalIdBackfillAPI,
     SessionLedgerEventSourceDenormBackfillAPI,
     SessionLedgerSessionSourceKindBackfillAPI,
+    SessionLedgerSessionSummaryStateBackfillAPI,
     SessionLedgerSummarizeMixin,
     SessionLedgerDeploymentAPI,
     SessionLedgerEmbeddingDrainMixin,
@@ -342,7 +348,12 @@ class SessionLedgerService(
         # ``summarize_quiescent_sessions``: one background drainer across
         # overlapping cron fires (second ``submit`` no-ops); injectable for
         # tests. Phase 5 will route drain inference through the resolver.
-        self._summary_executor, self._embedding_executor, self._poll_executor, self._oversized_executor = _build_drain_executors(summary_executor)
+        (
+            self._summary_executor,
+            self._embedding_executor,
+            self._poll_executor,
+            self._oversized_executor,
+        ) = _build_drain_executors(summary_executor)
         logger.debug(
             "session_ledger_service constructed: %d source plugin(s) registered",
             len(self._registry.list_sources()),
@@ -442,7 +453,8 @@ class SessionLedgerService(
         rows, any orphan batches" over the entire corpus — the read APIs clamp
         ``limit`` and cannot count a ~1M-event corpus. Per source it returns
         counts (sessions split canonical/sibling, events, tool_calls), batch
-        health (owned-running vs unclaimed-route, oldest-running age), the
+        health (owned-running vs unclaimed-route, oldest-running age), failed
+        receipt and batch counts, the
         normalized ``root_uri``, and the order-independent row-identity
         fingerprint. ``duplicate_source_groups`` counts ``(source_kind,
         normalized root_uri)`` keys with more than one live row.
@@ -456,6 +468,8 @@ class SessionLedgerService(
             "tool_calls": 0,
             "owned_running_batches": 0,
             "unclaimed_route_batches": 0,
+            "failed_sessions": 0,
+            "failed_batches": 0,
         }
         for row in rows:
             normalized = normalize_root_uri(str(row["root_uri"]))
@@ -474,6 +488,8 @@ class SessionLedgerService(
                     "sibling_count": int(row["sibling_count"]),  # type: ignore[arg-type]
                     "event_count": int(row["event_count"]),  # type: ignore[arg-type]
                     "tool_call_count": int(row["tool_call_count"]),  # type: ignore[arg-type]
+                    "failed_session_count": int(row["failed_session_count"]),  # type: ignore[arg-type]
+                    "failed_batch_count": int(row["failed_batch_count"]),  # type: ignore[arg-type]
                     "row_identity_fingerprint": fingerprint,
                     "owned_running_batches": int(row["owned_running_batches"]),  # type: ignore[arg-type]
                     "unclaimed_route_batches": int(row["unclaimed_route_batches"]),  # type: ignore[arg-type]
@@ -489,6 +505,8 @@ class SessionLedgerService(
             totals["tool_calls"] += int(row["tool_call_count"])  # type: ignore[arg-type]
             totals["owned_running_batches"] += int(row["owned_running_batches"])  # type: ignore[arg-type]
             totals["unclaimed_route_batches"] += int(row["unclaimed_route_batches"])  # type: ignore[arg-type]
+            totals["failed_sessions"] += sources[-1]["failed_session_count"]
+            totals["failed_batches"] += sources[-1]["failed_batch_count"]
         return {
             "sources": sources,
             "source_count": len(sources),
@@ -498,6 +516,8 @@ class SessionLedgerService(
             "total_tool_calls": totals["tool_calls"],
             "total_owned_running_batches": totals["owned_running_batches"],
             "total_unclaimed_route_batches": totals["unclaimed_route_batches"],
+            "total_failed_sessions": totals["failed_sessions"],
+            "total_failed_batches": totals["failed_batches"],
         }
 
     def corpus_counts(self) -> dict[str, Any]:
@@ -1298,6 +1318,28 @@ class SessionLedgerService(
             "changed": result["changed"],
         }
 
+    def get_event_embedding_exclusions(
+        self,
+        *,
+        call_context: CallContext | None = None,
+    ) -> dict[str, Any]:
+        """Read the stored event-embedding exclusion map; operator-only. Full contract on the ABC declaration."""
+        assert_operator_principal(call_context, "get_event_embedding_exclusions")
+        return self._repository.event_embedding_exclusion_map().report()
+
+    def set_event_embedding_exclusions(
+        self,
+        entries: dict[str, Any],
+        reason: str,
+        expected_recorded_at: str | None,
+        confirm: bool = False,
+        *,
+        call_context: CallContext | None = None,
+    ) -> dict[str, Any]:
+        """Replace the whole event-embedding exclusion map; operator-only, a dry run unless ``confirm``. Full contract on the ABC declaration."""
+        assert_operator_principal(call_context, "set_event_embedding_exclusions")
+        return self._repository.event_embedding_exclusion_map().replace(entries, reason, expected_recorded_at, confirm)
+
     def list_events_by_source_window(
         self,
         source_kind: str | None = None,
@@ -1364,20 +1406,26 @@ class SessionLedgerService(
         return self._repository.backfill_event_source_denormalization()
 
     def backfill_event_external_ids(self) -> dict[str, Any]:
-        """One-shot operator backfill of ``__event.external_id`` on legacy rows.
+        """One bounded step of the operator backfill of ``__event.external_id``.
 
         Thin delegation to
-        :meth:`SessionLedgerRepository.backfill_event_external_ids`. Stamps the
-        GAP-5 idempotent-ingest ``external_id`` on every pre-slice-1 null-
-        ``external_id`` row, reproducing the live importer's derivation so
-        historical re-ingest dedups. The service supplies ``fetch_blob_text`` from
-        its blob adapter so OFFLOADED rows recompute the content-addressed key
-        from the stored blob. Idempotent + fill-only (no ``confirm`` gate);
-        skip-and-count on a live-window collision. Returns
-        ``{sessions_scanned, events_stamped, collisions_skipped}``.
+        :meth:`SessionLedgerRepository.backfill_event_external_ids` with
+        ``max_seconds=_BACKFILL_STEP_SECONDS``. Stamps the GAP-5 idempotent-ingest
+        ``external_id`` on pre-slice-1 null-``external_id`` rows, reproducing the
+        live importer's derivation so historical re-ingest dedups. The service
+        supplies ``fetch_blob_text`` from its blob adapter so OFFLOADED rows
+        recompute the content-addressed key from the stored blob. Idempotent +
+        fill-only (no ``confirm`` gate); skip-and-count on a live-window
+        collision. Each call resumes from the repository's durable checkpoint;
+        the service holds no state. Call again until ``done`` is true. Returns
+        this step's ``sessions_scanned``, ``events_stamped``,
+        ``collisions_skipped`` and ``sessions_clean_skipped`` plus
+        ``last_session_id``, ``done``, ``total_events_stamped``,
+        ``total_collisions_skipped`` and ``runs``.
         """
         return self._repository.backfill_event_external_ids(
             fetch_blob_text=self._blob_adapter.fetch_event_text,
+            max_seconds=_BACKFILL_STEP_SECONDS,
         )
 
     def backfill_session_source_kinds(self) -> dict[str, Any]:
@@ -1394,6 +1442,26 @@ class SessionLedgerService(
         ``{sessions_scanned, junction_rows_written}``.
         """
         return self._repository.backfill_session_source_kinds()
+
+    def backfill_session_summary_states(
+        self,
+        dry_run: bool = True,
+        undo: bool = False,
+    ) -> dict[str, Any]:
+        """Operator backfill of ``__session.summary_state``.
+
+        Thin delegation to
+        :meth:`SessionLedgerRepository.backfill_session_summary_states`,
+        passing the summarize drain's trivial sentinel so the backfill and the
+        drain agree on what a trivial session is. Dry run by default; ``undo``
+        moves every value the backfill writes back to NULL. Returns
+        ``{dry_run, undo, summarized, trivial, excluded}``.
+        """
+        return self._repository.backfill_session_summary_states(
+            trivial_sentinel=_AUTO_SUMMARIZE_TRIVIAL_SENTINEL,
+            dry_run=dry_run,
+            undo=undo,
+        )
 
     # ------------------------------------------------------------------
     # M5 — shipper bootstrap / pairing (spec §13)

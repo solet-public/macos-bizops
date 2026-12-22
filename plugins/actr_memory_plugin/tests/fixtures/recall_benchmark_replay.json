@@ -1,0 +1,161 @@
+{
+  "format_version": 1,
+  "captured_at": "2026-12-03T14:00:36Z",
+  "synthetic": "Every text below is hand-authored from invented tokens. No production text, embedding, row id or source artifact is included.",
+  "embedding": {
+    "kind": "synthetic_token_count",
+    "version": 1,
+    "tokenizer": "lowercase, then the maximal runs of [a-z0-9]",
+    "vocabulary": [
+      "qavor", "qbelm", "qcirn",
+      "rdaxo", "refly", "rgump",
+      "shovi", "sidra", "sjolt",
+      "tkemb", "tlorv", "tmyss",
+      "unarp", "uopel", "upryk",
+      "vquil", "vrasp", "vsond",
+      "wtoxe", "wumbr", "wvexa",
+      "xwilo", "xxand", "xyrem"
+    ]
+  },
+  "filler_words": [
+    "about", "across", "agent", "carries", "d", "d1", "d2", "e0", "e1", "e2", "entry", "f",
+    "find", "for", "from", "in", "lookup", "memory", "n1", "n2", "named", "note", "of", "ordinary",
+    "plain", "recollection", "replay", "t1", "t2", "the", "w1", "w2", "which", "workspace", "x"
+  ],
+  "refresh_knowledge_bases": ["replay_hidden_kb", "replay_named_kb", "replay_peer_kb"],
+  "knowledge": [
+    {"key": "kb:replay_named_kb/n1_e0.md", "text": "# Replay n1 e0\n\nqavor qavor qbelm\n"},
+    {"key": "kb:replay_named_kb/n1_e1.md", "text": "# Replay n1 e1\n\nqavor qavor qavor qbelm\n"},
+    {"key": "kb:replay_named_kb/n1_t1.md", "text": "# Replay n1 t1\n\nqavor qbelm\n"},
+    {"key": "kb:replay_named_kb/n1_t2.md", "text": "# Replay n1 t2\n\nqavor qbelm\n"},
+    {"key": "kb:replay_named_kb/n1_d.md", "text": "# Replay n1 d\n\nqavor qcirn\n"},
+    {"key": "kb:replay_named_kb/n1_f.md", "text": "# Replay n1 f\n\nqcirn qcirn qbelm\n"},
+    {"key": "kb:replay_named_kb/n2_e0.md", "text": "# Replay n2 e0\n\nrdaxo rdaxo refly\n"},
+    {"key": "kb:replay_named_kb/n2_e1.md", "text": "# Replay n2 e1\n\nrdaxo rdaxo rdaxo refly\n"},
+    {"key": "kb:replay_named_kb/n2_t1.md", "text": "# Replay n2 t1\n\nrdaxo refly\n"},
+    {"key": "kb:replay_named_kb/n2_t2.md", "text": "# Replay n2 t2\n\nrdaxo refly\n"},
+    {"key": "kb:replay_named_kb/n2_d.md", "text": "# Replay n2 d\n\nrdaxo rgump\n"},
+    {"key": "kb:replay_named_kb/n2_f.md", "text": "# Replay n2 f\n\nrgump rgump refly\n"},
+    {"key": "kb:replay_named_kb/w1_t2.md", "text": "# Replay w1 t2\n\nshovi sidra\n"},
+    {"key": "kb:replay_named_kb/w2_t2.md", "text": "# Replay w2 t2\n\ntkemb tlorv\n"},
+    {"key": "kb:replay_peer_kb/n1_x.md", "text": "# Replay n1 x\n\nqavor qavor qbelm\n"},
+    {"key": "kb:replay_peer_kb/n2_x.md", "text": "# Replay n2 x\n\nrdaxo rdaxo refly\n"},
+    {"key": "kb:replay_peer_kb/w1_e0.md", "text": "# Replay w1 e0\n\nshovi shovi sidra\n"},
+    {"key": "kb:replay_peer_kb/w1_e1.md", "text": "# Replay w1 e1\n\nshovi shovi shovi sidra\n"},
+    {"key": "kb:replay_peer_kb/w1_d.md", "text": "# Replay w1 d\n\nshovi sjolt\n"},
+    {"key": "kb:replay_peer_kb/w2_e1.md", "text": "# Replay w2 e1\n\ntkemb tkemb tkemb tlorv\n"},
+    {"key": "kb:replay_peer_kb/w2_d.md", "text": "# Replay w2 d\n\ntkemb tmyss\n"},
+    {"key": "kb:replay_control_kb/w1_t1.md", "text": "# Replay w1 t1\n\nshovi sidra\n"},
+    {"key": "kb:replay_control_kb/w1_f.md", "text": "# Replay w1 f\n\nsjolt sjolt sidra\n"},
+    {"key": "kb:replay_control_kb/w2_e0.md", "text": "# Replay w2 e0\n\ntkemb tkemb tlorv\n"},
+    {"key": "kb:replay_control_kb/w2_t1.md", "text": "# Replay w2 t1\n\ntkemb tlorv\n"},
+    {"key": "kb:replay_control_kb/w2_f.md", "text": "# Replay w2 f\n\ntmyss tmyss tlorv\n"},
+    {"key": "kb:replay_control_kb/d1_x.md", "text": "# Replay d1 x\n\nwtoxe wtoxe wumbr\n"},
+    {"key": "kb:replay_control_kb/d2_x.md", "text": "# Replay d2 x\n\nxwilo xwilo xxand\n"},
+    {"key": "kb:replay_hidden_kb/w1_x.md", "text": "# Replay w1 x\n\nshovi shovi sidra\n"},
+    {"key": "kb:replay_hidden_kb/w2_x.md", "text": "# Replay w2 x\n\ntkemb tkemb tlorv\n"}
+  ],
+  "memories": [
+    {"key": "mem:e1_e0", "tags": ["agent_memory"], "text": "Replay memory e1 e0: unarp unarp uopel"},
+    {"key": "mem:e1_e1", "tags": ["agent_memory"], "text": "Replay memory e1 e1: unarp unarp unarp uopel"},
+    {"key": "mem:e1_t1", "tags": ["agent_memory"], "text": "Replay memory e1 t1: unarp uopel"},
+    {"key": "mem:e1_t2", "tags": ["agent_memory"], "text": "Replay memory e1 t2: unarp uopel"},
+    {"key": "mem:e1_d", "tags": ["agent_memory"], "text": "Replay memory e1 d: unarp upryk"},
+    {"key": "mem:e1_f", "tags": ["agent_memory"], "text": "Replay memory e1 f: upryk upryk uopel"},
+    {"key": "mem:e1_x", "tags": [], "text": "Replay memory e1 x: unarp unarp uopel"},
+    {"key": "mem:e2_e0", "tags": ["agent_memory"], "text": "Replay memory e2 e0: vquil vquil vrasp"},
+    {"key": "mem:e2_e1", "tags": ["agent_memory"], "text": "Replay memory e2 e1: vquil vquil vquil vrasp"},
+    {"key": "mem:e2_t1", "tags": ["agent_memory"], "text": "Replay memory e2 t1: vquil vrasp"},
+    {"key": "mem:e2_t2", "tags": ["agent_memory"], "text": "Replay memory e2 t2: vquil vrasp"},
+    {"key": "mem:e2_d", "tags": ["agent_memory"], "text": "Replay memory e2 d: vquil vsond"},
+    {"key": "mem:e2_f", "tags": ["agent_memory"], "text": "Replay memory e2 f: vsond vsond vrasp"},
+    {"key": "mem:e2_x", "tags": [], "text": "Replay memory e2 x: vquil vquil vrasp"},
+    {"key": "mem:d1_e0", "tags": [], "text": "Replay memory d1 e0: wtoxe wtoxe wumbr"},
+    {"key": "mem:d1_e1", "tags": [], "text": "Replay memory d1 e1: wtoxe wtoxe wtoxe wumbr"},
+    {"key": "mem:d1_t1", "tags": [], "text": "Replay memory d1 t1: wtoxe wumbr"},
+    {"key": "mem:d1_t2", "tags": [], "text": "Replay memory d1 t2: wtoxe wumbr"},
+    {"key": "mem:d1_d", "tags": [], "text": "Replay memory d1 d: wtoxe wvexa"},
+    {"key": "mem:d1_f", "tags": [], "text": "Replay memory d1 f: wvexa wvexa wumbr"},
+    {"key": "mem:d2_e0", "tags": [], "text": "Replay memory d2 e0: xwilo xwilo xxand"},
+    {"key": "mem:d2_e1", "tags": [], "text": "Replay memory d2 e1: xwilo xwilo xwilo xxand"},
+    {"key": "mem:d2_t1", "tags": [], "text": "Replay memory d2 t1: xwilo xxand"},
+    {"key": "mem:d2_t2", "tags": [], "text": "Replay memory d2 t2: xwilo xxand"},
+    {"key": "mem:d2_d", "tags": [], "text": "Replay memory d2 d: xwilo xyrem"},
+    {"key": "mem:d2_f", "tags": [], "text": "Replay memory d2 f: xyrem xyrem xxand"}
+  ],
+  "cases": [
+    {
+      "case_key": "default_memory.01",
+      "class": "default_memory",
+      "query_text": "Plain memory about wtoxe wtoxe wumbr",
+      "filters": {"memory_type": "all", "include_archived": false, "tags": [], "exclude_tags": ["knowledge:official"], "score_by_similarity": true},
+      "top_k": 3,
+      "source_key": "mem:d1_e0",
+      "planted": {"members": ["mem:d1_e0", "mem:d1_e1"], "tie": ["mem:d1_t1", "mem:d1_t2"], "excluded": ["kb:replay_control_kb/d1_x.md"], "distractors": ["mem:d1_d", "mem:d1_f"]}
+    },
+    {
+      "case_key": "default_memory.02",
+      "class": "default_memory",
+      "query_text": "xwilo xxand xwilo in ordinary memory",
+      "filters": {"memory_type": "all", "include_archived": false, "tags": [], "exclude_tags": ["knowledge:official"], "score_by_similarity": true},
+      "top_k": 3,
+      "source_key": "mem:d2_e0",
+      "planted": {"members": ["mem:d2_e0", "mem:d2_e1"], "tie": ["mem:d2_t1", "mem:d2_t2"], "excluded": ["kb:replay_control_kb/d2_x.md"], "distractors": ["mem:d2_d", "mem:d2_f"]}
+    },
+    {
+      "case_key": "named_knowledge.01",
+      "class": "named_knowledge",
+      "query_text": "Which replay note carries qavor qavor qbelm?",
+      "filters": {"memory_type": "all", "include_archived": false, "tags": ["knowledge:official", "knowledge:scope:workspace", "knowledge:kb_id:replay_named_kb"], "exclude_tags": [], "score_by_similarity": true},
+      "top_k": 3,
+      "source_key": "kb:replay_named_kb/n1_e0.md",
+      "planted": {"members": ["kb:replay_named_kb/n1_e0.md", "kb:replay_named_kb/n1_e1.md"], "tie": ["kb:replay_named_kb/n1_t1.md", "kb:replay_named_kb/n1_t2.md"], "excluded": ["kb:replay_peer_kb/n1_x.md"], "distractors": ["kb:replay_named_kb/n1_d.md", "kb:replay_named_kb/n1_f.md"]}
+    },
+    {
+      "case_key": "named_knowledge.02",
+      "class": "named_knowledge",
+      "query_text": "Find the named replay entry for rdaxo rdaxo refly",
+      "filters": {"memory_type": "all", "include_archived": false, "tags": ["knowledge:official", "knowledge:scope:workspace", "knowledge:kb_id:replay_named_kb"], "exclude_tags": [], "score_by_similarity": true},
+      "top_k": 3,
+      "source_key": "kb:replay_named_kb/n2_e0.md",
+      "planted": {"members": ["kb:replay_named_kb/n2_e0.md", "kb:replay_named_kb/n2_e1.md"], "tie": ["kb:replay_named_kb/n2_t1.md", "kb:replay_named_kb/n2_t2.md"], "excluded": ["kb:replay_peer_kb/n2_x.md"], "distractors": ["kb:replay_named_kb/n2_d.md", "kb:replay_named_kb/n2_f.md"]}
+    },
+    {
+      "case_key": "tagged_episodic_memory.01",
+      "class": "tagged_episodic_memory",
+      "query_text": "Agent recollection of unarp unarp uopel",
+      "filters": {"memory_type": "episodic", "include_archived": false, "tags": ["agent_memory"], "exclude_tags": ["knowledge:official"], "score_by_similarity": true},
+      "top_k": 3,
+      "source_key": "mem:e1_e0",
+      "planted": {"members": ["mem:e1_e0", "mem:e1_e1"], "tie": ["mem:e1_t1", "mem:e1_t2"], "excluded": ["mem:e1_x"], "distractors": ["mem:e1_d", "mem:e1_f"]}
+    },
+    {
+      "case_key": "tagged_episodic_memory.02",
+      "class": "tagged_episodic_memory",
+      "query_text": "vquil vrasp vquil from agent memory",
+      "filters": {"memory_type": "episodic", "include_archived": false, "tags": ["agent_memory"], "exclude_tags": ["knowledge:official"], "score_by_similarity": true},
+      "top_k": 3,
+      "source_key": "mem:e2_e0",
+      "planted": {"members": ["mem:e2_e0", "mem:e2_e1"], "tie": ["mem:e2_t1", "mem:e2_t2"], "excluded": ["mem:e2_x"], "distractors": ["mem:e2_d", "mem:e2_f"]}
+    },
+    {
+      "case_key": "workspace_knowledge.01",
+      "class": "workspace_knowledge",
+      "query_text": "Workspace replay lookup: shovi shovi sidra",
+      "filters": {"memory_type": "all", "include_archived": false, "tags": ["knowledge:official", "knowledge:scope:workspace"], "exclude_tags": ["knowledge:kb_id:replay_hidden_kb"], "score_by_similarity": true},
+      "top_k": 3,
+      "source_key": "kb:replay_peer_kb/w1_e0.md",
+      "planted": {"members": ["kb:replay_peer_kb/w1_e0.md", "kb:replay_peer_kb/w1_e1.md"], "tie": ["kb:replay_control_kb/w1_t1.md", "kb:replay_named_kb/w1_t2.md"], "excluded": ["kb:replay_hidden_kb/w1_x.md"], "distractors": ["kb:replay_peer_kb/w1_d.md", "kb:replay_control_kb/w1_f.md"]}
+    },
+    {
+      "case_key": "workspace_knowledge.02",
+      "class": "workspace_knowledge",
+      "query_text": "tkemb tkemb tlorv across the workspace",
+      "filters": {"memory_type": "all", "include_archived": false, "tags": ["knowledge:official", "knowledge:scope:workspace"], "exclude_tags": ["knowledge:kb_id:replay_hidden_kb"], "score_by_similarity": true},
+      "top_k": 3,
+      "source_key": "kb:replay_control_kb/w2_e0.md",
+      "planted": {"members": ["kb:replay_control_kb/w2_e0.md", "kb:replay_peer_kb/w2_e1.md"], "tie": ["kb:replay_control_kb/w2_t1.md", "kb:replay_named_kb/w2_t2.md"], "excluded": ["kb:replay_hidden_kb/w2_x.md"], "distractors": ["kb:replay_peer_kb/w2_d.md", "kb:replay_control_kb/w2_f.md"]}
+    }
+  ],
+  "roster_sha256": "109f753f2501a223c5a801fd30826e076d2599c0e5d88ebc2f114a56f37a312e"
+}

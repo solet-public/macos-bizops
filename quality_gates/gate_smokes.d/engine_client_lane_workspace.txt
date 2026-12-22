@@ -1,0 +1,2 @@
+# Exercise the engine client's lane workspace journal against a local HTTPS Git source.
+plugins/engine_client_plugin/tests/lane_workspace_journal_smoke.py

@@ -38,6 +38,7 @@ from ananta.llm.session_ledger.schema import (
     TABLE_SOURCE,
     TABLE_TOOL_CALL,
 )
+from ananta.llm.session_ledger.session_failures import TABLE_SESSION_FAILURE
 from ananta.llm.session_ledger.types import (
     ImportBatchStatus,
     IngestSourceKind,
@@ -118,11 +119,7 @@ def _select_latest_away_summary(rows: list[dict[str, object]]) -> str | None:
     chronologically); ``sequence`` is the NOT NULL int tie-break. Returns the
     trimmed recap text, or ``None`` when no away_summary event is present.
     """
-    candidates = [
-        row
-        for row in rows
-        if _content_json_subtype(row.get("content_json")) == "away_summary"
-    ]
+    candidates = [row for row in rows if _content_json_subtype(row.get("content_json")) == "away_summary"]
     if not candidates:
         return None
     candidates.sort(
@@ -200,11 +197,7 @@ def _build_canonical_contributors_result(
     verb has always carried.
     """
     if not rows:
-        raise LedgerRepositoryError(
-            f"list_canonical_contributors: session_id={session_id!r} "
-            "not found or has no live members in its "
-            "(vendor, external_session_id) group"
-        )
+        raise LedgerRepositoryError(f"list_canonical_contributors: session_id={session_id!r} not found or has no live members in its (vendor, external_session_id) group")
     vendor_value = str(rows[0].get("vendor", ""))
     external_session_id_value = str(rows[0].get("external_session_id", ""))
     canonical_row = next((r for r in rows if r.get("is_canonical")), None)
@@ -291,7 +284,8 @@ def build_canonical_contributors_via_group(
 
 
 def _source_kind_by_id(
-    query: _StateReader, group: list[dict[str, object]],
+    query: _StateReader,
+    group: list[dict[str, object]],
 ) -> dict[str, object]:
     """``{source_id: source_kind}`` for the group's sources (faithful to the INNER JOIN).
 
@@ -304,10 +298,7 @@ def _source_kind_by_id(
     source_ids = sorted({str(row["source_id"]) for row in group})
     if not source_ids:
         return {}
-    return {
-        str(row["id"]): row["source_kind"]
-        for row in query(TABLE_SOURCE, {"id": source_ids})
-    }
+    return {str(row["id"]): row["source_kind"] for row in query(TABLE_SOURCE, {"id": source_ids})}
 
 
 def _project_contributors(
@@ -476,9 +467,7 @@ def _as_naive_datetime(value: object) -> datetime | None:
     if value is None:
         return None
     if isinstance(value, datetime):
-        return value.replace(tzinfo=None) if value.tzinfo is None else (
-            value.astimezone(UTC).replace(tzinfo=None)
-        )
+        return value.replace(tzinfo=None) if value.tzinfo is None else (value.astimezone(UTC).replace(tzinfo=None))
     if isinstance(value, str) and value:
         parsed = datetime.fromisoformat(value)
         return parsed if parsed.tzinfo is None else parsed.astimezone(UTC).replace(tzinfo=None)
@@ -550,12 +539,15 @@ class _CensusAggregator:
         # that owns it. That is the point: the ordering used to be a comment.
         self._tool_calls: dict[str, int] = {}
         self._batches: dict[str, _BatchTally] = {}
+        self._failed_sessions: dict[str, int] = {}
+        self._failed_batches: dict[str, int] = {}
         self._event_count: dict[str, int] = {}
         self._fingerprint_a: dict[str, int] = {}
         self._fingerprint_b: dict[str, int] = {}
 
     def _tally_sessions_and_index(
-        self, sessions: Iterable[dict[str, object]],
+        self,
+        sessions: Iterable[dict[str, object]],
     ) -> dict[str, _SessionTally]:
         """Per-source session tallies AND the id->source_id index, in one pass.
 
@@ -598,7 +590,8 @@ class _CensusAggregator:
             for start in range(0, len(session_ids), MAX_READ_ROWS):
                 chunk = session_ids[start : start + MAX_READ_ROWS]
                 total += count(
-                    TABLE_TOOL_CALL, {"session_id": chunk, "is_deleted": 0},
+                    TABLE_TOOL_CALL,
+                    {"session_id": chunk, "is_deleted": 0},
                 )
             self._tool_calls[source_id] = total
 
@@ -651,6 +644,24 @@ class _CensusAggregator:
                 min_started=_as_naive_datetime(oldest),
             )
 
+    def tally_failures_via(self, count: _Counter) -> None:
+        """Use two scalar counts per source to avoid reading receipt or batch rows.
+
+        A receipt from an older parser_version can remain current until the
+        session file changes.
+        """
+        for source in self._sources:
+            source_id = str(source["id"])
+            live = {"source_id": source_id, "is_deleted": 0}
+            self._failed_sessions[source_id] = count(
+                TABLE_SESSION_FAILURE,
+                {**live, "status": "failed", "is_current": True},
+            )
+            self._failed_batches[source_id] = count(
+                TABLE_IMPORT_BATCH,
+                {**live, "status": ImportBatchStatus.FAILED.value},
+            )
+
     def fold_event_page(self, page: list[dict[str, object]]) -> None:
         """XOR-fold one page of live ``__event`` rows into the per-source fingerprint.
 
@@ -666,10 +677,12 @@ class _CensusAggregator:
             identity = f"{row['id']}\x1f{blob if blob is not None else ''}"
             self._event_count[source_id] = self._event_count.get(source_id, 0) + 1
             self._fingerprint_a[source_id] = self._fingerprint_a.get(
-                source_id, 0,
+                source_id,
+                0,
             ) ^ _fingerprint_component(identity, self._seed_a)
             self._fingerprint_b[source_id] = self._fingerprint_b.get(
-                source_id, 0,
+                source_id,
+                0,
             ) ^ _fingerprint_component(identity, self._seed_b)
 
     def result(self, *, now: datetime) -> list[dict[str, object]]:
@@ -697,12 +710,13 @@ class _CensusAggregator:
                     "fingerprint_a": self._fingerprint_a.get(source_id),
                     "fingerprint_b": self._fingerprint_b.get(source_id),
                     "tool_call_count": self._tool_calls.get(source_id, 0),
+                    "failed_session_count": self._failed_sessions[source_id],
+                    "failed_batch_count": self._failed_batches[source_id],
                     "owned_running_batches": batch.owned_running if batch else 0,
-                    "unclaimed_route_batches": (
-                        batch.unclaimed_route if batch else 0
-                    ),
+                    "unclaimed_route_batches": (batch.unclaimed_route if batch else 0),
                     "oldest_running_batch_age_seconds": _batch_age_seconds(
-                        batch, now,
+                        batch,
+                        now,
                     ),
                 }
             )
@@ -714,7 +728,9 @@ class _StateReader(Protocol):
     """The mixin's bound ``_query`` read seam (``query_state``), as a callback."""
 
     def __call__(
-        self, table: str, filters: dict[str, object],
+        self,
+        table: str,
+        filters: dict[str, object],
     ) -> list[dict[str, object]]: ...
 
 
@@ -751,7 +767,10 @@ class _MinValue(Protocol):
     """Scalar ``MIN(column)`` seam, for the oldest-running-batch timestamp."""
 
     def __call__(
-        self, table: str, column: str, filters: dict[str, object],
+        self,
+        table: str,
+        column: str,
+        filters: dict[str, object],
     ) -> object: ...
 
 
@@ -819,9 +838,7 @@ def fold_census_events(
     """
     last_id: str | None = None
     while True:
-        filters: dict[str, object] = (
-            {"id": {"op": "gt", "value": last_id}} if last_id is not None else {}
-        )
+        filters: dict[str, object] = {"id": {"op": "gt", "value": last_id}} if last_id is not None else {}
         page = query_ordered(
             table,
             filters=filters,
@@ -912,7 +929,8 @@ def build_census(
         # result(). Streaming it would buy nothing and cost a second walk.
         sources=query(TABLE_SOURCE, {"is_deleted": 0}),
         sessions=walk(
-            TABLE_SESSION, {},
+            TABLE_SESSION,
+            {},
             ceiling=_CENSUS_SESSION_CEILING,
             reason="one row per ingested session (measured 27,208 on 2026-08-16).",
         ),
@@ -923,6 +941,7 @@ def build_census(
     # wrong by reordering these two lines.
     aggregator.count_tool_calls_via(count)
     aggregator.tally_batches_via(count, min_value)
+    aggregator.tally_failures_via(count)
     fold_census_events(
         aggregator,
         query_ordered=query_ordered,
@@ -952,8 +971,15 @@ _SESSIONS_ORDER_KEY: dict[SessionsOrderBy, tuple[str, bool]] = {
 # The pre-migration verb's exact SELECT projection (10 columns); the uncapped
 # query_state read returns SELECT *, so the fold narrows to these.
 _LIST_SESSIONS_PROJECTION: tuple[str, ...] = (
-    "id", "source_id", "external_session_id", "vendor", "vendor_session_label",
-    "project_path", "first_event_at", "last_event_at", "event_count",
+    "id",
+    "source_id",
+    "external_session_id",
+    "vendor",
+    "vendor_session_label",
+    "project_path",
+    "first_event_at",
+    "last_event_at",
+    "event_count",
     "canonical_external_session_id",
 )
 
@@ -993,9 +1019,7 @@ def _session_in_window(row: dict[str, object], window: SessionWindow) -> bool:
     first = _parse_session_dt(row["first_event_at"])
     if window.first_event_since is not None and first < window.first_event_since:
         return False
-    return not (
-        window.first_event_until is not None and first > window.first_event_until
-    )
+    return not (window.first_event_until is not None and first > window.first_event_until)
 
 
 def _project_session_row(row: dict[str, object]) -> dict[str, object]:
@@ -1147,13 +1171,7 @@ def walk_sessions_page(
             break
         scanned += len(page)
         if scanned > _SESSION_WALK_CEILING:
-            raise LedgerRepositoryError(
-                f"list_sessions walked more than {_SESSION_WALK_CEILING} "
-                f"__session rows without filling a {limit}-row page. The scan was "
-                f"refused rather than continued: at this point the window "
-                f"predicate is matching almost nothing and the work belongs in a "
-                f"narrower query, not a longer walk."
-            )
+            raise LedgerRepositoryError(f"list_sessions walked more than {_SESSION_WALK_CEILING} __session rows without filling a {limit}-row page. The scan was refused rather than continued: at this point the window predicate is matching almost nothing and the work belongs in a narrower query, not a longer walk.")
         for row in page:
             if _session_in_window(row, window):
                 kept.append(_project_session_row(row))
@@ -1180,7 +1198,8 @@ _GROUP_MEMBER_WALK_CEILING = 2_000_000
 
 
 def _junction_canonical_ids(
-    walk: _TableWalker, source_kind: IngestSourceKind,
+    walk: _TableWalker,
+    source_kind: IngestSourceKind,
 ) -> list[str]:
     """Canonical session ids whose group has a contributor of ``source_kind``.
 
@@ -1209,10 +1228,7 @@ def _junction_canonical_ids(
             TABLE_SESSION_SOURCE_KIND,
             {"source_kind": source_kind.value},
             ceiling=_JUNCTION_WALK_CEILING,
-            reason=(
-                "one junction row per (canonical session, contributor kind) "
-                "(measured 4,005 for claude_code_local, 8,055 total, 2026-08-16)."
-            ),
+            reason=("one junction row per (canonical session, contributor kind) (measured 4,005 for claude_code_local, 8,055 total, 2026-08-16)."),
         )
     ]
 
@@ -1245,9 +1261,7 @@ def _walk_membership_chunked(
     out: list[dict[str, object]] = []
     for start in range(0, len(values), MAX_READ_ROWS):
         chunk = values[start : start + MAX_READ_ROWS]
-        out.extend(
-            walk(table, {**extra_filters, column: chunk}, ceiling=ceiling, reason=reason)
-        )
+        out.extend(walk(table, {**extra_filters, column: chunk}, ceiling=ceiling, reason=reason))
     return out
 
 
@@ -1298,16 +1312,15 @@ def _read_full_group_membership(
     # claude_code_local. Chunked at the cap, so each query is bounded BY
     # CONSTRUCTION and the bound holds however long the list grows.
     canonicals = membership(
-        TABLE_SESSION, column="id", values=canonical_ids,
+        TABLE_SESSION,
+        column="id",
+        values=canonical_ids,
         extra_filters={"is_deleted": 0},
     )
     if not canonicals:
         return []
     ext_ids = sorted({str(row["external_session_id"]) for row in canonicals})
-    pairs = {
-        (str(row["vendor"]), str(row["external_session_id"]))
-        for row in canonicals
-    }
+    pairs = {(str(row["vendor"]), str(row["external_session_id"])) for row in canonicals}
     member_filters: dict[str, object] = {"is_deleted": 0}
     if project_path is not None:
         member_filters["project_path"] = project_path
@@ -1319,14 +1332,13 @@ def _read_full_group_membership(
     return [
         row
         for row in _walk_membership_chunked(
-            walk, TABLE_SESSION,
-            column="external_session_id", values=ext_ids,
+            walk,
+            TABLE_SESSION,
+            column="external_session_id",
+            values=ext_ids,
             extra_filters={k: v for k, v in member_filters.items() if k != "is_deleted"},
             ceiling=_GROUP_MEMBER_WALK_CEILING,
-            reason=(
-                "sessions sharing an external_session_id with a qualifying "
-                "canonical — one canonical plus its siblings per group."
-            ),
+            reason=("sessions sharing an external_session_id with a qualifying canonical — one canonical plus its siblings per group."),
         )
         if (str(row["vendor"]), str(row["external_session_id"])) in pairs
     ]
@@ -1433,7 +1445,9 @@ def list_sessions_via_junction(
         return []
     return select_sessions_page(
         membership(
-            TABLE_SESSION, column="id", values=canonical_ids,
+            TABLE_SESSION,
+            column="id",
+            values=canonical_ids,
             extra_filters={**filters, "is_deleted": 0},
         ),
         window=window,

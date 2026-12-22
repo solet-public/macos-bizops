@@ -16,7 +16,12 @@ Hermetic.
 
 from __future__ import annotations
 
+import os
+import shutil
+import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -49,6 +54,7 @@ from agent_messaging_plugin.schema import (  # noqa: E402
     PEER_BINDING_NAMESPACE,
     get_peer_binding_schema,
 )
+from agent_messaging_plugin.session_end import end_reported_session  # noqa: E402
 from agent_messaging_plugin.session_lifecycle_store import (  # noqa: E402
     ManagedSessionSpec,
     insert_managed_session,
@@ -518,8 +524,168 @@ def test_the_register_gated_lane_retirement_verb_is_gone() -> None:
     _check(not document.exists(), "no knowledge-base process document describes it")
 
 
+class _IsolatedTmux:
+    """A disposable tmux server: TMUX_TMPDIR points every tmux call, the production drivers' included,
+    at a private socket folder, so nothing here can reach a real lane. Torn down by kill-server."""
+
+    def __init__(self) -> None:
+        self.tmux = shutil.which("tmux")
+        self._saved = {key: os.environ.get(key) for key in ("TMUX", "TMUX_TMPDIR")}
+        # Short and fixed under /tmp: a deep TMPDIR would pass the 104-byte socket path limit.
+        self.folder = tempfile.mkdtemp(prefix="amr-", dir="/tmp")
+
+    def __enter__(self) -> _IsolatedTmux:
+        os.environ.pop("TMUX", None)
+        os.environ["TMUX_TMPDIR"] = self.folder
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        if self.tmux is not None:
+            subprocess.run([self.tmux, "kill-server"], capture_output=True, check=False)
+        for key, value in self._saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        shutil.rmtree(self.folder, ignore_errors=True)
+
+    def run(self, *argv: str) -> str:
+        done = subprocess.run([str(self.tmux), *argv], capture_output=True, text=True, check=False)
+        return done.stdout.strip() if done.returncode == 0 else ""
+
+    def start(self, name: str, *, panes: int = 1) -> tuple[str, int]:
+        subprocess.run([str(self.tmux), "new-session", "-d", "-s", name, "sleep 600"], check=True)
+        for _ in range(panes - 1):
+            subprocess.run([str(self.tmux), "split-window", "-t", f"={name}:", "sleep 600"], check=True)
+        session_id, pane_pid = self.run("list-panes", "-t", f"={name}:", "-F", "#{session_id} #{pane_pid}").splitlines()[0].split()
+        return session_id, int(pane_pid)
+
+    def has(self, session_id: str) -> bool:
+        return subprocess.run([str(self.tmux), "has-session", "-t", session_id], capture_output=True, check=False).returncode == 0
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def _tmux_row(state: StateManagementInterface, instance: str, host_ref: str) -> None:
+    """A spawned tmux lane that reported its own end (finished): the self-end path, with no host stop."""
+    insert_managed_session(state, ManagedSessionSpec(agent_instance_id=instance, label=instance, session_origin="spawned", host="tmux"))
+    transition_lifecycle_state(state, agent_instance_id=instance, from_state=LIFECYCLE_SPAWNING, to_state=LIFECYCLE_LIVE, directed_by=_WHO)
+    state.update_state(
+        AGENT_ROLE_BINDING_NAMESPACE,
+        {"table": "managed_session", "filters": {"agent_instance_id": instance}},
+        {"role_name": "", "local_name": "", "host_ref": host_ref},
+    )
+    ended = end_reported_session(state, agent_instance_id=instance, reason="work delivered", directed_by=_WHO, outcome="finished")
+    assert ended["ended"] is True and ended["end_reason"] == "finished", ended
+
+
+def _registry_pid(instance: str, parent_pid: int) -> PeerRegistry:
+    store: Store = open_store(get_peer_binding_schema(), namespace=PEER_BINDING_NAMESPACE, backend="in_memory")
+    registry = PeerRegistry(bindings_store=store)
+    registry.register(
+        BridgeBinding(bridge_id="agc-lane", agent_id="claude_code", agent_instance_id=instance, session_label="Lane", parent_pid=parent_pid, agent_session_id="ases-lane"),
+    )
+    return registry
+
+
+def _retire_self_ended_lane(tmux: _IsolatedTmux, start_state: str) -> None:
+    state = _state()
+    instance = f"agi-self-{start_state}"
+    name = f"amr-lane-{start_state}"
+    session_id, pane_pid = tmux.start(name)
+    _tmux_row(state, instance, name)
+    if start_state == LIFECYCLE_RETIRED:
+        transition_lifecycle_state(state, agent_instance_id=instance, from_state=LIFECYCLE_TERMINATED, to_state=LIFECYCLE_RETIRED, directed_by=_WHO, reason="retire_session")
+    registry = _registry_pid(instance, pane_pid)
+    data = _retire_through_plugin(_plugin(state, registry), instance)
+    _check(data.get("host_action") == "terminated", f"{start_state}: retire stops the original host of a self-ended lane")
+    _check(data.get("host_liveness") == "dead", f"{start_state}: the stop is observed dead")
+    _check(not tmux.has(session_id) and not _pid_alive(pane_pid), f"{start_state}: independent read: tmux session {session_id} and pane pid gone")
+    identity = str(data.get("host_identity") or "")
+    _check(session_id in identity and str(pane_pid) in identity, f"{start_state}: the result names the proved native identity")
+    row = read_managed_session(state, instance)
+    _check(row["lifecycle_state"] == LIFECYCLE_RETIRED and row.get("end_reason") == "finished", f"{start_state}: retired, original end reason kept")
+    _check("reported its own end" in str(data.get("prior_host_reason")), f"{start_state}: prior self-end rationale is read back")
+    _check("ended itself" in str(data.get("prior_host_advisory")), f"{start_state}: prior evidence says no host attempt was recorded, not unreadable")
+    _check(any("peer_list" in gap for gap in data["not_done"]) and data["teardown_complete"] is False, f"{start_state}: host dead but registry row still listed stays a gap")
+    _repeat_after_death(state, registry, instance, start_state)
+
+
+def _repeat_after_death(state: StateManagementInterface, registry: PeerRegistry, instance: str, start_state: str) -> None:
+    registry.unregister("agc-lane")
+    repeat = _retire_through_plugin(_plugin(state, registry), instance)
+    _check(repeat.get("host_action") == "not_attempted" and repeat.get("host_liveness") == "dead", f"{start_state}: repeat after death acts on nothing")
+    _check(repeat.get("teardown_complete") is True and repeat["not_done"] == [], f"{start_state}: repeat after death with no registration is complete")
+    if start_state == LIFECYCLE_TERMINATED:
+        prior = repeat.get("prior_host_outcome") or {}
+        _check(prior.get("action") == "terminated" and prior.get("provenance") == "retire_session", "the retire stop is durable and read back on repeat")
+
+
+def test_self_ended_tmux_lane_is_stopped_by_retire() -> None:
+    """RED before the fix: retire answered not_attempted/alive and left the original tmux host running."""
+    with _IsolatedTmux() as tmux:
+        if tmux.tmux is None:
+            print("  SKIP  no tmux binary: native self-ended stop not exercised")
+            return
+        for start_state in (LIFECYCLE_TERMINATED, LIFECYCLE_RETIRED):
+            _retire_self_ended_lane(tmux, start_state)
+
+
+def test_self_ended_tmux_lane_without_proof_is_not_stopped() -> None:
+    """No proof, no stop: absent registration, a pid outside the pane group, a reused name, two panes."""
+    with _IsolatedTmux() as tmux:
+        if tmux.tmux is None:
+            print("  SKIP  no tmux binary: identity refusals not exercised")
+            return
+        cases: list[tuple[str, str]] = [("absent", "no peer registration"), ("foreign", "not in the pane's process group"), ("reused", "not alive"), ("two-panes", "2 panes")]
+        for case, why in cases:
+            state = _state()
+            instance = f"agi-guard-{case}"
+            name = f"amr-guard-{case}"
+            session_id, pane_pid = tmux.start(name, panes=2 if case == "two-panes" else 1)
+            registered: int | None = {"absent": None, "foreign": os.getpid()}.get(case, pane_pid)
+            if case == "reused":
+                tmux.run("kill-session", "-t", session_id)
+                deadline = time.monotonic() + 5
+                while _pid_alive(pane_pid) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                session_id, _replacement_pid = tmux.start(name)
+            _tmux_row(state, instance, name)
+            registry = _registry_pid(instance, registered) if registered is not None else _registry_with("agi-unrelated")
+            data = _retire_through_plugin(_plugin(state, registry), instance)
+            _check(data.get("host_action") == "not_attempted", f"{case}: no stop without an identity proof")
+            _check(tmux.has(session_id), f"{case}: the tmux session {session_id} is still running")
+            _check(data.get("host_liveness") == "alive", f"{case}: liveness stays the fresh observation")
+            _check(why in str(data.get("host_identity")), f"{case}: the advisory says why ({why})")
+            _check(any("not stopped" in gap and why in gap for gap in data["not_done"]), f"{case}: not_done carries the reason and remedy")
+            _check(read_managed_session(state, instance)["lifecycle_state"] == LIFECYCLE_RETIRED, f"{case}: the ledger still retires")
+
+
+def test_terminate_repeat_on_self_ended_tmux_lane_keeps_its_contract() -> None:
+    """Generic terminate_session terminal repeats still make no host invocation."""
+    with _IsolatedTmux() as tmux:
+        if tmux.tmux is None:
+            print("  SKIP  no tmux binary: terminate repeat not exercised")
+            return
+        state = _state()
+        session_id, _pane_pid = tmux.start("amr-term")
+        _tmux_row(state, "agi-term", "amr-term")
+        result = terminate_session(state, agent_instance_id="agi-term", directed_by=_WHO)
+        _check(result["already_terminal"] is True and result.get("host_action") == "not_attempted", "terminate repeat reports no host action")
+        _check(tmux.has(session_id) and result.get("host_liveness") == "alive", "terminate repeat leaves the host as it found it")
+
+
 def main() -> None:
     print("=== retire_session honest status smoke ===")
+    test_self_ended_tmux_lane_is_stopped_by_retire()
+    test_self_ended_tmux_lane_without_proof_is_not_stopped()
+    test_terminate_repeat_on_self_ended_tmux_lane_keeps_its_contract()
     test_operator_host_retire_reports_the_host_was_not_stopped()
     test_terminating_host_reports_terminated()
     test_repeat_and_redrive_do_not_claim_a_host_action()

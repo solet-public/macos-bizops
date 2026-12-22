@@ -1,0 +1,4 @@
+# prb_dc3ccd84 lane 3b (chg_d9c2f7e7, upl_6e558c2b663143638aa27066050fdc7b v19): searches of hnsw_search_namespaces run on
+# the vector provider's own search pool with hnsw.ef_search, hnsw.iterative_scan and enable_seqscan=off as startup options;
+# every other search runs on the default pool, which sets nothing. Both pgvector twins, fake pool. Offline.
+plugins/pgvector_service_plugin/tests/hnsw_search_settings_smoke.py

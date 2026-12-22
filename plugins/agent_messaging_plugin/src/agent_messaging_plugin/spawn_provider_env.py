@@ -17,11 +17,8 @@ from .verb_errors import VerbError
 if TYPE_CHECKING:
     from .session_lifecycle_verbs import SpawnSessionRequest
 
-# Host drivers that apply the overlay to the worker's own environment. The tmux
-# driver threads it onto the pane via `new-session -e` (tmux_adapter's
-# _provider_env_pairs). headless does not read it, so a headless spawn with an
-# overlay is refused rather than launched on the wrong provider.
-HOSTS_APPLYING_PROVIDER_ENV: Final[frozenset[str]] = frozenset({"tmux"})
+# tmux applies the overlay to the pane, and headless applies it to the Claude child.
+HOSTS_APPLYING_PROVIDER_ENV: Final[frozenset[str]] = frozenset({"headless", "tmux"})
 
 
 def refuse_unapplied_provider_env(req: SpawnSessionRequest, resolved_host: str) -> None:
@@ -43,7 +40,7 @@ def refuse_unapplied_provider_env(req: SpawnSessionRequest, resolved_host: str) 
     if resolved_host not in HOSTS_APPLYING_PROVIDER_ENV:
         raise VerbError(
             "provider_selection_not_applied_by_host",
-            f"provider_env (keys={keys}) is not applied by host {resolved_host!r}; spawn on a host that applies it (tmux), or omit provider_env.",
+            f"provider_env (keys={keys}) is not applied by host {resolved_host!r}; spawn on a host that applies it (headless or tmux), or omit provider_env.",
         )
 
 

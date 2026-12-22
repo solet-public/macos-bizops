@@ -1,0 +1,3 @@
+# prb_794c9fae (chg_562aed7a): a seeded title that does not fit the embedding limit is summarized from the transcript, and one drain
+# examines at most 50 sessions. In-memory fakes, offline, under a second.
+ananta/tests/llm/session_ledger/summary_seed_fit_smoke.py

@@ -37,10 +37,12 @@ from agent_messaging_plugin.plugin import AgentMessagingPlugin  # noqa: E402
 _SESSION_ID = "ases-role-read-schema"
 _INSTANCE_ID = "agi-role-read-schema"
 _PLUGIN_NAME = "agent_messaging_plugin"
-_RECEIPT_ACTIONS = frozenset({
-    "peer_ack_role_read_page",
-    "peer_role_read_receipts",
-})
+_RECEIPT_ACTIONS = frozenset(
+    {
+        "peer_ack_role_read_page",
+        "peer_role_read_receipts",
+    }
+)
 
 
 class _PluginManager:
@@ -67,7 +69,11 @@ class _Service:
         self.reject = reject
 
     def acknowledge_role_read_page(
-        self, *, agent_session_id: str, agent_instance_id: str, token: str,
+        self,
+        *,
+        agent_session_id: str,
+        agent_instance_id: str,
+        token: str,
     ) -> RoleReadAck:
         assert agent_session_id == _SESSION_ID
         assert agent_instance_id == _INSTANCE_ID
@@ -77,7 +83,10 @@ class _Service:
         return RoleReadAck(status="acknowledged", receipt_count=2)
 
     def role_read_receipts(
-        self, *, agent_instance_id: str, candidates: list[tuple[str, str]],
+        self,
+        *,
+        agent_instance_id: str,
+        candidates: list[tuple[str, str]],
     ) -> tuple[RoleReadReceiptResult, ...]:
         assert agent_instance_id == _INSTANCE_ID
         assert candidates in ([], [("Coordinator-Main", "arr-example")])
@@ -85,9 +94,13 @@ class _Service:
             raise AgentMessagingError("receipt lookup rejected")
         if not candidates:
             return ()
-        return (RoleReadReceiptResult(
-            recipient_key="Coordinator-Main", role_row_id="arr-example", served=True,
-        ),)
+        return (
+            RoleReadReceiptResult(
+                recipient_key="Coordinator-Main",
+                role_row_id="arr-example",
+                served=True,
+            ),
+        )
 
 
 def _plugin(*, reject: bool) -> AgentMessagingPlugin:
@@ -98,7 +111,10 @@ def _plugin(*, reject: bool) -> AgentMessagingPlugin:
 
 
 def _assert_action_result(
-    result: dict[str, Any], *, expected_status: str, method_name: str,
+    result: dict[str, Any],
+    *,
+    expected_status: str,
+    method_name: str,
     registered_schema: Any,
 ) -> None:
     assert set(result) == {"action_status", "data", "actions", "error", "timestamp"}
@@ -112,17 +128,13 @@ def _assert_action_result(
         assert result["error"]["code"] in schema.error_conditions
     assert len(schema.examples) == 2
     assert {example["action_status"] for example in schema.examples} == {
-        "completed", "failed",
+        "completed",
+        "failed",
     }
 
 
 def _is_platform_process(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-    return any(
-        isinstance(decorator, ast.Call)
-        and isinstance(decorator.func, ast.Name)
-        and decorator.func.id == "platform_process"
-        for decorator in node.decorator_list
-    )
+    return any(isinstance(decorator, ast.Call) and isinstance(decorator.func, ast.Name) and decorator.func.id == "platform_process" for decorator in node.decorator_list)
 
 
 def _is_receipt_action_name(name: str) -> bool:
@@ -130,22 +142,14 @@ def _is_receipt_action_name(name: str) -> bool:
 
 
 def _has_return_schema(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-    return any(
-        isinstance(decorator, ast.Call)
-        and isinstance(decorator.func, ast.Name)
-        and decorator.func.id == "platform_process"
-        and any(keyword.arg == "return_value_schema" for keyword in decorator.keywords)
-        for decorator in node.decorator_list
-    )
+    return any(isinstance(decorator, ast.Call) and isinstance(decorator.func, ast.Name) and decorator.func.id == "platform_process" and any(keyword.arg == "return_value_schema" for keyword in decorator.keywords) for decorator in node.decorator_list)
 
 
 def _ast_receipt_decorators() -> dict[str, ast.FunctionDef | ast.AsyncFunctionDef]:
-    source_path = (
-        REPO_ROOT / "plugins" / _PLUGIN_NAME / "src" /
-        Path(AgentMessagingPlugin.__module__.replace(".", "/") + ".py")
-    )
+    source_path = REPO_ROOT / "plugins" / _PLUGIN_NAME / "src" / Path(AgentMessagingPlugin.__module__.replace(".", "/") + ".py")
     module = ast.parse(
-        source_path.read_text(encoding="utf-8"), filename=str(source_path),
+        source_path.read_text(encoding="utf-8"),
+        filename=str(source_path),
     )
     found: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
     for node in ast.walk(module):
@@ -155,14 +159,9 @@ def _ast_receipt_decorators() -> dict[str, ast.FunctionDef | ast.AsyncFunctionDe
             continue
         assert node.name not in found, f"duplicate platform process decorator: {node.name}"
         found[node.name] = node
-    assert set(found) == _RECEIPT_ACTIONS, (
-        "AST census of role-read receipt siblings changed: "
-        f"expected {sorted(_RECEIPT_ACTIONS)}, got {sorted(found)}"
-    )
+    assert set(found) == _RECEIPT_ACTIONS, f"AST census of role-read receipt siblings changed: expected {sorted(_RECEIPT_ACTIONS)}, got {sorted(found)}"
     for name, node in found.items():
-        assert _has_return_schema(node), (
-            f"{name} source decorator must declare return_value_schema"
-        )
+        assert _has_return_schema(node), f"{name} source decorator must declare return_value_schema"
     return found
 
 
@@ -205,9 +204,7 @@ def _assert_property_types(schemas: dict[str, Any]) -> None:
         assert schema is not None, f"{action_name} must declare return_value_schema"
         assert set(schema.properties) == set(properties)
         for property_name, parameter_type in properties.items():
-            assert schema.properties[property_name].type is parameter_type, (
-                f"{action_name}.{property_name} must be {parameter_type.value}"
-            )
+            assert schema.properties[property_name].type is parameter_type, f"{action_name}.{property_name} must be {parameter_type.value}"
 
 
 def main() -> int:
@@ -217,39 +214,64 @@ def main() -> int:
     assert set(ast_receipt_actions) == set(schemas)
 
     ack_success = _plugin(reject=False).peer_ack_role_read_page(
-        {"agent_session_id": _SESSION_ID, "page_token": "page-token"}, {},
+        {"agent_session_id": _SESSION_ID, "page_token": "page-token"},
+        {},
     )
     ack_failure = _plugin(reject=True).peer_ack_role_read_page(
-        {"agent_session_id": _SESSION_ID, "page_token": "page-token"}, {},
+        {"agent_session_id": _SESSION_ID, "page_token": "page-token"},
+        {},
     )
     receipts_success = _plugin(reject=False).peer_role_read_receipts(
-        {"agent_session_id": _SESSION_ID, "candidates": [{
-            "recipient_key": "Coordinator-Main", "role_row_id": "arr-example",
-        }]}, {},
+        {
+            "agent_session_id": _SESSION_ID,
+            "candidates": [
+                {
+                    "recipient_key": "Coordinator-Main",
+                    "role_row_id": "arr-example",
+                }
+            ],
+        },
+        {},
     )
     receipts_failure = _plugin(reject=True).peer_role_read_receipts(
-        {"agent_session_id": _SESSION_ID, "candidates": [{
-            "recipient_key": "Coordinator-Main", "role_row_id": "arr-example",
-        }]}, {},
+        {
+            "agent_session_id": _SESSION_ID,
+            "candidates": [
+                {
+                    "recipient_key": "Coordinator-Main",
+                    "role_row_id": "arr-example",
+                }
+            ],
+        },
+        {},
     )
     receipts_empty = _plugin(reject=False).peer_role_read_receipts(
-        {"agent_session_id": _SESSION_ID, "candidates": []}, {},
+        {"agent_session_id": _SESSION_ID, "candidates": []},
+        {},
     )
 
     _assert_action_result(
-        ack_success, expected_status="completed", method_name="peer_ack_role_read_page",
+        ack_success,
+        expected_status="completed",
+        method_name="peer_ack_role_read_page",
         registered_schema=schemas["peer_ack_role_read_page"],
     )
     _assert_action_result(
-        ack_failure, expected_status="failed", method_name="peer_ack_role_read_page",
+        ack_failure,
+        expected_status="failed",
+        method_name="peer_ack_role_read_page",
         registered_schema=schemas["peer_ack_role_read_page"],
     )
     _assert_action_result(
-        receipts_success, expected_status="completed", method_name="peer_role_read_receipts",
+        receipts_success,
+        expected_status="completed",
+        method_name="peer_role_read_receipts",
         registered_schema=schemas["peer_role_read_receipts"],
     )
     _assert_action_result(
-        receipts_failure, expected_status="failed", method_name="peer_role_read_receipts",
+        receipts_failure,
+        expected_status="failed",
+        method_name="peer_role_read_receipts",
         registered_schema=schemas["peer_role_read_receipts"],
     )
     assert receipts_empty["action_status"] == "completed"

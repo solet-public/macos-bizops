@@ -1,0 +1,2 @@
+# Delivery and session index shapes and retained pickup guards.
+plugins/agent_messaging_plugin/tests/data_access_indexes_smoke.py

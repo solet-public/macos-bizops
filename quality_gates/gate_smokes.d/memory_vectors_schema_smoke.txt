@@ -1,0 +1,3 @@
+# prb_dc3ccd84 (chg_c9432956, upl_9c0b0a075c8448aaaecc30d8ff662767 v7): the dimension-typed memory vector table and its
+# partial HNSW index are declared, rendered and appended at boot. Offline; exits 0 under the gate environment.
+plugins/actr_memory_plugin/tests/memory_vectors_schema_smoke.py

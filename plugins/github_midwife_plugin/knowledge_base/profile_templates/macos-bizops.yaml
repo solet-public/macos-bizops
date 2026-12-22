@@ -72,6 +72,11 @@ plugins:
 
   # IO surfaces
   - agent_messaging_plugin
+  # Engine client (optional): the developer-opened REACH registration to its
+  # configured engine. Starts nothing unless reach_registration is configured;
+  # reads model policy from agent_messaging_plugin only through its published
+  # processes.
+  - engine_client_plugin
 
   # Scheduling
   - default_scheduling_plugin

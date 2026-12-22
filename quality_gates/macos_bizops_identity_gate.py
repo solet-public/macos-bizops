@@ -240,7 +240,6 @@ cc20d5c4de436973665467c3b529443a46cb96a794c9961578f7788a5ca41a67 e8e9f62f9cf3767
 903d6aa30acbddd685739aa03ef45f6afef9a1c0f964992833570c36352b19ca 9e20ff0656d72222916456cab08302c2ff020df03938f523a52c7d3ba687ac96 b268d148968998a891bbf120c756451680d57d3fc070d55a65544d80dfbc6ffd 990a7bd4042b30ea61de9e851308100aae4923804b12de9259a1007cdd3cde8b d1f3d3f9eb073a52d4f20e13e66e69b2f75fe4236c37fbb8370373f6f12a6f99 2d1c0fd911701ec9c8de397ed1e76a4651ce263c0e4b0ac03fc479870572563b 9abe2b4ea7719701096c329aa7bc9eceed407765b0771b95fc3a3d76e6cf91c4 e05ebb66e6136aba414bf69122a332ea68253e4d2152cdbaf8360c680800ab41
 631e6703d283972fbc82879e9e6f8624781ca7c09d425429f543edf572899909 7c63f7758db563e7b5b1c5a39f350a7381502338ee9617ae57b17033471485e8
 0d36d0a0038a227558630e25113288b034adbbc327f41a20c8581169e271165e efc64c2fe6621e54f7d47d744c58ef025ae3d1a86b6f3553a0c74151f61d4e71 d440090e167e6a4ddae7699d54097e4d530c61fd720113122992e312b2fa5358
-f82bf6a8d635f75b5991903365cca0f4a79de666d581ccacc44084558709a6b1 5df86ce9def78a7fe06563c59edd21e03f146376661c8598aee776e2d3d10bb4
 fa10851b4c9399c29a083bbe1bb77dfca5f3879bfaf08184a18190d1bc6eec17 0448986b0f75d672cd8f9fb6c5af85206afbdfc94f82fd7c3052916bcc811816
 4f4076ac69e90b11acc3e9aa419a3ddc94cc6f1cdea1b746ba37d3f29a683156 d4ab70a7d1f9252929304b8056772c4831e8781d67e54ebef61e39d6dfc1ae35 7cea84f30f769fbec5d4f575c552be01e6f208b82e10f34de2d5df331676536b
 """.split()
@@ -827,7 +826,7 @@ def _valid_bundle_definition(definition: object) -> bool:
     if not isinstance(definition, dict):
         return False
     plugins = definition.get("plugins")
-    return definition.get("profile_template") == CANONICAL and isinstance(plugins, list) and len(plugins) == 35 and len({str(item) for item in plugins}) == 35 and "github_midwife_plugin" in plugins and "seed_factory_plugin" not in plugins
+    return definition.get("profile_template") == CANONICAL and isinstance(plugins, list) and len(plugins) == 36 and len({str(item) for item in plugins}) == 36 and "github_midwife_plugin" in plugins and "seed_factory_plugin" not in plugins
 
 
 def _bundle_contract_violations(factory_kb: Path) -> list[str]:
@@ -836,7 +835,7 @@ def _bundle_contract_violations(factory_kb: Path) -> list[str]:
     if not isinstance(bundles, dict):
         return ["capability_bundles.yaml has no bundles mapping"]
     if not _valid_bundle_definition(bundles.get(CANONICAL)):
-        violations.append("canonical bundle/template/35-plugin lockstep is invalid")
+        violations.append("canonical bundle/template/36-plugin lockstep is invalid")
     violations.extend(f"retired bundle alias remains live: {retired}" for retired in _RETIRED if retired in bundles)
     return violations
 

@@ -119,7 +119,7 @@ Full derivation and rationale: the sequence relocated out of `github_midwife_plu
 Check each expected-good state read-only before writing anything.
 
 - `<clone>/client/` absent means hydration has not run; present means a re-run, so compare intended content before overwriting and prefer updating over clobbering.
-- `<clone>/CLAUDE.md` and `<clone>/AGENTS.md` may exist from a prior hydration; same re-run rule for both. Probe `~/.claude/settings.json` for the `SOLET_STEP_ZERO_HOOK=` / `SOLET_ROLE_RECLAIM_HOOK=` markers (this solet's or another's) and `~/.claude/skills/rename/SKILL.md` plus `~/.claude/skills/feedback/SKILL.md` for prior installs; a pre-2026-07-22 hydration may have left hook copies in `<clone>/.claude/settings.json` — migrate those to user scope on a re-run rather than leaving both.
+- `<clone>/CLAUDE.md` and `<clone>/AGENTS.md` may exist from a prior hydration; same re-run rule for both. Probe `~/.claude/settings.json` for the `SOLET_STEP_ZERO_HOOK=` / `SOLET_ROLE_RECLAIM_HOOK=` markers (this solet's or another's) and `~/.claude/skills/rename/SKILL.md`, `~/.claude/skills/feedback/SKILL.md` and `~/.claude/skills/steering/SKILL.md` for prior installs; a pre-2026-07-22 hydration may have left hook copies in `<clone>/.claude/settings.json` — migrate those to user scope on a re-run rather than leaving both.
 - Probe the GitHub CLI read-only: `gh --version`. The `/feedback` skill this ladder installs files upstream feedback non-interactively through `gh issue create --body-file`, so a machine without `gh` files nothing itself and falls back to a saved Markdown round the operator submits in a browser. Record present/absent for Step 2's offer; do not install anything during the probe.
 - Read the shell templates that drive the integration: `zshrc.template`, `solet.zsh.template`, and any fleet/sample launcher file referenced by the clone or already present in the operator's startup file. Then inspect `~/.zshrc` or the active shell's startup file only far enough to classify its structure and choose an additive integration point. Do not print or copy secret-looking values into the transcript or generated files.
 - Confirm genesis actually finished: the newborn's LaunchAgent plist exists and the manifest marker `<clone>/profile/data/github_midwife/attempt.json` is present. If not, stop; hydration follows genesis, it does not replace it.
@@ -127,7 +127,7 @@ Check each expected-good state read-only before writing anything.
 ## Step 2 — install the clone-side and user-scope artifacts
 
 Render the artifacts in the canonical table below — **count the table, never this
-sentence.** Most live inside the deployment directory; three install at USER
+sentence.** Most live inside the deployment directory; four install at USER
 scope (`~/.claude/`) by operator ruling 2026-07-22, and two render only on an
 accepted operator offer (marked ⚙ and handled at their own steps). The reason for user
 scope is load-bearing, so understand it before deviating: Claude Code loads
@@ -161,7 +161,7 @@ the delivery becomes a session turn). This is what closes the loop on
 provider; without it an idle session only sees messages at its next look.
 
 Writing inside the deployment directory needs no offer beyond the user's normal
-tool-approval flow. The three Claude user-scope writes touch the user's own
+tool-approval flow. The four Claude user-scope writes touch the user's own
 Claude configuration; when Codex is selected, the Codex marketplace/plugin
 commands below separately update Codex's user configuration through its
 supported CLI. Back up an existing
@@ -193,6 +193,7 @@ Claude-only path.
 | `claude_settings.json.template` | `~/.claude/settings.json` (reference shape only — the install commands below write the live file; see the coordination-hooks install step) | 0644 |
 | `rename_skill_SKILL.md.template` | `~/.claude/skills/rename/SKILL.md` | 0644 |
 | `feedback_skill_SKILL.md.template` | `~/.claude/skills/feedback/SKILL.md` | 0644 |
+| `steering_skill_SKILL.md.template` | `~/.claude/skills/steering/SKILL.md` | 0644 |
 | `claude_session_overlay.json.template` | `<clone>/client/claude-session-overlay.json` | 0644 |
 | `user_claude_md_section.template` | `~/.claude/CLAUDE.md` (create-or-merge, one marker-delimited section) | 0644 |
 | `zshrc_block.template` | the body of the `~/.zshrc` managed block (rendered in code by the shell-integration operation under the versioned `# BEGIN SOLET <name> v<digest8>` marker; not a whole-file render) | 0644 |
@@ -588,7 +589,7 @@ dead coordination, and only this line distinguishes that from a healthy install.
 
 Requirement 3 is satisfied by the launcher that step 2 installed on the user's machine. With the accepted zshrc (new terminal window, or `source ~/.zshrc`), the command `claude-<name>` is on PATH; declined, the absolute path form works identically. Optional arguments: a session label (default: the launch folder's name; no role is claimed), then a model alias, then an effort level. The launcher exports the session-label and stable session-id environment variables and execs `claude --name <label>`, which is what makes the session properly named in both Claude Code and the solet's peer registry.
 
-Start the launcher from the project folder where you want files saved. It records that folder in `SOLET_LAUNCH_DIRECTORY` before entering the clone for project settings. The Claude desktop app is also a supported client. A desktop session opened in the clone, or a launcher started there or in a folder containing it, uses `solet_home` and advises how to launch from a project folder. Older launchers should be refreshed through step 2; bridges without the variable mark their own working directory as `cwd_fallback`. A desktop or hand-started session without launcher variables gets a durable identity of its own, persisted per Claude session id and shared by its hooks, its `<name>` CLI and its MCP bridge. Its SessionStart context names that identity, and `<name> watch --role <Role>`, run in the background, claims a role from the CLI alone. The agent-messaging article "Claude desktop app and hand-started Claude Code sessions" has the details.
+Start the launcher from the project folder where you want files saved. It records that folder in `SOLET_LAUNCH_DIRECTORY` and starts the session there. The Claude desktop app is also a supported client. A desktop session opened in the clone, or a launcher started there or in a folder containing it, uses `solet_home` and advises how to launch from a project folder. Launchers rendered with a `cd` keep it until hydration step 2 is rerun because their `managed` refresh class is removal-only. Bridges without the variable mark their own working directory as `cwd_fallback`. A desktop or hand-started session without launcher variables gets a durable identity of its own, persisted per Claude session id and shared by its hooks, its `<name>` CLI and its MCP bridge. Its SessionStart context names that identity, and `<name> watch --role <Role>`, run in the background, claims a role from the CLI alone. The agent-messaging article "Claude desktop app and hand-started Claude Code sessions" has the details.
 
 ## Step 4a — offer: multi-role fleet coordination (optional)
 
@@ -959,7 +960,23 @@ document.
 
 With a session's watcher armed (the rename skill does this at session start), peer and role-addressed messages stream into the watch task's output and surface when the session next looks at it — not as live interruptions. Without a watcher, messages queue durably and drain when one next arms. This is designed behavior, not a defect; the generated CLAUDE.md states the same expectation to the user directly.
 
-Senders see it named honestly: every send to a watcher-held session is delivery-attempted unconditionally (A4, 2026-08-04 — there is no sender-declared marker to opt into a wake) and returns `delivery="queued_watcher"` — delivered into the watch output, not proof of a turn. Claude's re-wake hook may convert an idle delivery into a fresh turn. Codex currently ships no Stop-hook delivery mechanism at all (codex-0147-async-hook-regression, 2026-08-13: stock Codex does not execute async command hooks on any measured build) — an unmanaged Codex session drains the delivery on its own next user turn, while a managed `spawn_session` Codex worker is independently driven through its host channel regardless. The watcher's own event-stream ack marks the message consumed platform-side. There is no per-message escalation apparatus watching for a missed wake anymore, and the overdue-session sweep that once caught a silent session through its `report_by` promise no longer exists — if you suspect a watcher is dead or its output is never being read, re-arm it (`/rename <Role>` or a fresh `<name> watch`) and resend rather than wait on an automatic re-queue. On a harness without hook support, a plain background `<name> watch` task still receives everything; deliveries then wait for the next look.
+A send to a watcher returns `delivery="queued_watcher"`. The watcher can receive
+the message without starting a turn. Claude's re-wake hook may start a turn.
+Codex's synchronous Stop hook observes the armed spool with
+`"$AGENT_WAKE_CLI" wake --max-wait 0`. Pending mail continues the turn, an
+empty result records an empty observation, and a failed observation leaves
+the state unknown. A managed `spawn_session` Codex worker is also driven
+independently through its host channel. The watcher's event-stream ack marks
+the message consumed platform-side.
+
+If the watcher is missing, restore the managed session's existing watcher.
+Managed launchers use the release-owned `solet-bridge` and provide the absolute
+`AGENT_WAKE_CLI` path. Keep the supplied session ID, instance ID and claim
+mode. An interactive hydration launcher starts its watcher through the
+instance-named shell shortcut. A person can use that shortcut for a fresh
+`<name> watch` in the existing session context. Without hook support the
+background watcher still receives messages, which surface when the session
+next reads them. Messages queue durably while the watcher is absent.
 
 ## Reference
 

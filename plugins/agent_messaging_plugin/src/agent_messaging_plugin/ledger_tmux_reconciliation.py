@@ -208,7 +208,7 @@ def _row_reason(
     inventory: NativeInventory,
     ledger_complete: bool,
 ) -> str:
-    if not row.get("host_ref"):
+    if row.get("host") != "tmux" or not row.get("host_ref"):
         return "host_ref_missing"
     if ambiguous:
         return "duplicate_host_ref"
@@ -235,7 +235,7 @@ def classify_observations(
     sessions = _session_groups(inventory)
     joins = [_join_candidates(row, sessions) for row in rows]
     counts = Counter(sid for candidates in joins for sid in candidates)
-    refs = Counter(str(row.get("host_ref") or "") for row in rows)
+    refs = Counter(str(row.get("host_ref") or "") for row in rows if row.get("host") == "tmux")
     observations = []
     for row, candidates in zip(rows, joins, strict=True):
         observations.append(_joined_observation(row, candidates, sessions, counts, refs, inventory, ledger_complete))
@@ -243,6 +243,8 @@ def classify_observations(
 
 
 def _join_candidates(row: dict[str, Any], sessions: dict[str, list[Pane]]) -> list[str]:
+    if row.get("host") != "tmux":
+        return []
     ref = str(row.get("host_ref") or "")
     return [sid for sid, panes in sessions.items() if ref and _matches(ref, panes)]
 
@@ -282,7 +284,7 @@ def collect_ledger_tmux_report(
             page, source = _read_host(state, host)
         rows.extend(page)
         coverage.append(source)
-    refs = list(dict.fromkeys(str(row["host_ref"]) for row in rows if row.get("host_ref")))
+    refs = list(dict.fromkeys(str(row["host_ref"]) for row in rows if row.get("host") == "tmux" and row.get("host_ref")))
     inventory = read_native_inventory(refs, runner)
     complete = all(source["complete"] for source in coverage)
     observations = classify_observations(rows, inventory, ledger_complete=complete)

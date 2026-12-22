@@ -32,7 +32,6 @@ OLD, TARGET = "a" * 40, "b" * 40
 NOTICE = "plugin::agent_messaging_plugin::peer_send_by_name"
 RECORD = "service_interface::lifecycle_management_service::record_deployment"
 READ = "service_interface::lifecycle_management_service::read_deployments"
-FULL_BATTERY = "service_interface::quality_service::trigger_full_smoke_battery"
 OLD_RELEASE, RELEASE = "rel-old", "rel-new"
 CLOCK = "2026-10-15T00:00:00+00:00"
 BASELINE_AT = "2026-10-14T00:00:00+00:00"  # before CLOCK, so the record a run writes is the newest
@@ -168,13 +167,10 @@ class Fixture:
             job_failure=None,
             job_timeouts=0,
             job_timeout_during_drain=False,
-            full_battery_timeout=False,
-            full_battery_reject=False,
             marker=None,
             marker_write_fails=False,
         )
         self.jobs: list[dict[str, Any]] = []
-        self.requests: list[dict[str, Any]] = []
         self.attested_manifest_sha256 = ""
         self.store = RecordStore(self.s, self.args.solet_name)
         self.s.flat_swap = False
@@ -316,17 +312,6 @@ class Fixture:
             raise subprocess.TimeoutExpired([self.args.bridge, key], 30)
         return json.dumps({"status": "completed", "result": reply})
 
-    def _full_battery(self, key: str, data: dict[str, Any]) -> str:
-        """Serve the full-battery request: it starts a campaign, times out, or is refused."""
-        self.log.append("REACHED_FULL_BATTERY_REQUEST")
-        print("REACHED_FULL_BATTERY_REQUEST", flush=True)
-        self.requests.append(data)
-        if self.s.full_battery_timeout:
-            raise subprocess.TimeoutExpired([self.args.bridge, key], 30)
-        if self.s.full_battery_reject:
-            return json.dumps({"status": "completed", "result": {"action_status": "failed", "success": False, "error": "fixture refused the request"}})
-        return envelope({"status": "started", "campaign_id": "c" * 64})
-
     def git(self, argv: list[str]) -> str:
         if argv[0] == "diff":
             assert argv[4:6] == [self.s.baseline or self.s.serving, self.s.target]
@@ -346,8 +331,6 @@ class Fixture:
             if self.s.notice_timeout:
                 raise subprocess.TimeoutExpired([self.args.bridge, key], 30)
             return self.s.notice_reply
-        if key == FULL_BATTERY:
-            return self._full_battery(key, data)
         if key == self.m.SWAP:
             if self.s.flat_swap:
                 return json.dumps({"status": "completed", "result": {"action_status": "completed", "success": True, **self.status()}})
@@ -400,3 +383,27 @@ def calls(f: Fixture, key: str) -> int:
 def notices(f: Fixture) -> list[dict[str, Any]]:
     """The content of every Main notice the run sent."""
     return [json.loads(json.loads(x[3])["content"]) for x in f.log if isinstance(x, list) and x[0] == f.args.bridge and x[1] == "call" and x[2] == NOTICE]
+
+
+def bridge_trace(f: Fixture) -> list[tuple[str, str]]:
+    """Return every bridge subcommand and its process key or role name."""
+    return [(call[1], call[3] if call[1] == "holds-role" else call[2]) for call in f.log if isinstance(call, list) and call[0] == f.args.bridge]
+
+
+def assert_production_bridge_trace(f: Fixture, result: dict[str, object]) -> None:
+    """Pin the complete trace from the baseline read through verified readback."""
+    assert bridge_trace(f) == [
+        ("call", READ),
+        ("call", f.m.SWAP),
+        ("holds-role", "Fixture-Solet-Main"),
+        ("holds-role", "Git-Controller"),
+        ("call", f.m.APPLY),
+        ("call", f.m.APPLY),
+        ("call", f.m.SWAP),
+        ("call", f.m.SWAP),
+        ("call", f.m.PLUGINS),
+        ("call", READ),
+        ("call", RECORD),
+        ("call", READ),
+    ], "PRODUCTION_DEPLOY_BRIDGE_TRACE"
+    assert "full_battery" not in result, "PRODUCTION_HAS_NO_CAMPAIGN_RESULT"

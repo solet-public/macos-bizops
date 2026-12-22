@@ -11,6 +11,9 @@ import fcntl
 import json
 import math
 import os
+import re
+import shutil
+import time
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -19,13 +22,24 @@ from typing import Any
 
 from quality_gates.smoke_budgets import load_budgets
 from quality_gates.smoke_identity import digest
-from quality_gates.smoke_pass_store import SmokePassStore, default_store_root
+from quality_gates.smoke_pass_store import CAP_SECONDS, SmokePassStore, default_store_root
 
 _CALIBRATION_ROWS = Path(__file__).with_name("smoke_budgets.json")
+_CAMPAIGN_KEY = re.compile(r"[0-9a-f]{64}\Z")
 
 
 def utc_now() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def full_clean(result: Mapping[str, Any]) -> bool:
+    """A whole-battery result with every registered smoke passed first time: the one meaning of clean.
+
+    The worker reads the newest clean campaign as its last success and ``CampaignStore.prune`` keeps it,
+    so both use this one definition and cannot disagree about which campaign that is.
+    """
+    summary = result.get("summary", {})
+    return result.get("result") == "passed" and result.get("exit_code") == 0 and summary.get("total", 0) > 0 and summary.get("total") == summary.get("passed") and not summary.get("retried_count") and not result.get("timed_out")
 
 
 class CampaignStore:
@@ -53,6 +67,50 @@ class CampaignStore:
             return existing
         return self.write(key, {"campaign_id": key, "request": dict(request), "state": "queued", "queued_at": utc_now(), "attempts": []}, expected_version=0, reason="accepted full battery request")
 
+    def prune(self, now: float | None = None, *, cap_seconds: int = CAP_SECONDS) -> dict[str, int]:
+        """End every closed campaign that closed more than ``cap_seconds`` ago, with the results files it wrote beside it.
+
+        Kept: a queued or running campaign, the newest clean closed campaign (the worker reads it as its last
+        success), a campaign whose failure notice is still due, and anything that is not a campaign folder: a name
+        that is not 64 hex characters, a symlink, ``worker.lock``. A campaign is dated by its own ``finished_at``.
+        A folder whose record cannot be read is counted and kept until its own age passes the cap. Only the worker
+        holding ``exclusion`` calls this; a campaign that vanishes meanwhile is already ended.
+        """
+        cutoff = (time.time() if now is None else now) - cap_seconds
+        folders = self._records()
+        newest_clean = _newest_clean(folders)
+        kept = removed = unreadable = 0
+        for path, row in folders.items():
+            ended, unread = _has_ended(path, row, cutoff, keep=path == newest_clean)
+            unreadable += unread
+            if ended:
+                self._end(path)
+                removed += 1
+            else:
+                kept += 1
+        return {"kept": kept, "removed": removed, "unreadable": unreadable}
+
+    def _records(self) -> dict[Path, dict[str, Any] | None]:
+        """Every campaign folder (a 64-hex name, not a symlink) with its current record, or None where it cannot be read."""
+        folders = (path for path in self.root.iterdir() if _CAMPAIGN_KEY.fullmatch(path.name) and not path.is_symlink() and path.is_dir())
+        return {path: self._record(path.name) for path in folders}
+
+    def _end(self, folder: Path) -> None:
+        """Remove a campaign's results files, then its folder: a failure part-way leaves the folder, so the next pass retries."""
+        for results in self.root.glob(f"{folder.name}.*"):
+            results.unlink(missing_ok=True)
+        try:
+            shutil.rmtree(folder)
+        except FileNotFoundError:
+            pass
+
+    def _record(self, key: str) -> dict[str, Any] | None:
+        """The campaign's current record, or None when its journal is empty or cannot be read."""
+        try:
+            return self.get(key)
+        except (ValueError, OSError, KeyError, TypeError):
+            return None
+
     @contextmanager
     def exclusion(self) -> Generator[bool]:
         """Host-external single worker; never inspect or terminate processes."""
@@ -68,6 +126,24 @@ class CampaignStore:
                     yield True
                 finally:
                     fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def _newest_clean(folders: Mapping[Path, Mapping[str, Any] | None]) -> Path | None:
+    """The closed campaign with the latest finish whose result is clean: the one the worker reads as its last success."""
+    clean = [(str(row.get("finished_at", "")), path) for path, row in folders.items() if row is not None and row.get("state") == "closed" and full_clean(row.get("result", {}))]
+    return max(clean)[1] if clean else None
+
+
+def _has_ended(folder: Path, row: Mapping[str, Any] | None, cutoff: float, *, keep: bool) -> tuple[bool, bool]:
+    """(ended, unreadable) for one campaign folder; ``cutoff`` is the oldest time a campaign may still be kept from."""
+    if row is not None:
+        if keep or row.get("state") != "closed" or (row.get("notice") or {}).get("status") == "due":
+            return False, False
+        try:
+            return datetime.fromisoformat(row["finished_at"]).timestamp() < cutoff, False
+        except (KeyError, ValueError, TypeError):
+            pass
+    return folder.stat().st_mtime < cutoff, True
 
 
 def campaign_budget(directory: Path, *, registered_count: int, per_smoke_seconds: int = 120, entries: Sequence[str] = ()) -> dict[str, Any]:

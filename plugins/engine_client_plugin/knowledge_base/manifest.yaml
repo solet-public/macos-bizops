@@ -1,0 +1,25 @@
+name: engine_client_plugin
+description: >
+  Reference for the engine_client_plugin: this solet's outbound REACH developer
+  registration to its configured engine, the read processes
+  read_developer_registration and read_my_start_ownership, and the policy calls
+  it makes into agent_messaging_plugin's published processes.
+
+category: plugin-internal
+tags:
+  - plugin_reference
+  - reach
+  - engine_client
+
+content:
+  patterns:
+    include:
+      - "**/*.md"
+      - "**/*.txt"
+    exclude:
+      - "**/.git/**"
+      - "**/.archive/**"
+  chunking:
+    strategy: headers
+    max_chars: 3000
+    overlap_chars: 200

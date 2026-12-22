@@ -76,26 +76,15 @@ solet's own `record_deployment` verb, reading the last one back through
 authored WBS step-state recording remains applicable when running this card as a
 WBS. Manual steps below remain diagnostic/repair guidance.
 
-A newly recorded deployment (decision `deployed`) or a landing skipped as
-non-production asks the solet for one full battery run of master's newest commit, through its own
-`trigger_full_smoke_battery` verb with trigger `deploy`; the reply is in the
-terminal JSON under `full_battery`. A failed ask is an advisory
-(`full_battery_request_unresolved`), is not retried, and never changes the
-decision; the next deployment asks again, and the verb runs a commit only once.
-No ask follows `already_recorded`, `already_current`, `deferred_*` or `failed`.
-A skipped landing sends no Main notice. A seat-owned 7200-second tick may deploy
-moved master regardless of paths, and then asks the same way.
+A skipped landing sends no Main notice.
 
 Inspect the command's terminal JSON decision, advisories, pinned target and
 deployment id; reconcile against the solet's own records with
 `solet-bridge call service_interface::lifecycle_management_service::read_deployments '{"solet_name":"<<BIND:solet_name>>","mode":"history"}'`
 (mode `current` returns the newest non-withdrawn deployment).
-A live battery receipt whose campaign does not start `scheduled:` causes advisory
-deferral (`deferred_gate`), conservatively across the host because receipts lack
-repository identity; a running full campaign's receipt does not: the command notes
-it as `full_campaign_running_not_a_hold` and deploys, the swap interrupts that run,
-and the deploy's own request asks for the new commit's run. Missing observations
-advise and continue.
+A running gate receipt with a held lock causes advisory deferral
+(`deferred_gate`), conservatively across the host because receipts lack
+repository identity. Missing observations advise and continue.
 This observes neither every landing phase nor a gate starting after the check;
 an overlapping gate can fail and need rerun. Identity-holder failures also advise
 and continue recording with the supplied identity. Completion requires drained

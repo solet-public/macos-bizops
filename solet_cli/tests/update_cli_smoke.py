@@ -28,7 +28,7 @@ def _run(argv: list[str]) -> tuple[int, dict[str, object]]:
 
 def _assert_parser(parser: argparse.ArgumentParser) -> None:
     subparsers = next(action for action in parser._actions if isinstance(action, argparse._SubParsersAction))
-    assert set(subparsers.choices) == {"inspect", "import", "update", "doctor", "reconcile"}
+    assert set(subparsers.choices) == {"inspect", "import", "update", "doctor", "reconcile", "repair-coordination-receipt"}
     values = parser.parse_args(["update", "fixture", "--dry-run", "--json"])
     assert values.name == "fixture" and values.dry_run and not values.yes and values.as_json
     values = parser.parse_args(["update", "fixture", "--yes", "--approval-fingerprint", "sha256:" + "a" * 64])

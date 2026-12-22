@@ -1,12 +1,12 @@
 {
   "process_key": "service_interface::local_self_deployment_service::swap_status",
   "display_name": "Read local blue-green swap status",
-  "description": "Read-only diagnostic for local blue-green self-deployment. Returns the local router status snapshot plus plugin-local swap state, including active color, registered colors and ports, drain entries, this process color, this process instance id, and whether a swap is in progress. No state is mutated.",
-  "embedding_description": "Read local blue-green router status and swap state. Use to inspect active_color, registered colors, bridge ports, drain entries, swap_in_progress, self_color, and self_instance_id before or during local restart_with_manifest operations. Read-only and safe.",
+  "description": "Read-only diagnostic for local blue-green self-deployment. Returns the local router status snapshot plus plugin-local swap state, including active color, registered colors and ports, drain entries, this process color, this process instance id, and whether a swap is in progress. The serving_release_id, current_release_id, and release_pointer_stale fields describe release-pointer divergence.",
+  "embedding_description": "Read local blue-green router status and swap state. Inspect active_color, registered colors, bridge ports, drain entries, swap_in_progress, self_color, self_instance_id, serving_release_id, current_release_id, and release_pointer_stale before or during local restart_with_manifest operations.",
   "result_processor_customizations": {
     "action_label": "local swap status snapshot",
     "result_type": "local_blue_green_swap_status",
-    "result_description": "Router status snapshot plus swap_in_progress, self_color, and self_instance_id.",
+    "result_description": "Router status snapshot plus swap_in_progress, self_color, self_instance_id, serving_release_id, current_release_id, and release_pointer_stale. An unknown serving release is an empty string and an absent current release is null. The stale flag is true when a current release exists and differs from the serving release.",
     "presentation_guidance": "Lead with active color and registered colors. Include drain entries if present and call out swap_in_progress=true during active cutover."
   },
   "error_processor_customizations": {

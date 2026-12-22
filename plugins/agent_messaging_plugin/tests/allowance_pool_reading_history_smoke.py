@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import sys
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(ROOT / "ananta/src"), str(ROOT / "plugins/agent_messaging_plugin/src"), str(Path(__file__).parent)]
 from ananta.core.actions.action_factory import ActionFactory  # noqa: E402
 from ananta.error_handling import FrameworkError  # noqa: E402
+from ananta.types.schema_types import SchemaDefinition  # noqa: E402
 
 NOW = datetime(2026, 10, 16, 6, tzinfo=UTC)
 PROFILE = "anthropic-max-20x-2026-08-22"
@@ -55,19 +57,52 @@ def record(state: Any, index: int = 0, **params: Any) -> dict[str, Any]:
 _FIXTURES: list[Any] = []
 
 
-def new_state() -> Any:
+def new_fixture() -> Any:
     sys.path.insert(0, str(ROOT / "ananta/tests/llm/session_ledger"))
-    from ananta.services.plugin_schema_service.serialization import to_json
     from session_usage_totals_smoke import Fixture  # pyright: ignore[reportMissingImports]
 
     fixture = Fixture()
     _FIXTURES.append(fixture)
+    return fixture
+
+
+def new_state() -> Any:
+    from ananta.services.plugin_schema_service.serialization import to_json
+
     from agent_messaging_plugin import schema
 
+    fixture = new_fixture()
     definition = schema.get_session_lifecycle_schema_definition()
     fixture.schemas[definition.namespace] = definition
     fixture.plugin.install_plugin_schema(definition.namespace, to_json(definition))
     return fixture.state
+
+
+def refresh_run_upgrade(definition: SchemaDefinition) -> None:
+    from ananta.llm.agent_messaging.role_binding import AGENT_ROLE_BINDING_NAMESPACE
+    from ananta.llm.agent_messaging.state_results import require_records
+    from ananta.services.plugin_schema_service.serialization import to_json
+
+    from agent_messaging_plugin import schema
+    from agent_messaging_plugin.model_capability_store import close_refresh_run, open_refresh_run
+
+    fixture = new_fixture()
+    table = schema.TABLE_MODEL_CAPABILITY_REFRESH_RUN
+    refresh_table = definition.tables[table]
+    prior_table = replace(refresh_table, columns={name: column for name, column in refresh_table.columns.items() if name != "intelligence_index_version"})
+    predecessor = replace(definition, tables={**definition.tables, table: prior_table}, version="1.21.0")
+    fixture.schemas[predecessor.namespace] = predecessor
+    fixture.plugin.install_plugin_schema(predecessor.namespace, to_json(predecessor))
+    old_id = open_refresh_run(fixture.state, trigger="cron")
+    check(definition.version == "1.22.0", "REFRESH_RUN_UPGRADE_TARGET_VERSION")
+    fixture.schemas[definition.namespace] = definition
+    fixture.plugin.install_plugin_schema(definition.namespace, to_json(definition))
+    new_id = open_refresh_run(fixture.state, trigger="cron")
+    counts = {"cells_accepted": 1, "cells_conflicted": 0, "cells_unchanged": 0}
+    close_refresh_run(fixture.state, new_id, counts=counts, sources_ok=["artificial_analysis_data_api"], note=None, intelligence_index_version=5.1)
+    rows = {row["id"]: row for row in require_records(fixture.state.query_state(AGENT_ROLE_BINDING_NAMESPACE, {"table": table, "filters": {}}))}
+    check(rows[old_id]["status"] == "running" and rows[old_id]["intelligence_index_version"] is None, "OLD_REFRESH_RUN_VERSION_NULL")
+    check(rows[new_id]["status"] == "completed" and rows[new_id]["intelligence_index_version"] == 5.1, "NEW_REFRESH_RUN_VERSION_NUMERIC")
 
 
 def lifecycle(state: Any) -> None:
@@ -186,7 +221,6 @@ def main() -> None:
     except ModuleNotFoundError as exc:
         print(f"SKIP optional plugin unavailable: {exc.name}")
         raise SystemExit(77) from exc
-    check(schema.get_session_lifecycle_schema_definition().version == "1.20.0", "SCHEMA_VERSION_BUMPED")
     state = new_state()
     lifecycle(state)
     cursor(state)
@@ -194,6 +228,7 @@ def main() -> None:
     append_failure()
     latest(state)
     bridge()
+    refresh_run_upgrade(schema.get_session_lifecycle_schema_definition())
 
 
 if __name__ == "__main__":

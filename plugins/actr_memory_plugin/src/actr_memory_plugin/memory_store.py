@@ -2,6 +2,7 @@
 
 import logging
 from collections.abc import Sequence
+from itertools import batched
 from typing import Any
 
 from ananta.core.domain.enums import ActionStatus
@@ -59,6 +60,20 @@ def get_memory(state_service: Any, memory_id: str) -> dict[str, Any] | None:
     memory = rows[0]
     parse_memory_json_fields(memory)
     return memory
+
+
+def get_recall_memories(state_service: Any, memory_ids: Sequence[str]) -> dict[str, dict[str, Any]]:
+    """Hydrate candidate IDs in bounded reads, omitting rows that disappeared."""
+    memories: dict[str, dict[str, Any]] = {}
+    for chunk in batched(memory_ids, 100, strict=False):
+        result = state_service.read_state(
+            namespace=NAMESPACE,
+            query={"table": "memory", "filters": {"id": list(chunk)}, "limit": len(chunk)},
+        )
+        for memory in _read_records(result, op="read recall candidates"):
+            parse_memory_json_fields(memory)
+            memories[memory["id"]] = memory
+    return memories
 
 
 def save_memory(state_service: Any, memory: dict[str, Any]) -> str:
@@ -274,8 +289,10 @@ def store_memory_vectors(
     memory_id: str,
     embeddings: Sequence[list[float]],
     metadata: dict[str, Any],
+    *,
+    namespace: str = VECTOR_NAMESPACE,
 ) -> None:
-    """Store one vector per segment of a memory, segment ``k`` under ``segment_external_id(memory_id, k)``.
+    """Store one vector per segment of a memory in ``namespace``, segment ``k`` under ``segment_external_id(memory_id, k)``.
 
     The memory's own id (segment 0) goes last in the batch: it is what marks the memory complete, so a
     write that stops part-way leaves the memory uncovered for the reconcile to redo. A memory that fits
@@ -302,7 +319,7 @@ def store_memory_vectors(
         for index, embedding in enumerate(embeddings)
     ]
     records.append(records.pop(0))
-    result = vector_service.store_vectors(VECTOR_NAMESPACE, records)
+    result = vector_service.store_vectors(namespace, records)
     if isinstance(result, dict) and result.get("action_status") == ActionStatus.ERROR.value:
         error = result.get("error", {})
         error_msg = error.get("message", str(error)) if isinstance(error, dict) else str(error)

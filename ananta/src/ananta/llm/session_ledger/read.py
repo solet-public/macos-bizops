@@ -6,8 +6,8 @@ W5.O cycle 2 (`workbench/2026-06-13_w5o_session_ledger_repository_decomposition_
 verbatim; public signatures preserved per the cycle invariant (§5.4).
 
 The mixin's verbs back the ``SessionLedgerReadAPI`` service-layer ABC plus the
-read-side helpers consumed by other domains (notably ``list_quiescent_sessions``
-which the SummarizeAPI auto-summarize cron reads, ``list_sessions_by_ids``
+read-side helpers consumed by other domains (notably ``list_pending_summary_sessions``
+which the SummarizeAPI auto-summarize drain reads, ``list_sessions_by_ids``
 which SearchAPI's ``search_sessions`` reads for ID-to-envelope resolution, and
 ``find_latest_away_summary_for_session`` which the M6 D8 hybrid-extraction
 service path reads).
@@ -28,6 +28,7 @@ Per Architect's §3.1 mapping the 12 methods are:
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Iterator
 from datetime import datetime, timedelta
 from functools import partial
@@ -42,6 +43,7 @@ from ananta.llm.session_ledger.base import (
     walk_table,
 )
 from ananta.llm.session_ledger.read_support import (
+    _NON_CONVERSATION_SOURCE_KINDS,
     SessionWindow,
     _merge_active_leases,
     _pick_canonical_session_id,
@@ -60,6 +62,7 @@ from ananta.llm.session_ledger.schema import (
     TABLE_SOURCE,
     TABLE_SUMMARY,
     TABLE_TOOL_CALL,
+    SessionSummaryState,
 )
 from ananta.llm.session_ledger.shared import (
     SourceRow,
@@ -74,6 +77,8 @@ from ananta.llm.session_ledger.types import (
 
 # Module-level RELOAD_SAFE marker — pure mixin, no module-level mutable state.
 RELOAD_SAFE = True
+
+logger = logging.getLogger(__name__)
 
 
 def _naive_dt(value: datetime | None) -> datetime | None:
@@ -250,6 +255,188 @@ def iter_events_by_sequence(
         after = (last["sequence"], last["id"])
 
 
+def _read_quiescent_survivors(
+    query: Callable[..., list[dict[str, object]]],
+    query_membership_chunked: Callable[..., list[dict[str, object]]],
+    *,
+    cutoff: datetime,
+    trivial_sentinel: str,
+    limit: int,
+) -> list[dict[str, object]]:
+    """Canonical, past-cutoff sessions not yet embedded — the M6 summarize rule.
+
+    SQL-lockdown read-then-route. ``query_state`` narrows to CANONICAL
+    (``canonical_external_session_id IS NULL`` — M18 §3.4: only the canonical
+    row is summarized; siblings COALESCE its summary at search time), live,
+    past-cutoff candidates (``last_event_at <= cutoff``, Gap-A ``lte``; the
+    cutoff is naive-UTC-normalized for the F1 seam). The anti-join +
+    disjunction + post-filter LIMIT the flat grammar cannot express move to
+    :func:`select_quiescent_sessions`: EXCLUDE sessions with a live
+    ``__summary`` row (the idempotency seam — "done" == embedded, NOT
+    ``summary_text``-set, per the 2026-06-01 Bug-1 ruling that un-broke
+    custom_title-seeded claude_code sessions) + the trivial-sentinel
+    marked-skip rows, project ``source_kind`` from ``__source``, order
+    newest-quiescent-first (``last_event_at`` DESC, ``reverse=True`` in
+    :func:`select_quiescent_sessions` — changed 2026-06-30), then LIMIT: the
+    newest ``limit`` survivors. ``trivial_sentinel`` stays in the service layer
+    (passed in). ``summary_text`` rides through so the caller's custom_title-seed
+    branch short-circuits without a second read. ``query`` and
+    ``query_membership_chunked`` are the reader's bound ``_query`` and
+    ``_query_membership_chunked``. The drain no longer reads this rule: it reads
+    :func:`_read_pending_sessions`, which selects the same sessions from the
+    persisted summary state; this stays as the reference rule.
+    """
+    # unbounded (2026-08-15): the anti-join and any page limit are applied
+    # downstream, so this wants the whole eligible set and the row cap
+    # refuses it. Restores pre-cap behaviour; pagination is the follow-up.
+    candidates = query(
+        TABLE_SESSION,
+        {
+            "is_deleted": 0,
+            "canonical_external_session_id": {"op": "is_null"},
+            "last_event_at": {"op": "lte", "value": _naive_utc(cutoff)},
+        },
+        unbounded=True,
+    )
+    if not candidates:
+        return []
+    # Chunked: sized by the candidate list, so refused once it exceeds the cap.
+    summaries = query_membership_chunked(
+        TABLE_SUMMARY,
+        column="session_id",
+        values=[str(row["id"]) for row in candidates],
+        extra_filters={"is_deleted": 0},
+    )
+    # No is_deleted filter on __source — faithful to the original
+    # INNER JOIN (which had none), so a soft-deleted source's sessions are
+    # still summarized; a session whose source row is absent is dropped.
+    sources = query_membership_chunked(
+        TABLE_SOURCE,
+        column="id",
+        values=sorted({str(row["source_id"]) for row in candidates}),
+    )
+    return select_quiescent_sessions(
+        candidates,
+        summarized_session_ids={str(row["session_id"]) for row in summaries},
+        source_kind_by_id={str(row["id"]): row.get("source_kind") for row in sources},
+        trivial_sentinel=trivial_sentinel,
+        limit=limit,
+    )
+
+
+def _decide_sessions(
+    update: Callable[..., int],
+    now: datetime,
+    state: SessionSummaryState,
+    session_ids: list[str],
+) -> int:
+    """One update: the still-pending rows among ``session_ids`` move to ``state``."""
+    return update(
+        TABLE_SESSION,
+        {"id": session_ids, "summary_state": {"op": "is_null"}},
+        {"summary_state": state.value, "updated_at": now},
+    )
+
+
+def _heal_summarized(
+    page: list[dict[str, object]],
+    query_membership_chunked: Callable[..., list[dict[str, object]]],
+    decide: Callable[[SessionSummaryState, list[str]], int],
+    healed: list[str],
+) -> list[dict[str, object]]:
+    """W5: heal the page's rows that already have a live summary row; return the rest.
+
+    One summary membership read for the page. A pending row with a live summary
+    row is a stale ``NULL`` (a writer missed the state): one update moves those
+    rows to ``summarized`` and their ids go to ``healed``. They are never
+    summarized twice (a second chunk0 would collide with the unique chunk index).
+    An empty page reads nothing.
+    """
+    ids = [str(row["id"]) for row in page]
+    summaries = query_membership_chunked(TABLE_SUMMARY, column="session_id", values=ids, extra_filters={"is_deleted": 0})
+    summarized = {str(row["session_id"]) for row in summaries}
+    heal = [sid for sid in ids if sid in summarized]
+    if heal:
+        decide(SessionSummaryState.SUMMARIZED, heal)
+        healed.extend(heal)
+    return [row for row in page if str(row["id"]) not in summarized]
+
+
+def _exclude_and_narrow(
+    rows: list[dict[str, object]],
+    query_membership_chunked: Callable[..., list[dict[str, object]]],
+    decide: Callable[[SessionSummaryState, list[str]], int],
+) -> list[dict[str, object]]:
+    """W4: drop absent-source rows, mark excluded kinds, return the narrow survivors.
+
+    One source read, without an ``is_deleted`` filter as in the old join: a row
+    whose source row is absent is dropped and stays pending; one update marks
+    the rows of an excluded kind (``agent_messaging``) ``excluded``. Survivors
+    are ``id``, ``summary_text`` and ``source_kind``. No rows read nothing.
+    """
+    sources = query_membership_chunked(TABLE_SOURCE, column="id", values=sorted({str(row["source_id"]) for row in rows}))
+    kinds = {str(row["id"]): row.get("source_kind") for row in sources}
+    present = [row for row in rows if str(row["source_id"]) in kinds]
+    excluded = [str(row["id"]) for row in present if kinds[str(row["source_id"])] in _NON_CONVERSATION_SOURCE_KINDS]
+    if excluded:
+        decide(SessionSummaryState.EXCLUDED, excluded)
+    excluded_ids = set(excluded)
+    return [{"id": row["id"], "summary_text": row.get("summary_text"), "source_kind": kinds[str(row["source_id"])]} for row in present if str(row["id"]) not in excluded_ids]
+
+
+def _read_pending_sessions(
+    query_ordered: Callable[..., list[dict[str, object]]],
+    query_membership_chunked: Callable[..., list[dict[str, object]]],
+    decide: Callable[[SessionSummaryState, list[str]], int],
+    *,
+    cutoff: datetime,
+    limit: int,
+) -> list[dict[str, object]]:
+    """The newest ``limit`` pending sessions past ``cutoff`` — the summarize drain's feed.
+
+    Pending means live, canonical and ``summary_state IS NULL``: the filters and
+    the ``last_event_at`` DESC, ``id`` DESC order match the partial index
+    ``idx_session_summary_pending``, so a page stops after ``limit`` rows and a
+    drain with nothing pending costs one empty read. Each keyset page goes
+    through :func:`_heal_summarized` and :func:`_exclude_and_narrow`; the loop
+    reads the next page until it holds ``limit`` survivors or the pending rows
+    end, asking each page only for the survivors still missing. Decided rows
+    never come back: every summary writer sets the state, and this read decides
+    the rows it heals or excludes. A heal means a writer missed the state, so
+    its count is logged at WARNING.
+    """
+    filters: dict[str, object] = {
+        "is_deleted": 0,
+        "canonical_external_session_id": {"op": "is_null"},
+        "summary_state": {"op": "is_null"},
+        "last_event_at": {"op": "lte", "value": _naive_utc(cutoff)},
+    }
+    survivors: list[dict[str, object]] = []
+    healed: list[str] = []
+    after: tuple[object, ...] | None = None
+    while len(survivors) < limit:
+        wanted = limit - len(survivors)
+        page = query_ordered(
+            TABLE_SESSION,
+            filters=filters,
+            order_by=[["last_event_at", "desc"], ["id", "desc"]],
+            limit=wanted,
+            after=after,
+        )
+        rest = _heal_summarized(page, query_membership_chunked, decide, healed)
+        survivors.extend(_exclude_and_narrow(rest, query_membership_chunked, decide))
+        if len(page) < wanted:
+            break
+        after = (page[-1]["last_event_at"], page[-1]["id"])
+    if healed:
+        logger.warning(
+            "summarize feed healed %d pending session(s) that already had a live summary row to summarized (a writer missed the state); ids=%s",
+            len(healed),
+            healed[:20],
+        )
+    return survivors
+
+
 class SessionLedgerReadMixin(SessionLedgerRepositoryBase):
     """Read/query domain mixin.
 
@@ -351,60 +538,27 @@ class SessionLedgerReadMixin(SessionLedgerRepositoryBase):
         limit: int,
         trivial_sentinel: str,
     ) -> list[dict[str, object]]:
-        """Canonical, past-cutoff sessions not yet embedded — the M6 summarize feed.
-
-        SQL-lockdown read-then-route. ``query_state`` narrows to CANONICAL
-        (``canonical_external_session_id IS NULL`` — M18 §3.4: only the canonical
-        row is summarized; siblings COALESCE its summary at search time), live,
-        past-cutoff candidates (``last_event_at <= cutoff``, Gap-A ``lte``; the
-        cutoff is naive-UTC-normalized for the F1 seam). The anti-join +
-        disjunction + post-filter LIMIT the flat grammar cannot express move to
-        :func:`select_quiescent_sessions`: EXCLUDE sessions with a live
-        ``__summary`` row (the idempotency seam — "done" == embedded, NOT
-        ``summary_text``-set, per the 2026-06-01 Bug-1 ruling that un-broke
-        custom_title-seeded claude_code sessions) + the trivial-sentinel
-        marked-skip rows, project ``source_kind`` from ``__source``, order
-        newest-quiescent-first (``last_event_at`` DESC, ``reverse=True`` in
-        :func:`select_quiescent_sessions` — changed 2026-06-30), LIMIT (1..50).
-        ``trivial_sentinel`` stays in the
-        service layer (passed in). ``summary_text`` rides through so the caller's
-        custom_title-seed branch short-circuits without a second read.
-        """
-        cutoff = self._clock() - timedelta(minutes=max(1, int(quiescence_minutes)))
-        # unbounded (2026-08-15): the anti-join + 1..50 LIMIT are applied
-        # downstream, so this wants the whole eligible set and the row cap
-        # refuses it. Restores pre-cap behaviour; pagination is the follow-up.
-        candidates = self._query(
-            TABLE_SESSION,
-            {
-                "is_deleted": 0,
-                "canonical_external_session_id": {"op": "is_null"},
-                "last_event_at": {"op": "lte", "value": _naive_utc(cutoff)},
-            },
-            unbounded=True,
-        )
-        if not candidates:
-            return []
-        # Chunked: sized by the candidate list, so refused once it exceeds the cap.
-        summaries = self._query_membership_chunked(
-            TABLE_SUMMARY,
-            column="session_id",
-            values=[str(row["id"]) for row in candidates],
-            extra_filters={"is_deleted": 0},
-        )
-        # No is_deleted filter on __source — faithful to the original
-        # INNER JOIN (which had none), so a soft-deleted source's sessions are
-        # still summarized; a session whose source row is absent is dropped.
-        sources = self._query_membership_chunked(
-            TABLE_SOURCE,
-            column="id",
-            values=sorted({str(row["source_id"]) for row in candidates}),
-        )
-        return select_quiescent_sessions(
-            candidates,
-            summarized_session_ids={str(row["session_id"]) for row in summaries},
-            source_kind_by_id={str(row["id"]): row.get("source_kind") for row in sources},
+        """The newest ``limit`` (1..50) quiescent sessions; see :func:`_read_quiescent_survivors`."""
+        return _read_quiescent_survivors(
+            self._query,
+            self._query_membership_chunked,
+            cutoff=self._clock() - timedelta(minutes=max(1, int(quiescence_minutes))),
             trivial_sentinel=trivial_sentinel,
+            limit=max(1, min(int(limit), 50)),
+        )
+
+    def list_pending_summary_sessions(
+        self,
+        *,
+        cutoff: datetime,
+        limit: int,
+    ) -> list[dict[str, object]]:
+        """The newest ``limit`` (1..50) pending sessions past ``cutoff``; see :func:`_read_pending_sessions`."""
+        return _read_pending_sessions(
+            self._query_ordered,
+            self._query_membership_chunked,
+            partial(_decide_sessions, self._update, self._clock()),
+            cutoff=cutoff,
             limit=max(1, min(int(limit), 50)),
         )
 
@@ -569,19 +723,25 @@ class SessionLedgerReadMixin(SessionLedgerRepositoryBase):
         session_id: str,
         vendor_event_id: str,
     ) -> str | None:
-        """Return the platform event_id whose ``(session_id, vendor_event_id)``
-        matches, or ``None``.
+        """Return the platform event_id stored for ``vendor_event_id`` in
+        ``session_id``, or ``None``.
 
         Used by the importer as an idempotency check: a session whose
         event_read cursor failed to persist (e.g. because the blob adapter
         raised mid-batch) would re-yield the same vendor events on the
         next poll; this lookup lets the importer short-circuit the insert
-        before duplicating any rows. v1 has no DB-level UNIQUE constraint
-        on (session_id, vendor_event_id) so the guard lives in code.
+        before duplicating any rows.
+
+        The vendor id is queried as the row's ``external_id``: the importer
+        stores an event's vendor id there (``_event_external_id``), so the two
+        columns are equal for every row that has a vendor id, and the unique
+        ``(session_id, external_id)`` index answers the lookup with one index
+        probe. ``vendor_event_id`` has no index, so filtering on it reads the
+        whole session. An event with no vendor id has none to look up.
         """
         rows = self._query_ordered(
             TABLE_EVENT,
-            filters={"session_id": session_id, "vendor_event_id": vendor_event_id},
+            filters={"session_id": session_id, "external_id": vendor_event_id},
             order_by=[["sequence", "desc"], ["id", "desc"]],
             limit=1,
         )
@@ -593,7 +753,7 @@ class SessionLedgerReadMixin(SessionLedgerRepositoryBase):
         session_id: str,
         tool_use_vendor_id: str,
     ) -> str | None:
-        """Return the platform event_id of the TOOL_CALL whose vendor_event_id
+        """Return the platform event_id of the TOOL_CALL whose vendor id
         equals ``tool_use_vendor_id`` within ``session_id``, or ``None``.
 
         Per spec §17.3 M3 acceptance the importer resolves a TOOL_RESULT to
@@ -602,12 +762,19 @@ class SessionLedgerReadMixin(SessionLedgerRepositoryBase):
         it as ``vendor_parent_event_id``. This lookup hands the importer
         the platform-side ``event_id`` that :meth:`resolve_tool_call`
         requires.
+
+        The vendor id is queried as the row's ``external_id`` (the importer
+        stores it there, so the unique ``(session_id, external_id)`` index
+        serves the lookup); ``event_type`` is then checked on the one row
+        that index returns. A TOOL_RESULT never shares a vendor id with its
+        call in one session, or its insert would have hit that index. An event
+        with no vendor id has none to look up.
         """
         rows = self._query_ordered(
             TABLE_EVENT,
             filters={
                 "session_id": session_id,
-                "vendor_event_id": tool_use_vendor_id,
+                "external_id": tool_use_vendor_id,
                 "event_type": EventType.TOOL_CALL.value,
             },
             order_by=[["sequence", "desc"], ["id", "desc"]],

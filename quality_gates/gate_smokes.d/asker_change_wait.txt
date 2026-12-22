@@ -1,0 +1,2 @@
+# Exercise the identity-free bridge and CLI wait, including session and limit wakeups.
+plugins/agent_messaging_plugin/tests/asker_change_wait_smoke.py

@@ -1,0 +1,25 @@
+{
+  "process_key": "plugin::agent_messaging_plugin::submit_session_output",
+  "display_name": "Submit a managed session's own output once (solet.session_supply.v1)",
+  "description": "Stores the calling managed session's own result as one immutable output fact, before the session ends. Contract solet.session_supply.v1, terminal half. The worker calls it from its own bridge identity: the session is the call's server-derived instance id, never a parameter, so no session can write another's output. Argument: output (required), a JSON object of at most 262144 bytes as canonical JSON (sorted keys, no spaces, UTF-8 kept, no NaN). The solet stores payload_canonical (that canonical text), digest ('sha256:' plus the hex SHA-256 of payload_canonical), fact_version 1 and evidence {caller_instance_id, lifecycle_state_at_submit}, in a table holding exactly one fact per session. The fact is never corrected, cleared or retired, because a consumer settles its action on it and a rewritten fact would let two consumers disagree about one finished session. Equal output submitted again returns a receipt naming the same fact_id and digest with replayed true, and writes nothing. A different output, or a session that already holds a no_output fact, fails session_output_conflict and writes nothing. The first insert wakes readers waiting on the session's asker (wait-asker-change). The success reply is a receipt: contract, kind 'output_recorded', supplier {solet, release} (release null for a checkout), observed_at, session_ref, fact_id (prefix sof_), fact_version, digest and replayed. A receipt is not a terminal fact: read_session_supply reports the output only after the ledger durably ends the session (terminated or retired). A submit that passed its live pre-check may still commit just after the ledger end if no reader has pinned a fact yet, and the read then returns that output.",
+  "embedding_description": "A managed worker session records its own final output once, before it ends, as an immutable fact that a supplier read returns after the session ends; repeating the same output is a replay and a different one is a conflict.",
+  "processor_policy_category": "edge",
+  "result_processor_customizations": {
+    "action_label": "Session output recorded",
+    "result_type": "submit_session_output_result",
+    "result_description": "kind is output_recorded. session_ref is the calling session; fact_id, fact_version and digest name the stored output fact; replayed is true when an equal output was already stored.",
+    "presentation_guidance": "Give session_ref, fact_id and digest, and say whether this call stored the output or replayed an equal one. Do not call the session finished: the receipt only records the output.",
+    "output_action_guidance": "The output is stored and cannot change. End the session through its normal end path; consumers read the result with read_session_supply after the ledger records the end."
+  },
+  "error_processor_customizations": {
+    "action_context": "The caller is read from the call's server-derived identity. Then the calling session's ledger row is read, the output is checked and canonicalized, and the fact is inserted only if the session has none.",
+    "error_interpretation": "session_output_caller_unknown: the call carried no server-derived session identity, so there is no session to record for; nothing was written. session_not_found: the caller has no managed_session row. session_ended: the ledger already shows the session terminated or retired; output is accepted only before the end, and nothing was written. session_output_invalid: output is not a JSON object or cannot be written as canonical JSON. session_output_too_large: the canonical output exceeds 262144 bytes; data carries canonical_bytes and limit. session_output_conflict: the session already holds a different fact; data.committed names its kind, fact_id and digest, and nothing was written. session_supply_failed: a storage read or write failed; re-submit the same output. state_service_unavailable: the state service is not bound.",
+    "recovery_guidance": "Call from the worker session's own bridge identity. Shrink an oversized output or store it elsewhere and submit a reference. After a transport fault or session_supply_failed, submit the identical output again: it returns the stored receipt. A conflict is final for the session."
+  },
+  "arguments": {
+    "required": [
+      "output"
+    ],
+    "optional": []
+  }
+}

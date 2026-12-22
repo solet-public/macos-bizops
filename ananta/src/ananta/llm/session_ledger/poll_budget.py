@@ -14,6 +14,9 @@ from ananta.llm.session_ledger.types import IngestSourceKind
 
 RELOAD_SAFE = True
 COMPLETED_VERSION_KEY = "_poll_completed_version"
+# Selection-time version of a read that finished while the file grew: chooses
+# continue-versus-replay only and never marks a session completed.
+CONTINUATION_VERSION_KEY = "_poll_continuation_version"
 OVERSIZED_SESSION_BYTES = 50_000_000
 FILESYSTEM_POLL_KINDS = frozenset(
     {

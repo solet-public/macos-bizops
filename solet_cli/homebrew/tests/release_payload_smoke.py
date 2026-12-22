@@ -173,6 +173,10 @@ def _check_formula_boundary(
 def _check_formula_caveats(formula: str) -> None:
     caveats = formula.split("def caveats", 1)[1].split("\n  end", 1)[0]
     _check(
+        "solet create <name>" in caveats and "solet-manager update <name> --dry-run" in caveats and all(line.strip() != "Next: run solet create" for line in caveats.splitlines()),
+        "formula caveats name the next steps for new and enrolled solets",
+    )
+    _check(
         all(
             token in caveats
             for token in (
@@ -192,10 +196,6 @@ def _check_formula_install_shape(formula: str, lock: dict[str, object]) -> None:
     _check(
         "{{" not in formula and "post_install" not in formula,
         "formula has no markers or post-install mutation",
-    )
-    _check(
-        "def caveats" in formula and "Next: run solet create" in formula,
-        "formula prints the standard separate setup instruction",
     )
     _check_formula_caveats(formula)
     _check(

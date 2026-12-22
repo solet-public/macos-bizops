@@ -42,7 +42,7 @@ import shutil
 import stat
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TypedDict
+from typing import Literal, TypedDict
 
 from ananta.services.lifecycle_management_service.work_folder_records import (
     Actor,
@@ -55,19 +55,26 @@ from ananta.services.lifecycle_management_service.work_folder_records import (
     get,
     harvest_record,
     has_custody,
+    history,
     list_folders,
     mark_deleted,
     record_removal_failed,
 )
 from ananta.services.lifecycle_management_service.work_folder_schema import (
+    COL_BOUND_KIND,
     COL_DEV,
     COL_FOLDER_ID,
     COL_HARVEST_KIND,
     COL_INO,
+    COL_KIND,
+    COL_PARENT_DIR,
     COL_PATH,
+    COL_PURPOSE,
+    COL_RECORDED_AT,
     COL_STATE,
     COL_VERSION,
     HARVEST_REGENERABLE,
+    KIND_CLOSED,
     STATE_DUE,
     STATE_HARVESTED,
 )
@@ -79,6 +86,20 @@ _PAGE = 100
 Advisory = dict[str, str]
 
 
+class _ProducerTotals(TypedDict):
+    count: int
+    bytes: int
+    oldest_age_seconds: int
+
+
+class _SweepProducer(TypedDict):
+    root: str
+    purpose: str
+    bound_kind: str
+    reclaimed: _ProducerTotals
+    unresolved: _ProducerTotals
+
+
 class SweepResult(TypedDict):
     """What one sweep run found and did."""
 
@@ -87,6 +108,7 @@ class SweepResult(TypedDict):
     deferred: list[str]
     advisories: list[Advisory]
     aborted: bool
+    producers: list[_SweepProducer]
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,6 +127,103 @@ def _advisory(code: str, message: str, row: Row | None = None) -> Advisory:
         advisory["folder_id"] = str(row[COL_FOLDER_ID])
         advisory["path"] = str(row[COL_PATH])
     return advisory
+
+
+def _directory_bytes(path: str, *, parent_fd: int | None = None) -> tuple[int, bool]:
+    size = 0
+    complete = True
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+        try:
+            with os.scandir(fd) as entries:
+                for entry in entries:
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        complete = False
+                        continue
+                    if stat.S_ISREG(info.st_mode):
+                        size += info.st_size
+                    elif stat.S_ISDIR(info.st_mode):
+                        child_size, child_complete = _directory_bytes(entry.name, parent_fd=fd)
+                        size += child_size
+                        complete = complete and child_complete
+        finally:
+            os.close(fd)
+    except (OSError, RecursionError):
+        complete = False
+    return size, complete
+
+
+def _tree_bytes(path: str) -> tuple[int, bool]:
+    """Measure regular files below the path, keeping partial results on error."""
+    try:
+        if stat.S_ISDIR(os.lstat(path).st_mode):
+            return _directory_bytes(path)
+    except FileNotFoundError:
+        return 0, True
+    except OSError:
+        return 0, False
+    return 0, True
+
+
+def _age_basis(store: WorkFolderStore, folder_id: str) -> Row | None:
+    """Use the last close in ordinal order, or the first event before any close."""
+    cursor: Cursor | None = None
+    basis: Row | None = None
+    while True:
+        page = history(store, folder_id=folder_id, after=cursor)
+        for event in page.rows:
+            if basis is None or event[COL_KIND] == KIND_CLOSED:
+                basis = event
+        if page.next_after is None:
+            return basis
+        cursor = page.next_after
+
+
+class _ProducerTally:
+    def __init__(self, store: WorkFolderStore, stamp: datetime, advisories: list[Advisory]) -> None:
+        self._store = store
+        self._stamp = stamp
+        self._advisories = advisories
+        self._producers: dict[tuple[str, str, str], _SweepProducer] = {}
+
+    def measure(self, row: Row) -> tuple[int, int]:
+        size, complete = _tree_bytes(str(row[COL_PATH]))
+        if not complete:
+            self._advisories.append(_advisory("bytes_unmeasured", "some files could not be measured", row))
+        try:
+            basis = _age_basis(self._store, str(row[COL_FOLDER_ID]))
+        except UnknownFolderError:
+            basis = None
+        if basis is None:
+            self._advisories.append(_advisory("age_unmeasured", "no work-folder history was available", row))
+            return size, 0
+        recorded = datetime.fromisoformat(str(basis[COL_RECORDED_AT])).replace(tzinfo=UTC)
+        return size, max(0, int((self._stamp - recorded).total_seconds()))
+
+    def add(self, row: Row, bucket: Literal["reclaimed", "unresolved"], size: int, age: int) -> None:
+        root, purpose, bound_kind = str(row[COL_PARENT_DIR]), str(row[COL_PURPOSE] or "unattributed"), str(row[COL_BOUND_KIND])
+        key = (root, purpose, bound_kind)
+        if key not in self._producers:
+            self._producers[key] = {
+                "root": root,
+                "purpose": purpose,
+                "bound_kind": bound_kind,
+                "reclaimed": {"count": 0, "bytes": 0, "oldest_age_seconds": 0},
+                "unresolved": {"count": 0, "bytes": 0, "oldest_age_seconds": 0},
+            }
+        totals = self._producers[key][bucket]
+        totals["count"] += 1
+        totals["bytes"] += size
+        totals["oldest_age_seconds"] = max(totals["oldest_age_seconds"], age)
+
+    def add_outcome(self, row: Row, outcome: str, size: int, age: int) -> None:
+        bucket = "unresolved" if outcome in ("skipped", "failed") else "reclaimed"
+        self.add(row, bucket, 0 if outcome.endswith("absent") else size, age)
+
+    def rows(self) -> list[_SweepProducer]:
+        return [self._producers[key] for key in sorted(self._producers)]
 
 
 def _scan(store: WorkFolderStore, state: str) -> list[Row]:
@@ -181,6 +300,7 @@ def sweep(
         "deferred": [],
         "advisories": [],
         "aborted": False,
+        "producers": [],
     }
     try:
         stamp = _valid_now(now)
@@ -192,10 +312,12 @@ def sweep(
             "rmtree_not_symlink_safe",
             "shutil.rmtree on this Python cannot avoid symlink attacks; nothing was removed",
         )
+    tally = _ProducerTally(store, stamp, result["advisories"])
     acted = 0
     for row in _rows(store, folder_id):
         verdict = _classify(row, result)
         if verdict is None:
+            tally.add(row, "unresolved", *tally.measure(row))
             continue
         if acted >= limit:
             result["deferred"].append(str(row[COL_FOLDER_ID]))
@@ -208,10 +330,11 @@ def sweep(
             "action": verdict,
         }
         result["candidates"].append(entry)
-        if not apply:
-            entry["outcome"] = "would_" + verdict
-            continue
-        entry["outcome"] = _act(store, row, result, stamp, actor)
+        size, age = tally.measure(row)
+        outcome = _act(store, row, result, stamp, actor) if apply else "would_" + verdict
+        entry["outcome"] = outcome
+        tally.add_outcome(row, outcome, size, age)
+    result["producers"] = tally.rows()
     return result
 
 

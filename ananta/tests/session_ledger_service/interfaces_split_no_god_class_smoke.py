@@ -27,9 +27,10 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 PUBLIC_PY = REPO_ROOT / "ananta/src/ananta/services/session_ledger_service/interfaces/public.py"
 GATE_SCRIPT = REPO_ROOT / "quality_gates/god_class_check.py"
 
-# v1 §3 verb-routing table + the post-v1 additions (the three backfill ABCs —
+# v1 §3 verb-routing table + the post-v1 additions (the four backfill ABCs —
 # SessionLedgerEventExternalIdBackfillAPI / SessionLedgerEventSourceDenormBackfillAPI
-# / SessionLedgerSessionSourceKindBackfillAPI — plus the census / poll_source /
+# / SessionLedgerSessionSourceKindBackfillAPI / SessionLedgerSessionSummaryStateBackfillAPI
+# — plus the census / poll_source /
 # backfill_export_blob_identity verbs that landed on existing ABCs since the
 # split). Every verb routes to its ABC; this is the load-bearing expectation —
 # a mismatch means public.py diverged from the intended routing (a verb on the
@@ -58,6 +59,8 @@ EXPECTED_VERBS_BY_ABC: dict[str, set[str]] = {
         "clear_session_label",
         "list_session_label_clears",
         "set_source_enabled",
+        "get_event_embedding_exclusions",
+        "set_event_embedding_exclusions",
     },
     "SessionLedgerPollingDriverAPI": {
         "trigger_poll",
@@ -83,6 +86,9 @@ EXPECTED_VERBS_BY_ABC: dict[str, set[str]] = {
     },
     "SessionLedgerSessionSourceKindBackfillAPI": {
         "backfill_session_source_kinds",
+    },
+    "SessionLedgerSessionSummaryStateBackfillAPI": {
+        "backfill_session_summary_states",
     },
     "SessionLedgerSummarizeAPI": {
         "lift_codex_stage1_summaries",

@@ -48,6 +48,7 @@ from ananta.llm.session_ledger.poll_advisories import (
 )
 from ananta.llm.session_ledger.poll_budget import (
     COMPLETED_VERSION_KEY,
+    CONTINUATION_VERSION_KEY,
     FILESYSTEM_POLL_KINDS,
     OVERSIZED_SESSION_BYTES,
     DiscoveryBudgetYield,
@@ -913,8 +914,7 @@ def _checkpoint_session(
     # Only the Claude filesystem adapter publishes this poll-local marker.
     has_read = last_raw is not None or completed_claude_read(source_row.root_uri, session_ref.external_session_id) is not None
     checkpoint = plugin.event_read_cursor(source_row.root_uri, session_ref, last_raw) if has_read else _vendor_cursor(stored_cursor)
-    if fingerprint is not None:
-        checkpoint = {**(checkpoint or {}), COMPLETED_VERSION_KEY: fingerprint}
+    checkpoint = _with_poll_version(checkpoint, fingerprint, session_ref if has_read else None)
     if has_read or fingerprint is not None:
         heartbeat.check()
         importer._repository.write_cursor(
@@ -1018,11 +1018,30 @@ def _write_discovery_checkpoint(
         )
 
 
+def _with_poll_version(
+    checkpoint: dict[str, object] | None,
+    fingerprint: dict[str, object] | None,
+    read_ref: ExternalSessionRef | None,
+) -> dict[str, object] | None:
+    """Add the reserved version a checkpoint carries, if any.
+
+    A stable EOF records its completed version. A finished read (``read_ref``)
+    of one file that changed under it records the selection-time version, so
+    the next cycle continues from this offset while the file identity holds.
+    A snapshot version has no file tuple and records neither.
+    """
+    if fingerprint is not None:
+        return {**(checkpoint or {}), COMPLETED_VERSION_KEY: fingerprint}
+    if isinstance(read_ref, PollSessionRef) and read_ref.selected_version is not None and "file" in read_ref.selected_version:
+        return {**(checkpoint or {}), CONTINUATION_VERSION_KEY: read_ref.selected_version}
+    return checkpoint
+
+
 def _vendor_cursor(cursor: dict[str, object] | None) -> dict[str, object] | None:
-    """Copy the vendor payload; reserved completion metadata never reaches parsers."""
+    """Copy the vendor payload; reserved poll metadata never reaches parsers."""
     if cursor is None:
         return None
-    return {key: value for key, value in cursor.items() if key != COMPLETED_VERSION_KEY}
+    return {key: value for key, value in cursor.items() if key not in (COMPLETED_VERSION_KEY, CONTINUATION_VERSION_KEY)}
 
 
 def _adopt_or_start_batch(repository: SessionLedgerRepository, source: SourceRow, handle: PollingLeaseHandle) -> str:

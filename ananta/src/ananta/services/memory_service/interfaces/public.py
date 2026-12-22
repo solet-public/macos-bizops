@@ -14,9 +14,9 @@ Discoverability Policy (Task #47, 2026-05-24):
   list_memorizing, process_memorization_queue), maintenance (consolidate,
   recompute_strengths, memory_stats, list_memories, export_memories,
   import_memories, cleanup_orphaned_vectors, reindex_orphaned_vectors,
-  purge_memories), audit (audit_pinned_notes, review_blocked_intents), and
-  the focus buffer (focus, unfocus, get_focused). The user / operator / agent
-  calls these directly.
+  populate_memory_vectors, purge_memories), audit (audit_pinned_notes,
+  review_blocked_intents), and the focus buffer (focus, unfocus, get_focused).
+  The user / operator / agent calls these directly.
 - INTERNAL (False): the four short-term session-memory helpers
   (get_recent_memory, get_session_event_stats, store_interaction,
   get_recent_memory_structured) and store_compaction_summary. These are
@@ -1361,6 +1361,50 @@ class MemoryServiceAPI(ABC):
     @abstractmethod
     def cleanup_orphaned_vectors(self, dry_run: bool = False, confirm: bool = False) -> dict[str, Any]:
         """Rebuild the memory-vector namespace: clear then reindex every memory."""
+        pass
+
+    @service_interface_process(
+        name="populate_memory_vectors",
+        is_async=True,
+        is_discoverable=True,
+        provider="memory_service",
+        parameters={
+            "dry_run": ParameterMetadata(
+                description="If True (the default), report the uncovered and would-be removed counts and write nothing",
+                required=False,
+                type=ParameterType.BOOLEAN,
+                default=True,
+            ),
+            "max_memories": ParameterMetadata(
+                description="Memories to embed, and separately to remove, in this call: an int from 1 to 500 (default 100). The call returns after that much work; call again until complete is True",
+                required=False,
+                type=ParameterType.INTEGER,
+                default=100,
+            ),
+        },
+        return_value_schema=registered_job_return_schema(
+            ReturnValueSchema(
+                description="Population results for the memory vector table",
+                type=ParameterType.OBJECT,
+                properties={
+                    "dry_run": ParameterMetadata(type=ParameterType.BOOLEAN, description="Whether this was a dry run (nothing written)"),
+                    "active_memories": ParameterMetadata(type=ParameterType.INTEGER, description="Active memories read"),
+                    "uncovered": ParameterMetadata(type=ParameterType.INTEGER, description="Active memories the table did not cover before the run"),
+                    "embedded": ParameterMetadata(type=ParameterType.INTEGER, description="Memories embedded and stored (0 under dry_run)"),
+                    "removed": ParameterMetadata(type=ParameterType.INTEGER, description="Populated memories that are gone, whose vectors this call removed (would-be count under dry_run)"),
+                    "failed": ParameterMetadata(type=ParameterType.LIST, description="Memories that could not be embedded, each with memory_id and error"),
+                    "target_count": ParameterMetadata(type=ParameterType.INTEGER, description="Live vectors in the table after the run, segments included"),
+                    "max_memories": ParameterMetadata(type=ParameterType.INTEGER, description="The per-call limit this call worked to"),
+                    "remaining": ParameterMetadata(type=ParameterType.INTEGER, description="Uncovered memories not attempted plus gone memories not removed by this call"),
+                    "complete": ParameterMetadata(type=ParameterType.BOOLEAN, description="True only for a real call that left nothing remaining and nothing failed; a dry run is never complete"),
+                },
+            )
+        ),
+        error_processor_customizations=MergeErrorProcessorCustomizations(),
+    )
+    @abstractmethod
+    def populate_memory_vectors(self, dry_run: bool = True, max_memories: int = 100) -> dict[str, Any]:
+        """Fill the memory vector table from the active memories and remove the vectors of memories that are gone, at most ``max_memories`` of each per call."""
         pass
 
     @service_interface_process(

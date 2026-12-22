@@ -1,11 +1,12 @@
 """The solet's work-folder verbs, as a mixin of the lifecycle service.
 
-``open_work_folder``, ``read_work_folders``, ``transition_work_folder`` and
-``sweep_work_folders`` make the work-folder store (:mod:`work_folder_records`) and
-its sweep (:mod:`work_folder_sweep`) callable over the bridge, so a creator that
-runs outside the solet, a mirror of the records and the scheduled sweep duty reach
-the same records the solet keeps. Each verb is a thin envelope around one store
-operation: arguments are checked, the store call is made, and the store's typed
+``open_work_folder``, ``read_work_folders``, ``transition_work_folder``,
+``sweep_work_folders`` and ``walk_work_roots`` make the work-folder store
+(:mod:`work_folder_records`), its sweep (:mod:`work_folder_sweep`) and the walk of
+the configured roots (:mod:`work_root_walk`) callable over the bridge, so a creator
+that runs outside the solet, a mirror of the records and the scheduled sweep duty
+reach the same records the solet keeps. Each verb is a thin envelope around one
+operation: arguments are checked, the call is made, and the store's typed
 refusal (``stale_version``, ``unknown_folder``, ``invalid_transition``,
 ``invalid_path``, ``invalid_field``) comes back as the error envelope's code,
 never as an empty result. The code is the store error's own ``code``, so no
@@ -27,7 +28,7 @@ from typing import Any
 
 from ananta.core.domain.enums import ActionStatus
 from ananta.services.lifecycle_management_service import work_folder_records as records
-from ananta.services.lifecycle_management_service import work_folder_sweep
+from ananta.services.lifecycle_management_service import work_folder_sweep, work_root_walk
 from ananta.services.lifecycle_management_service.work_folder_schema import (
     COL_ACTOR_EFFORT,
     COL_ACTOR_INSTANCE,
@@ -331,6 +332,21 @@ class WorkFolderVerbs:
             return store
         try:
             result = work_folder_sweep.sweep(store, apply=apply, now=datetime.now(UTC), limit=limit, folder_id=folder_id)
+        except records.WorkFolderError as error:
+            return _refusal(error)
+        return _ok(dict(result))
+
+    def walk_work_roots(self, roots: list[Any], apply: bool = False, budget_seconds: int = work_root_walk.DEFAULT_BUDGET_SECONDS, resume: str = "") -> Envelope:
+        """Walk the configured work roots: end, keep or adopt each child directory and count the rest per producer; a dry run (the default) writes nothing."""
+        try:
+            parsed = work_root_walk.parse_input(roots, budget_seconds, resume)
+        except records.WorkFolderError as error:
+            return _refusal(error)
+        store = self._work_folder_store()
+        if isinstance(store, dict):
+            return store
+        try:
+            result = work_root_walk.walk(store, parsed.roots, apply=apply, now=datetime.now(UTC), budget_seconds=budget_seconds, resume=parsed.resume)
         except records.WorkFolderError as error:
             return _refusal(error)
         return _ok(dict(result))

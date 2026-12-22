@@ -12,9 +12,11 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
@@ -90,6 +92,60 @@ class _LoadMonitor:
 
 
 class ContractTests(unittest.TestCase):
+    def test_proof_cli_honors_requested_worker_cap_with_real_scheduler(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = FrozenProofFixture(Path(directory))
+            smokes = tuple(f"suite/worker_{index}_smoke.py" for index in range(6))
+            _register(fixture, smokes)
+            request = fixture.root / "request.json"
+            request.write_text(json.dumps(fixture.request()), encoding="utf-8")
+            output = fixture.root / "result.json"
+            python = Path(sys.executable)
+            completed: list[str] = []
+            lock = threading.Lock()
+            saturated = threading.Event()
+            active = peak = 0
+
+            def run_timed(_python: Path, entry: str, _supervisor: object) -> tuple[str, str, float, int]:
+                nonlocal active, peak
+                with lock:
+                    active += 1
+                    peak = max(peak, active)
+                    # Hold the first wave until the light pool reaches its configured width.
+                    if active == make_pool.call_args_list[0].kwargs["max_workers"]:
+                        saturated.set()
+                self.assertTrue(saturated.wait(timeout=5), "The first wave did not fill the light pool")
+                with lock:
+                    active -= 1
+                    completed.append(entry)
+                return "passed", "fixture passed", 0.01, 0
+
+            with (
+                fixture.patches(),
+                patch.dict(os.environ, {"RUN_SMOKES_BATTERY_RECEIPT_DIR": str(fixture.root / "receipts")}),
+                patch.object(sys, "argv", ["run_smokes", "--proof-request", str(request), "--proof-output", str(output), "--jobs", "4"]),
+                patch.object(run_smokes, "_REPO_ROOT", fixture.root),
+                patch.object(run_smokes, "_DEFAULT_REGISTER", fixture.root / "quality_gates/gate_smokes.txt"),
+                patch.object(run_smokes, "_DEFAULT_JOBS", 5),
+                patch.object(run_smokes, "_read_serial_only", return_value=frozenset()),
+                patch.object(run_smokes, "_venv_python", return_value=python),
+                patch.object(run_smokes.host_load, "HostLoadMonitor", _LoadMonitor),
+                patch.object(run_smokes.battery_admission, "admit", return_value=nullcontext()) as admit,
+                patch("quality_gates.smoke_import_environment.SmokeImportEnvironment") as import_environment,
+                patch.object(run_smokes, "ThreadPoolExecutor", wraps=ThreadPoolExecutor) as make_pool,
+                patch.object(run_smokes, "_run_timed", side_effect=run_timed),
+                redirect_stderr(io.StringIO()),
+            ):
+                import_environment.return_value.python = python
+                import_environment.return_value.receipt = {"state": "verified"}
+                self.assertEqual(run_smokes.main(), 0)
+
+            proof = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual((proof["executed_count"], proof["reused_count"]), (6, 0))
+            self.assertCountEqual(completed, smokes)
+            admit.assert_called_once()
+            self.assertEqual((admit.call_args.args[0], make_pool.call_args_list[0].kwargs["max_workers"], peak, len(completed)), (4, 4, 4, 6))
+
     def test_clean_reuse_and_closure_key_invalidation(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             fixture = FrozenProofFixture(Path(directory))
@@ -101,7 +157,7 @@ class ContractTests(unittest.TestCase):
                 return {"exit_code": 0, "import_environment": {"state": "verified"}, "smoke_results": {smoke: {"verdict": "passed", "seconds": 0.01, "attempts": [{"output": "3 passed", "verdict": "passed"}]} for smoke in entries}}
 
             with fixture.patches():
-                first = run_selected_smokes(fixture.root, fixture.request(), store=store, principal="fixture", executor=execute)
+                first = run_selected_smokes(fixture.root, fixture.request(), store=store, principal="fixture", executor=execute, jobs=4)
                 second_request = fixture.request()
                 second_request["attribution"] = {"annotation": "unrelated-candidate"}
                 second = run_selected_smokes(fixture.root, second_request, store=store, principal="fixture", executor=execute)

@@ -66,11 +66,15 @@ class VertexProvider(Protocol):
     """
 
     def process_error(
-        self, params: dict[str, object], state: dict[str, object],
+        self,
+        params: dict[str, object],
+        state: dict[str, object],
     ) -> ActionResult: ...
 
     def process_results(
-        self, params: dict[str, object], state: dict[str, object],
+        self,
+        params: dict[str, object],
+        state: dict[str, object],
     ) -> ActionResult: ...
 
 
@@ -81,7 +85,8 @@ class _VertexResolutionPlugin(Protocol):
     def resolve_role_to_instance(self, role: str) -> str | None: ...
 
     def get_inference_provider(
-        self, agent_instance_id: str,
+        self,
+        agent_instance_id: str,
     ) -> VertexProvider | None: ...
 
     def was_inference_provider_bound(self, agent_instance_id: str) -> bool: ...
@@ -94,7 +99,10 @@ class _FlowRowReader(Protocol):
     """The state-service surface the resolver reads flow ``trigger_data`` with."""
 
     def read_state(
-        self, *, namespace: str, query: dict[str, object],
+        self,
+        *,
+        namespace: str,
+        query: dict[str, object],
     ) -> dict[str, object]: ...
 
 
@@ -162,8 +170,8 @@ class InferenceProviderResolver:
             # all. Degrade to the default provider rather than deferring into
             # a hole; a missing messaging plugin is a whole-solet fault.
             logger.warning(
-                "vertex resolver: agent_messaging_plugin unavailable; "
-                "flow=%s falls back to default provider", flow_id,
+                "vertex resolver: agent_messaging_plugin unavailable; flow=%s falls back to default provider",
+                flow_id,
             )
             return VertexResolution.default()
 
@@ -200,22 +208,29 @@ class InferenceProviderResolver:
                 provider = plugin.get_inference_provider(current_instance)
                 if provider is not None:
                     return VertexResolution(
-                        VertexRouting.PROVIDER, provider, role, current_instance,
+                        VertexRouting.PROVIDER,
+                        provider,
+                        role,
+                        current_instance,
                     )
             return VertexResolution(
-                VertexRouting.DEFER, None, role, current_instance or instance,
+                VertexRouting.DEFER,
+                None,
+                role,
+                current_instance or instance,
             )
         except Exception:  # noqa: BLE001 — role-bound: DEFER on any lookup fault, never crash/Qwen
             logger.warning(
-                "vertex resolver: role→instance lookup failed for role=%r; "
-                "DEFERring (role-bound path never falls to the default model)",
+                "vertex resolver: role→instance lookup failed for role=%r; DEFERring (role-bound path never falls to the default model)",
                 role,
                 exc_info=True,
             )
             return VertexResolution(VertexRouting.DEFER, None, role, instance)
 
     def _resolve_by_instance(
-        self, plugin: _VertexResolutionPlugin, instance: str,
+        self,
+        plugin: _VertexResolutionPlugin,
+        instance: str,
     ) -> VertexResolution:
         """Roleless (instance-only) flows: live → route; bound-then-gone →
         DEFER; never-bound-this-lifetime → default.
@@ -231,16 +246,17 @@ class InferenceProviderResolver:
             provider = plugin.get_inference_provider(instance)
             if provider is not None:  # case 3a
                 return VertexResolution(
-                    VertexRouting.PROVIDER, provider, None, instance,
+                    VertexRouting.PROVIDER,
+                    provider,
+                    None,
+                    instance,
                 )
             if plugin.was_inference_provider_bound(instance):  # case 3b
                 return VertexResolution(VertexRouting.DEFER, None, None, instance)
             return VertexResolution.default()  # case 3c
         except Exception:  # noqa: BLE001 — roleless + unconfirmable binding → DEFAULT (loud)
             logger.warning(
-                "vertex resolver: instance lookup failed for instance=%r; "
-                "binding unconfirmable, falling back to DEFAULT (roleless has "
-                "no durable identity to safely DEFER)",
+                "vertex resolver: instance lookup failed for instance=%r; binding unconfirmable, falling back to DEFAULT (roleless has no durable identity to safely DEFER)",
                 instance,
                 exc_info=True,
             )
@@ -282,17 +298,22 @@ class InferenceProviderResolver:
             provider = plugin.get_autonomic_provider()
         except Exception:  # noqa: BLE001 — fault-edge degrades to LOCAL (loud), never crashes the turn
             logger.warning(
-                "vertex resolver: sys:autonomic resolution failed; falling "
-                "back to the default local model (fault-edge safe floor)",
+                "vertex resolver: sys:autonomic resolution failed; falling back to the default local model (fault-edge safe floor)",
                 exc_info=True,
             )
             return VertexResolution.default()
         if provider is None:
             return VertexResolution(
-                VertexRouting.DEFER, None, SYS_AUTONOMIC_SLOT, None,
+                VertexRouting.DEFER,
+                None,
+                SYS_AUTONOMIC_SLOT,
+                None,
             )
         return VertexResolution(
-            VertexRouting.PROVIDER, provider, SYS_AUTONOMIC_SLOT, None,
+            VertexRouting.PROVIDER,
+            provider,
+            SYS_AUTONOMIC_SLOT,
+            None,
         )
 
     def _get_messaging_plugin(self) -> _VertexResolutionPlugin | None:

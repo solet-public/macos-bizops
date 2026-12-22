@@ -1,0 +1,2 @@
+# prb_36ad91b4: the solet manager's one security spawn refuses in a test process; offline, exits 0 when run once under the gate environment.
+solet_cli/tests/keychain_probe_guard_smoke.py

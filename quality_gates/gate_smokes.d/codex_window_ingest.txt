@@ -1,0 +1,2 @@
+# Managed Codex ends record advisory provider-window observations.
+plugins/agent_messaging_plugin/tests/codex_window_ingest_smoke.py

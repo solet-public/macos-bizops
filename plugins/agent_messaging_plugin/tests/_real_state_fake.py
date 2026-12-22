@@ -269,6 +269,9 @@ class RealShapeState:
         bug class that shipped live and matched nothing for months."""
         if isinstance(want, dict):
             return _match_dict_op(cell, want)
+        if isinstance(want, (list, tuple)):
+            # SQL ANY selects a row only when an equality comparison is true.
+            return cell is not None and any(item is not None and cell == item for item in want)
         if want is None:
             # A bare None NEVER matches, not even a None cell — the real
             # provider's `col = NULL` is always false. There is no
@@ -452,6 +455,14 @@ class RealShapeState:
         return self._table(namespace, table)
 
 
+def _returning_update_target(query: dict[str, object], updates: dict[str, object]) -> tuple[str, dict[str, Any]]:
+    table = query.get("table")
+    filters = query.get("filters")
+    if not isinstance(table, str) or not table or not isinstance(filters, dict) or not filters or not updates:
+        raise ValueError("update_state_returning requires a table, nonempty filters and nonempty updates")
+    return table, filters
+
+
 class _RealShapeTransaction:
     """Transaction API used by production state consumers in test fakes."""
 
@@ -476,6 +487,25 @@ class _RealShapeTransaction:
     ) -> int:
         updates = {**updates, "updated_at": self._state.now_iso()}
         return require_updated(self._state.update_state(namespace, query, updates))
+
+    def update_state_returning(
+        self,
+        namespace: str,
+        query: dict[str, object],
+        updates: dict[str, object],
+    ) -> dict[str, object] | None:
+        table, filters = _returning_update_target(query, updates)
+        error = self._state._maybe_fail("update") or self._state._reject_unknown_columns(table, updates.keys())
+        if error is not None:
+            require_completed(error, "transaction returning update")
+        matched = [row for row in self._state._table(namespace, table) if self._state._match(row, filters)]
+        if len(matched) > 1:
+            raise RuntimeError(f"update_state_returning matched multiple rows for {namespace}.{table}")
+        if not matched:
+            return None
+        row = matched[0]
+        row.update(copy.deepcopy(updates))
+        return copy.deepcopy(row)
 
 
 class CapEnforcingState:

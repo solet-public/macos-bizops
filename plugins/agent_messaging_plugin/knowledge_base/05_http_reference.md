@@ -110,8 +110,10 @@ or filesystem I/O. Stopping a loop removes its thread registration; histories
 retire at process exit, while log history remains. A new process starts empty.
 
 The recorder has no dispatch-only exceptions by default. The bridge declares
-20 specific telemetry or offload-only endpoint bodies in
+each telemetry or offload-only route body that records a route entry in
 `ananta.core.runtime.loop_invariant.DISPATCH_ONLY_ROUTES`, each with its reason.
+`ananta/tests/core/runtime/loop_invariant_smoke.py` fails when a route in
+`http_routes.py` records an entry that is not declared, or a declaration names no route.
 The `open_bridge` body is declared because its loop body only dispatches the
 bridge open and sender attribution to the bridge workers and builds the response.
 Declarations are reviewed source: add or

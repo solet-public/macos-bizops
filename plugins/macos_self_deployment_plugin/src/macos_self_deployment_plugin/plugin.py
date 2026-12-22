@@ -112,6 +112,7 @@ from macos_self_deployment_plugin.constants import (
     ROUTER_SOCKET_SUFFIX,
     STATUS_COMPLETED,
     STATUS_FAILED,
+    STATUS_INCOMPLETE_PRIOR_MAY_BE_ALIVE,
     STATUS_ROLLBACK_NOT_APPLICABLE,
     STATUS_ROLLED_BACK,
     STREAMABLE_PORT_ATTRIBUTE,
@@ -186,15 +187,34 @@ _PRIOR_SIGTERM_DENIED: Final[str] = "prior_sigterm_denied"
 # no further signal was sent; like ``_PRIOR_SIGTERM_DENIED`` the durable record
 # is KEPT so the backstop can re-verify, and the operator must act.
 _PRIOR_SIGTERM_TIMEOUT_NEEDS_INTERVENTION: Final[str] = "prior_sigterm_timeout_needs_intervention"
+_PRIOR_SIGKILL_EXIT_UNCONFIRMED: Final[str] = "prior_sigkill_exit_unconfirmed"
+_PRIOR_IDENTITY_UNAVAILABLE: Final[str] = "prior_identity_unavailable"
 # The step-statuses on which ``complete_swap`` keeps the durable record: the
 # prior is possibly alive and this finisher can do nothing more about it.
 _PRIOR_RECORD_KEPT_STATUSES: Final[frozenset[str]] = frozenset(
-    {_PRIOR_SIGTERM_DENIED, _PRIOR_SIGTERM_TIMEOUT_NEEDS_INTERVENTION},
+    {
+        _PRIOR_SIGTERM_DENIED,
+        _PRIOR_SIGTERM_TIMEOUT_NEEDS_INTERVENTION,
+        _PRIOR_SIGKILL_EXIT_UNCONFIRMED,
+        _PRIOR_IDENTITY_UNAVAILABLE,
+    },
 )
 _PRIOR_RECORD_KEPT_STEP: Final[dict[str, str]] = {
     _PRIOR_SIGTERM_DENIED: "pending_finisher_kept_sigterm_denied",
+    _PRIOR_SIGKILL_EXIT_UNCONFIRMED: "pending_finisher_kept_sigkill_exit_unconfirmed",
+    _PRIOR_IDENTITY_UNAVAILABLE: "pending_finisher_kept_identity_unavailable",
     _PRIOR_SIGTERM_TIMEOUT_NEEDS_INTERVENTION: ("pending_finisher_kept_sigterm_timeout_needs_intervention"),
 }
+
+
+def _wait_for_prior_exit(pid: int) -> bool:
+    """Use the zombie-aware process check within one signal grace window."""
+    deadline = time.monotonic() + DEFAULT_PRIOR_TERM_GRACE_SECONDS
+    while time.monotonic() < deadline:
+        if process_identity.process_exited(pid):
+            return True
+        time.sleep(DEFAULT_PRIOR_TERM_POLL_INTERVAL_SECONDS)
+    return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1167,6 +1187,8 @@ class MacosSelfDeploymentPlugin(  # noqa: D101 — class docstring on first line
         authoritative.
         """
         steps_completed: list[str] = []
+        record_kept = False
+        recovery: dict[str, str] = {}
         finisher_path = pending_finisher_path(_runtime_dir(), self._solet_name)
         with drain_sentinel.held(self._solet_name):
             record = read_pending_finisher(finisher_path)
@@ -1184,40 +1206,60 @@ class MacosSelfDeploymentPlugin(  # noqa: D101 — class docstring on first line
                 signal_status = self._signal_verified_prior(record)
                 steps_completed.append(signal_status)
                 steps_completed.append(self._safe_unregister(record.prior_instance_id))
-                # Symmetry with the backstop's TERMINATE_FAILED / TERMINATE_TIMEOUT:
-                # a denied SIGTERM, or a SIGTERM the prior ignored on a record
-                # that forbids SIGKILL, leaves the prior possibly-alive, so keep
-                # the record for the backstop to re-verify; every other status
-                # means the prior is gone / killed / pid-reused → safe to clear.
-                if signal_status in _PRIOR_RECORD_KEPT_STATUSES:
+                # Keep the durable identity for the backstop when exit is unconfirmed.
+                record_kept = signal_status in _PRIOR_RECORD_KEPT_STATUSES
+                if record_kept:
                     steps_completed.append(_PRIOR_RECORD_KEPT_STEP[signal_status])
+                    recovery["recovery"] = (
+                        (
+                            f"Prior PID {record.prior_pid} may be alive. The pending-finisher record was kept. "
+                            "The heartbeat backstop can independently observe exit and clear the record. "
+                            "Automatic signalling is unavailable while the stored start token is missing. "
+                            "Operator identity verification or intervention may be needed."
+                        )
+                        if record.prior_start_token is None
+                        else (f"Prior PID {record.prior_pid} may be alive. The pending-finisher record was kept so the heartbeat backstop can re-verify the process and signal it again. To intervene, confirm the PID still belongs to the prior process before terminating it by hand.")
+                    )
                 else:
                     clear_pending_finisher(finisher_path)
                     steps_completed.append("pending_finisher_cleared")
         return {
-            "status": STATUS_COMPLETED,
+            "status": STATUS_INCOMPLETE_PRIOR_MAY_BE_ALIVE if record_kept else STATUS_COMPLETED,
+            "prior_exit_observed": record is not None and not record_kept,
             "prior_instance_id": record.prior_instance_id if record else prior_instance_id,
             "prior_color": record.prior_color if record else prior_color,
             "steps_completed": steps_completed,
+            **recovery,
         }
 
     def _signal_verified_prior(self, record: PendingFinisher) -> str:
         """SIGTERM the prior ONLY if its live identity token still matches (B2·3).
 
         Mirrors the heartbeat backstop's identity gate so both finisher paths
-        refuse to signal a recycled pid: a missing live token means the prior is
-        already gone; a mismatched token means the pid was reused by an unrelated
-        process (never signal it).
+        skip termination signals when the token is missing or mismatched. A
+        missing token can be a failed probe, so check for exit separately.
         """
         live_token = process_identity.start_token(record.prior_pid)
-        if live_token is None:
-            return "prior_already_gone"
+        if live_token is None or record.prior_start_token is None:
+            if record.prior_pid > 0 and process_identity.process_exited(record.prior_pid):
+                return "prior_already_gone"
+            return _PRIOR_IDENTITY_UNAVAILABLE
         if live_token != record.prior_start_token:
             return "prior_pid_reused_skip_sigterm"
         return self._signal_and_wait(record.prior_pid, escalation=record.escalation)
 
     def swap_status(self) -> dict[str, Any]:
-        """LocalSelfDeploymentServiceInterface impl — router.status() + local in-flight state."""
+        """Report router status, local swap state and release-pointer divergence."""
+        from macos_self_deployment_plugin.swap_orchestrator_preflight import release_pointer_diverges
+
+        serving_release_id = os.environ.get(ENV_SOLET_RELEASE_ID, "")
+        manager = self._release_manager
+        try:
+            current_release_id = manager.current_release if manager is not None else None
+        except FileNotFoundError:
+            # First-cutover compensation can unlink current during the read.
+            current_release_id = None
+        release_pointer_stale = release_pointer_diverges(serving_release_id, current_release_id)
         client = self._require_client()
         try:
             router_snap = client.status()
@@ -1227,12 +1269,18 @@ class MacosSelfDeploymentPlugin(  # noqa: D101 — class docstring on first line
                 "swap_in_progress": self._swap_in_progress,
                 "self_color": self._self_color,
                 "self_instance_id": self._self_instance_id,
+                "serving_release_id": serving_release_id,
+                "current_release_id": current_release_id,
+                "release_pointer_stale": release_pointer_stale,
             }
         return {
             "router_status": router_snap,
             "swap_in_progress": self._swap_in_progress,
             "self_color": self._self_color,
             "self_instance_id": self._self_instance_id,
+            "serving_release_id": serving_release_id,
+            "current_release_id": current_release_id,
+            "release_pointer_stale": release_pointer_stale,
         }
 
     def attest_runtime_code(
@@ -2198,14 +2246,8 @@ class MacosSelfDeploymentPlugin(  # noqa: D101 — class docstring on first line
         except PermissionError as exc:
             self.logger.error("SIGTERM denied on pid=%d: %s", pid, exc)
             return _PRIOR_SIGTERM_DENIED
-        deadline = time.monotonic() + DEFAULT_PRIOR_TERM_GRACE_SECONDS
-        while time.monotonic() < deadline:
-            # Zombie-aware (waitpid for our own children, kill -0 otherwise):
-            # a bare kill -0 reads an exited-but-unreaped prior as alive and
-            # would run the grace out on a corpse.
-            if process_identity.process_exited(pid):
-                return "prior_terminated_cleanly"
-            time.sleep(DEFAULT_PRIOR_TERM_POLL_INTERVAL_SECONDS)
+        if _wait_for_prior_exit(pid):
+            return "prior_terminated_cleanly"
         if escalation == FINISHER_ESCALATION_NEEDS_INTERVENTION:
             self.logger.critical(
                 "prior pid=%d is STILL ALIVE %.1fs after SIGTERM and this swap's record forbids SIGKILL (escalation=%s); record kept, manual intervention required",
@@ -2219,7 +2261,7 @@ class MacosSelfDeploymentPlugin(  # noqa: D101 — class docstring on first line
             os.kill(pid, signal.SIGKILL)
         except ProcessLookupError:
             return "prior_terminated_at_grace_boundary"
-        return "prior_sigkilled"
+        return "prior_sigkilled" if _wait_for_prior_exit(pid) else _PRIOR_SIGKILL_EXIT_UNCONFIRMED
 
     def _safe_unregister(self, instance_id: str) -> str:
         if self._router_client is None:

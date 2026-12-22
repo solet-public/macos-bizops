@@ -39,8 +39,8 @@ class LauncherLaunchDirectorySmoke(unittest.TestCase):
                     with self.subTest(template=name, launch_from=launch_from):
                         result = subprocess.run(["/bin/zsh", "-c", rendered], cwd=launch_from, env=environment, text=True, capture_output=True, timeout=10, check=True)
                         captured, actual_cwd = result.stdout.splitlines()
-                        self.assertEqual(captured, str(launch_from), "launcher must overwrite stale inherited capture before cd")
-                        self.assertEqual(actual_cwd, str(clone), "launcher must still start the agent in the clone")
+                        self.assertEqual(captured, str(launch_from), "launcher must overwrite stale inherited capture")
+                        self.assertEqual(actual_cwd, str(launch_from), "launcher must start the agent in the folder it was launched from")
                         resolved = resolve_location(LocationRequest(None, None, None, Purpose.FILE, captured), (), tree, home)
                         self.assertEqual(resolved.rung, expected_rung)
                         self.assertEqual(resolved.directory, project if expected_rung == Rung.LAUNCH_DIRECTORY else home)

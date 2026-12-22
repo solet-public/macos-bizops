@@ -188,6 +188,7 @@ class SegmentationTests(unittest.TestCase):
         service.embedding_service = self.embedder
         service.vector_service = self.vectors
         service.state_service = Mock()
+        service.state_service.read_state.side_effect = self.read_candidate_memories
         self.service = service
         patches = (
             patch.object(backend, "get_all_memories", side_effect=lambda *_a, **_k: list(self.memories.values())),
@@ -199,6 +200,15 @@ class SegmentationTests(unittest.TestCase):
         for each in patches:
             each.start()
             self.addCleanup(each.stop)
+
+    def read_candidate_memories(self, namespace: str, query: dict[str, Any]) -> dict[str, Any]:
+        self.assertEqual(namespace, backend.NAMESPACE)
+        self.assertEqual(query["table"], "memory")
+        ids = query["filters"]["id"]
+        self.assertIsInstance(ids, list)
+        self.assertEqual(query["limit"], len(ids))
+        records = [dict(self.memories[memory_id]) for memory_id in ids if memory_id in self.memories]
+        return {"action_status": OK, "data": {"records": records}}
 
     def add(self, memory_id: str, content: str) -> None:
         self.memories[memory_id] = _memory(memory_id, content)

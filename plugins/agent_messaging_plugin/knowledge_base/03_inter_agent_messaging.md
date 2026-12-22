@@ -8,7 +8,7 @@ Tags: knowledge:tag:plugin_reference, knowledge:tag:agent_messaging, knowledge:t
 
 Article Tags: planning-stage:agent-to-agent-coordination, planning-stage:tool-discovery, evidence-category:peer-messaging-contracts, evidence-category:identity-model, domain:agent-messaging, domain:inter-agent-routing
 
-Embedding Description: How live agent sessions talk through the solet — the three identity concepts, the default no-MCP `<name> watch` registered-presence receive pattern (register, claim role, drain inbox, stream events), the runner-specific Stop-hook contract (Claude can re-wake; stock Codex currently ships no Stop-hook delivery mechanism at all — async command hooks are unsupported on measured stock builds, so the binding was removed rather than left registered-but-dead — see codex-0147-async-hook-regression, 2026-08-13), the unconditional delivery contract (wake is a transport property, not a sender-declared marker — every peer_send is delivery-attempted against the resolved recipient's live binding), the delivery-outcome vocabulary (queued_for_replay / queued_notification / queued_wake / queued_watcher) and the optional "IMPORTANT" prose-emphasis convention that is stripped as cosmetic input hygiene and never branched on, what unconditional delivery means for a watcher-held recipient, drive-on-delivery for a MANAGED session (spawn_session-tracked fleet workers get an extra best-effort nudge through their driver channel alongside the ordinary delivery, including exact stable-session reconciliation for watch registrations), the on-demand state reads (fleet_status, session_context_status) that replaced the retired per-message escalation apparatus — nothing watches a session on a clock, marks it overdue or notifies a steward of its silence, peer_inbox catch-up semantics including how to read your own inbox on demand with NO MCP by calling the registered peer_inbox process with your own stable session id, the two independent inbox cursors and why role-section exhaustion is a null cursor rather than an ok status, whether the role you hold still has a live delivery route attached to its current holder, multi-instance addressing, and Claude Code native-channel wake routing.
+Embedding Description: How live agent sessions talk through the solet — the three identity concepts, the default no-MCP `<name> watch` registered-presence receive pattern (register, claim role, drain inbox, stream events), the runner-specific Stop-hook contract (Claude can re-wake; stock Codex currently ships no Stop-hook delivery mechanism at all — async command hooks are unsupported on measured stock builds, so the binding was removed rather than left registered-but-dead — see codex-0147-async-hook-regression, 2026-08-13), the unconditional delivery contract (wake is a transport property, not a sender-declared marker — every peer_send is delivery-attempted against the resolved recipient's live binding), the delivery-outcome vocabulary (queued_for_replay / queued_notification / queued_wake / queued_watcher) and the optional "IMPORTANT" prose-emphasis convention that is stripped as cosmetic input hygiene and never branched on, what unconditional delivery means for a watcher-held recipient, drive-on-delivery for a MANAGED session (spawn_session-tracked fleet workers get an extra best-effort nudge through their driver channel alongside the ordinary delivery, including exact stable-session reconciliation for watch registrations), the on-demand state reads (fleet_status, session_context_status) that replaced the retired per-message escalation apparatus — nothing watches a session on a clock, marks it overdue or notifies a steward of its silence, the role replay contract (which role messages are owed, the re-emit window and cap, and the confirm that marks a capped message terminal so the replay stops serving it), peer_inbox catch-up semantics including how to read your own inbox on demand with NO MCP by calling the registered peer_inbox process with your own stable session id, the two independent inbox cursors and why role-section exhaustion is a null cursor rather than an ok status, whether the role you hold still has a live delivery route attached to its current holder, multi-instance addressing, and Claude Code native-channel wake routing.
 
 ## Purpose
 
@@ -40,8 +40,8 @@ behavior:
 
 | Channel and use | Address | Delivery and reconnect |
 | --- | --- | --- |
-| **Solet peer bridge — durable role or cross-session handoff.** Preferred for fleet/task assignment and any work that must survive a recipient going offline. | Use `peer_send_by_name(name=..., content=...)` (CLI process key `plugin::agent_messaging_plugin::peer_send_by_name`). The role name resolves through this solet-scoped role-binding table at send time. For example: `solet-bridge call plugin::agent_messaging_plugin::peer_send_by_name '{"name":"Coordinator","content":"Please review the fix."}'`. | The message is persisted before delivery is attempted. A role holder without a live route gets `queued_for_replay`; it is available when a holder attaches again. A queued delivery does not prove that a turn started or that the message was read. The role can have a different holder after reconnect, so resolve the current holder when exact ownership matters. |
-| **Solet peer bridge — one selected live instance.** Use when the task is specifically for one session rather than whoever holds a role. | Address with `peer_id` and `peer_agent_instance_id` (the MCP tool `peer_send`; CLI process key `plugin::agent_messaging_plugin::peer_send`, the same name). `peer_list` exposes the instance id and session label, not the stable session id. For a reply, take `peer_agent_session_id` from the reply hint/message meta when present and pass both ids. | The exact `(peer_id, peer_agent_instance_id)` is tried first. Only when it is `peer_unreachable` does routing try the stable session id, and only if that binding's `agent_id` matches `peer_id`. Ordinary MCP instance ids identify one bridge; watcher ids remain stable across watcher reconnects, as described below. A queued result does not prove reading or model activity. |
+| **Solet peer bridge — durable role or cross-session handoff.** Preferred for coordinating fleet work and any work that must survive a recipient going offline. | Use `peer_send_by_name(name=..., content=...)` (CLI process key `plugin::agent_messaging_plugin::peer_send_by_name`). The native MCP tool peer_send_by_name takes the same arguments. The role name resolves through this solet-scoped role-binding table at send time. For example: `solet-bridge call plugin::agent_messaging_plugin::peer_send_by_name '{"name":"Coordinator","content":"Please review the fix."}'`. | The message is persisted before delivery is attempted. A role holder without a live route gets `queued_for_replay`; it is available when a holder attaches again. A queued delivery does not prove that a turn started or that the message was read. The role can have a different holder after reconnect, so resolve the current holder when exact ownership matters. |
+| **Solet peer bridge — one selected live instance.** Use when the task is specifically for one session rather than whoever holds a role. | Address with `peer_id` and `peer_agent_instance_id` (the MCP tool `peer_send`, whose `content` is a list of `{type: text, text}` blocks, or the CLI process key `plugin::agent_messaging_plugin::peer_send`, the same name, whose `content` is a string). `peer_list` exposes the instance id and session label, not the stable session id. For a reply, take `peer_agent_session_id` from the reply hint/message meta when present and pass both ids. | The exact `(peer_id, peer_agent_instance_id)` is tried first. Only when it is `peer_unreachable` does routing try the stable session id, and only if that binding's `agent_id` matches `peer_id`. Ordinary MCP instance ids identify one bridge; watcher ids remain stable across watcher reconnects, as described below. A queued result does not prove reading or model activity. |
 | **Runner-native session message — temporary coordination.** Use only when both sessions are already in the same active runner-provided task, team, or conversation and no durable role handoff is needed. | Address with the recipient handle supplied by that native runner context (such as its member name or id). That handle belongs to that runner context; it is not a solet role name and is not portable to another solet or runner. | Follow the native channel's own delivery and acknowledgment contract. This route does not create a solet peer-inbox message or role replay. If the runner task or conversation ends or is recreated, resolve recipients in the new context; use the peer bridge for messages that must survive that boundary. |
 
 The durable-role row is solet-scoped: if another solet also has a
@@ -367,9 +367,38 @@ The role-addressed durability guarantee is unaffected by any of this: an
 unreachable role holder gets `queued_for_replay`, and the envelope replays
 through the surviving `list_undelivered_for` / `mark_delivered_for_instance`
 path the next time that role's holder attaches — this is the one piece of
-the old insurance apparatus that was deliberately kept, byte-for-byte,
-because it backs a real guarantee (role backlog is never silently dropped),
-not a per-message heuristic.
+the old insurance apparatus that was deliberately kept, because it backs a
+real guarantee (role backlog is never silently dropped), not a per-message
+heuristic.
+
+### The role replay contract: owed, re-emit window and cap
+
+The replay (`POST /peer/drain` to read, `POST /peer/delivered` to confirm)
+works to these rules:
+
+- **Owed.** A role message is owed while it is IMPORTANT, not consumed, not
+  marked terminal (`escalated=false`) and emitted fewer times than the re-emit
+  cap (`re_emit_cap`, default 3). All of these are conditions of the poll's
+  query, which reads oldest first by `(created_at, id)` through an index of
+  the same shape (`idx_agent_role_message_owed`). One poll therefore costs
+  about the same however many capped messages the role holds.
+- **Re-emit window.** An owed message is not emitted again sooner than the
+  re-emit window (`re_emit_window_s`, default 300 seconds) after its last
+  emission. This test runs on the page the query returns, because the filter
+  grammar has no OR and a message never emitted has no emission time. The
+  poll reads past messages still inside the window; their number, not the
+  size of the backlog, bounds that read.
+- **Confirm.** Each confirm counts one emission with one update guarded on the
+  count it read. The confirm that brings the count to the cap also marks the
+  message terminal in that update (`escalated=true`, `escalation_reason`
+  `cap_reached`), so it leaves the replay at once. No confirm raises the count
+  past the cap. A confirm on a terminal or missing message records nothing
+  and returns `flagged: false`, as does one from a session that no longer
+  holds the role. A confirm that loses to a concurrent confirm reads again and
+  retries, three tries in all, then returns `flagged: false` without an error.
+- **After the cap.** The replay stops serving a message marked terminal. No
+  sender notice is sent, and the message is not deleted by the replay: it
+  stays readable through `peer_inbox`.
 
 ### What unconditional delivery means for a watcher-held recipient
 
@@ -622,7 +651,8 @@ purposes. The surviving role-replay durability guarantee
 `mark_role_consumed_on_ack`) is keyed on the watcher's or bridge's own
 delivery acknowledgement, not on a `peer_inbox` read, so a role message
 pulled this way may still be re-served through that path until its holder
-acks it directly.
+acks it directly or it reaches the re-emit cap (see "The role replay
+contract: owed, re-emit window and cap").
 
 ## Sending to a specific instance
 
@@ -887,6 +917,26 @@ records `pending_retry_limit`, never message loss or successful uptake. Queue
 saturation and unavailable drivers retain mail and a truthful pending/failure
 outcome. `stored_no_wake` still means stored: never resend the message.
 
+A role doorbell asks its holder to run the ordinary `solet-bridge inbox` read,
+so before a role pickup rings, the sweep and the act-time claim ask whether
+that read can return the exact message. The check reuses the read's own rules
+through `AgentMessagingService.role_message_visibility`: the live role message
+row, the role's covered mark and the holder's read receipt. When one of them
+hides the row, the pickup is settled terminal without a doorbell, with that
+rule as its phase: `message_absent` (no live row), `below_covered_mark` (at or
+below the role's covered mark) or `already_receipted` (the current holder has
+already read it). The reason names the message and the mark or the holder. A
+`message_absent` settlement logs a WARNING, because every role send stores its
+row before its pickup exists. The `consumed` flag records delivery, not a read,
+and is never consulted: a consumed row the holder has not read still rings.
+The holder judged is the one bound when the check runs, so a replacement holder
+without a receipt is still woken. An unknown verdict, such as a failed read or
+a vacant role, keeps the pickup pending as `pending_resolution` and rings
+nothing until a later tick can answer. Within one doorbell, a settled sibling
+is neither claimed nor charged an attempt, and the doorbell names a message it
+claimed. Direct pickups and the Claude hold are unchanged, and nothing here
+writes a covered mark, a read receipt or a message row.
+
 For one message, read `plugin::agent_messaging_plugin::peer_send_outcome` with its
 `message_id`. Read the existing `plugin::agent_messaging_plugin::session_status` for the
 recipient. Its `delivery_pickup` field reports recent current projections and
@@ -895,7 +945,7 @@ The bounded view is evidence of those exact ids, never a complete inbox census.
 The store's `read(message_id)` and `history(message_id, after_version)` provide
 exact current and historical continuation through `StateManagementInterface`.
 Its `reopen(message_id, expected_version)` is the correction/retry operation:
-a stale version or terminal `inbox_returned` is refused. Reopening clears the
+a stale version, a terminal `inbox_returned` or a settled phase is refused. Reopening clears the
 attempt count and lease while retaining immutable history and the original
 message; it never sends a second copy. Store operations use the existing
 state-service access, and status uses the existing session-status access.
@@ -910,6 +960,8 @@ configured cadence, a scheduled miss recovered at the next eligible tick,
 busy-to-idle pickup, role rotation, duplicate coalescing, both inbox sections,
 queue saturation, restart and transaction rollback. Its checks also run through
 the registered `tmux_driver_channel_smoke.py` gate entry.
+`stale_role_pickup_smoke.py` exercises stale role pickups settled without a
+doorbell while legitimate ones still ring.
 
 ## Waiting for a process result through the local CLI
 

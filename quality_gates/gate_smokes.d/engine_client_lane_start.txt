@@ -1,0 +1,2 @@
+# Exercise the engine client's local start path over the lane workspace journal and messaging's published processes.
+plugins/engine_client_plugin/tests/lane_start_smoke.py

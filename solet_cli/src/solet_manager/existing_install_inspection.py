@@ -394,7 +394,6 @@ class ExistingInstallInspectionResult:
     listed_ancestors: tuple[str, ...] = ()
 
     def to_command_result(self) -> CommandResult:
-        exit_code, status, error_kind = _reduce_exit(self.checks, self.classification)
         required_counts = {item.value: sum(check.required and check.status is item for check in self.checks) for item in InspectionStatus}
         required_counts["total"] = sum(required_counts.values())
         data = cast(
@@ -431,15 +430,7 @@ class ExistingInstallInspectionResult:
                 "preservation": _preservation_dict(self.preservation),
             },
         )
-        return CommandResult(
-            "existing_install_inspection",
-            status,
-            "Existing Solet inspection completed.",
-            exit_code,
-            error_kind,
-            import_refusal_repair(self),
-            data=data,
-        )
+        return _inspection_command_result(self, data)
 
 
 @dataclass(frozen=True, slots=True)
@@ -762,12 +753,31 @@ def _status_paths(  # pyright: ignore[reportUnusedFunction]
     return tuple(sorted(tracked)), tuple(sorted(untracked))
 
 
+def _inspection_command_result(result: ExistingInstallInspectionResult, data: dict[str, JsonValue]) -> CommandResult:
+    from ._existing_install_inspection_repair import enrolled_instance_repair
+    from .inventory_inspection import matching_enrolled_instance
+
+    exit_code, status, error_kind = _reduce_exit(result.checks, result.classification)
+    if error_kind == "inspection_incomplete" and not _required_check_incomplete(result.checks):
+        inventory = next((check for check in result.checks if check.check_id == "manager_inventory"), None)
+        enrolled = matching_enrolled_instance(inventory) if inventory is not None else None
+        if enrolled is not None:
+            name = str(enrolled["name"])
+            message = f"{name!r} is enrolled as {enrolled['instance_id']} at {enrolled['enrolled_path']}."
+            return CommandResult("existing_install_inspection", status, message, exit_code, "enrolled_instance", enrolled_instance_repair(name), data=data)
+    return CommandResult("existing_install_inspection", status, "Existing Solet inspection completed.", exit_code, error_kind, import_refusal_repair(result), data=data)
+
+
+def _required_check_incomplete(checks: tuple[InspectionCheck, ...]) -> bool:
+    return any(check.required and check.status in {InspectionStatus.MISSING, InspectionStatus.UNKNOWN} for check in checks)
+
+
 def _reduce_exit(checks: tuple[InspectionCheck, ...], classification: ExistingInstallClassification) -> tuple[ExitCode, str, str | None]:
     if any(check.reason_code == "target_identity_invalid" for check in checks):
         return ExitCode.INVALID, "invalid", "target_identity_invalid"
     if any(check.required and check.status is InspectionStatus.FAILED for check in checks):
         return ExitCode.FAILED, "failed", "inspection_failed"
-    if any(check.required and check.status in {InspectionStatus.MISSING, InspectionStatus.UNKNOWN} for check in checks) or classification.attention_required:
+    if _required_check_incomplete(checks) or classification.attention_required:
         return ExitCode.HUMAN_ACTION, "attention_required", "inspection_incomplete"
     return ExitCode.OK, "verified", None
 

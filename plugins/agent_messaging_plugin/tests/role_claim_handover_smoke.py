@@ -314,7 +314,9 @@ def test_provider_displacement_logs_loud_no_wake() -> None:
             new_agent_instance_id="agi-new",
             new_agent_session_id="sess-new",
             prior=_Prior(
-                "", "", "",
+                "",
+                "",
+                "",
                 holder_kind=HOLDER_KIND_INFERENCE_PROVIDER,
                 holder_identity={"provider_kind": "anthropic", "provider_ref": "claude-opus"},
             ),
@@ -439,18 +441,22 @@ class _LiveBridge:
 
 
 class _DirectManager:
-
     # WS-2a W3: the dispatch liveness gate reads this off its bridge_manager
     # collaborator, so a stand-in must carry it too.
     @property
     def binding_liveness_window_s(self) -> int:
         return DEFAULT_BINDING_LIVENESS_WINDOW_S
+
     def get(self, bridge_id: str) -> _LiveBridge:
         del bridge_id
         return _LiveBridge()
 
     def append_event(
-        self, bridge_id: str, event: str, prose: str, meta: dict[str, object],
+        self,
+        bridge_id: str,
+        event: str,
+        prose: str,
+        meta: dict[str, object],
     ) -> None:
         return None
 
@@ -466,7 +472,9 @@ def test_notice_delivers_when_live() -> None:
     adapter = _WakeAdapter()
     service = _DirectService()
     plugin = _NoticePlugin(
-        _DirectRegistry(online=True, adapter=adapter), _DirectManager(), service,
+        _DirectRegistry(online=True, adapter=adapter),
+        _DirectManager(),
+        service,
     )
     delivered = plugin._send_handover_notice(
         peer_id="claude_code",
@@ -506,7 +514,9 @@ def test_notice_reaches_watcher_via_stable_session_fallback() -> None:
 
 def test_notice_unreachable_never_raises_claim_survives() -> None:
     plugin = _NoticePlugin(
-        _DirectRegistry(online=False, adapter=None), _DirectManager(), _DirectService(),
+        _DirectRegistry(online=False, adapter=None),
+        _DirectManager(),
+        _DirectService(),
     )
     raised = False
     delivered: bool | None = None
@@ -587,8 +597,7 @@ def test_new_holder_notice_names_the_pull_contract() -> None:
     )
     _check(
         "include_important" not in prose,
-        "A4 (2026-08-04): notice no longer mentions the retired include_important "
-        "parameter",
+        "A4 (2026-08-04): notice no longer mentions the retired include_important parameter",
     )
     _check(
         "role_after" in prose and "next_role_cursor" in prose,
@@ -624,8 +633,7 @@ def test_new_holder_notice_states_the_attestation_closing_step() -> None:
     )
     _check(
         "never a computed or assumed" in prose or "never the newest message in the whole backlog" in prose,
-        "notice states the correctness condition IN the prose, not merely documented elsewhere "
-        "(a safety rule that lives outside the instruction the reader receives gets followed unsafely)",
+        "notice states the correctness condition IN the prose, not merely documented elsewhere (a safety rule that lives outside the instruction the reader receives gets followed unsafely)",
     )
     _check(
         "registered bridge" in prose,
@@ -633,8 +641,7 @@ def test_new_holder_notice_states_the_attestation_closing_step() -> None:
     )
     _check(
         "cannot attest" in prose or "cannot perform this step" in prose,
-        "notice states plainly, for a session with no registered bridge, that it cannot attest — "
-        "never implying a capability the reader may not have",
+        "notice states plainly, for a session with no registered bridge, that it cannot attest — never implying a capability the reader may not have",
     )
     _check(
         "attest" in prose.lower(),
@@ -662,10 +669,7 @@ def test_new_holder_notice_is_pull_shaped_never_a_push_claim() -> None:
     prose = plugin.notices[-1]["prose"]
     _check("drain" in prose.lower(), "notice uses a pull verb (drain)")
     _check(
-        not any(
-            phrase in prose.lower()
-            for phrase in ("will be pushed", "you will receive", "will be sent to you")
-        ),
+        not any(phrase in prose.lower() for phrase in ("will be pushed", "you will receive", "will be sent to you")),
         "notice makes no push-delivery claim",
     )
 
@@ -686,13 +690,19 @@ def test_settle_public_result_is_json_serializable() -> None:
         "name": _ARBITRARY_ROLE,
         "agent_instance_id": "agi-new",
         "prior": ResolvedRole(
-            name=_ARBITRARY_ROLE, agent_id="claude_code", agent_instance_id="agi-old",
-            session_label="prior", agent_session_id="sess-old",
+            name=_ARBITRARY_ROLE,
+            agent_id="claude_code",
+            agent_instance_id="agi-old",
+            session_label="prior",
+            agent_session_id="sess-old",
         ),
     }
     result = plugin.settle(
-        name=_ARBITRARY_ROLE, agent_id="claude_code",
-        agent_instance_id="agi-new", agent_session_id="sess-new", outcome=outcome,
+        name=_ARBITRARY_ROLE,
+        agent_id="claude_code",
+        agent_instance_id="agi-new",
+        agent_session_id="sess-new",
+        outcome=outcome,
     )
     _check("prior" not in result, "displace: the ResolvedRole `prior` is STRIPPED from the public result")
     ok = True
@@ -702,9 +712,12 @@ def test_settle_public_result_is_json_serializable() -> None:
         ok = False
     _check(ok, "the public result is json.dumps-able (survives result persistence — no TypeError)")
     _check(
-        result == {
-            "action": "displaced", "name": _ARBITRARY_ROLE,
-            "agent_instance_id": "agi-new", "agent_session_id": "sess-new",
+        result
+        == {
+            "action": "displaced",
+            "name": _ARBITRARY_ROLE,
+            "agent_instance_id": "agi-new",
+            "agent_session_id": "sess-new",
         },
         "the public result is schema-shaped {action, name, agent_instance_id, agent_session_id}",
     )
@@ -720,9 +733,7 @@ def test_settle_public_result_covers_every_declared_schema_property() -> None:
     own decorator metadata, so ANY future schema addition that the envelope does not
     carry fails here instead of in production.
     """
-    declared = set(
-        AgentMessagingPlugin.peer_claim_role._platform_process_metadata.return_value_schema.properties
-    )
+    declared = set(cast("Any", AgentMessagingPlugin.peer_claim_role)._platform_process_metadata.return_value_schema.properties)
     plugin = _RecordingNotifier()
     for action in ("claimed", "displaced", "refreshed"):
         outcome = {
@@ -730,19 +741,24 @@ def test_settle_public_result_covers_every_declared_schema_property() -> None:
             "name": _ARBITRARY_ROLE,
             "agent_instance_id": "agi-new",
             "prior": ResolvedRole(
-                name=_ARBITRARY_ROLE, agent_id="claude_code", agent_instance_id="agi-old",
-                session_label="prior", agent_session_id="sess-old",
+                name=_ARBITRARY_ROLE,
+                agent_id="claude_code",
+                agent_instance_id="agi-old",
+                session_label="prior",
+                agent_session_id="sess-old",
             ),
         }
         result = plugin.settle(
-            name=_ARBITRARY_ROLE, agent_id="claude_code",
-            agent_instance_id="agi-new", agent_session_id="sess-new", outcome=outcome,
+            name=_ARBITRARY_ROLE,
+            agent_id="claude_code",
+            agent_instance_id="agi-new",
+            agent_session_id="sess-new",
+            outcome=outcome,
         )
         missing = declared - set(result)
         _check(
             not missing,
-            f"outcome '{action}': the public result carries every declared "
-            f"return_value_schema property (missing: {sorted(missing)})",
+            f"outcome '{action}': the public result carries every declared return_value_schema property (missing: {sorted(missing)})",
         )
 
 
@@ -890,13 +906,11 @@ def test_verb_resolves_its_service_the_way_production_does() -> None:
     )
     _check(
         seen and all(svc is not None for svc in seen),
-        "every notice receives a NON-None service — the raw `_service` attribute "
-        "would have delivered None here and silently dropped the wake",
+        "every notice receives a NON-None service — the raw `_service` attribute would have delivered None here and silently dropped the wake",
     )
     _check(
         plugin.builds == 1 and all(isinstance(svc, _SentinelService) for svc in seen),
-        "the verb consulted _require_service (which BUILT the service), not the "
-        "unpopulated attribute",
+        "the verb consulted _require_service (which BUILT the service), not the unpopulated attribute",
     )
 
 

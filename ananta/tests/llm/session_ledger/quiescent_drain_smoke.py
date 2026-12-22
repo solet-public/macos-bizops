@@ -37,6 +37,7 @@ import logging
 import sys
 import threading
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -103,10 +104,11 @@ def _blob_timeline() -> list[dict[str, object]]:
 
 
 class _DrainRepo:
-    """Repository fake that models the DONE exclusion (``__summary`` row OR
-    trivial sentinel) so the drain terminates via the clean path, exactly as the
-    real ``list_quiescent_sessions`` would. ``done`` is SHARED with the writer:
-    a pushed summary marks the session done for the next list."""
+    """Repository fake that models the pending read: a session leaves it once
+    decided (a ``__summary`` row, the trivial mark, or a ``summary_state`` already
+    set) or parked, so the drain terminates via the clean path, exactly as the
+    real ``list_pending_summary_sessions`` would. ``done`` is SHARED with the
+    writer: a pushed summary marks the session done for the next pending read."""
 
     def __init__(
         self,
@@ -122,24 +124,27 @@ class _DrainRepo:
         self._away = dict(away or {})
         self._timelines = dict(timelines or {})
         self._timeline_raises = set(timeline_raises or set())
-        self.calls_list_quiescent: list[dict[str, Any]] = []
+        self.calls_pending: list[dict[str, Any]] = []
+        self.parked: set[str] = set()
 
-    def list_quiescent_sessions(
-        self, *, quiescence_minutes: int, limit: int, trivial_sentinel: str,
-    ) -> list[dict[str, object]]:
-        self.calls_list_quiescent.append(
-            {"quiescence_minutes": quiescence_minutes, "limit": limit,
-             "trivial_sentinel": trivial_sentinel},
-        )
-        eligible = [
-            dict(s) for s in self._sessions
-            if str(s["id"]) not in self.done
-            and s.get("summary_text") != trivial_sentinel
-        ]
-        return eligible[:limit]
+    def list_pending_summary_sessions(self, *, cutoff: datetime, limit: int) -> list[dict[str, object]]:
+        self.calls_pending.append({"cutoff": cutoff, "limit": limit})
+        pending = [dict(s) for s in self._sessions if str(s["id"]) not in self.done | self.parked and s.get("summary_state") is None]
+        return pending[:limit]
+
+    def reset_errored_summary_states(self) -> int:
+        return 0
+
+    def park_session_summary_error(self, session_id: str) -> int:
+        self.parked.add(session_id)
+        return 1
 
     def get_session_timeline(
-        self, *, session_id: str, after_sequence: int, limit: int,
+        self,
+        *,
+        session_id: str,
+        after_sequence: int,
+        limit: int,
     ) -> list[dict[str, object]]:
         _ = after_sequence
         _ = limit
@@ -152,9 +157,9 @@ class _DrainRepo:
     def find_latest_away_summary_for_session(self, session_id: str) -> str | None:
         return self._away.get(session_id)
 
-    def mark_session_summary_text(self, *, session_id: str, summary_text: str) -> None:
-        _ = summary_text
-        self.done.add(session_id)  # sentinel written → excluded from the next list
+    def mark_session_summary_text(self, *, session_id: str, summary_text: str, summary_state: str | None = None) -> None:
+        _ = summary_text, summary_state
+        self.done.add(session_id)  # sentinel and trivial state written → excluded from the next read
 
 
 class _DrainWriter:
@@ -166,14 +171,21 @@ class _DrainWriter:
         self.push_threads: list[int] = []
 
     def push_summary_chunk(
-        self, *, session_id: str, chunk_index: int,
-        summary_text: str, generated_by_client_id: str,
+        self,
+        *,
+        session_id: str,
+        chunk_index: int,
+        summary_text: str,
+        generated_by_client_id: str,
     ) -> dict[str, Any]:
-        self.pushes.append({
-            "session_id": session_id, "chunk_index": chunk_index,
-            "summary_text": summary_text,
-            "generated_by_client_id": generated_by_client_id,
-        })
+        self.pushes.append(
+            {
+                "session_id": session_id,
+                "chunk_index": chunk_index,
+                "summary_text": summary_text,
+                "generated_by_client_id": generated_by_client_id,
+            }
+        )
         self.push_threads.append(threading.get_ident())
         self.done.add(session_id)  # __summary row exists → excluded from the next list
         return {"summary_id": "sum-fixture", "embedding_vector_id": "ev-fixture"}
@@ -186,7 +198,9 @@ class _StubInference:
     ``"skipped"`` — a DIFFERENT try/except than a raise in ``_summarize_one_session``)."""
 
     def __init__(
-        self, *, return_empty_for: set[str] | None = None,
+        self,
+        *,
+        return_empty_for: set[str] | None = None,
         raise_for: set[str] | None = None,
     ) -> None:
         self._return_empty_for = set(return_empty_for or set())
@@ -208,7 +222,10 @@ class _StubInference:
 
 
 def _make_service(
-    *, repository: Any, summary_writer: Any, inference_service: Any,
+    *,
+    repository: Any,
+    summary_writer: Any,
+    inference_service: Any,
     summary_executor: Any = None,
 ) -> SessionLedgerService:
     """Construct a SessionLedgerService stand-in bypassing heavy __init__."""
@@ -235,7 +252,9 @@ def test_drain_until_empty_then_second_drain_noops() -> None:
     repo = _DrainRepo(sessions, done)
     writer = _DrainWriter(done)
     service = _make_service(
-        repository=repo, summary_writer=writer, inference_service=_StubInference(),
+        repository=repo,
+        summary_writer=writer,
+        inference_service=_StubInference(),
     )
 
     result = service._drain_all_quiescent(quiescence_minutes=10, batch_size=2)
@@ -243,15 +262,18 @@ def test_drain_until_empty_then_second_drain_noops() -> None:
     _check(result["sessions_summarized"] == 5, f"all 5 summarized (got {result})")
     _check(len(writer.pushes) == 5, f"one push per session (got {len(writer.pushes)})")
     _check(
-        len(repo.calls_list_quiescent) >= 3,
-        f"paged the backlog (batch_size=2 over 5 → >=3 list calls; "
-        f"got {len(repo.calls_list_quiescent)})",
+        len(repo.calls_pending) == 4,
+        f"one pending read per batch plus the empty read that ends the drain (batch_size=2 over 5 → 4 reads; got {len(repo.calls_pending)})",
     )
-    first = repo.calls_list_quiescent[0]
     _check(
-        first["quiescence_minutes"] == 10 and first["limit"] == 2
-        and "trivial" in first["trivial_sentinel"].lower(),
-        f"list_quiescent called with drain args (got {first})",
+        result["drain_iterations"] == 3,
+        f"drained in 3 batches of at most 2 (got {result})",
+    )
+    first = repo.calls_pending[0]
+    expected_cutoff = datetime.now(UTC) - timedelta(minutes=10)
+    _check(
+        first["limit"] == 2 and abs((first["cutoff"] - expected_cutoff).total_seconds()) < 60,
+        f"pending read called with the drain's cutoff (now minus quiescence) and page size (got {first})",
     )
 
     result2 = service._drain_all_quiescent(quiescence_minutes=10, batch_size=2)
@@ -272,14 +294,14 @@ def test_transient_inference_empty_skip_terminates_and_stays_eligible() -> None:
     repo = _DrainRepo(sessions, done)
     writer = _DrainWriter(done)
     service = _make_service(
-        repository=repo, summary_writer=writer,
+        repository=repo,
+        summary_writer=writer,
         inference_service=_StubInference(return_empty_for={"les-empty"}),
     )
 
     result = service._drain_all_quiescent(quiescence_minutes=10, batch_size=10)
     _check(
-        result["sessions_examined"] == 2 and result["sessions_summarized"] == 1
-        and result["sessions_skipped"] == 1,
+        result["sessions_examined"] == 2 and result["sessions_summarized"] == 1 and result["sessions_skipped"] == 1,
         f"les-ok summarized, les-empty skipped, each attempted once (got {result})",
     )
     _check(
@@ -287,9 +309,8 @@ def test_transient_inference_empty_skip_terminates_and_stays_eligible() -> None:
         "transient inference-empty stays ELIGIBLE (not marked) → re-picked later",
     )
     _check(
-        len(repo.calls_list_quiescent) <= 2,
-        f"bounded list calls — attempted-set breaks the stall, no spin "
-        f"(got {len(repo.calls_list_quiescent)})",
+        len(repo.calls_pending) == 2 and result["drain_iterations"] == 1,
+        f"two pending reads and one batch — attempted-set breaks the stall, no spin (got {len(repo.calls_pending)} reads, {result})",
     )
 
 
@@ -302,20 +323,21 @@ def test_deterministic_skips_are_sentinel_marked() -> None:
     done: set[str] = set()
     sessions = [_seed("les-noevents"), _seed("les-blob"), _seed("les-infempty")]
     repo = _DrainRepo(
-        sessions, done,
+        sessions,
+        done,
         timelines={"les-noevents": [], "les-blob": _blob_timeline()},
     )
     writer = _DrainWriter(done)
     service = _make_service(
-        repository=repo, summary_writer=writer,
+        repository=repo,
+        summary_writer=writer,
         inference_service=_StubInference(return_empty_for={"les-infempty"}),
     )
 
     result = service._drain_all_quiescent(quiescence_minutes=10, batch_size=10)
     _check(
         result["sessions_marked_trivial"] == 2 and result["sessions_skipped"] == 1,
-        f"no-events + blob-empty-transcript marked; inference-empty stays skipped "
-        f"(got {result})",
+        f"no-events + blob-empty-transcript marked; inference-empty stays skipped (got {result})",
     )
     _check(
         "les-noevents" in done and "les-blob" in done,
@@ -338,14 +360,18 @@ def test_buried_summarizable_reached_past_a_full_skip_page() -> None:
     nothing (the buried session is never reached)."""
     done: set[str] = set()
     skips = [_seed(f"les-skip-{i}") for i in range(3)]  # 3 no-content skips at HEAD
-    buried = _seed("les-buried")                        # summarizable, ordered behind
+    buried = _seed("les-buried")  # summarizable, ordered behind
     sessions = [*skips, buried]
     repo = _DrainRepo(
-        sessions, done, timelines={s["id"]: [] for s in skips},  # empty-timeline skips
+        sessions,
+        done,
+        timelines={s["id"]: [] for s in skips},  # empty-timeline skips
     )
     writer = _DrainWriter(done)
     service = _make_service(
-        repository=repo, summary_writer=writer, inference_service=_StubInference(),
+        repository=repo,
+        summary_writer=writer,
+        inference_service=_StubInference(),
     )
 
     # batch_size=2 < 3 skips ahead of the buried session — the OLD build pins here.
@@ -355,10 +381,8 @@ def test_buried_summarizable_reached_past_a_full_skip_page() -> None:
         f"the 3 head skips were sentinel-marked (leave eligibility) (got {result})",
     )
     _check(
-        result["sessions_summarized"] == 1
-        and {p["session_id"] for p in writer.pushes} == {"les-buried"},
-        f"the buried summarizable session is REACHED past the full skip-page "
-        f"(got {result}, {[p['session_id'] for p in writer.pushes]})",
+        result["sessions_summarized"] == 1 and {p["session_id"] for p in writer.pushes} == {"les-buried"},
+        f"the buried summarizable session is REACHED past the full skip-page (got {result}, {[p['session_id'] for p in writer.pushes]})",
     )
     _check(
         all(str(s["id"]) in done for s in skips),
@@ -372,25 +396,29 @@ def test_trivial_sentinel_excluded_and_not_repicked() -> None:
     terminates cleanly, never re-picking either."""
     done: set[str] = set()
     sessions = [
-        _seed("les-already-trivial", summary_text=_AUTO_SUMMARIZE_TRIVIAL_SENTINEL),
+        _seed("les-already-trivial", summary_text=_AUTO_SUMMARIZE_TRIVIAL_SENTINEL, summary_state="trivial"),
         _seed("les-fresh-trivial"),
     ]
     repo = _DrainRepo(
-        sessions, done,
-        timelines={"les-fresh-trivial": [
-            {"event_type": "message", "role": "user", "content_text": "one line"},
-        ]},
+        sessions,
+        done,
+        timelines={
+            "les-fresh-trivial": [
+                {"event_type": "message", "role": "user", "content_text": "one line"},
+            ]
+        },
     )
     writer = _DrainWriter(done)
     service = _make_service(
-        repository=repo, summary_writer=writer, inference_service=_StubInference(),
+        repository=repo,
+        summary_writer=writer,
+        inference_service=_StubInference(),
     )
 
     result = service._drain_all_quiescent(quiescence_minutes=10, batch_size=10)
     _check(
         result["sessions_examined"] == 1,
-        f"pre-marked sentinel row never listed; only the fresh one examined "
-        f"(got {result})",
+        f"pre-marked sentinel row never listed; only the fresh one examined (got {result})",
     )
     _check(
         result["sessions_marked_trivial"] == 1 and writer.pushes == [],
@@ -412,16 +440,15 @@ def test_per_session_error_isolation() -> None:
     repo = _DrainRepo(sessions, done, timeline_raises={"les-boom"})
     writer = _DrainWriter(done)
     service = _make_service(
-        repository=repo, summary_writer=writer,
+        repository=repo,
+        summary_writer=writer,
         inference_service=_StubInference(raise_for={"les-infboom"}),
     )
 
     result = service._drain_all_quiescent(quiescence_minutes=10, batch_size=10)
     _check(
-        result["sessions_examined"] == 4 and result["sessions_summarized"] == 2
-        and result["sessions_skipped"] == 2,
-        f"both raising sessions (timeline-raise + provider-raise) isolated; "
-        f"the other two summarized (got {result})",
+        result["sessions_examined"] == 4 and result["sessions_summarized"] == 2 and result["sessions_skipped"] == 2,
+        f"both raising sessions (timeline-raise + provider-raise) isolated; the other two summarized (got {result})",
     )
     _check(
         {p["session_id"] for p in writer.pushes} == {"les-a", "les-c"},
@@ -432,7 +459,8 @@ def test_per_session_error_isolation() -> None:
 def test_entry_raises_when_inference_unbound() -> None:
     """The cron entry fails fast (does not start a drain) with no inference."""
     service = _make_service(
-        repository=_DrainRepo([], set()), summary_writer=_DrainWriter(set()),
+        repository=_DrainRepo([], set()),
+        summary_writer=_DrainWriter(set()),
         inference_service=None,
     )
     raised = False
@@ -450,16 +478,18 @@ def test_singleton_second_fire_noops_while_drainer_running() -> None:
     release = threading.Event()
 
     class _BlockingRepo(_DrainRepo):
-        def list_quiescent_sessions(self, **kw: Any) -> list[dict[str, object]]:
+        def list_pending_summary_sessions(self, **kw: Any) -> list[dict[str, object]]:
             entered.set()
             release.wait(timeout=5.0)  # park the drain thread holding the slot
-            return super().list_quiescent_sessions(**kw)
+            return super().list_pending_summary_sessions(**kw)
 
     done: set[str] = set()
     repo = _BlockingRepo([_seed("les-1")], done)
     writer = _DrainWriter(done)
     service = _make_service(
-        repository=repo, summary_writer=writer, inference_service=_StubInference(),
+        repository=repo,
+        summary_writer=writer,
+        inference_service=_StubInference(),
         summary_executor=BoundedSummaryExecutor(name="drain-singleton-test"),
     )
 
@@ -492,7 +522,9 @@ def test_wi0_no_summarization_on_the_calling_thread() -> None:
     repo = _DrainRepo([_seed("les-x"), _seed("les-y")], done)
     writer = _DrainWriter(done)
     service = _make_service(
-        repository=repo, summary_writer=writer, inference_service=_StubInference(),
+        repository=repo,
+        summary_writer=writer,
+        inference_service=_StubInference(),
         summary_executor=BoundedSummaryExecutor(name="drain-wi0-test"),
     )
     calling_thread = threading.get_ident()
@@ -525,7 +557,8 @@ def test_wi0_static_entry_submits_without_inline_summarization() -> None:
     bodies: dict[str, str] = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.FunctionDef) and node.name in (
-            "summarize_quiescent_sessions", "_summarize_one_session",
+            "summarize_quiescent_sessions",
+            "_summarize_one_session",
         ):
             bodies[node.name] = ast.get_source_segment(src, node) or ""
 
@@ -537,9 +570,7 @@ def test_wi0_static_entry_submits_without_inline_summarization() -> None:
         "entry dispatches the drain via _summary_executor.submit",
     )
     _check(
-        "_request_inference_summary(" not in entry
-        and "generate_completion" not in entry
-        and "push_summary_chunk" not in entry,
+        "_request_inference_summary(" not in entry and "generate_completion" not in entry and "push_summary_chunk" not in entry,
         "entry does NO inline summarization (WI-0: never on the action queue)",
     )
     _check(
@@ -566,9 +597,7 @@ def test_executor_diagnostics_preserve_executor_name_and_retry_state() -> None:
                 executor._run(lambda: (_ for _ in ()).throw(RuntimeError("task failed")))
             finally:
                 _check(
-                    name in output.getvalue()
-                    and "no automatic retry" in output.getvalue()
-                    and "later submission" in output.getvalue(),
+                    name in output.getvalue() and "no automatic retry" in output.getvalue() and "later submission" in output.getvalue(),
                     f"top-level failure identifies {name} and caller-driven retry behavior",
                 )
 
@@ -594,8 +623,7 @@ def test_executor_diagnostics_preserve_executor_name_and_retry_state() -> None:
             message = start_output.getvalue()
             _check(not accepted, f"{name} start failure is not accepted")
             _check(
-                name in message and "not accepted" in message
-                and "caller resubmission" in message,
+                name in message and "not accepted" in message and "caller resubmission" in message,
                 f"start failure identifies {name} and caller-driven retry behavior",
             )
     finally:

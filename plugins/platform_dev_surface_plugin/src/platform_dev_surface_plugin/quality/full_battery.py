@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import subprocess
+import sys
 import threading
 from collections.abc import Callable, Mapping
 from datetime import datetime
@@ -22,7 +23,7 @@ from typing import Any
 
 from platform_dev_surface_plugin.bounded_subprocess import run_bounded
 from platform_dev_surface_plugin.quality.frozen_export import exports_root_for, frozen_export, sweep_exports
-from quality_gates.full_smoke_campaign import CampaignStore, campaign_budget, utc_now
+from quality_gates.full_smoke_campaign import CampaignStore, campaign_budget, full_clean, utc_now
 from quality_gates.gate_smoke_register import REGISTER_RELPATH as _REGISTER_RELPATH
 from quality_gates.gate_smoke_register import load as _load_effective_register
 from quality_gates.smoke_identity import digest, read_tree, verify_worktree
@@ -146,7 +147,7 @@ class FullBatteryProducer:
         return {"commit": tree.commit, "tree": tree.tree, "manifest_sha256": tree.manifest_sha256}
 
     def _last_success(self) -> dict[str, Any] | None:
-        successes = [row for row in self.store.all() if _full_clean(row.get("result", {})) and row["state"] == "closed"]
+        successes = [row for row in self.store.all() if full_clean(row.get("result", {})) and row["state"] == "closed"]
         return max(successes, key=lambda row: row["finished_at"]) if successes else None
 
     def list_campaigns(self, finished_after: object = None, limit: object = 50) -> dict[str, Any]:
@@ -192,8 +193,19 @@ class FullBatteryProducer:
             for row in campaigns:
                 if row["state"] == "closed":
                     self._deliver_notice(row)
+            self._end_closed_campaigns()
             queued = [row for row in campaigns if row["state"] in ("queued", "running")]
             return [self._execute(min(queued, key=lambda row: row["queued_at"]))] if queued else []
+
+    def _end_closed_campaigns(self) -> None:
+        """Closed campaigns end seven days after they close, on every pass; a prune that fails never fails a campaign."""
+        try:
+            ended = self.store.prune()
+        except OSError as error:
+            print(f"ADVISORY campaign store: not pruned ({error})", file=sys.stderr, flush=True)
+            return
+        unreadable = f"; {ended['unreadable']} unreadable" if ended["unreadable"] else ""
+        print(f"campaign store: kept {ended['kept']}, removed {ended['removed']}{unreadable}", file=sys.stderr, flush=True)
 
     def _execute(self, campaign: dict[str, Any]) -> dict[str, Any]:
         campaign = self._refresh_request(campaign)
@@ -204,7 +216,7 @@ class FullBatteryProducer:
             result = self.runner(campaign, self.store.root)
         except Exception as error:
             result = {"result": "interrupted", "exit_code": None, "advisory": str(error)}
-        if not _full_clean(result):
+        if not full_clean(result):
             prior = result.get("advisory")
             result = {**result, "advisory": f"{prior}; {_FAILURE_ADVISORY}" if prior else _FAILURE_ADVISORY}
         campaign.update(state="closed", finished_at=utc_now(), result=result)
@@ -324,11 +336,6 @@ def _full_sampled(result: dict[str, Any]) -> bool:
     return result.get("result") in ("passed", "failed", "passed_with_retries") and total > 0 and result.get("registered_count") == total and sum(summary.get(key, 0) for key in ("passed", "failed", "skipped")) == total and not summary.get("missing") and not summary.get("not_run") and not result.get("timed_out")
 
 
-def _full_clean(result: dict[str, Any]) -> bool:
-    summary = result.get("summary", {})
-    return result.get("result") == "passed" and result.get("exit_code") == 0 and summary.get("total", 0) > 0 and summary.get("total") == summary.get("passed") and not summary.get("retried_count") and not result.get("timed_out")
-
-
 def _failed_complete(result: dict[str, Any]) -> bool:
     """A failure worth announcing: every registered smoke was counted, so the failing list is the whole list."""
     return result.get("result") == "failed" and _full_sampled(result)
@@ -387,7 +394,7 @@ def _campaign_row(campaign: dict[str, Any], previous_clean: str | None) -> dict[
         "request": {key: request.get(key) for key in ("commit", "tree")},
         "finished_at": campaign["finished_at"],
         "outcome": result.get("result"),
-        "clean": _full_clean(result),
+        "clean": full_clean(result),
         "superseded": result.get("result") == "superseded",
         "summary": result.get("summary"),
         "results_sha256": result.get("results_sha256"),

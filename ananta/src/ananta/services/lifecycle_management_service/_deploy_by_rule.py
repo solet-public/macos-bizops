@@ -4,7 +4,7 @@ The solet's run_deploy_rule verb starts it as a detached process, and so can a
 person or seat by hand.
 
 Receipt observations are advisory and host-wide, with an accepted check/start
-race. A running full-campaign receipt is noted, not a hold. Provenance consumes the builder attestation, not a second file rehash.
+race. Provenance consumes the builder attestation, not a second file rehash.
 Every invocation emits an immutable terminal receipt; correction is a new run.
 """
 
@@ -37,9 +37,6 @@ PLUGINS = "service_interface::lifecycle_management_service::list_plugins"
 NOTICE = "plugin::agent_messaging_plugin::peer_send_by_name"
 RECORD = "service_interface::lifecycle_management_service::record_deployment"
 READ = "service_interface::lifecycle_management_service::read_deployments"
-FULL_BATTERY = "service_interface::quality_service::trigger_full_smoke_battery"
-# full_battery.py names each campaign's receipt f"scheduled:{campaign_id}:{attempt}".
-CAMPAIGN_RECEIPT_PREFIX = "scheduled:"
 # The cutover's own refusal code (macOS RestartReasonCode.SCHEMA_PREFLIGHT_REFUSED), carried by apply_manifest as restart_reason_code.
 SCHEMA_REFUSED = "schema_preflight_refused"
 ROUTE = "plugins/default_thinking_plugin/knowledge_base_joseki/deploy_local_blue_green_release.md#Installing a release the cutover refuses"
@@ -125,7 +122,7 @@ def native_ports() -> Ports:
 
 
 def bridge_data(payload: Row) -> Row:
-    """Decode both CLI outer envelopes and action result/data, rejecting errors."""
+    """Decode CLI envelopes and reject action errors before exposing data."""
     if payload.get("status") != "completed":
         raise ValueError(f"bridge_outer_failed: {payload}")
     result = payload["result"]
@@ -245,9 +242,6 @@ def busy(p: Ports, notes: list[str]) -> Row:
         if row and row.get("result") == "running":
             held = advisory_read(lambda path=path: p.receipt_lock_held(path), notes, f"receipt_lock_unknown:{path}")
             if held:
-                if str(row.get("campaign", "")).startswith(CAMPAIGN_RECEIPT_PREFIX):
-                    notes.append(f"full_campaign_running_not_a_hold:{path}")
-                    continue
                 return {"receipt": str(path), "pid": row.get("pid"), "candidate_digest": row.get("candidate_digest")}
             notes.append(f"receipt_stale_running:{path}")
     return {}
@@ -372,16 +366,6 @@ def record(p: Ports, args: argparse.Namespace, target: str, proof: Row, notes: l
     if not matches(observed):
         raise ValueError("record_unresolved")
     return {"decision": "deployed", "deployment_id": observed["deployment_id"]}
-
-
-def request_full_battery(p: Ports, args: argparse.Namespace, notes: list[str]) -> Row:
-    """Ask the solet for one full battery run of the commit it just deployed.
-
-    One advisory attempt: a failed ask never changes the deployment decision and
-    is not retried, because the next deployment asks again and the verb runs a
-    commit at most once.
-    """
-    return advisory_read(lambda: process(p, args, FULL_BATTERY, {"trigger": "deploy"}), notes, "full_battery_request_unresolved") or {"status": "unresolved"}
 
 
 def _bounded(value: Any, limit: int = 240) -> str | None:
@@ -617,7 +601,7 @@ def execute(p: Ports, args: argparse.Namespace, notes: list[str]) -> Row:
     if previous.get("git_sha") == target:
         return {**result, "decision": "already_current"}
     if args.trigger == "landing" and not any(map(production, paths)):
-        return {**result, "decision": "skipped_nonproduction", "full_battery": request_full_battery(p, args, notes)}
+        return {**result, "decision": "skipped_nonproduction"}
     held = deferred_by_marker(p, args, notes)
     if held:
         return {**result, **held}
@@ -638,15 +622,12 @@ def execute(p: Ports, args: argparse.Namespace, notes: list[str]) -> Row:
 
 
 def conclude(p: Ports, args: argparse.Namespace, result: Row, target: str, notes: list[str]) -> Row:
-    """The target serves: attest it, record the deployment and ask for one full battery run."""
+    """Attest the serving target and record the deployment."""
     proof = attest(p, args, target)
     if git(p, args, "rev-parse", "--verify", "master^{commit}") != target:
         notes.append("master_advanced")
     recorded = record(p, args, target, proof, notes)
-    verified = {**result, **proof, **recorded}
-    if recorded["decision"] == "deployed":
-        verified["full_battery"] = request_full_battery(p, args, notes)
-    return verified
+    return {**result, **proof, **recorded}
 
 
 def main(argv: list[str] | None = None) -> int:

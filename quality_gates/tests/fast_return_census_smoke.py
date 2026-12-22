@@ -39,6 +39,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import fast_return_census as census  # noqa: E402
 import fast_return_census_fixtures as fixtures  # noqa: E402
+from fast_return_census_context import CensusContext, create_census_user, schema_control_observations, schema_is_confined  # noqa: E402
+
+from quality_gates.private_test_pg import FixtureConfig  # noqa: E402
 
 _passed = 0
 _failed: list[str] = []
@@ -629,35 +632,35 @@ def _check_provisioned(scratch: Path) -> int:
     except MissingFixtureError:
         return skip_fixture()
     _check_private_connection(scratch)
-    before = _schema_objects(config, scratch)
     inventory = census._census_inventory(ROOT, scratch, census.Settings())
-    context, row = _exercise_blob_context(inventory, scratch)
+    context, row = _exercise_blob_context(inventory, scratch, config)
     _check_real_audit(context, row)
-    additions = _schema_objects(config, scratch) - before
-    _check(bool(additions) and all(schema == context.schema for schema, _kind, _identity in additions), "physical schema-object additions remain in this context's census schema")
     _check_platform_fixtures(inventory, scratch)
     print("PRIVATE_PG_BODY fast_return_census")
     return 0
 
 
-def _exercise_blob_context(inventory: list[census.PluginVerbs], scratch: Path) -> tuple[Any, dict[str, Any]]:
+def _exercise_blob_context(inventory: list[census.PluginVerbs], scratch: Path, config: FixtureConfig) -> tuple[CensusContext, dict[str, Any]]:
     """Use a provisioned blob context for state, job and lookup regressions.
 
     Metadata and attachment retrieval must identify the same stored object.
     The preparer reserves a separate object for destructive handler calls in
     the full census, whose alphabetical order runs deletion before retrieval.
-    The returned context receipt survives teardown for the physical audit.
+    The physical audit runs while the graph is live. Its service and home
+    cleanup receipts are read after teardown.
     """
     plugin = next(item for item in inventory if item.entry.plugin == "default_blob_storage_plugin")
     assert plugin.plugin_class is not None
     action = next(item for item in plugin.actions if item.name == "get_blob_metadata")
-    with census.plugin_context(ROOT, scratch, plugin.entry.plugin, plugin.plugin_class, census.Probe(census.Settings()), census.discover_preparers()) as context:
+    database_user = create_census_user(config, scratch)
+    with census.plugin_context(ROOT, scratch, plugin.entry.plugin, plugin.plugin_class, census.Probe(census.Settings()), census.discover_preparers(), database_user=database_user) as context:
         _check_real_state_identity(context)
         row = _check_real_dispatch(context, plugin, action, scratch)
         get_blob = next(item for item in plugin.actions if item.name == "get_blob")
         retrieved = census.measure_verb(ROOT, plugin, get_blob, scratch, census.Settings(), context)
         _check(retrieved["succeeded"] and retrieved["parameters"]["name"] == context.seeded["blob_id"], "get_blob uses its name parameter to retrieve the real seeded blob")
         _check_real_jobs(context)
+        _check_schema_confinement(context, config)
     return context, row
 
 
@@ -717,23 +720,17 @@ def _check_platform_fixtures(inventory: list[census.PluginVerbs], scratch: Path)
                 _check(bool(context.get_service("process_registry")["processes"]), "health sweep consumes a nonempty production-built registry")
 
 
-def _schema_objects(config: Any, scratch: Path) -> set[tuple[str, str, str]]:
-    """Read physical private-database object identities around the context.
-
-    State-call annotations alone cannot prove that a service's own DDL did
-    not create public objects. The provisioner installed vector beforehand;
-    new relations, functions, operators and types must belong to this context.
-    Native driver use here is a private-fixture probe, never a data consumer.
-    """
-    import psycopg
-
-    query = """SELECT n.nspname, 'relation', c.oid::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-    UNION ALL SELECT n.nspname, 'function', p.oid::text FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
-    UNION ALL SELECT n.nspname, 'operator', o.oid::text FROM pg_operator o JOIN pg_namespace n ON n.oid=o.oprnamespace
-    UNION ALL SELECT n.nspname, 'type', t.oid::text FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace"""
-    with fixtures.isolated_boundaries(ROOT, scratch, census.Probe(census.Settings()), postgres=config), psycopg.connect("") as connection:
-        rows = connection.execute(query).fetchall()
-    return {(str(schema), str(kind), str(identity)) for schema, kind, identity in rows if not str(schema).startswith("pg_") and schema != "information_schema"}
+def _check_schema_confinement(context: CensusContext, peer: FixtureConfig) -> None:
+    # Both controls are real catalog changes in the same database. Ownership
+    # is the deciding difference: the peer's schema is harmless, while the
+    # audited login's second schema is an escape even with valid relations
+    # still present in the expected schema.
+    objects, peer_objects, after, escaped = schema_control_observations(context, peer, census.Probe(census.Settings()))
+    schema, user = context.schema, context.config.user
+    _check(bool(peer_objects) and all(item[3] == peer.user for item in peer_objects), "physical census observes a foreign peer's schema in the same database")
+    _check(not schema_is_confined(peer_objects, schema, user), "foreign peer objects cannot supply the required owned relation")
+    _check(schema_is_confined(objects, schema, user), "physical schema-object additions remain in this context's census schema alongside peer objects")
+    _check(bool(escaped) and not schema_is_confined(after, schema, user), "physical census rejects a fixture-owned schema created outside the context schema")
 
 
 def _check_real_dispatch(context: Any, plugin: census.PluginVerbs, action: Any, scratch: Path) -> dict[str, Any]:

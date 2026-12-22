@@ -58,6 +58,7 @@ from _real_state_fake import (  # noqa: E402
 )
 from ananta.error_handling import FrameworkError  # noqa: E402
 from ananta.services.inference_service.completion_request_queue import (  # noqa: E402
+    CompletionRequestStore,
     insert_completion_request,
     pending_stamped_requests,
     pending_unassigned_requests,
@@ -105,9 +106,7 @@ MESSAGES = [{"role": "user", "content": "plan the work"}]
 def _store() -> RealShapeState:
     fake = RealShapeState()
     declared = frozenset(
-        get_inference_completion_request_schema()
-        .tables[TABLE_INFERENCE_COMPLETION_REQUEST]
-        .columns,
+        get_inference_completion_request_schema().tables[TABLE_INFERENCE_COMPLETION_REQUEST].columns,
     )
     fake._enforced_columns[TABLE_INFERENCE_COMPLETION_REQUEST] = (  # noqa: SLF001 — harness wiring
         declared | _STANDARDIZER_COLUMNS
@@ -117,7 +116,7 @@ def _store() -> RealShapeState:
 
 def _enqueue(store: RealShapeState) -> str:
     return insert_completion_request(
-        store,
+        cast(CompletionRequestStore, store),
         purpose="playbook_planning",
         resume_process_key=RESUME_KEY,
         correlation=CORRELATION,
@@ -188,7 +187,11 @@ class _FakeBridgeManager:
         self.events: list[tuple[str, str, str, dict[str, object]]] = []
 
     def append_event(
-        self, bridge_id: str, event_type: str, content: str, meta: dict[str, object],
+        self,
+        bridge_id: str,
+        event_type: str,
+        content: str,
+        meta: dict[str, object],
     ) -> None:
         self.events.append((bridge_id, event_type, content, meta))
 
@@ -208,7 +211,9 @@ def _case_1() -> None:
     rid_unassigned = _enqueue(world.state)
     rid_stamped = _enqueue(world.state)
     stamp_for_forward(
-        world.state, request_id=rid_stamped, holder_agent_instance_id="agi-old",
+        cast(CompletionRequestStore, world.state),
+        request_id=rid_stamped,
+        holder_agent_instance_id="agi-old",
     )
     assignment = world.assignment()
     assignment.completions.reconcile("smoke", new_holder="agi-new")
@@ -216,17 +221,12 @@ def _case_1() -> None:
         {rid for _, rid in world.forwards} == {rid_unassigned, rid_stamped},
         "C1 both rows forwarded to the new holder",
     )
-    stamped_now = pending_stamped_requests(world.state)
+    stamped_now = pending_stamped_requests(cast(CompletionRequestStore, world.state))
     _check(
-        len(stamped_now) == 2
-        and all(
-            r[COL_HOLDER_AGENT_INSTANCE_ID] == "agi-new" for r in stamped_now
-        ),
+        len(stamped_now) == 2 and all(r[COL_HOLDER_AGENT_INSTANCE_ID] == "agi-new" for r in stamped_now),
         "C1 both rows now stamped to the new holder",
     )
-    requeued_row = next(
-        r for r in stamped_now if r[COL_REQUEST_ID] == rid_stamped
-    )
+    requeued_row = next(r for r in stamped_now if r[COL_REQUEST_ID] == rid_stamped)
     _check(
         requeued_row[COL_ATTEMPTS] == 1,
         "C1 the prior holder's in-flight row carries the requeue attempt",
@@ -247,8 +247,7 @@ def _case_2() -> None:
     assignment = world.assignment()
     assignment.completions.reconcile("smoke", new_holder="agi-new")
     _check(
-        len(pending_unassigned_requests(world.state)) == 1
-        and not pending_stamped_requests(world.state),
+        len(pending_unassigned_requests(cast(CompletionRequestStore, world.state))) == 1 and not pending_stamped_requests(cast(CompletionRequestStore, world.state)),
         "C2 faulted forward returns the row to the unassigned backlog",
     )
 
@@ -259,48 +258,44 @@ def _case_3() -> None:
     rid_stale = _enqueue(world.state)
     rid_fresh = _enqueue(world.state)
     stamp_for_forward(
-        world.state, request_id=rid_stale, holder_agent_instance_id="agi-quiet",
+        cast(CompletionRequestStore, world.state),
+        request_id=rid_stale,
+        holder_agent_instance_id="agi-quiet",
     )
     stamp_for_forward(
-        world.state, request_id=rid_fresh, holder_agent_instance_id="agi-quiet",
+        cast(CompletionRequestStore, world.state),
+        request_id=rid_fresh,
+        holder_agent_instance_id="agi-quiet",
     )
     # Age ONLY the stale row's forward stamp past the serve window.
     for row in world.state.rows("core", TABLE_INFERENCE_COMPLETION_REQUEST):
         if row[COL_REQUEST_ID] == rid_stale:
-            row[COL_FORWARDED_AT] = (
-                datetime.now(UTC) - timedelta(seconds=3_600)
-            ).isoformat()
+            row[COL_FORWARDED_AT] = (datetime.now(UTC) - timedelta(seconds=3_600)).isoformat()
     world.live_holder = _SessionHolder("agi-live")
     assignment = world.assignment(serve_window_seconds=600)
     requeued, forwarded = assignment.completions.sweep_serve_timeouts()
     _check(
-        (requeued, forwarded) == (1, 1)
-        and world.forwards == [("agi-live", rid_stale)],
+        (requeued, forwarded) == (1, 1) and world.forwards == [("agi-live", rid_stale)],
         "C3 stale row re-queued + re-forwarded to the live holder",
     )
-    fresh_row = next(
-        r for r in pending_stamped_requests(world.state)
-        if r[COL_REQUEST_ID] == rid_fresh
-    )
+    fresh_row = next(r for r in pending_stamped_requests(cast(CompletionRequestStore, world.state)) if r[COL_REQUEST_ID] == rid_fresh)
     _check(
-        fresh_row[COL_HOLDER_AGENT_INSTANCE_ID] == "agi-quiet"
-        and fresh_row[COL_ATTEMPTS] == 0,
+        fresh_row[COL_HOLDER_AGENT_INSTANCE_ID] == "agi-quiet" and fresh_row[COL_ATTEMPTS] == 0,
         "C3 fresh in-flight row untouched by the sweep",
     )
     world2 = _World()
     rid_orphan = _enqueue(world2.state)
     stamp_for_forward(
-        world2.state, request_id=rid_orphan, holder_agent_instance_id="agi-gone",
+        cast(CompletionRequestStore, world2.state),
+        request_id=rid_orphan,
+        holder_agent_instance_id="agi-gone",
     )
     for row in world2.state.rows("core", TABLE_INFERENCE_COMPLETION_REQUEST):
-        row[COL_FORWARDED_AT] = (
-            datetime.now(UTC) - timedelta(seconds=3_600)
-        ).isoformat()
+        row[COL_FORWARDED_AT] = (datetime.now(UTC) - timedelta(seconds=3_600)).isoformat()
     assignment2 = world2.assignment(serve_window_seconds=600)
     requeued, forwarded = assignment2.completions.sweep_serve_timeouts()
     _check(
-        (requeued, forwarded) == (1, 0)
-        and len(pending_unassigned_requests(world2.state)) == 1,
+        (requeued, forwarded) == (1, 0) and len(pending_unassigned_requests(cast(CompletionRequestStore, world2.state))) == 1,
         "C3 with no live holder the re-queued row waits unassigned (durable)",
     )
 
@@ -309,7 +304,7 @@ def _case_4() -> None:
     print("\n[C4] serve verb: CAS win + resume continuation; typed rejections")
     store = _store()
     request_id = insert_completion_request(
-        store,
+        cast(CompletionRequestStore, store),
         purpose="playbook_planning",
         resume_process_key=RESUME_KEY,
         correlation=CORRELATION,
@@ -317,11 +312,11 @@ def _case_4() -> None:
     )
     plugin = _serve_plugin(store)
     result = plugin.submit_autonomic_completion(
-        {"request_id": request_id, "text": "the served plan"}, {},
+        {"request_id": request_id, "text": "the served plan"},
+        {},
     )
     _check(
-        result["action_status"] == "completed"
-        and result["data"]["status"] == "served",
+        result["action_status"] == "completed" and result["data"]["status"] == "served",
         "C4 first serve wins and completes",
     )
     actions = result["actions"]
@@ -337,22 +332,20 @@ def _case_4() -> None:
         "C4 resume targets the row's resume_process_key",
     )
     _check(
-        resume["arguments"] == {"request_id": request_id}
-        and resume.get("context_id") == "ctx-1"
-        and "result_processor" not in resume,
-        "C4 platform-owned args: request_id only + correlation context_id, "
-        "no result_processor",
+        resume["arguments"] == {"request_id": request_id} and resume.get("context_id") == "ctx-1" and "result_processor" not in resume,
+        "C4 platform-owned args: request_id only + correlation context_id, no result_processor",
     )
     repeat = plugin.submit_autonomic_completion(
-        {"request_id": request_id, "text": "different text"}, {},
+        {"request_id": request_id, "text": "different text"},
+        {},
     )
     _check(
-        repeat["action_status"] == "failed"
-        and repeat["error"]["code"] == "already_served",
+        repeat["action_status"] == "failed" and repeat["error"]["code"] == "already_served",
         "C4 repeat serve → already_served failure, no second resume",
     )
     unknown = plugin.submit_autonomic_completion(
-        {"request_id": "icr-nope", "text": "x"}, {},
+        {"request_id": "icr-nope", "text": "x"},
+        {},
     )
     _check(
         unknown["error"]["code"] == "unknown_request",
@@ -396,9 +389,7 @@ def _case_6() -> None:
     bridge_id, event_type, content, meta = manager.events[0]
     payload = json.loads(content)
     _check(
-        bridge_id == "br-1"
-        and event_type == "inference_completion_request"
-        and meta.get("event_type") == "inference_completion_request",
+        bridge_id == "br-1" and event_type == "inference_completion_request" and meta.get("event_type") == "inference_completion_request",
         "C6 typed inference_completion_request event on the holder's bridge",
     )
     _check(
@@ -416,6 +407,7 @@ def _case_6() -> None:
 
 def _case_7() -> None:
     print("\n[C7] sweeper on_tick rider runs per tick and faults never kill it")
+
     class _IdleManager:
         def sweep_idle(self) -> list[str]:
             return []

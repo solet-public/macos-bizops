@@ -1,0 +1,10 @@
+article_path: knowledge_bases/agent_messaging_plugin/17_steering_sessions_with_rules_limits_and_readings.md
+consumer_profile: both
+min_rank: 1
+target_queries:
+  - limit how many sessions run
+  - turn off a model
+  - stop starting new sessions
+  - pace sessions until the window resets
+  - undo a session limit
+  - how is it going with the sessions

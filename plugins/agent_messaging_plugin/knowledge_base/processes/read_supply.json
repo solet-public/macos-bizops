@@ -1,0 +1,19 @@
+{
+  "process_key": "plugin::agent_messaging_plugin::read_supply",
+  "display_name": "Read what this solet will supply",
+  "description": "Use this read before choosing how to run work or to see what the solet can supply now. Pass an optional kind of work to see each shown model and effort with capability, cost, and whether the rules leave it on. An off cell includes the deciding rule and the user's words. Session limits show the cap, places in use, and the user's words. The answer includes rules and limits that lapsed in the last day and current allowance readings with their age. The shortlist puts on cells first and reports omitted counts. Use read_model_cell_policy for the full table. The read changes nothing and needs no role or session identity. Unreadable sections produce advisories.",
+  "embedding_description": "Ask what this solet can supply for a kind of work right now, including which model and effort options are on, the rules that switch others off, the session limits and places in use, what lapsed in the last day, and how old the current allowance readings are.",
+  "processor_policy_category": "edge",
+  "result_processor_customizations": {
+    "action_label": "Read supply",
+    "result_type": "read_supply_result",
+    "result_description": "The requested kind and UTC read time, a bounded shortlist of model cells with on cells first, total and omitted cell counts, deciding off rules, limits with use counts, rules and limits lapsed in the last day, current allowance readings with age and an expired count, omitted row counts, a link to the full table via read_model_cell_policy, and advisories for unreadable sections.",
+    "presentation_guidance": "Show on models with cost and capability, then limits using the user's words and places in use over the cap. Use the deciding rule's words to explain why a model is off. Include lapsed rules and limits and any advisories.",
+    "output_action_guidance": "Use set_model_cells_enabled to change rules, set_session_limit to change limits, and read_model_cell_policy to see the full table."
+  },
+  "error_processor_customizations": {
+    "action_context": "Reads rules, limits, sessions, and allowance readings through StateManagementInterface without changing state or starting or stopping sessions.",
+    "error_interpretation": "parameter_invalid: the only failure code, returned for a blank or nontext kind or a malformed nested parameters object. An absent state binding produces an advisory in a completed answer.",
+    "recovery_guidance": "Omit kind or supply nonblank text, and use an object for nested parameters. If an advisory names an absent state binding, restore the binding and repeat the read."
+  }
+}

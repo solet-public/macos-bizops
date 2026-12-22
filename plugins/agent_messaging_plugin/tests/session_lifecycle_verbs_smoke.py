@@ -1441,8 +1441,14 @@ def test_terminate_session_kills_the_real_headless_process() -> None:
         hooks_dir.mkdir(parents=True, exist_ok=True)
         for _hook_name in _WORKER_INJECTED_HOOK_FILENAMES:
             (hooks_dir / _hook_name).write_text("#!/usr/bin/env python3\n")
+        solet_bin = Path(tmp) / "venv" / "bin" / "solet-bridge"
+        solet_bin.parent.mkdir(parents=True, exist_ok=True)
+        solet_bin.write_text("#!/bin/sh\nexit 0\n")
+        solet_bin.chmod(0o755)
         real_driver = HeadlessHostDriver(
             claude_bin=sys.executable,
+            solet_bin=str(solet_bin),
+            python_executable=str(solet_bin.parent / "python3"),
             solet_name="testhom",
             permission_mode="bypassPermissions",
             mcp_config_path=mcp_config,

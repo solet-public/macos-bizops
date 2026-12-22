@@ -107,6 +107,8 @@
       "order": 11,
       "checks": [
         {"check_id": "plugin_cache_current", "required": {"candidate": false, "verified": false, "diagnostic": false}},
+        {"check_id": "coordination_receipt_missing_loaded_copy", "required": {"candidate": true, "verified": true, "diagnostic": true}},
+        {"check_id": "coordination_receipt_rehosted_copy", "required": {"candidate": false, "verified": false, "diagnostic": false}},
         {"check_id": "user_claude_md_section", "required": {"candidate": false, "verified": false, "diagnostic": false}},
         {"check_id": "stale_target_processes", "required": {"candidate": false, "verified": false, "diagnostic": false}}
       ]

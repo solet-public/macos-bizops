@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import hashlib
 import os
-import re
 import shutil
 import subprocess
 import uuid
@@ -25,7 +24,7 @@ from typing import cast
 
 from solet_setup_contracts import canonical_sha256
 
-from .adapter_protocol import EXISTING_INSTALL_FLOW_ID, OperationRequest, OperationResult
+from .adapter_protocol import OperationRequest, OperationResult
 from .base_python import resolve_base_python
 from .colour_census import COLOUR_OUTSIDE_LAUNCHAGENT, ProcessTableReader, read_colour_census
 from .cutover_fingerprint import cutover_fingerprint
@@ -42,7 +41,7 @@ from .existing_install_adapters import (
     run_ps,
     run_security_metadata,
 )
-from .existing_install_bundle import CLONE_EXCLUDE_DESTINATION, STAGE_ORDER, DependencyPiece, ManagedArtifact, RuntimeOperation
+from .existing_install_bundle import CLONE_EXCLUDE_DESTINATION, STAGE_ORDER, DependencyPiece, ManagedArtifact
 from .host_platform import HostPlatform, HostPlatformError, read_host_platform
 from .launch_topology import (
     LEGACY_DIRECT,
@@ -54,22 +53,32 @@ from .launch_topology import (
 )
 from .managed_artifact_backup import file_sha256
 from .models import (
-    CheckpointStatus,
     DeclaredClosurePiece,
     InstanceInventoryRecordV2,
     JsonValue,
     LifecycleObservation,
     ManagedArtifactState,
-    RuntimeOperationPlan,
     RuntimePlan,
 )
 from .reconciliation_request import ReconciliationOutcome, build_reconciliation_envelope
 from .target_git import GitLayout, run_target_git
-from .update_adopt_diff import adopt_diffs
 from .update_candidate import UpdateCandidate
 from .update_clone_exclude import planned_exclude_covers
+from .update_runtime_probe import (
+    CACHE_REFRESH_REF,
+    artifact_states,
+    decode_facts,
+    encode_facts,
+    idempotency_key,
+    operation_request,
+    probe_operations,
+    public_inputs_for,
+    rehosted_receipt_selection,
+    zero_delta,
+)
 
 __all__ = [
+    "CACHE_REFRESH_REF",
     "REQUIRED_DISTRIBUTIONS",
     "STEP5_CAPABILITIES",
     "STEP5_MANAGED_SUB_SURFACES",
@@ -77,6 +86,7 @@ __all__ = [
     "AttestationObservation",
     "PlanContext",
     "RuntimeSeams",
+    "artifact_states",
     "build_runtime_plan",
     "decode_facts",
     "declared_closure_for",
@@ -84,6 +94,8 @@ __all__ = [
     "idempotency_key",
     "knowledge_removed_articles",
     "operation_request",
+    "public_inputs_for",
+    "rehosted_receipt_selection",
     "roster_plugins",
     "runtime_fingerprint",
 ]
@@ -142,7 +154,6 @@ STEP5_CAPABILITIES = (
 )
 ROUTER_PLUGIN = "macos_self_deployment_plugin"
 ADAPTER_MODULE_PATH = "plugins/github_midwife_plugin/src/github_midwife_plugin/setup_adapter.py"
-_PROBE_TIMEOUT_SECONDS = 300
 _ATTESTATION_KEYS = (
     "current_release_id",
     "release_id",
@@ -153,8 +164,6 @@ _ATTESTATION_KEYS = (
     "source_surface_sha256",
     "release_surface_sha256",
 )
-_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
-
 type AdapterInvoker = Callable[[ExistingInstallAdapterRegistry, OperationRequest], OperationResult]
 type ReconciliationInvoker = Callable[[ExistingInstallAdapterRegistry, dict[str, JsonValue], int], ReconciliationOutcome]
 type BridgeInvoker = Callable[[ExistingInstallAdapterRegistry, str, dict[str, JsonValue], str, int], dict[str, JsonValue]]
@@ -263,66 +272,6 @@ class PlanContext:
     cache_layout: GitLayout = GitLayout.BARE
 
 
-def encode_facts(facts: dict[str, str | int | bool | None]) -> list[str]:
-    """Encode public facts as a sorted unique ``key=value`` string array (the evidence grammar)."""
-    return [f"{key}={_fact_text(value)}" for key, value in sorted(facts.items())]
-
-
-def decode_facts(observed: JsonValue) -> dict[str, str]:
-    if not isinstance(observed, list) or not all(isinstance(item, str) and "=" in item for item in observed):
-        raise AdapterProtocolError("adapter evidence facts must be a key=value string array")
-    facts: dict[str, str] = {}
-    for item in cast(list[str], observed):
-        key, _, value = item.partition("=")
-        if key in facts:
-            raise AdapterProtocolError(f"adapter evidence repeats fact {key!r}")
-        facts[key] = value
-    return facts
-
-
-def _fact_text(value: str | int | bool | None) -> str:
-    if value is None:
-        return "none"
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    return str(value)
-
-
-def idempotency_key(candidate_commit: str, operation_id: str, instance_id: str) -> str:
-    """The one permitted idempotency template, realised: recorded, never trusted."""
-    return "sha256:" + hashlib.sha256(f"{candidate_commit}\0{operation_id}\0{instance_id}".encode()).hexdigest()
-
-
-def operation_request(
-    context: PlanContext,
-    operation: RuntimeOperation,
-    *,
-    phase: str,
-    probe_purpose: str | None,
-    approval_fingerprint: str | None,
-    attempt: int,
-    public_inputs: dict[str, JsonValue],
-) -> OperationRequest:
-    """Bind one ``existing::`` request to the existing-install flow (design section 3.3)."""
-    return OperationRequest(
-        request_id=str(uuid.uuid4()),
-        operation_id=operation.operation_id,
-        operation_ref=operation.operation_ref,
-        phase=phase,
-        probe_purpose=probe_purpose,
-        attempt=attempt,
-        name=context.record.name,
-        target=context.record.target.canonical_path,
-        flow_id=EXISTING_INSTALL_FLOW_ID,
-        flow_source_revision=context.candidate.fields.commit,
-        answers_fingerprint=canonical_sha256({}),
-        approval_fingerprint=approval_fingerprint,
-        dry_run=phase == "probe",
-        timeout_seconds=_PROBE_TIMEOUT_SECONDS,
-        public_inputs=public_inputs,
-    )
-
-
 def build_runtime_plan(context: PlanContext) -> RuntimePlan:
     """Render the closed runtime plan for this host; refusals are rows, not exceptions."""
     bundle = context.candidate.bundle
@@ -335,7 +284,7 @@ def build_runtime_plan(context: PlanContext) -> RuntimePlan:
     closure = _declared_closure(context, blocked)
     artifacts = _validate_destinations(context, blocked)
     ignore_digest = _ignore_sources_digest(context, artifacts)
-    operations, artifact_states, probe_executions = _probe_operations(context, closure, artifacts, blocked)
+    operations, artifact_states, probe_executions = probe_operations(context, closure, artifacts, blocked)
     executions += probe_executions
     lifecycle, lifecycle_executions = _lifecycle(context, artifact_states)
     executions += lifecycle_executions
@@ -414,43 +363,6 @@ def roster_plugins(target: Path) -> tuple[str, ...]:
     return _selected_plugins(target / "profile" / "config" / "manifest.yaml")
 
 
-def zero_delta(context: PlanContext) -> bool:
-    """Step 6 section 4.8: the source delta is empty (a successor or an already-current import); every
-    declared operation is probed and its postcondition decides, since no predecessor row can bind it."""
-    return context.baseline_commit == context.candidate.fields.commit
-
-
-def _probe_operations(
-    context: PlanContext,
-    closure: tuple[DeclaredClosurePiece, ...],
-    artifacts: tuple[tuple[ManagedArtifact, str], ...],
-    blocked: list[tuple[str, str]],
-) -> tuple[tuple[RuntimeOperationPlan, ...], tuple[ManagedArtifactState, ...], int]:
-    """Probe every applicable declared operation in bundle order (section 8.2 step 3)."""
-    operations: list[RuntimeOperationPlan] = []
-    artifact_states: list[ManagedArtifactState] = []
-    executions = 0
-    probe_all = zero_delta(context)
-    for operation in context.candidate.bundle.runtime_operations:
-        if not probe_all and not operation.applies_to(context.baseline_commit):
-            operations.append(_not_applicable(context, operation))
-            continue
-        if operation.runner == "instance_bridge":
-            # A platform migration is probed by its own bridge dry-run at apply time
-            # (Step 6, T6/T7), never through a target adapter; the plan rows it pending.
-            operations.append(_bridge_row(context, operation))
-            continue
-        inputs = public_inputs_for(context, operation, closure, artifacts)
-        result = context.seams.invoke_adapter(context.registry, operation_request(context, operation, phase="probe", probe_purpose=context.probe_purpose, approval_fingerprint=None, attempt=1, public_inputs=inputs))
-        executions += 1
-        plan_row, states = _operation_from_probe(context, operation, inputs, result, artifacts)
-        operations.append(plan_row)
-        artifact_states.extend(states)
-        if plan_row.postcondition_now in {"blocked", "failed"}:
-            blocked.append((plan_row.operation_id, result.error_kind or plan_row.postcondition_now))
-    return tuple(operations), tuple(artifact_states), executions
-
-
 def _with_fingerprint(plan: RuntimePlan, context: PlanContext) -> RuntimePlan:
     return RuntimePlan(
         plan.operation_id,
@@ -495,6 +407,7 @@ def runtime_fingerprint(plan: RuntimePlan, context: PlanContext) -> str:
                 "planned_targets": list(item.planned_targets),
                 "rollback_class": item.rollback_class,
                 "backup_checkpoint_id": item.backup_checkpoint_id,
+                **({"receipt_approval": item.public_inputs} if item.operation_ref == CACHE_REFRESH_REF and item.public_inputs else {}),
             }
             for item in plan.operations
         ],
@@ -532,26 +445,6 @@ def runtime_fingerprint(plan: RuntimePlan, context: PlanContext) -> str:
         "knowledge_removed_articles": [list(row) for row in plan.knowledge_removed_articles],
     }
     return canonical_sha256(preimage)
-
-
-def public_inputs_for(
-    context: PlanContext,
-    operation: RuntimeOperation,
-    closure: tuple[DeclaredClosurePiece, ...],
-    artifacts: tuple[tuple[ManagedArtifact, str], ...],
-) -> dict[str, JsonValue]:
-    """Build exactly the public inputs the bundle allows for one operation."""
-    inputs: dict[str, JsonValue] = {}
-    allowed = set(operation.public_inputs)
-    if "declared_closure" in allowed:
-        inputs["declared_closure"] = [f"{piece.distribution}={piece.relative_path}" for piece in closure]
-    if "artifact_ids" in allowed:
-        kinds = {"launchd_plist"} if operation.operation_ref == "existing::autostart.reconcile" else {"managed_block", "rendered_whole"}
-        selected = [(artifact, destination) for artifact, destination in artifacts if artifact.kind in kinds]
-        inputs["artifact_ids"] = [artifact.artifact_id for artifact, _ in selected]
-        if "planned_destinations" in allowed:
-            inputs["planned_destinations"] = [f"{artifact.artifact_id}={destination}" for artifact, destination in selected]
-    return inputs
 
 
 def _declared_closure(context: PlanContext, blocked: list[tuple[str, str]]) -> tuple[DeclaredClosurePiece, ...]:
@@ -715,126 +608,6 @@ def _consulted_ignore_sources(target: Path, relatives: list[str]) -> set[Path]:
     if excludes.returncode == 0 and excludes.stdout.strip():
         sources.add(Path(os.path.expanduser(excludes.stdout.decode("utf-8", "replace").strip())))
     return sources
-
-
-def _not_applicable(context: PlanContext, operation: RuntimeOperation) -> RuntimeOperationPlan:
-    return RuntimeOperationPlan(
-        operation.operation_id,
-        operation.operation_ref,
-        operation.runner,
-        operation.stage,
-        operation.mutation_class,
-        operation.rollback_class,
-        operation.retry_policy,
-        idempotency_key(context.candidate.fields.commit, operation.operation_id, context.record.instance_id),
-        False,
-        "not_applicable",
-        (),
-        (),
-        {},
-        operation.requires_confirmation,
-    )
-
-
-def _bridge_row(context: PlanContext, operation: RuntimeOperation) -> RuntimeOperationPlan:
-    key = context.operator_selections.get("process_key")
-    checkpoint = context.operator_selections.get("backup_checkpoint_id")
-    action = f"bridge.{key}" if isinstance(key, str) else "bridge.operator_selection_required"
-    return RuntimeOperationPlan(
-        operation.operation_id,
-        operation.operation_ref,
-        operation.runner,
-        operation.stage,
-        operation.mutation_class,
-        operation.rollback_class,
-        operation.retry_policy,
-        idempotency_key(context.candidate.fields.commit, operation.operation_id, context.record.instance_id),
-        True,
-        "pending",
-        (action,),
-        ("instance_bridge",),
-        {},
-        operation.requires_confirmation,
-        checkpoint if isinstance(checkpoint, str) and operation.forward_only else None,
-    )
-
-
-def _operation_from_probe(
-    context: PlanContext,
-    operation: RuntimeOperation,
-    inputs: dict[str, JsonValue],
-    result: OperationResult,
-    artifacts: tuple[tuple[ManagedArtifact, str], ...],
-) -> tuple[RuntimeOperationPlan, tuple[ManagedArtifactState, ...]]:
-    status = result.checkpoint_status
-    now = {
-        CheckpointStatus.VERIFIED: "verified",
-        CheckpointStatus.PENDING: "pending",
-        CheckpointStatus.BLOCKED: "blocked",
-        CheckpointStatus.AWAITING_USER: "blocked",
-        CheckpointStatus.FAILED: "failed",
-        CheckpointStatus.NOT_APPLICABLE: "not_applicable",
-    }.get(status)
-    if now is None:
-        raise AdapterProtocolError(f"probe for {operation.operation_ref} reported a mutation status")
-    states = artifact_states(operation, result, artifacts) if operation.stage == "hydration" else ()
-    row = RuntimeOperationPlan(
-        operation.operation_id,
-        operation.operation_ref,
-        operation.runner,
-        operation.stage,
-        operation.mutation_class,
-        operation.rollback_class,
-        operation.retry_policy,
-        idempotency_key(context.candidate.fields.commit, operation.operation_id, context.record.instance_id),
-        True,
-        now,
-        tuple(action.id for action in result.planned_actions),
-        tuple(action.target for action in result.planned_actions),
-        inputs,
-        operation.requires_confirmation,
-        blocked_repair=result.repair if now in {"blocked", "failed"} else None,
-    )
-    return row, states
-
-
-def artifact_states(operation: RuntimeOperation, result: OperationResult, artifacts: tuple[tuple[ManagedArtifact, str], ...]) -> tuple[ManagedArtifactState, ...]:
-    """Decode the seed's per-artifact evidence into the closed three-way state rows."""
-    by_id = {artifact.artifact_id: (artifact, destination) for artifact, destination in artifacts}
-    diffs = adopt_diffs(result, tuple(by_id))
-    states: list[ManagedArtifactState] = []
-    for item in result.evidence:
-        evidence_id = str(item["id"])
-        if not evidence_id.startswith("artifact."):
-            continue
-        facts = decode_facts(item["observed"])
-        artifact_id = facts.get("artifact_id", "")
-        if artifact_id not in by_id:
-            raise AdapterProtocolError(f"adapter reported an undeclared artifact {artifact_id!r}")
-        artifact, destination = by_id[artifact_id]
-        if facts.get("destination") != destination:
-            raise AdapterProtocolError(f"adapter resolved {artifact_id} to a destination the plan did not name")
-        conflict = facts.get("conflict", "none")
-        stamped = facts.get("stamped_digest", "none")
-        expected = facts.get("expected_sha256", "none")
-        current = facts.get("current_sha256", "none")
-        states.append(
-            ManagedArtifactState(
-                artifact_id,
-                artifact.kind,
-                destination,
-                facts.get("state", "unknown"),
-                facts.get("action", "none"),
-                None if stamped == "none" else stamped,
-                artifact.template_digest,
-                None if expected == "none" else expected,
-                None if current == "none" else current,
-                None if conflict == "none" else conflict,
-                operation.operation_id,
-                diffs.get(artifact_id, ()),
-            )
-        )
-    return tuple(states)
 
 
 @dataclass(frozen=True, slots=True)

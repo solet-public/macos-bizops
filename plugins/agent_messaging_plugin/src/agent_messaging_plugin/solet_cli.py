@@ -46,6 +46,7 @@ import logging
 import os
 import shutil
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -290,14 +291,13 @@ def resolve_solet_bin(
     which the next deploy may reap. Every spawn surface derives from this one
     function — ``expose_worker_cli``'s
     ``AGENT_WAKE_CLI`` and ``PATH`` prepend, ``watch_sidecar_argv``'s
-    registration sidecar, ``worker_path``, and the Codex config overrides —
+    registration sidecar, ``managed_worker_path``, and the Codex config overrides —
     so :func:`stable_release_path` is applied HERE, once, rather than at six
     call sites that would drift apart.
 
     Returns ``""`` when neither rung resolves — callers decide whether that is
-    fatal (the Codex watch path refuses to spawn) or merely degrading (the
-    Claude adapters fall back to the bare command name, preserving their
-    pre-fix behavior exactly rather than refusing a spawn that used to work).
+    fatal (managed Claude tmux and Codex refuse to spawn)
+    or degrading (the Claude headless adapter falls back to the bare command).
 
     **NEVER CACHE THIS FOR THE LIFE OF A PROCESS.** This function's answer is a
     function of MUTABLE FILESYSTEM STATE — the ``current`` symlink's target —
@@ -374,9 +374,8 @@ class WakeCliResolver:
       returned unchanged, so the deliberate no-silent-substitution invariant and
       its own smoke leg are untouched.
     * NEITHER usable — the fresh answer is returned, ``""`` included, so the
-      degradation contract callers already implement is unchanged (the Codex watch
-      path refuses to spawn; the Claude adapters fall back to the bare command
-      name). This branch invents nothing. It is named here deliberately: an
+      caller decides whether the bridge is required for launch. This branch
+      invents nothing. It is named here deliberately: an
       unnamed third branch is where the next defect of this shape would hide.
 
     THE FALLBACK DOES NOT WEAKEN THE NO-SILENT-SUBSTITUTION INVARIANT, and a
@@ -434,10 +433,7 @@ class WakeCliResolver:
                 self._fallback,
             )
             return self._fallback
-        # Both rungs unusable. Return the fresh answer — including "" — so the
-        # degradation contract every caller already implements is unchanged: the
-        # Codex watch path refuses to spawn, the Claude adapters fall back to the
-        # bare command name. Never invent a path here.
+        # Both rungs are unusable. Callers decide how to handle the empty answer.
         return fresh
 
 
@@ -460,11 +456,34 @@ def expose_worker_cli(env: dict[str, str], solet_bin: str) -> None:
     )
 
 
-def worker_path(solet_bin: str) -> str:
-    """The PATH a managed worker should run with, CLI directory first."""
-    env = {"PATH": os.environ.get("PATH", "")}
-    expose_worker_cli(env, solet_bin)
-    return env["PATH"]
+def _managed_executable_directory(binary: str, purpose: str) -> str:
+    path = Path(binary)
+    if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
+        raise ValueError(f"managed worker {purpose} requires an absolute executable file: {binary!r}")
+    directory = str(path.parent)
+    if os.pathsep in directory:
+        raise ValueError(f"managed worker {purpose} directory contains PATH separator {os.pathsep!r}: {binary!r}")
+    return directory
+
+
+def managed_worker_path(bridge_bin: str, runtime_bin: str, *, platform_tools: Sequence[str] = ()) -> str:
+    """Compose PATH from resolved launch paths, retaining stable symlink spellings."""
+    if Path(bridge_bin).name != CLI_COMMAND_NAME:
+        raise ValueError(f"managed worker bridge must name {CLI_COMMAND_NAME}: {bridge_bin!r}")
+    directories = (
+        _managed_executable_directory(bridge_bin, "bridge"),
+        _managed_executable_directory(runtime_bin, "runtime"),
+        "/usr/bin",
+        "/bin",
+        *(_managed_executable_directory(tool, "platform tool") for tool in platform_tools),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/usr/sbin",
+        "/opt/homebrew/opt/postgresql@17/bin",
+        "/usr/local/opt/postgresql@17/bin",
+        "/usr/lib/postgresql/17/bin",
+    )
+    return os.pathsep.join(dict.fromkeys(directories))
 
 
 def watch_sidecar_argv(
@@ -512,8 +531,8 @@ __all__ = [
     "RELEASE_ID_PREFIX",
     "WakeCliResolver",
     "expose_worker_cli",
+    "managed_worker_path",
     "resolve_solet_bin",
     "stable_release_path",
     "watch_sidecar_argv",
-    "worker_path",
 ]

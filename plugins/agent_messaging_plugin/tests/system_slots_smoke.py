@@ -70,7 +70,9 @@ _FIXTURE_OWNER = "widget_owner_plugin"
 _FIXTURE_SLOT = f"{SYSTEM_ROLE_PREFIX}widget"
 _FIXTURE_DECLS = {
     _FIXTURE_SLOT: SystemSlotDeclaration(
-        slot_name=_FIXTURE_SLOT, owner_plugin=_FIXTURE_OWNER, holder_kind=HOLDER_KIND_SESSION,
+        slot_name=_FIXTURE_SLOT,
+        owner_plugin=_FIXTURE_OWNER,
+        holder_kind=HOLDER_KIND_SESSION,
     ),
 }
 
@@ -115,32 +117,28 @@ def test_gate_autonomic_session_filled_rejected() -> None:
 
 def test_gate_undeclared_sys_rejected() -> None:
     _check(
-        _decision(f"{SYSTEM_ROLE_PREFIX}not_a_real_slot", CallContext.for_operator())
-        is SystemSlotClaimDecision.REJECT,
+        _decision(f"{SYSTEM_ROLE_PREFIX}not_a_real_slot", CallContext.for_operator()) is SystemSlotClaimDecision.REJECT,
         "an undeclared sys: name → REJECT (reserved keyspace, not a declared slot)",
     )
 
 
 def test_gate_plugin_owned_owner_allowed() -> None:
     _check(
-        _decision(_FIXTURE_SLOT, CallContext.for_plugin(_FIXTURE_OWNER), _FIXTURE_DECLS)
-        is SystemSlotClaimDecision.ALLOW,
+        _decision(_FIXTURE_SLOT, CallContext.for_plugin(_FIXTURE_OWNER), _FIXTURE_DECLS) is SystemSlotClaimDecision.ALLOW,
         "plugin-owned slot + declared owner (plugin principal) → ALLOW",
     )
 
 
 def test_gate_plugin_owned_wrong_owner_rejected() -> None:
     _check(
-        _decision(_FIXTURE_SLOT, CallContext.for_plugin("other_plugin"), _FIXTURE_DECLS)
-        is SystemSlotClaimDecision.REJECT,
+        _decision(_FIXTURE_SLOT, CallContext.for_plugin("other_plugin"), _FIXTURE_DECLS) is SystemSlotClaimDecision.REJECT,
         "plugin-owned slot + a DIFFERENT plugin → REJECT (only the declared owner)",
     )
 
 
 def test_gate_plugin_owned_operator_rejected() -> None:
     _check(
-        _decision(_FIXTURE_SLOT, CallContext.for_operator(), _FIXTURE_DECLS)
-        is SystemSlotClaimDecision.REJECT,
+        _decision(_FIXTURE_SLOT, CallContext.for_operator(), _FIXTURE_DECLS) is SystemSlotClaimDecision.REJECT,
         "plugin-owned slot + an operator principal → REJECT (not principal_kind='plugin')",
     )
 
@@ -221,8 +219,7 @@ class _GatePlugin(AgentMessagingPlugin):
         self._peer_registry = None
 
 
-def _claim(plugin: _GatePlugin, name: str, params_extra: dict[str, Any] | None = None,
-           state: dict[str, Any] | None = None) -> dict[str, Any]:
+def _claim(plugin: _GatePlugin, name: str, params_extra: dict[str, Any] | None = None, state: dict[str, Any] | None = None) -> dict[str, Any]:
     params: dict[str, Any] = {"name": name, "agent_id": "claude_code", "agent_instance_id": "agi-x"}
     if params_extra:
         params.update(params_extra)

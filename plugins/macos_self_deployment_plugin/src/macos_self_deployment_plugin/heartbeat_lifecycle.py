@@ -153,7 +153,10 @@ def run(
     """
     logger.info(
         "%s: heartbeat lifecycle starting color=%s instance=%s budget=%ss",
-        PLUGIN_NAME, self_color, self_instance_id, budget_seconds,
+        PLUGIN_NAME,
+        self_color,
+        self_instance_id,
+        budget_seconds,
     )
     deadline = time.monotonic() + budget_seconds
     port = _wait_for_bridge_port(port_lookup, stop_event, deadline)
@@ -219,9 +222,7 @@ def real_sigterm_callback(
 
     def _send(token: str) -> None:
         logger.error(
-            "%s: %s — transient-state phase exceeded %ss unified budget; "
-            "self-SIGTERM per strict-I2 spawn-path guarantee "
-            "(invariant I2 of 2026-06-05_bridge_port_routing_and_session_lifecycle_design).",
+            "%s: %s — transient-state phase exceeded %ss unified budget; self-SIGTERM per strict-I2 spawn-path guarantee (invariant I2 of 2026-06-05_bridge_port_routing_and_session_lifecycle_design).",
             PLUGIN_NAME,
             token,
             budget_seconds,
@@ -283,9 +284,7 @@ def _register_within_deadline(
     while time.monotonic() < deadline:
         if stop_event.is_set():
             return False
-        streamable_port = (
-            streamable_port_lookup() if streamable_port_lookup is not None else None
-        )
+        streamable_port = streamable_port_lookup() if streamable_port_lookup is not None else None
         if _register_and_activate_if_needed(
             client=client,
             port=port,
@@ -325,17 +324,18 @@ def _process_heartbeat_response(
     threaded in and returned.
     """
     if response.get("unknown_instance") or not response.get("alive"):
-        streamable_port = (
-            streamable_port_lookup() if streamable_port_lookup is not None else None
+        streamable_port = streamable_port_lookup() if streamable_port_lookup is not None else None
+        delivered = (
+            _register_and_activate_if_needed(
+                client=client,
+                port=port,
+                self_color=self_color,
+                self_instance_id=self_instance_id,
+                logger=logger,
+                streamable_port=streamable_port,
+            )
+            and streamable_port is not None
         )
-        delivered = _register_and_activate_if_needed(
-            client=client,
-            port=port,
-            self_color=self_color,
-            self_instance_id=self_instance_id,
-            logger=logger,
-            streamable_port=streamable_port,
-        ) and streamable_port is not None
         return streamable_delivered or delivered
 
     _ensure_active_color(
@@ -499,6 +499,7 @@ RECONCILE_UNREGISTERED_PID_REUSED: Final[str] = "unregistered_pid_reused"
 RECONCILE_SKIPPED_SELF: Final[str] = "skipped_self"
 RECONCILE_SKIPPED_NOT_ACTIVE: Final[str] = "skipped_not_active"
 RECONCILE_SKIPPED_NOT_DURABLE: Final[str] = "skipped_not_durable"
+RECONCILE_SKIPPED_IDENTITY_UNAVAILABLE: Final[str] = "skipped_identity_unavailable"
 RECONCILE_TERMINATE_FAILED: Final[str] = "terminate_failed"
 
 # The record is cleared ONLY on these — cleanup converged, or the prior is
@@ -522,6 +523,7 @@ def reconcile_pending_finisher(
     active_instance_id: str | None,
     current_release: str | None,
     start_token: Callable[[int], str | None],
+    process_exited: Callable[[int], bool],
     terminate: Callable[[int], bool],
     unregister: Callable[[str], None],
 ) -> str:
@@ -552,14 +554,14 @@ def reconcile_pending_finisher(
     repeat-cutover boot pressure — this backstop saw the drain-expired-but-ALIVE
     prior, declared it converged, and CLEARED the record out from under the
     finisher → the finisher then no-op'd (``pending_finisher_absent``) and the old
-    instance was never SIGTERM'd (it lingered holding ``:9000``). Probing the live
-    start-token instead settles it for ALL cases — a killed/dead prior is gone, a
-    live one is a real orphan to reap — with no dependency on router routing state:
+    instance was never SIGTERM'd (it lingered holding ``:9000``). Identity and
+    exit are checked without depending on router routing state:
 
-    * ``start_token(prior_pid) is None`` → ``UNREGISTERED_DEAD``: the prior is
-      gone (the normal finisher already killed it, or it died on its own);
-      unregister the stale binding, never SIGTERM.
-    * live token ``!=`` ``record.prior_start_token`` →
+    * Either token unavailable → ``SKIPPED_IDENTITY_UNAVAILABLE``: leave the
+      record and binding in place unless an independent exit probe confirms
+      the prior is gone. On observed exit, return ``UNREGISTERED_DEAD`` and
+      unregister the stale binding. Neither outcome sends SIGTERM.
+    * Both tokens present and unequal →
       ``UNREGISTERED_PID_REUSED`` (B2·3 PID-reuse guard): the pid was recycled
       by an unrelated process; unregister the stale binding, NEVER SIGTERM the
       innocent process.
@@ -578,9 +580,11 @@ def reconcile_pending_finisher(
     if current_release != record.candidate_release_id:
         return RECONCILE_SKIPPED_NOT_DURABLE
     live_token = start_token(record.prior_pid)
-    if live_token is None:
-        unregister(record.prior_instance_id)
-        return RECONCILE_UNREGISTERED_DEAD
+    if live_token is None or record.prior_start_token is None:
+        if record.prior_pid > 0 and process_exited(record.prior_pid):
+            unregister(record.prior_instance_id)
+            return RECONCILE_UNREGISTERED_DEAD
+        return RECONCILE_SKIPPED_IDENTITY_UNAVAILABLE
     if live_token != record.prior_start_token:
         unregister(record.prior_instance_id)
         return RECONCILE_UNREGISTERED_PID_REUSED
@@ -625,7 +629,8 @@ def _run_pending_finisher_backstop(
     except Exception as exc:  # noqa: BLE001 — lookup must never crash the loop
         logger.warning(
             "%s: pending-finisher backstop current-release lookup failed: %s",
-            PLUGIN_NAME, exc,
+            PLUGIN_NAME,
+            exc,
         )
         return
 
@@ -643,7 +648,9 @@ def _run_pending_finisher_backstop(
         except OSError as exc:
             logger.warning(
                 "%s: pending-finisher backstop SIGTERM(%d) failed: %s",
-                PLUGIN_NAME, pid, exc,
+                PLUGIN_NAME,
+                pid,
+                exc,
             )
             return False
         deadline = time.monotonic() + DEFAULT_BACKSTOP_TERM_VERIFY_SECONDS
@@ -655,10 +662,10 @@ def _run_pending_finisher_backstop(
                 break
             time.sleep(min(DEFAULT_PRIOR_TERM_POLL_INTERVAL_SECONDS, remaining))
         logger.warning(
-            "%s: pending-finisher backstop TERMINATE_TIMEOUT: prior pid=%d still "
-            "alive %.1fs after SIGTERM; record kept, no escalation (never SIGKILL); "
-            "will retry next tick",
-            PLUGIN_NAME, pid, DEFAULT_BACKSTOP_TERM_VERIFY_SECONDS,
+            "%s: pending-finisher backstop TERMINATE_TIMEOUT: prior pid=%d still alive %.1fs after SIGTERM; record kept, no escalation (never SIGKILL); will retry next tick",
+            PLUGIN_NAME,
+            pid,
+            DEFAULT_BACKSTOP_TERM_VERIFY_SECONDS,
         )
         return False
 
@@ -668,7 +675,9 @@ def _run_pending_finisher_backstop(
         except RouterClientError as exc:
             logger.warning(
                 "%s: pending-finisher backstop unregister_color(%s) failed: %s",
-                PLUGIN_NAME, instance_id, exc,
+                PLUGIN_NAME,
+                instance_id,
+                exc,
             )
 
     outcome = reconcile_pending_finisher(
@@ -677,6 +686,7 @@ def _run_pending_finisher_backstop(
         active_instance_id=_router_active_instance_id(snapshot),
         current_release=current_release,
         start_token=process_identity.start_token,
+        process_exited=process_identity.process_exited,
         terminate=_terminate,
         unregister=_unregister,
     )
@@ -689,7 +699,10 @@ def _run_pending_finisher_backstop(
     ):
         logger.info(
             "%s: pending-finisher backstop %s prior=%s pid=%d",
-            PLUGIN_NAME, outcome, record.prior_instance_id, record.prior_pid,
+            PLUGIN_NAME,
+            outcome,
+            record.prior_instance_id,
+            record.prior_pid,
         )
 
 
@@ -738,7 +751,10 @@ def _safe_register(
     """One register_color attempt; True iff the router accepted."""
     try:
         result = client.register_color(
-            port, self_color, self_instance_id, streamable_port=streamable_port,
+            port,
+            self_color,
+            self_instance_id,
+            streamable_port=streamable_port,
         )
     except RouterClientError as exc:
         logger.warning("%s: register_color failed: %s", PLUGIN_NAME, exc)
@@ -785,7 +801,8 @@ def _ensure_active_color(
     except RouterClientError as exc:
         logger.warning(
             "%s: status check before auto-activate failed: %s",
-            PLUGIN_NAME, exc,
+            PLUGIN_NAME,
+            exc,
         )
         return False
     if snapshot.get("active_color") is not None:
@@ -798,11 +815,14 @@ def _ensure_active_color(
     if not result.get("activated"):
         logger.warning(
             "%s: router refused auto-activate: %s",
-            PLUGIN_NAME, result.get("reason"),
+            PLUGIN_NAME,
+            result.get("reason"),
         )
         return False
     logger.info(
         "%s: auto-activated color=%s instance_id=%s (router had no active color)",
-        PLUGIN_NAME, self_color, self_instance_id,
+        PLUGIN_NAME,
+        self_color,
+        self_instance_id,
     )
     return True

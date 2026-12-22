@@ -109,7 +109,7 @@ class CatalogPolicySmoke(unittest.TestCase):
         }
         self.assertEqual(set(independent[0].tables), expected)
         original = get_session_lifecycle_schema_definition()
-        self.assertEqual(original.version, "1.20.0", "LIFECYCLE_VERSION_BUMPED_FOR_NULLABLE_WINDOW")
+        self.assertEqual(original.version, "1.22.0", "LIFECYCLE_VERSION_BUMPED_FOR_REFRESH_RUN_INDEX_VERSION")
         self.assertTrue({TABLE_MODEL_CAPABILITY_CELL, TABLE_MODEL_CELL_POLICY} <= original.tables.keys())
         cell_schema = get_model_capability_cell_schema()
         window = cell_schema.columns["staleness_window_hours"]

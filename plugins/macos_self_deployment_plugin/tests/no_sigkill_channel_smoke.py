@@ -39,12 +39,14 @@ shrunk so the whole smoke runs in seconds. Standalone — not pytest::
 from __future__ import annotations
 
 import logging
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import patch
 
@@ -151,9 +153,9 @@ def _spawn_ready_child(body: str) -> subprocess.Popen[bytes]:
     """
     child = subprocess.Popen(  # noqa: S603
         [
-            sys.executable, "-c",
-            f"import signal, sys, time; {body}; sys.stdout.write('ready\\n'); "
-            "sys.stdout.flush(); time.sleep(60)",
+            sys.executable,
+            "-c",
+            f"import signal, sys, time; {body}; sys.stdout.write('ready\\n'); sys.stdout.flush(); time.sleep(60)",
         ],
         stdout=subprocess.PIPE,
     )
@@ -239,7 +241,9 @@ class _LegRouter:
 
 class _NeverEnqueue:
     def submit_action_definition(
-        self, action_definition: dict[str, object], context: dict[str, object] | None = None,
+        self,
+        action_definition: dict[str, object],
+        context: dict[str, object] | None = None,
     ) -> str:
         del action_definition, context
         msg = "complete_swap must never be enqueued on a failure leg"
@@ -249,9 +253,13 @@ class _NeverEnqueue:
 def _fake_candidate() -> CandidatePaths:
     base = Path("/nonexistent") / _CANDIDATE_REL
     return CandidatePaths(
-        release_id=_CANDIDATE_REL, release_dir=base, code_root=base / "code",
-        venv_python=base / "venv" / "bin" / "python3", version_file=base / "VERSION",
-        missing_pth_targets=(), schema_snapshot=None,
+        release_id=_CANDIDATE_REL,
+        release_dir=base,
+        code_root=base / "code",
+        venv_python=base / "venv" / "bin" / "python3",
+        version_file=base / "VERSION",
+        missing_pth_targets=(),
+        schema_snapshot=None,
     )
 
 
@@ -261,19 +269,26 @@ def _symlink_swap_for(leg: str) -> Callable[[CandidatePaths], SwapResult]:
         if leg == _LEG_SYMLINK_ROLLBACK_OK:
             raise ReleaseManagerError("injected durable-swap failure after activate")
         return SwapResult(current=_CANDIDATE_REL, previous="rel-old")
+
     return _swap
 
 
 def _drive_leg(
-    *, leg: str, tmp: Path, spawn_child: Callable[[], subprocess.Popen[bytes]],
+    *,
+    leg: str,
+    tmp: Path,
+    spawn_child: Callable[[], subprocess.Popen[bytes]],
 ) -> dict[str, Any]:
     """Run ``SwapExecutor.execute`` once into ``leg``; return the observations."""
     router = _LegRouter(leg=leg)
     child = spawn_child()
 
     def fake_spawn(
-        app_home: Path, next_color: str, next_instance_id: str,
-        solet_name: str, candidate: CandidatePaths,
+        app_home: Path,
+        next_color: str,
+        next_instance_id: str,
+        solet_name: str,
+        candidate: CandidatePaths,
     ) -> int:
         del app_home, solet_name, candidate
         if leg != _LEG_READINESS:
@@ -361,8 +376,7 @@ def test_executor_legs_never_sigkill(tmp: Path) -> None:
         message = cast("str", obs["message"])
         _check(obs["child_alive"], f"[{leg}] SIG_IGN candidate is STILL ALIVE (no signal 9 was sent)")
         _check(
-            obs["status"] is RestartStatus.NEEDS_INTERVENTION
-            and obs["reason_code"] == _expected_needs_intervention_code(leg),
+            obs["status"] is RestartStatus.NEEDS_INTERVENTION and obs["reason_code"] == _expected_needs_intervention_code(leg),
             f"[{leg}] NEEDS_INTERVENTION / {_expected_needs_intervention_code(leg)}",
         )
         _check(
@@ -387,8 +401,7 @@ def test_executor_legs_control(tmp: Path) -> None:
         obs = _drive_leg(leg=leg, tmp=tmp, spawn_child=_spawn_sigterm_honouring_child)
         _check(not obs["child_alive"], f"[{leg}] control candidate exited on SIGTERM")
         _check(
-            obs["status"] is RestartStatus.FAILED
-            and obs["reason_code"] == _expected_failed_code(leg),
+            obs["status"] is RestartStatus.FAILED and obs["reason_code"] == _expected_failed_code(leg),
             f"[{leg}] control result is FAILED / {_expected_failed_code(leg)} (retryable)",
         )
         unreg = cast("list[str]", obs["unregister_calls"])
@@ -402,8 +415,11 @@ def test_executor_legs_control(tmp: Path) -> None:
 
 def _record(pid: int, token: str | None, escalation: str) -> PendingFinisher:
     return PendingFinisher(
-        prior_pid=pid, prior_instance_id=_PRIOR_IID, prior_color=COLOR_BLUE,
-        candidate_release_id=_CANDIDATE_REL, prior_start_token=token,
+        prior_pid=pid,
+        prior_instance_id=_PRIOR_IID,
+        prior_color=COLOR_BLUE,
+        candidate_release_id=_CANDIDATE_REL,
+        prior_start_token=token,
         escalation=escalation,
     )
 
@@ -434,7 +450,9 @@ def _run_complete_swap(
             if plugin_module._runtime_dir().resolve() != runtime_dir.resolve():
                 raise AssertionError("complete_swap resolved outside its temporary runtime")
             data = plugin.complete_swap(
-                prior_pid=child.pid, prior_instance_id=_PRIOR_IID, prior_color=COLOR_BLUE,
+                prior_pid=child.pid,
+                prior_instance_id=_PRIOR_IID,
+                prior_color=COLOR_BLUE,
             )
         child_alive = _settled_alive(child.pid)
         record_kept = read_pending_finisher(path) is not None
@@ -443,6 +461,7 @@ def _run_complete_swap(
         _reap(child)
         clear_pending_finisher(path)
     return {
+        "data": data,
         "steps": cast("list[str]", data["steps_completed"]),
         "child_alive": child_alive,
         "record_kept": record_kept,
@@ -456,6 +475,14 @@ def test_finisher_escalation(runtime_dir: Path) -> None:
         spawn_child=_spawn_sigterm_ignoring_child,
         escalation=FINISHER_ESCALATION_NEEDS_INTERVENTION,
     )
+    data = obs["data"]
+    _check(data["prior_exit_observed"] is False, "live prior exit was not observed")
+    _check(
+        data["status"] == "incomplete_prior_may_be_alive",
+        "finisher status reports the retained record",
+    )
+    recovery = data["recovery"]
+    _check(isinstance(recovery, str) and bool(recovery.strip()), "finisher provides recovery guidance")
     _check(obs["child_alive"], "SIG_IGN prior is STILL ALIVE after complete_swap (no signal 9)")
     _check(
         "prior_sigterm_timeout_needs_intervention" in obs["steps"],
@@ -489,6 +516,56 @@ def test_finisher_escalation(runtime_dir: Path) -> None:
     )
 
 
+def test_escalation_exit_observation(runtime_dir: Path) -> None:
+    """Drive ordinary escalation with successful sends and controlled observations."""
+    solet = "escalationproof"
+    plugin = MacosSelfDeploymentPlugin()
+    plugin._solet_name = solet  # noqa: SLF001
+    path = pending_finisher_path(runtime_dir, solet)
+    record = _record(12345, "prior-token", FINISHER_ESCALATION_SIGKILL_AFTER_GRACE)
+    for observed in (False, True):
+        write_pending_finisher(path, record)
+        ticks = iter((0, 0, 1, 1, 1, 2))
+        clock = SimpleNamespace(monotonic=ticks.__next__, sleep=lambda _seconds: None)
+        with (
+            patch.object(core_drain_sentinel, "get_runtime_dir", return_value=runtime_dir),
+            patch.object(plugin_module, "_runtime_dir", return_value=runtime_dir),
+            patch.object(plugin_module, "time", clock),
+            patch.object(plugin_module, "DEFAULT_PRIOR_TERM_GRACE_SECONDS", 1),
+            patch.object(plugin_module.os, "kill") as send,
+            patch.object(process_identity, "start_token", return_value=record.prior_start_token),
+            patch.object(process_identity, "process_exited", side_effect=(False, observed)) as exited,
+        ):
+            data = plugin.complete_swap(record.prior_pid, record.prior_instance_id, record.prior_color)
+        _check(exited.call_count == 2, "prior observed once after each signal")
+        _check(
+            [call.args for call in send.call_args_list] == [(record.prior_pid, signal.SIGTERM), (record.prior_pid, signal.SIGKILL)],
+            "ordinary escalation sends exactly SIGTERM and SIGKILL",
+        )
+        _check(data["prior_exit_observed"] is observed, "escalation reports exit observation")
+        if observed:
+            _check(data["status"] == "completed", "observed escalation completes")
+            _check(
+                "prior_sigkilled" in data["steps_completed"],
+                "observed escalation preserves its step",
+            )
+            _check(read_pending_finisher(path) is None, "observed escalation clears the record")
+        else:
+            _check(
+                data["status"] == "incomplete_prior_may_be_alive",
+                "unconfirmed escalation is incomplete",
+            )
+            _check(bool(data["recovery"]), "unconfirmed escalation includes recovery")
+            _check(
+                "pending_finisher_kept_sigkill_exit_unconfirmed" in data["steps_completed"],
+                "kept step names the cause",
+            )
+            _check(
+                read_pending_finisher(path) == record,
+                "unconfirmed escalation retains the exact record",
+            )
+
+
 # ---------------------------------------------------------------------------
 # Backstop — TERMINATED_ORPHAN requires a VERIFIED exit
 # ---------------------------------------------------------------------------
@@ -516,7 +593,9 @@ class _CapturingHandler(logging.Handler):
 
 
 def _run_backstop(
-    *, tmp: Path, spawn_child: Callable[[], subprocess.Popen[bytes]],
+    *,
+    tmp: Path,
+    spawn_child: Callable[[], subprocess.Popen[bytes]],
 ) -> dict[str, Any]:
     path = pending_finisher_path(tmp, "nosigkillbackstop")
     router = _BackstopRouter()
@@ -531,7 +610,8 @@ def _run_backstop(
     try:
         token = process_identity.start_token(child.pid)
         write_pending_finisher(
-            path, _record(child.pid, token, FINISHER_ESCALATION_NEEDS_INTERVENTION),
+            path,
+            _record(child.pid, token, FINISHER_ESCALATION_NEEDS_INTERVENTION),
         )
         _run_pending_finisher_backstop(
             client=cast("RouterClient", router),
@@ -561,8 +641,7 @@ def test_backstop_verifies_exit(tmp: Path) -> None:
     _check(obs["record_kept"], "record KEPT — TERMINATED_ORPHAN did not clear an un-exited prior")
     _check(obs["unregistered"] == [], "prior NOT unregistered while it is still alive")
     _check(
-        any("TERMINATE_TIMEOUT" in m for m in obs["messages"])
-        and not any(RECONCILE_TERMINATED_ORPHAN in m for m in obs["messages"]),
+        any("TERMINATE_TIMEOUT" in m for m in obs["messages"]) and not any(RECONCILE_TERMINATED_ORPHAN in m for m in obs["messages"]),
         f"backstop logged TERMINATE_TIMEOUT ({RECONCILE_TERMINATE_FAILED}), not terminated_orphan",
     )
 
@@ -587,6 +666,7 @@ def main() -> int:
         test_executor_legs_never_sigkill(tmp)
         test_executor_legs_control(tmp)
         test_finisher_escalation(tmp)
+        test_escalation_exit_observation(tmp)
         test_backstop_verifies_exit(tmp)
     finally:
         for entry in tmp.iterdir():

@@ -1,0 +1,3 @@
+# Session-ledger lookup index shape (plan adaledger-s1-index-cursor-and-last-poll, upl_732a430492994650a1a3f9b121bc66e3 v10):
+# the cursor lookup and the last-poll maximum each have a declared index they can use; the partial cursor uniques stay.
+ananta/tests/llm/session_ledger/ledger_lookup_index_shape_smoke.py

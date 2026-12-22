@@ -32,6 +32,7 @@ import os
 import shutil
 import signal
 import subprocess
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
@@ -193,6 +194,45 @@ class HostDriver(Protocol):
 
     def verify_config(self) -> list[str]:
         """Config-time, fail-closed remedies; empty = ready to spawn."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class AcceptedUserTurn:
+    """One user-role turn as the host accepted it, read from the host's own durable record.
+
+    ``content`` is the exact UTF-8 bytes after the host decoded its input and before any
+    model processing: not trimmed, reordered or newline-converted. ``turn_id`` and
+    ``sequence`` are the host's own identity for the turn.
+    """
+
+    turn_id: str
+    sequence: int
+    content: bytes
+
+
+class AcceptedTurnUnavailableError(Exception):
+    """The host cannot expose the original accepted turn and its identity for an instance."""
+
+
+@runtime_checkable
+class AcceptedTurnRecordingHost(Protocol):
+    """A host that keeps a durable per-instance record of what it launched and accepted.
+
+    The record outlives a solet restart, the session's exit and workspace cleanup, so
+    every read rebuilds the same evidence. A host that does not implement this protocol
+    cannot expose an accepted turn; its readers answer evidence unavailable.
+    """
+
+    def accepted_user_turn(self, agent_instance_id: str) -> AcceptedUserTurn | None:
+        """The instance's first accepted user-role turn; None when none is accepted yet.
+
+        Raises :class:`AcceptedTurnUnavailableError` when the host cannot expose it.
+        """
+        ...
+
+    def recorded_host_ref(self, agent_instance_id: str) -> str | None:
+        """The host reference recorded for the instance's launch; None when none was launched."""
         ...
 
 
@@ -465,6 +505,9 @@ def resolve_host_driver(
 
 __all__ = [
     "DEFAULT_HOST",
+    "AcceptedTurnRecordingHost",
+    "AcceptedTurnUnavailableError",
+    "AcceptedUserTurn",
     "DEFAULT_AGENT_RUNTIME",
     "AGENT_RUNTIME_CLAUDE_CODE",
     "AGENT_RUNTIME_CODEX",

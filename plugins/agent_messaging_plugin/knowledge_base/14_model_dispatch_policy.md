@@ -270,7 +270,7 @@ Three verbs are involved, and only one of them reads the kind:
 - `select_dispatch_tier` takes no kind. Its enablement is the stored cell flag, which only
   rules without a kind set, so a kinded rule never reaches it.
 - Generic `spawn_session` takes no kind. It decides from the live global rules at the
-  start and refuses a cell they turn off with `model_cell_disabled`, naming the rule's id,
+  start and refuses a cell they turn off with `model_off`, naming the rule's id,
   even when a kinded rule granted that cell.
 
 When a kind's rules leave no cell, the rule layer answers `no_rule_serves` with the kind,
@@ -289,7 +289,7 @@ with `grant` set to the kind `planning`, the planning rule's id and `"Use Fable 
 With kind `author`, or with no kind, no cell is left, and the answer is `no_rule_serves`
 carrying `"Turn everything off."` and the everything-off rule's id. `select_dispatch_tier`
 never selects the Fable cell, because its stored flag is off. A generic start of the Fable
-cell the grant chose is refused with `model_cell_disabled`, naming the everything-off rule:
+cell the grant chose is refused with `model_off`, naming the everything-off rule:
 the kind steered the choice and never reaches the start. Once the planning rule's `ends_at`
 has passed, it reads as `lapsed`, grants nothing, and `planning` gives the same
 `no_rule_serves` answer as `author`.
@@ -301,6 +301,75 @@ stored flag, which only the next policy write brings up to date, so a global rul
 lapses reaches it at that write. Check a rule's `lapsed` field before relying on the
 direct selector across an end time.
 
+## What an asker can use right now: read_supply
+
+An asker can call `read_supply` before choosing a model to see what this solet
+can supply and how it is going. Its only parameter is the optional `kind`, a plain
+word the asker supplies that a model cell rule may also name. The read needs no
+session identity or role, changes nothing, and is optional for every other operation.
+
+- `cells` shows each listed model and effort, its capability score and cost, and
+  whether it is `on`. An off cell carries the deciding rule ID in `off_by` and its
+  bounded `off_words`, even if that rule falls outside the rule shortlist.
+- `cells_total` and `cells_not_shown` count all and omitted cells, respectively,
+  with separate counts for on and off. `off_rules` lists deciding rules with their
+  `words` and how many cells each turned off.
+- `limits` shows each listed limit's capacity (`sessions`), places in use
+  (`in_use`), and `words`. `lapsed` lists rules and limits whose end time passed
+  in the last 24 hours.
+- `readings` shows current allowance readings with `age_seconds`.
+  `readings_expired` counts expired readings. `full_table` names the complete
+  policy read, and `advisories` describes gaps. Other `*_not_shown` counts give
+  the number of rows omitted from their lists.
+
+A cell is on when the rules applying to the asked kind leave it on at the time
+of the read. The answer derives that decision from the current rules without
+reading the stored flag. An unscored cell shows `capability_score: null`, and
+choosing a model still requires a score.
+
+The shortlist shows up to 30 cells (on first), 6 off rules, 8 limits, 4 lapsed
+rules, 4 lapsed limits, and 8 readings. Omitted counts account for excluded rows.
+Echoed free-text fields are capped at 256 UTF-8 bytes and end in `[truncated]`
+when cut.
+
+The complete successful ActionResult returned by `read_supply` is at most
+16384 UTF-8 bytes when serialized as
+`json.dumps(result, ensure_ascii=True).encode('utf-8')`, including escapes.
+Use `read_model_cell_policy` for the full table.
+
+The places in use come from the session ledger. The count uses the same criteria
+as the room check and includes live sessions the solet started that match the
+limit's selector. Sessions started by hand are outside that count.
+
+A blank or nontext kind or a malformed nested parameter envelope returns
+`parameter_invalid`. The asker can correct the input and retry.
+
+Missing or unreadable state, such as an absent binding or unreadable policy,
+produces a bounded advisory and returns the best available values from readable
+sections so a state gap can still leave the asker with a useful answer. With
+no live reading recorded, the readings list is empty without an advisory for
+that absence. The failure contract is open for Operator override.
+
+The following call and shortened result illustrate the shape using fictional values,
+after one rule turns every model off and a later rule enables Fable for planning.
+
+```json
+{
+  "call": {"verb": "read_supply", "parameters": {"kind": "planning"}},
+  "result": {
+    "cells": [
+      {"model": "claude-fable-5", "effort": "high", "capability_score": 54, "cost_per_task_usd": 4, "on": true},
+      {"model": "claude-sonnet-5-5", "effort": "high", "capability_score": 48, "cost_per_task_usd": 2, "on": false,
+       "off_by": "rule-1", "off_words": "Turn everything off."}
+    ],
+    "off_rules": [{"rule_id": "rule-1", "words": "Turn everything off.", "cells_off": 1}],
+    "limits": [{"limit_id": "limit-1", "selector": {}, "sessions": 5, "in_use": 2, "words": "Up to five sessions."}],
+    "lapsed": {"rules": [], "limits": []},
+    "readings": []
+  }
+}
+```
+
 ## Where the catalog's models come from: discovery, the harness pass and degraded mode
 
 The catalog learns which models exist from the providers' own lists, not from a table kept
@@ -311,6 +380,16 @@ The Artificial Analysis leaderboard supplies score and cost only, and each model
 is the second source for them. A new model therefore needs no code change: once a harness
 lists it and the leaderboard scores it, the next refresh creates its cells (at most 30 new
 cells per run, none once 300 live rows exist; the rest wait and are taken on later runs).
+
+**Artificial Analysis Intelligence Index version.** Authenticated Free Data API refreshes
+read the numeric major/minor version from each response page. When all completed pages
+agree on a valid version and usable score/cost pairs remain, the refresh saves it on the
+run row and returns it in the terminal result as `intelligence_index_version`. Otherwise
+the value is null. The number does not expose patch changes. A change from the newest
+earlier completed run with a recorded version, an unknown version with usable API pairs,
+or unavailable comparison history appears in the run note, terminal advisories and
+refresh log. The first known version and an unchanged version are quiet. Score and cost
+reconciliation continues as usual.
 
 **What a harness list may prove.** A list is `ok` when it was read from its authoritative
 source and offers models. A Codex list read from the shared cache file is `degraded`, a list

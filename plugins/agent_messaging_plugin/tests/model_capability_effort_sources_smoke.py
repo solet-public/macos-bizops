@@ -1,4 +1,10 @@
-"""Measured Artificial Analysis API and embedded model page effort-source smoke."""
+"""Exercise the measured Artificial Analysis sources and catalog refresh.
+
+The captured fixtures pin real score and cost pairs. Synthetic overlays add
+version metadata and pagination without changing those captures. The version
+sequence reuses one state so subsequent refreshes can compare their history.
+Only the remote HTTP and harness boundaries are faked in that sequence.
+"""
 
 from __future__ import annotations
 
@@ -8,13 +14,15 @@ from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import httpx
 import model_capability_discovery_smoke as base
 
 from agent_messaging_plugin import model_capability_fetch as fetch
 from agent_messaging_plugin import model_capability_reconcile as reconcile
-from agent_messaging_plugin.schema import CELL_ACCEPTANCE_ACCEPTED
+from agent_messaging_plugin import model_capability_verbs as verbs
+from agent_messaging_plugin.schema import CELL_ACCEPTANCE_ACCEPTED, TABLE_MODEL_CAPABILITY_REFRESH_RUN
 
 _check = base._check
 _NOW = base._NOW
@@ -68,8 +76,66 @@ def _check_api_readings(api_payload: dict[str, Any], api_variants: list[fetch.Ef
     api_cell = fetch.DiscoveredCell("codex", "openai", "gpt-6.2-astra", "medium", api_variants[0].as_row(), None)
     _check(len(fetch.variant_readings(api_cell, api_variants[0], fetched_at=_NOW.isoformat())) == 2, "one API variant emits score and cost readings")
     with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=api_payload))) as api_client:
-        fetched_variants, fetched_notes = fetch.fetch_api_variants(api_client, "fixture-key")
-    _check(len(fetched_variants) == 15 and not fetched_notes, "bounded Data API fetch decodes the measured response")
+        fetched = fetch.fetch_api_variants(api_client, "fixture-key")
+    _check(fetched[:2] == (api_variants, []), "bounded Data API fetch decodes the measured response")
+
+
+def _versioned_pages(payload: dict[str, Any], versions: tuple[object, object]) -> list[dict[str, Any]]:
+    # Overlay root metadata on the measured fixture. Retain the original data
+    # order and use two actual responses to cover the paginator's agreement.
+    rows = payload["data"]
+    pages = []
+    for index, records in enumerate((rows[:8], rows[8:])):
+        body = {**payload, "data": records, "pagination": {"page": index + 1, "page_size": 8, "total_pages": 2, "has_more": index == 0}}
+        if versions[index] is not None:
+            body["intelligence_index_version"] = versions[index]
+        pages.append(body)
+    return pages
+
+
+def _fetch_pages(pages: list[dict[str, Any]]) -> tuple[Any, ...]:
+    """Check request count even when a page invalidates the version.
+
+    Serialize the body directly so malformed nonfinite JSON number tokens can
+    reach the response parser.
+    """
+    requests: list[int] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        number = int(request.url.params["page"])
+        requests.append(number)
+        return httpx.Response(200, content=json.dumps(pages[number - 1]))
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        result = fetch.fetch_api_variants(client, "fixture-key")
+    assert requests == [1, 2], requests
+    return result
+
+
+def _check_page_versions(payload: dict[str, Any], variants: list[fetch.EffortVariant]) -> None:
+    # Numeric equivalence works across JSON integer and decimal forms. Missing,
+    # inconsistent, invalid and unrepresentable values leave pair selection intact.
+    cases = (
+        ((5, 5.0), 5.0),
+        ((5.1, 5.1), 5.1),
+        ((1e40, 1e40), 1e40),
+        ((1e-50, 1e-50), 1e-50),
+        ((None, 5), None),
+        ((5, None), None),
+        ((5, 5.1), None),
+        *(((invalid, invalid), None) for invalid in (True, "5", 0, -1, float("inf"), float("nan"), 10**309)),
+    )
+    for versions, expected in cases:
+        result = _fetch_pages(_versioned_pages(payload, versions))
+        _check(result == (variants, [], expected), f"wire versions {repr(versions)[:55]} preserve pairs and yield {expected}")
+    pages = _versioned_pages(payload, (5, 5))
+    pages[1]["pagination"]["page"] = 1
+    result = _fetch_pages(pages)
+    _check(result == ([], ["Data API page 2 pagination changed; embedded records are the fallback"], None), "invalid pagination discards the run version and retains fallback")
+    pages = _versioned_pages(payload, (5, 5))
+    pages[0]["data"] = pages[1]["data"] = payload["data"][:1]
+    result = _fetch_pages(pages)
+    _check(result[0] == [] and result[2:] == (None,), "duplicate-only pages leave no version after deduplication")
 
 
 def _check_page_readings(page: str, page_variants: list[fetch.EffortVariant]) -> None:
@@ -114,7 +180,7 @@ def _check_precision(page_variants: list[fetch.EffortVariant], api_variants: lis
     )
 
 
-def _check_joined_efforts(page: str, api_payload: dict[str, Any], *, api_astra: bool = True) -> fetch.DiscoveryRun:
+def _effort_client(page: str, api_payload: dict[str, Any]) -> httpx.Client:
     rows = [
         *_LEADERBOARD_ROWS[:40],
         ("GPT-6.2 Astra (max)", "1M", "OpenAI", "62", "$4.00", "gpt-6-2-astra"),
@@ -135,16 +201,22 @@ def _check_joined_efforts(page: str, api_payload: dict[str, Any], *, api_astra: 
             return httpx.Response(200, text=page)
         return httpx.Response(404, text="not found")
 
-    codex = (
-        *_CODEX_LIST,
-        ("gpt-6.2-astra", "list", (*_EFFORTS, "ultra")),
-        ("gpt-6.2-sol", "list", (*_EFFORTS, "ultra")),
-    )
+    return httpx.Client(transport=httpx.MockTransport(handler))
+
+
+_CODEX_EFFORT_LIST = (
+    *_CODEX_LIST,
+    ("gpt-6.2-astra", "list", (*_EFFORTS, "ultra")),
+    ("gpt-6.2-sol", "list", (*_EFFORTS, "ultra")),
+)
+
+
+def _check_joined_efforts(page: str, api_payload: dict[str, Any], *, api_astra: bool = True) -> fetch.DiscoveryRun:
     with (
         tempfile.TemporaryDirectory() as tmp,
-        httpx.Client(transport=httpx.MockTransport(handler)) as client,
+        _effort_client(page, api_payload) as client,
     ):
-        run = fetch.discover_readings(client, _context(Path(tmp), codex=codex), catalog_models={}, api_key="fixture-key")
+        run = fetch.discover_readings(client, _context(Path(tmp), codex=_CODEX_EFFORT_LIST), catalog_models={}, api_key="fixture-key")
     _check_joined_results(run, api_astra)
     return run
 
@@ -265,6 +337,63 @@ def _check_changed_shape(api_payload: dict[str, Any]) -> None:
     )
 
 
+def _assert_version_run(state: RealShapeState, result: dict[str, Any], version: float | None, advisory: str) -> None:
+    """Compare version-specific notices while allowing unrelated source notes.
+
+    Check both channels for exactly one notice on a transition and zero
+    notices on a baseline or repeat.
+    """
+    versions = state.rows(base.AGENT_ROLE_BINDING_NAMESPACE, TABLE_MODEL_CAPABILITY_REFRESH_RUN)
+    run_row = next(row for row in versions if row["id"] == result["run_id"])
+    _check(
+        (result["intelligence_index_version"], run_row["status"], run_row.get("intelligence_index_version")) == (version, "completed", version),
+        f"terminal result and completed row retain Index version {version}",
+    )
+    prefix = "Artificial Analysis Intelligence Index version "
+    expected = [prefix + advisory] if advisory else []
+    _check([part for part in result["advisories"] if part.startswith(prefix)] == expected, f"terminal Index advisory for {version}: {advisory!r}")
+    _check([part for part in str(run_row["note"]).split("; ") if part.startswith(prefix)] == expected, f"run note Index advisory for {version}: {advisory!r}")
+    cell = _cell(state, "gpt-6.2-astra", "medium")
+    _check((cell["capability_score"], cell["cost_per_task_usd"], cell["acceptance"]) == (57, 1.6177, CELL_ACCEPTANCE_ACCEPTED), "refresh retains the measured score and cost")
+    _check(cell["last_refresh_run_id"] == result["run_id"], "the current refresh reconciles the measured cell")
+
+
+def _check_version_refresh(page: str, payload: dict[str, Any], home: Path) -> None:
+    state = RealShapeState()
+    # The leaderboard medium-effort row is unscored. Exercise renewal of a
+    # previously accepted cell with the API and detail page pair.
+    _preload(state, "gpt-6.2-astra", "medium", score=56, cost=1.61)
+    context = _context(home, codex=_CODEX_EFFORT_LIST)
+    ordered = state.query_ordered
+
+    def unavailable(namespace: str, query: dict[str, Any]) -> dict[str, Any]:
+        if query["table"] == TABLE_MODEL_CAPABILITY_REFRESH_RUN:
+            raise RuntimeError("fixture history unavailable")
+        return ordered(namespace, query)
+
+    # One state keeps the known version before an unknown run available for
+    # comparison. The final run makes only the advisory query unavailable.
+    cases = (
+        (5.0, ""),
+        (5.0, ""),
+        (None, "unknown for usable Data API variants."),
+        (5.1, "changed from 5.0 to 5.1."),
+        (5.1, ""),
+        (1e40, "changed from 5.1 to 1e+40."),
+        (1e-50, "changed from 1e+40 to 1e-50."),
+        (5.2, "comparison unavailable (fixture history unavailable)."),
+    )
+    for index, (version, advisory) in enumerate(cases):
+        body = payload if version is None else {**payload, "intelligence_index_version": version}
+        with (
+            _effort_client(page, body) as client,
+            patch.object(verbs, "run_process", context.run),
+            patch.object(state, "query_ordered", side_effect=unavailable if index == len(cases) - 1 else ordered),
+        ):
+            result = verbs.refresh_model_capability_catalog(base._typed(state), trigger="manual", client=client, codex_binary=context.codex_binary, home=home, api_key="fixture-key")
+        _assert_version_run(state, result, version, advisory)
+
+
 def test_measured_api_and_embedded_efforts() -> None:
     page, api_payload, page_variants, api_variants = _check_measured_fixture()
     _check_api_readings(api_payload, api_variants)
@@ -278,6 +407,9 @@ def test_measured_api_and_embedded_efforts() -> None:
     _check_store_conflict(run)
     _check_absence(run)
     _check_changed_shape(api_payload)
+    _check_page_versions(api_payload, api_variants)
+    with tempfile.TemporaryDirectory() as tmp:
+        _check_version_refresh(page, api_payload, Path(tmp))
 
 
 def _conflicting_page_handler(page: str, altered: str, rows: list[tuple[str, ...]]) -> Any:

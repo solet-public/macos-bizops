@@ -15,22 +15,25 @@ import time
 from pathlib import Path
 from typing import cast
 
+from .adapter_protocol import OperationResult
 from .colour_census import COLOUR_OUTSIDE_LAUNCHAGENT, colour_command_suffix, colour_pids, read_process_rows, recovery_command
 from .errors import AdapterError, AdapterProtocolError, ManagerError, StateConflictError
 from .existing_install_adapters import ATTEST_PROCESS_KEY, KNOWLEDGE_SEARCH_PROCESS_KEY
 from .existing_install_doctor_probe import DoctorProbe, artifact_check, artifact_facts, check, not_applicable, operation_by_ref, probe_status, unbound_reason, unknown, verdict
 from .existing_solet_diagnostics import DiagnosticCheck, DiagnosticStatus
 from .launch_topology import LEGACY_DIRECT, MATERIALIZED_SUPERVISOR, launchagent_plist_path, parse_plist
-from .models import DoctorContractKind, JsonValue
-from .update_runtime_plan import AttestationObservation, knowledge_removed_articles, roster_plugins
+from .models import CheckpointStatus, DoctorContractKind, JsonValue
+from .update_runtime_plan import CACHE_REFRESH_REF, AttestationObservation, knowledge_removed_articles, rehosted_receipt_selection, roster_plugins
 
 __all__ = ["availability", "coding_agents", "knowledge", "launchers", "migrations", "roster", "service"]
 
 _LSTART = "%a %b %d %H:%M:%S %Y"
 
 PLUGIN_TRANSITION_REF = "existing::migration.plugin_transition"
+RECEIPT_MISSING_CHECK = "coordination_receipt_missing_loaded_copy"
+RECEIPT_REHOSTED_CHECK = "coordination_receipt_rehosted_copy"
 #: Migrations whose pending state is advisory: the prior configuration stays active and runnable.
-_ADVISORY_OPERATION_REFS = frozenset({"existing::runtime.plugin_cache_refresh", PLUGIN_TRANSITION_REF})
+_ADVISORY_OPERATION_REFS = frozenset({CACHE_REFRESH_REF, PLUGIN_TRANSITION_REF})
 
 
 # --- 9 service / router -----------------------------------------------------------------------------------
@@ -336,13 +339,35 @@ def _mirrored_artifact(probe: DoctorProbe, check_id: str, artifact_id: str, cond
 
 def coding_agents(probe: DoctorProbe, name: str) -> tuple[DiagnosticCheck, ...]:
     del name
-    operation = operation_by_ref(probe, "existing::runtime.plugin_cache_refresh")
+    operation = operation_by_ref(probe, CACHE_REFRESH_REF)
     result = None if operation is None else probe.results.get(operation.operation_id)
     if result is None:
         cache = unknown("plugin_cache_current", "No plugin-cache probe ran under this contract.", "existing_probe:existing::runtime.plugin_cache_refresh", reason=unbound_reason(probe))
     else:
         cache = check("plugin_cache_current", probe_status(result), "Coding-agent plugin cache against the tree (empty diff = current).", "existing_probe:existing::runtime.plugin_cache_refresh", reason=result.error_kind or "plugin_cache_stale", repair="refresh_plugin_cache", observed=result.checkpoint_status.value)
-    return (cache, _mirrored_artifact(probe, "user_claude_md_section", "user_claude_md_section", "user_claude_md_artifact"), _stale_processes(probe))
+    specific = _rehosted_receipt_check(result, probe.record.name, probe.target)
+    return (cache, *specific, _mirrored_artifact(probe, "user_claude_md_section", "user_claude_md_section", "user_claude_md_artifact"), _stale_processes(probe))
+
+
+def _rehosted_receipt_check(result: OperationResult | None, name: str, target: Path) -> tuple[DiagnosticCheck, ...]:
+    if result is None:
+        return ()
+    try:
+        selection = rehosted_receipt_selection(result, name, target)
+    except AdapterProtocolError:
+        return ()
+    if selection is None:
+        return ()
+    selected = selection["selected_selector"]
+    configured = f"coordination-hooks@{name.replace('_', '-')}"
+    prefix = f"Claude did not load {configured}. It loaded {selected}."
+    if result.checkpoint_status is CheckpointStatus.PENDING:
+        check_id = RECEIPT_MISSING_CHECK
+        summary = f"Blocking. {prefix} Preview receipt repair with `solet-manager repair-coordination-receipt {name} --dry-run`."
+    else:
+        check_id = RECEIPT_REHOSTED_CHECK
+        summary = f"Advisory. {prefix} The loaded copy has a current ownership receipt."
+    return (check(check_id, DiagnosticStatus.MISSING, summary, f"existing_probe:{CACHE_REFRESH_REF}", reason="claude_coordination_plugin_not_loaded", repair="refresh_plugin_cache", observed=selected, expected=configured),)
 
 
 def _stale_processes(probe: DoctorProbe) -> DiagnosticCheck:
@@ -527,5 +552,13 @@ def availability(probe: DoctorProbe, name: str) -> tuple[DiagnosticCheck, ...]:
     checks = [descriptor]
     if probe.journal is not None:
         journal = probe.journal
-        checks.append(check("active_update", DiagnosticStatus.VERIFIED, "The active update journal, as recorded.", "manager_static", observed={"operation_id": journal["operation_id"], "status": journal["status"], "attempts": len(cast(list[JsonValue], journal["attempts"])), "result": journal["result"], "source_mode": journal["source_mode"]}))
+        checks.append(
+            check(
+                "active_update",
+                DiagnosticStatus.VERIFIED,
+                "The active update journal, as recorded.",
+                "manager_static",
+                observed={"operation_id": journal["operation_id"], "status": journal["status"], "attempts": len(cast(list[JsonValue], journal["attempts"])), "result": journal["result"], "source_mode": journal["source_mode"]},
+            )
+        )
     return tuple(checks)

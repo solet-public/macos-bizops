@@ -2,24 +2,25 @@
 
 Extracted from ``PGVectorProvider`` — which had grown to the coherence-bounded
 god-class LOC limit — into pure module functions over
-``(state_service, schema_name, query params)``. The provider's
+``(connection, schema_name, query params)``. The provider's
 ``search_similar`` is now a thin delegator over :func:`run_similarity_search`.
 Keeping these as free functions (rather than a mixin) makes the query
 composition + row parsing directly unit-testable without constructing a
 provider. Identical in both pgvector twins.
 
-NOTE: :func:`run_similarity_search` issues a raw ``execute_sql`` — pre-existing
-search-path debt relocated verbatim under this decompose, NOT migrated onto a
-state-interface primitive.
+NOTE: :func:`run_similarity_search` runs its one raw statement on a connection
+from the provider's own pool (the search pool, whose session settings it needs,
+or the default pool) — pre-existing search-path debt, moved off the state
+service's ``execute_sql``, NOT migrated onto a state-interface primitive.
 """
 
 from __future__ import annotations
 
 import json
 import logging
-from typing import Any, cast
-
-from ananta.interfaces.state_service_protocol import StateServiceProtocol
+from contextlib import AbstractContextManager
+from datetime import date
+from typing import Any, Protocol, cast
 
 from .constants import (
     COLUMN_CREATED_AT,
@@ -34,20 +35,25 @@ from .constants import (
     COLUMN_NAMESPACE,
     COLUMN_UPDATED_AT,
     DELETED_FLAG_ACTIVE,
-    KEY_ACTION_STATUS,
     KEY_COUNT,
-    KEY_DATA,
-    KEY_ERROR,
     KEY_NAMESPACES_SEARCHED,
-    KEY_RECORDS,
     KEY_RESULTS,
-    STATUS_COMPLETED,
     TABLE_SUFFIX,
     DistanceMetric,
 )
 from .utils import format_vector_literal, get_distance_operator, qualified_table
 
 logger = logging.getLogger(__name__)
+
+
+class _Rows(Protocol):
+    def fetchall(self) -> list[Any]: ...
+
+
+class SearchConnection(Protocol):
+    """The one call the search makes on a psycopg connection."""
+
+    def execute(self, query: Any, params: Any, /) -> _Rows: ...
 
 
 def validate_search_params(
@@ -66,10 +72,7 @@ def validate_search_params(
         raise TypeError("All namespaces must be strings")
 
     if not isinstance(distance_metric, DistanceMetric):  # type: ignore[reportUnnecessaryIsInstance]
-        raise TypeError(
-            f"distance_metric must be DistanceMetric enum, "
-            f"got {type(distance_metric).__name__}"
-        )
+        raise TypeError(f"distance_metric must be DistanceMetric enum, got {type(distance_metric).__name__}")
 
     if not query_vector:
         raise ValueError("query_vector cannot be empty")
@@ -88,9 +91,7 @@ def build_search_query(
 ) -> tuple[str, list[Any]]:
     operator = get_distance_operator(distance_metric)
     vector_literal = format_vector_literal(query_vector)
-    table_name = qualified_table(
-        schema_name, f"{namespaces[0]}{TABLE_SUFFIX}"
-    )
+    table_name = qualified_table(schema_name, f"{namespaces[0]}{TABLE_SUFFIX}")
 
     query = (
         f"SELECT {COLUMN_ID}, {COLUMN_NAMESPACE}, {COLUMN_DIMENSION}, "
@@ -118,9 +119,7 @@ def parse_search_row(row: list[Any] | tuple[Any, ...]) -> dict[str, Any] | None:
         return None
 
     metadata_str = row[3]
-    metadata = (
-        json.loads(metadata_str) if metadata_str and isinstance(metadata_str, str) else {}
-    )
+    metadata = json.loads(metadata_str) if metadata_str and isinstance(metadata_str, str) else {}
 
     result: dict[str, Any] = {
         COLUMN_ID: row[0],
@@ -139,8 +138,13 @@ def parse_search_row(row: list[Any] | tuple[Any, ...]) -> dict[str, Any] | None:
     return result
 
 
+def _isoformat_dates(row: tuple[Any, ...]) -> list[Any]:
+    """The row with each date or datetime as ISO text, as the state service's execute_sql returned it."""
+    return [value.isoformat() if isinstance(value, date) else value for value in row]
+
+
 def run_similarity_search(
-    state_service: StateServiceProtocol,
+    connection: AbstractContextManager[SearchConnection],
     schema_name: str,
     namespaces: list[str],
     query_vector: list[float],
@@ -148,33 +152,26 @@ def run_similarity_search(
     filters: dict[str, Any] | None,
     distance_metric: DistanceMetric,
 ) -> dict[str, Any]:
-    """Search for similar vectors using pgvector distance operators."""
+    """Search for similar vectors using pgvector distance operators, on ``connection``."""
     validate_search_params(namespaces, query_vector, top_k, distance_metric)
 
     try:
         filters_summary = json.dumps(filters, sort_keys=True) if filters else "{}"
         logger.debug(
             "PGVECTOR_SEARCH namespaces=%s metric=%s top_k=%d filters=%s",
-            namespaces, distance_metric.value, top_k, filters_summary,
+            namespaces,
+            distance_metric.value,
+            top_k,
+            filters_summary,
         )
 
-        query, params = build_search_query(
-            schema_name, namespaces, query_vector, top_k, filters, distance_metric
-        )
-        sql_result = state_service.execute_sql(sql_query=query, sql_params=params)
-
-        if sql_result.get(KEY_ACTION_STATUS) != STATUS_COMPLETED:
-            error = sql_result.get(KEY_ERROR, "Unknown error")
-            raise RuntimeError(f"StateService execute_sql failed: {error}")
-
-        data = cast(dict[str, Any], sql_result.get(KEY_DATA, {}))
-        rows = cast(list[list[Any] | tuple[Any, ...]], data.get(KEY_RECORDS, []))
+        query, params = build_search_query(schema_name, namespaces, query_vector, top_k, filters, distance_metric)
+        with connection as conn:
+            rows = cast(list[tuple[Any, ...]], conn.execute(query, params).fetchall())
 
         results: list[dict[str, Any]] = []
         for row in rows:
-            if not isinstance(row, list | tuple):  # type: ignore[reportUnnecessaryIsInstance]
-                continue
-            parsed = parse_search_row(row)
+            parsed = parse_search_row(_isoformat_dates(row))
             if parsed:
                 results.append(parsed)
 

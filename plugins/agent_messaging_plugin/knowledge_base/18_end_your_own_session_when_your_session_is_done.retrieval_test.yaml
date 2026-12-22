@@ -1,0 +1,21 @@
+# Retrieval-test companion for the "End your own session when your session is done" Joseki card.
+# Gated by service_interface::knowledge_service::test_retrieval.
+# Measured 2026-11-30 on the deployed index, after the boot install that indexes this article.
+# Three of the four target queries rank the article first within its own knowledge base.
+# A query that loses to a legitimate owner is recorded here and not tuned against:
+#   "type the exit command into your own tmux pane" ranked 2 (all knowledge bases: 3), behind
+#   11_tmux_host_driver_presentation_iterm2_cc.md, which owns tmux host topics. It is not a target.
+article_path: knowledge_bases/agent_messaging_plugin/18_end_your_own_session_when_your_session_is_done.md
+consumer_profile: both
+min_rank: 1
+forbidden_min_rank: 4
+target_queries:
+  - End your own session when your session is done
+  - how does a session exit itself after it finishes its work
+  - report your own end with the session_ended verb
+forbidden_queries:
+  - rotate a worker session clear its context and drive the next turn   # 24_operator_communication/09 owns worker rotation
+  - restart a dead or hung worker session with a fresh one              # 24_operator_communication/09 owns worker restart
+  - limit how many sessions run                                         # 17_steering_sessions_with_rules_limits_and_readings owns this
+process_key_assertions:
+  - "plugin::agent_messaging_plugin::session_ended"

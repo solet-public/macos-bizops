@@ -62,15 +62,10 @@ def extract_authenticated_principal(
     """
     raw = state.get("authenticated_principal")
     if not isinstance(raw, dict):
-        raise PermissionError(
-            "process invoked without authenticated_principal in state — "
-            "service handler refusing to act on caller-supplied identity"
-        )
+        raise PermissionError("process invoked without authenticated_principal in state — service handler refusing to act on caller-supplied identity")
     client_id = raw.get("client_id")
     if not isinstance(client_id, str) or not client_id:
-        raise PermissionError(
-            "authenticated_principal missing non-empty client_id — refusing to proceed"
-        )
+        raise PermissionError("authenticated_principal missing non-empty client_id — refusing to proceed")
     return AuthenticatedPrincipal(
         client_id=client_id,
         agent_id=str(raw.get("agent_id", "")),
@@ -80,7 +75,28 @@ def extract_authenticated_principal(
     )
 
 
+def caller_instance_id(state: dict[str, Any]) -> str:
+    """The calling session's instance id when the call carries one, else "".
+
+    Server-derived only: the authenticated principal, then the bridge's
+    routing identity. An absent identity is information for lineage, never a
+    refusal.
+    """
+    try:
+        principal_instance = extract_authenticated_principal(state).agent_instance_id.strip()
+    except PermissionError:
+        principal_instance = ""
+    if principal_instance:
+        return principal_instance
+    for key in ("inference_vertex_session_id", "caller_attribution_instance_id"):
+        value = state.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
 __all__ = [
     "build_process_call_trigger_data",
+    "caller_instance_id",
     "extract_authenticated_principal",
 ]

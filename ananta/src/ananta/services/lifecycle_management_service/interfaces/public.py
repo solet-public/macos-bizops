@@ -1638,7 +1638,12 @@ class LifecycleManagementAPI(ABC):
                 ),
                 "advisories": ParameterMetadata(
                     type=ParameterType.LIST,
-                    description="What the sweep kept or could not do, each with code and message and, for one folder, folder_id and path: awaiting_harvest_receipt, no_custody, identity_changed, not_a_real_directory, inspect_failed, removal_failed or row_moved.",
+                    description="What the sweep kept or could not do, each with code and message and, for one folder, folder_id and path: awaiting_harvest_receipt, no_custody, identity_changed, not_a_real_directory, inspect_failed, removal_failed, row_moved, bytes_unmeasured or age_unmeasured.",
+                    required=True,
+                ),
+                "producers": ParameterMetadata(
+                    type=ParameterType.LIST,
+                    description="Producer totals sorted by root, purpose and bound_kind. Each entry reports reclaimed (including dry-run projections) and unresolved count, bytes and oldest_age_seconds. Deferred folders are excluded.",
                     required=True,
                 ),
                 "aborted": ParameterMetadata(
@@ -1663,10 +1668,91 @@ class LifecycleManagementAPI(ABC):
 
         Returns:
             Result dict with ``candidates``, ``counts``, ``deferred``,
-            ``advisories`` and ``aborted``. Only folders whose record says they
+            ``advisories``, ``aborted`` and ``producers``. Only folders whose record says they
             are finished and harvested are removed; the sweep never looks for
             folders on disk and never decides by age. A limit below 1 is refused
             with the error code ``invalid_field``; a ``folder_id`` with no
             record is refused with the error code ``unknown_folder``.
+        """
+        ...
+
+    @service_interface_process(
+        name="walk_work_roots",
+        is_discoverable=True,
+        provider="lifecycle_management_service",
+        parameters={
+            "roots": ParameterMetadata(
+                description='The roots to walk, a list of objects {"path": absolute path of an existing real directory, "families": {name prefix: {"owner": non-blank text, "ttl_seconds": integer of at least 3600, "harvest": regenerable, evidence_copy or custody_packet, default evidence_copy}}}; "families" may be absent. A root that is not a real directory, is a symlink or is the filesystem root is an advisory (root_invalid) and the other roots are walked; a root named twice is walked once.',
+                required=True,
+                type=ParameterType.LIST,
+            ),
+            "apply": ParameterMetadata(
+                description="True closes the registered folders whose bound has ended and registers the directories of a configured family; False (the default) answers the same classes as 'would be' and writes nothing. Nothing is ever removed.",
+                required=False,
+                type=ParameterType.BOOLEAN,
+            ),
+            "budget_seconds": ParameterMetadata(
+                description="Time budget of this pass, 1 to 300 seconds, default 30. When it is spent the pass stops, answers complete false and a resume position, and the next pass continues after it.",
+                required=False,
+                type=ParameterType.INTEGER,
+            ),
+            "resume": ParameterMetadata(
+                description="The resume text a previous pass answered, to continue its walk; empty (the default) or the text of a complete walk starts a new one. Any other text is refused invalid_field.",
+                required=False,
+                type=ParameterType.STRING,
+            ),
+        },
+        return_value_schema=ReturnValueSchema(
+            description="What one pass over the roots found and did",
+            type=ParameterType.OBJECT,
+            properties={
+                "applied": ParameterMetadata(type=ParameterType.BOOLEAN, description="True when the pass was allowed to write; False for a dry run.", required=True),
+                "complete": ParameterMetadata(type=ParameterType.BOOLEAN, description="True when every directory of every valid root has been visited in this walk; False when the budget ran out and resume continues it.", required=True),
+                "resume": ParameterMetadata(type=ParameterType.STRING, description="JSON text of the walk so far (v, after, complete, cycle_started_at, cycle). Pass it back as resume.", required=True),
+                "counts": ParameterMetadata(type=ParameterType.DICT, description="Counts of THIS pass: listed, kept, ended, adopted, unresolved and bytes.", required=True),
+                "entries": ParameterMetadata(
+                    type=ParameterType.LIST,
+                    description="The walk so far (all passes since a complete one) as at most 60 entries of root, producer, class (kept, ended, adopted or unresolved), count, bytes and oldest_age_seconds, sorted by root, class and producer; the smallest of one root and class are summed into producer (other), totals exact.",
+                    required=True,
+                ),
+                "directories": ParameterMetadata(
+                    type=ParameterType.LIST,
+                    description="The directories of this pass, at most 500: path, bytes, age_seconds, class, producer, folder_id, owner and reason (empty when none).",
+                    required=True,
+                ),
+                "directories_omitted": ParameterMetadata(type=ParameterType.INTEGER, description="How many directories of this pass are beyond the 500 listed; they are still in counts and entries.", required=True),
+                "advisories": ParameterMetadata(
+                    type=ParameterType.LIST,
+                    description="What the pass could not do or measure, each with code, message and path: root_invalid, root_unreadable, directory_unreadable, bytes_unmeasured, bound_unreadable, row_moved or not_canonical.",
+                    required=True,
+                ),
+                "elapsed_seconds": ParameterMetadata(type=ParameterType.FLOAT, description="Seconds this pass took.", required=True),
+            },
+            usage_patterns=[
+                "Count what sits under the solet's work roots without writing anything (the default dry run)",
+                "Register and end the directories under the work roots on a schedule, so each has an owner and an end",
+            ],
+        ),
+        is_enabled=True,
+        error_processor_customizations=MergeErrorProcessorCustomizations(
+            retryable=False,
+        ),
+    )
+    @abstractmethod
+    def walk_work_roots(self, roots: list[dict[str, Any]], apply: bool = False, budget_seconds: int = 30, resume: str = "") -> dict[str, Any]:
+        """Walk the solet's own work roots: list the child directories, end, keep or adopt them, count the rest per producer; a dry run (the default) writes nothing.
+
+        Returns:
+            Result dict with ``applied``, ``complete``, ``resume``, ``counts``,
+            ``entries``, ``directories``, ``directories_omitted``,
+            ``advisories`` and ``elapsed_seconds``. A registered folder whose
+            bound has ended is closed (never removed: the sweep owns removal); a
+            directory of a configured family with no row is registered with an
+            owner and an end; every other unregistered directory is counted per
+            producer. Roots that are not a list of such objects, a relative
+            path, a blank prefix or owner, a ttl below 3600, an unknown harvest,
+            a budget outside 1 to 300 or a resume that is not the text this verb
+            answered are refused with the error code ``invalid_field`` before
+            anything is read.
         """
         ...

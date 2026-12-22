@@ -1,0 +1,19 @@
+{
+  "process_key": "plugin::engine_client_plugin::read_lane_receipt",
+  "display_name": "Read a lane grant receipt",
+  "description": "Read the typed receipt for effect grant E from this solet's allocation store. The parameter is grant_id. The receipt stays readable after settlement and cleanup.",
+  "embedding_description": "How can I read the typed receipt of a lane grant on the developer solet, including its workspace, pinned commit, claims and resource custody, also after the grant was settled and its workspace cleaned up?",
+  "processor_policy_category": "edge",
+  "result_processor_customizations": {
+    "action_label": "Read lane receipt",
+    "result_type": "read_lane_receipt_result",
+    "result_description": "data.receipt is the typed receipt for E. The receipt carries journal_version, supplier_id, store_id, generation, request_id, transmission_id, grant_id, repository_id, approved_https, commit, workspace_id, state, reason, claims (claim_id and state) and resources (kind, origin, state). It carries no local path, raw Git output or credential.",
+    "presentation_guidance": "Show state, reason, claims and resources.",
+    "output_action_guidance": "Use the receipt to decide whether to settle again, report a claim or ask the engine for a fresh grant."
+  },
+  "error_processor_customizations": {
+    "action_context": "The receipt is the portable record of what the journal did for one grant.",
+    "error_interpretation": "grant_unknown: this store has no journal for the grant. wrong_store: the store directory belongs to another registration. registration_pending: no store is configured. journal_unavailable: a local failure, logged on the developer host; retry later.",
+    "recovery_guidance": "Check the registration's store with read_developer_registration."
+  }
+}

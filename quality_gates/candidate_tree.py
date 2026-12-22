@@ -26,7 +26,7 @@ from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 
 _REPO_IMPORT_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_IMPORT_ROOT) not in sys.path:
@@ -165,14 +165,14 @@ def _validated_renames(renames: Sequence[Rename], scope: tuple[str, ...]) -> tup
     return tuple(sorted(normalized, key=lambda rename: (rename.old, rename.new)))
 
 
-def _git_output(repo_root: Path, arguments: Sequence[str], *, input_bytes: bytes = b"") -> bytes:
+def _git_output(repo_root: Path, arguments: Sequence[str]) -> bytes:
     result = subprocess.run(
         ["git", *arguments],
         cwd=repo_root,
         env=scrubbed_git_environment(),
         check=False,
         capture_output=True,
-        input=input_bytes,
+        input=b"",
     )
     if result.returncode != 0:
         detail = result.stderr.decode(errors="replace").strip()
@@ -245,6 +245,8 @@ def _read_batch_blob(raw: bytes, offset: int, expected_object_id: str) -> tuple[
         size = int(raw_size)
     except (UnicodeError, ValueError) as exc:
         raise CandidateGitError(f"malformed git cat-file header: {header!r}") from exc
+    if size < 0:
+        raise CandidateGitError(f"malformed git cat-file header: {header!r}")
     if returned_object_id != expected_object_id or object_type != "blob":
         raise CandidateGitError(f"git cat-file returned {header!r} for blob {expected_object_id}")
     content_start = header_end + 1
@@ -254,15 +256,44 @@ def _read_batch_blob(raw: bytes, offset: int, expected_object_id: str) -> tuple[
     return raw[content_start:content_end], content_end + 1
 
 
+_GIT_BATCH_TIMEOUT_SECONDS = 120
+
+
+def _git_batch_output(repo_root: Path, object_ids: Sequence[str]) -> bytes:
+    context = "git cat-file --batch"
+    batch = f"in {repo_root} for {len(object_ids)} blobs"
+    try:
+        # File descriptors let Git consume requests and emit responses independently.
+        with TemporaryFile() as requests, TemporaryFile() as answers, TemporaryFile() as errors:
+            requests.write("".join(f"{object_id}\n" for object_id in object_ids).encode("ascii"))
+            requests.seek(0)
+            result = subprocess.run(
+                ["git", "cat-file", "--batch"],
+                cwd=repo_root,
+                env=scrubbed_git_environment(),
+                stdin=requests,
+                stdout=answers,
+                stderr=errors,
+                check=False,
+                timeout=_GIT_BATCH_TIMEOUT_SECONDS,
+            )
+            if result.returncode != 0:
+                errors.seek(0)
+                detail = errors.read().decode(errors="replace").strip()
+                raise CandidateGitError(f"{context} exited {result.returncode} {batch}: {detail}")
+            answers.seek(0)
+            return answers.read()
+    except subprocess.TimeoutExpired as exc:
+        raise CandidateGitError(f"{context} timed out after {exc.timeout}s {batch}") from exc
+    except OSError as exc:
+        raise CandidateGitError(f"{context} failed {batch}: {exc}") from exc
+
+
 def _git_blob_contents(repo_root: Path, blobs: Sequence[_GitBlob]) -> dict[str, bytes]:
     object_ids = tuple(dict.fromkeys(blob.object_id for blob in blobs))
     if not object_ids:
         return {}
-    raw = _git_output(
-        repo_root,
-        ("cat-file", "--batch"),
-        input_bytes="".join(f"{object_id}\n" for object_id in object_ids).encode("ascii"),
-    )
+    raw = _git_batch_output(repo_root, object_ids)
     contents: dict[str, bytes] = {}
     offset = 0
     for expected_object_id in object_ids:

@@ -1,0 +1,2 @@
+# Durable accepted first-turn evidence from each native session host.
+plugins/agent_messaging_plugin/tests/accepted_turn_hosts_smoke.py

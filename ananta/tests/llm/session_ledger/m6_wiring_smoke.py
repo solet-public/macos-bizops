@@ -112,13 +112,15 @@ class _RecordingSchedulingService:
         tags: list[str] | None = None,
         state: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        self.create_calls.append({
-            "cron_expression": cron_expression,
-            "actions": actions,
-            "label": label,
-            "tags": tags,
-            "state": state,
-        })
+        self.create_calls.append(
+            {
+                "cron_expression": cron_expression,
+                "actions": actions,
+                "label": label,
+                "tags": tags,
+                "state": state,
+            }
+        )
         return {"data": {"schedule_id": "sched-summarize-fixture-001"}}
 
 
@@ -130,14 +132,10 @@ def _non_trivial_timeline(session_id: str) -> list[dict[str, object]]:
     summarizer reaches the inference path without faking it.
     """
     return [
-        {"event_type": "message", "role": "user",
-         "content_text": f"hello {session_id}"},
-        {"event_type": "message", "role": "assistant",
-         "content_text": f"hi back {session_id}"},
-        {"event_type": "message", "role": "user",
-         "content_text": f"follow-up {session_id}"},
-        {"event_type": "message", "role": "assistant",
-         "content_text": f"final answer {session_id}"},
+        {"event_type": "message", "role": "user", "content_text": f"hello {session_id}"},
+        {"event_type": "message", "role": "assistant", "content_text": f"hi back {session_id}"},
+        {"event_type": "message", "role": "user", "content_text": f"follow-up {session_id}"},
+        {"event_type": "message", "role": "assistant", "content_text": f"final answer {session_id}"},
     ]
 
 
@@ -176,7 +174,11 @@ class _RecordingRepository:
         return [dict(s) for s in self.sessions[:limit]]
 
     def get_session_timeline(
-        self, *, session_id: str, after_sequence: int, limit: int,
+        self,
+        *,
+        session_id: str,
+        after_sequence: int,
+        limit: int,
     ) -> list[dict[str, object]]:
         self.calls_get_timeline.append(session_id)
         _ = after_sequence
@@ -186,18 +188,26 @@ class _RecordingRepository:
         return _non_trivial_timeline(session_id)
 
     def find_latest_away_summary_for_session(
-        self, session_id: str,
+        self,
+        session_id: str,
     ) -> str | None:
         self.calls_find_away.append(session_id)
         return self.away_summaries.get(session_id)
 
     def mark_session_summary_text(
-        self, *, session_id: str, summary_text: str,
+        self,
+        *,
+        session_id: str,
+        summary_text: str,
+        summary_state: str | None = None,
     ) -> None:
-        self.calls_mark_trivial.append({
-            "session_id": session_id,
-            "summary_text": summary_text,
-        })
+        self.calls_mark_trivial.append(
+            {
+                "session_id": session_id,
+                "summary_text": summary_text,
+                "summary_state": summary_state,
+            }
+        )
 
 
 class _RecordingSummaryWriter:
@@ -206,16 +216,26 @@ class _RecordingSummaryWriter:
     def __init__(self) -> None:
         self.pushes: list[dict[str, Any]] = []
 
+    def fits_embedding(self, text: str) -> bool:
+        del text
+        return True
+
     def push_summary_chunk(
-        self, *, session_id: str, chunk_index: int,
-        summary_text: str, generated_by_client_id: str,
+        self,
+        *,
+        session_id: str,
+        chunk_index: int,
+        summary_text: str,
+        generated_by_client_id: str,
     ) -> dict[str, Any]:
-        self.pushes.append({
-            "session_id": session_id,
-            "chunk_index": chunk_index,
-            "summary_text": summary_text,
-            "generated_by_client_id": generated_by_client_id,
-        })
+        self.pushes.append(
+            {
+                "session_id": session_id,
+                "chunk_index": chunk_index,
+                "summary_text": summary_text,
+                "generated_by_client_id": generated_by_client_id,
+            }
+        )
         return {"summary_id": "sum-fixture", "embedding_vector_id": "ev-fixture"}
 
 
@@ -331,8 +351,7 @@ def test_summarization_vector_namespace_matches_schema() -> None:
     """The runtime VECTOR_NAMESPACE must equal the schema's SUMMARY_VECTOR_NAMESPACE."""
     _check(
         VECTOR_NAMESPACE == SUMMARY_VECTOR_NAMESPACE == "session_ledger_summary",
-        f"VECTOR_NAMESPACE ({VECTOR_NAMESPACE!r}) "
-        f"== SUMMARY_VECTOR_NAMESPACE ({SUMMARY_VECTOR_NAMESPACE!r})",
+        f"VECTOR_NAMESPACE ({VECTOR_NAMESPACE!r}) == SUMMARY_VECTOR_NAMESPACE ({SUMMARY_VECTOR_NAMESPACE!r})",
     )
 
 
@@ -408,8 +427,7 @@ def test_ensure_summarize_creates_cron_with_correct_shape() -> None:
         )
         action = call["actions"][0] if call["actions"] else {}
         _check(
-            action.get("process_key")
-            == "service_interface::session_ledger_service::summarize_quiescent_sessions",
+            action.get("process_key") == "service_interface::session_ledger_service::summarize_quiescent_sessions",
             f"action invokes summarize_quiescent_sessions (got {action.get('process_key')!r})",
         )
         _check(
@@ -512,13 +530,11 @@ def test_d8_custom_title_seed_reaches_push_summary_chunk() -> None:
 
     _check(
         repo.calls_find_away == [],
-        f"extraction path NOT consulted when a seed is present "
-        f"(got {repo.calls_find_away})",
+        f"extraction path NOT consulted when a seed is present (got {repo.calls_find_away})",
     )
     _check(
         inference.calls == [],
-        f"inference NOT invoked when a seed is present "
-        f"(got {len(inference.calls)})",
+        f"inference NOT invoked when a seed is present (got {len(inference.calls)})",
     )
     _check(
         outcome == "seeded",
@@ -526,22 +542,17 @@ def test_d8_custom_title_seed_reaches_push_summary_chunk() -> None:
     )
     _check(
         len(writer.pushes) == 1,
-        f"push_summary_chunk fired exactly once on the seed "
-        f"(got {len(writer.pushes)})",
+        f"push_summary_chunk fired exactly once on the seed (got {len(writer.pushes)})",
     )
     if writer.pushes:
         push = writer.pushes[0]
         _check(
-            push["summary_text"]
-            == "M6 wiring slice (operator-set custom title)",
-            f"push carries the existing seed text verbatim "
-            f"(got {push['summary_text']!r})",
+            push["summary_text"] == "M6 wiring slice (operator-set custom title)",
+            f"push carries the existing seed text verbatim (got {push['summary_text']!r})",
         )
         _check(
-            push["generated_by_client_id"]
-            == "internal:auto_summarize:custom_title_seed",
-            f"seed path uses custom_title_seed discriminator "
-            f"(got {push['generated_by_client_id']!r})",
+            push["generated_by_client_id"] == "internal:auto_summarize:custom_title_seed",
+            f"seed path uses custom_title_seed discriminator (got {push['generated_by_client_id']!r})",
         )
 
 
@@ -579,13 +590,11 @@ def test_d8_trivial_sentinel_is_not_treated_as_a_seed() -> None:
 
     _check(
         writer.pushes == [],
-        f"trivial sentinel NOT pushed back through embedding "
-        f"(got {writer.pushes})",
+        f"trivial sentinel NOT pushed back through embedding (got {writer.pushes})",
     )
     _check(
         outcome == "marked_trivial",
-        f"trivial-sentinel row with an empty timeline is (idempotently) re-marked "
-        f"marked_trivial, NOT treated as a seed (got {outcome!r})",
+        f"trivial-sentinel row with an empty timeline is (idempotently) re-marked marked_trivial, NOT treated as a seed (got {outcome!r})",
     )
 
 
@@ -604,15 +613,13 @@ def test_d8_inference_path_uses_inferred_discriminator() -> None:
         summary_writer=writer,
     )
     outcome = service._summarize_one_session(
-        "les-cc-infer-disc-001", existing_summary_text=None, source_kind=None,
+        "les-cc-infer-disc-001",
+        existing_summary_text=None,
+        source_kind=None,
     )
     _check(
-        outcome == "inferred"
-        and len(writer.pushes) == 1
-        and writer.pushes[0]["generated_by_client_id"]
-        == "internal:auto_summarize:inferred",
-        f"inference path returns 'inferred' and uses the inferred discriminator "
-        f"(got {outcome!r}, {writer.pushes})",
+        outcome == "inferred" and len(writer.pushes) == 1 and writer.pushes[0]["generated_by_client_id"] == "internal:auto_summarize:inferred",
+        f"inference path returns 'inferred' and uses the inferred discriminator (got {outcome!r}, {writer.pushes})",
     )
 
 
@@ -633,18 +640,18 @@ def test_d8_away_summary_extraction_skips_inference() -> None:
         summary_writer=writer,
     )
     outcome = service._summarize_one_session(
-        "les-cc-with-recap", existing_summary_text=None, source_kind=None,
+        "les-cc-with-recap",
+        existing_summary_text=None,
+        source_kind=None,
     )
 
     _check(
         repo.calls_find_away == ["les-cc-with-recap"],
-        f"find_latest_away_summary_for_session called once "
-        f"(got {repo.calls_find_away})",
+        f"find_latest_away_summary_for_session called once (got {repo.calls_find_away})",
     )
     _check(
         repo.calls_get_timeline == [],
-        f"get_session_timeline NOT called when away_summary present "
-        f"(got {repo.calls_get_timeline})",
+        f"get_session_timeline NOT called when away_summary present (got {repo.calls_get_timeline})",
     )
     _check(
         inference.calls == [],
@@ -659,10 +666,8 @@ def test_d8_away_summary_extraction_skips_inference() -> None:
         f"push uses trimmed away_summary recap (got {writer.pushes})",
     )
     _check(
-        writer.pushes[0]["generated_by_client_id"]
-        == "internal:auto_summarize:extracted_away_summary",
-        f"extraction path tagged with extracted_away_summary discriminator "
-        f"(got {writer.pushes[0]['generated_by_client_id']!r})",
+        writer.pushes[0]["generated_by_client_id"] == "internal:auto_summarize:extracted_away_summary",
+        f"extraction path tagged with extracted_away_summary discriminator (got {writer.pushes[0]['generated_by_client_id']!r})",
     )
 
 
@@ -679,18 +684,18 @@ def test_d8_no_away_summary_falls_back_to_inference() -> None:
         summary_writer=writer,
     )
     outcome = service._summarize_one_session(
-        "les-cc-no-recap", existing_summary_text=None, source_kind=None,
+        "les-cc-no-recap",
+        existing_summary_text=None,
+        source_kind=None,
     )
 
     _check(
         repo.calls_find_away == ["les-cc-no-recap"],
-        f"extraction attempted before inference "
-        f"(got {repo.calls_find_away})",
+        f"extraction attempted before inference (got {repo.calls_find_away})",
     )
     _check(
         len(inference.calls) == 1,
-        f"inference fallback invoked exactly once "
-        f"(got {len(inference.calls)})",
+        f"inference fallback invoked exactly once (got {len(inference.calls)})",
     )
     _check(
         outcome == "inferred",
@@ -718,8 +723,7 @@ def test_d8_trivial_session_marked_and_skipped() -> None:
         sessions=[{"id": "les-trivial"}],
         timelines={
             "les-trivial": [
-                {"event_type": "message", "role": "user",
-                 "content_text": "just a single message"},
+                {"event_type": "message", "role": "user", "content_text": "just a single message"},
             ],
         },
     )
@@ -731,29 +735,26 @@ def test_d8_trivial_session_marked_and_skipped() -> None:
         summary_writer=writer,
     )
     outcome = service._summarize_one_session(
-        "les-trivial", existing_summary_text=None, source_kind=None,
+        "les-trivial",
+        existing_summary_text=None,
+        source_kind=None,
     )
 
     _check(
         inference.calls == [],
-        f"inference NOT invoked on trivial session "
-        f"(got {len(inference.calls)})",
+        f"inference NOT invoked on trivial session (got {len(inference.calls)})",
     )
     _check(
         writer.pushes == [],
-        f"no summary chunk pushed for trivial session "
-        f"(got {writer.pushes})",
+        f"no summary chunk pushed for trivial session (got {writer.pushes})",
     )
     _check(
         outcome == "marked_trivial",
         f"trivial outcome distinct from summarized/skipped (got {outcome!r})",
     )
     _check(
-        len(repo.calls_mark_trivial) == 1
-        and repo.calls_mark_trivial[0]["session_id"] == "les-trivial"
-        and "trivial" in repo.calls_mark_trivial[0]["summary_text"].lower(),
-        f"mark_session_summary_text called with trivial sentinel "
-        f"(got {repo.calls_mark_trivial})",
+        len(repo.calls_mark_trivial) == 1 and repo.calls_mark_trivial[0]["session_id"] == "les-trivial" and "trivial" in repo.calls_mark_trivial[0]["summary_text"].lower(),
+        f"mark_session_summary_text called with trivial sentinel (got {repo.calls_mark_trivial})",
     )
 
 
@@ -778,7 +779,9 @@ def test_d8_zero_assistant_turns_also_trivial() -> None:
         summary_writer=writer,
     )
     outcome = service._summarize_one_session(
-        "les-no-assistant", existing_summary_text=None, source_kind=None,
+        "les-no-assistant",
+        existing_summary_text=None,
+        source_kind=None,
     )
     _check(
         outcome == "marked_trivial",
@@ -806,25 +809,26 @@ def test_d8_codex_session_falls_back_to_inference() -> None:
         summary_writer=writer,
     )
     outcome_a = service._summarize_one_session(
-        "les-codex-001", existing_summary_text=None, source_kind=None,
+        "les-codex-001",
+        existing_summary_text=None,
+        source_kind=None,
     )
     outcome_b = service._summarize_one_session(
-        "les-agentmsg-001", existing_summary_text=None, source_kind=None,
+        "les-agentmsg-001",
+        existing_summary_text=None,
+        source_kind=None,
     )
     _check(
         repo.calls_find_away == ["les-codex-001", "les-agentmsg-001"],
-        f"extraction attempted for both non-claude-code sessions "
-        f"(got {repo.calls_find_away})",
+        f"extraction attempted for both non-claude-code sessions (got {repo.calls_find_away})",
     )
     _check(
         len(inference.calls) == 2,
-        f"inference fallback invoked for each codex / agent_messaging session "
-        f"(got {len(inference.calls)})",
+        f"inference fallback invoked for each codex / agent_messaging session (got {len(inference.calls)})",
     )
     _check(
         outcome_a == "inferred" and outcome_b == "inferred",
-        f"both sessions return 'inferred' via synchronous inference fallback "
-        f"(got {outcome_a!r}, {outcome_b!r})",
+        f"both sessions return 'inferred' via synchronous inference fallback (got {outcome_a!r}, {outcome_b!r})",
     )
 
 
@@ -880,22 +884,29 @@ def test_d8_quiescent_filter_still_summary_null_only() -> None:
 
     def _cand(sid: str, summary_text: str | None) -> dict[str, object]:
         return {
-            "id": sid, "source_id": "src-1", "summary_text": summary_text,
+            "id": sid,
+            "source_id": "src-1",
+            "summary_text": summary_text,
             "last_event_at": "2026-06-01T00:00:00",
-            "canonical_external_session_id": None, "is_deleted": 0,
+            "canonical_external_session_id": None,
+            "is_deleted": 0,
         }
 
     stub2 = StubStateService()
     repo2 = SessionLedgerRepository(stub2)  # type: ignore[arg-type]
     stub2.add_select_response(
-        "session_ledger__session", [_cand("les-clean", None), _cand("les-from-d8", sentinel)],
+        "session_ledger__session",
+        [_cand("les-clean", None), _cand("les-from-d8", sentinel)],
     )
     stub2.add_select_response("session_ledger__summary", [])
     stub2.add_select_response(
-        "session_ledger__source", [{"id": "src-1", "source_kind": "codex_local", "is_deleted": 0}],
+        "session_ledger__source",
+        [{"id": "src-1", "source_kind": "codex_local", "is_deleted": 0}],
     )
     rows = repo2.list_quiescent_sessions(
-        quiescence_minutes=10, limit=5, trivial_sentinel=sentinel,
+        quiescence_minutes=10,
+        limit=5,
+        trivial_sentinel=sentinel,
     )
     ids = {str(r["id"]) for r in rows}
     _check(
@@ -919,10 +930,10 @@ def test_d8_quiescent_filter_still_summary_null_only() -> None:
 def test_assemble_transcript_honors_max_chars_and_skips_null() -> None:
     events = [
         {"role": "user", "content_text": "first user message"},
-        {"role": "tool", "content_text": "TOOL NOISE excluded"},        # non-conversation
-        {"role": "system", "content_text": "SYSTEM NOISE excluded"},    # non-conversation
+        {"role": "tool", "content_text": "TOOL NOISE excluded"},  # non-conversation
+        {"role": "system", "content_text": "SYSTEM NOISE excluded"},  # non-conversation
         {"role": "assistant", "content_text": None},  # blobbed
-        {"role": "assistant", "content_text": ""},     # empty
+        {"role": "assistant", "content_text": ""},  # empty
         {"role": "user", "content_text": "second user message"},
         {"content_text": "NULL ROLE NOISE excluded"},  # no role -> excluded
     ]
@@ -941,8 +952,7 @@ def test_assemble_transcript_honors_max_chars_and_skips_null() -> None:
     )
     _check(
         "NOISE" not in out,
-        "non-conversation roles (tool/system/null) excluded from transcript "
-        "(operator 2026-06-30: only user/assistant)",
+        "non-conversation roles (tool/system/null) excluded from transcript (operator 2026-06-30: only user/assistant)",
     )
 
     bounded = _assemble_transcript(events, 20)  # too small for both lines
@@ -954,6 +964,7 @@ def test_assemble_transcript_honors_max_chars_and_skips_null() -> None:
 
 def test_starting_actions_present_in_both_profiles() -> None:
     import yaml  # noqa: PLC0415
+
     process_key = "service_interface::session_ledger_service::ensure_periodic_summarize_schedule"
     # ORIGIN-ONLY LEG — identical shape and identical reason to the same guard in
     # ensure_periodic_poll_smoke: `initialization/` is absent from the seed
@@ -1012,13 +1023,11 @@ def test_persist_summary_issues_insert_plus_denormalize_update() -> None:
     session_updates = [u for u in stub.updates if u.table == TABLE_SESSION]
     _check(
         len(summary_writes) == 1,
-        f"persist_summary issues exactly one write_state into __summary "
-        f"(got {len(summary_writes)})",
+        f"persist_summary issues exactly one write_state into __summary (got {len(summary_writes)})",
     )
     _check(
         len(session_updates) == 1,
-        f"persist_summary issues exactly one denorm update_state on __session "
-        f"(got {len(session_updates)})",
+        f"persist_summary issues exactly one denorm update_state on __session (got {len(session_updates)})",
     )
     if summary_writes:
         rec = summary_writes[0].record
@@ -1038,21 +1047,13 @@ def test_kb_stubs_present() -> None:
         "summarize_quiescent_sessions.json",
         "ensure_periodic_summarize_schedule.json",
     ):
-        stub_path = (
-            REPO_ROOT
-            / "ananta"
-            / "knowledge_base"
-            / "processes"
-            / "session_ledger_service"
-            / name
-        )
+        stub_path = REPO_ROOT / "ananta" / "knowledge_base" / "processes" / "session_ledger_service" / name
         _check(stub_path.is_file(), f"KB stub exists: {name}")
         if stub_path.is_file():
             import json  # noqa: PLC0415
+
             body = json.loads(stub_path.read_text())
-            expected_key = (
-                f"service_interface::session_ledger_service::{name[:-len('.json')]}"
-            )
+            expected_key = f"service_interface::session_ledger_service::{name[: -len('.json')]}"
             _check(
                 body.get("process_key") == expected_key,
                 f"KB stub {name} process_key matches",

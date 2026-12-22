@@ -1,0 +1,6 @@
+# Coordination-hooks version | SHA-256 | state | review | note
+0.9.3 | 8afba71c619a5626e7a28f4b098f142c13d93c075c3debd8b67fa1012235e56c | bound | none | published as r73 release-2026-11-12-9af3e784b494 = source commit f217b1ee7, git tree 930dc2dfdc2ea93178e33b5f37fe86f4c278f7ce; r72 release-2026-11-07-d7b0fcc9b15c (source commit 7886e82d2, tree f692157962de1d2756a7821fdf2d221630f29058) carried other bytes under this version
+0.10.1 | a286425d8147e2b0472d73afe8ee1df52029d50f5c637bce6e2e6562729673f5 | bound | none | published as r74 release-2026-11-22-1d54a6a27a66 = source commit 79eb518f0, git tree 340cc25b932ec19c4501b6f5844b83d577515902
+0.10.1 | 25366047126754ca373a6e5f082979a7a685b0abd3ec9e25b86094d40ffd8209 | drift | none | UNPUBLISHED: hook commits after r74 (49905982a, f01283975, 5717186fa, 2026-11-26) changed the hooks with no bump; the next release needs a plugin.json bump (a shipped change under rul_af7c73e3)
+0.10.4 | 9b8590518fe3cc82d97d91147084da841a40e85830905ac7c521fd729f09ff21 | bound | none | Bind Route B SessionStart host fitting, overflow warnings, and guarded legacy Unicode handling.
+0.10.6 | 7521a4de385f786e867476e9dfcd4748342b2f693f62db2f5fa897234f61add0 | bound | uev_004b19a2d0f047cdbcb2316ab1a45290 | Authoring-scope corporate documentation review; frozen candidate requires separate review.

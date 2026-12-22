@@ -627,6 +627,7 @@ def _initialize_schemas(orch: Any) -> None:
         build_session_ledger_event_embeddings_schema,
     )
     from ananta.services.discovery_service import get_discovery_schema_definitions
+    from ananta.services.memory_service.actr.vector_schema import build_memory_vectors_schema
     from ananta.services.schema_manager import SchemaManager
 
     # CRITICAL: Initialize core schemas FIRST (required by framework and plugins)
@@ -660,6 +661,9 @@ def _initialize_schemas(orch: Any) -> None:
         # Owned here (not in get_all_core_schemas) because the dimension is
         # only knowable once the embedding binding is resolved.
         all_schemas.append(build_session_ledger_event_embeddings_schema(embedding_dimensions))
+        # Memory vector store (prb_dc3ccd84): the same dimension types its
+        # vector(N) column so its partial HNSW index can build.
+        all_schemas.append(build_memory_vectors_schema(embedding_dimensions))
     except Exception as e:
         logger.error(f"Failed to get discovery schemas: {e}", exc_info=True)
         raise  # Discovery schemas are also critical
@@ -1751,6 +1755,7 @@ def _init_session_ledger_service(orch: Any) -> None:
     ``default_pulling_root_uri`` and stay operator-bridge-driven.
     """
     from ananta.services.session_ledger_service import SessionLedgerService
+    from ananta.services.session_ledger_service.periodic_flow_token_close import run_at_boot
 
     # M6 services are optional — cloud profiles can skip embedding / vector
     # bindings and still get M1-M5 surface. ``SummaryWriter`` fails closed
@@ -1785,6 +1790,7 @@ def _init_session_ledger_service(orch: Any) -> None:
     orch.session_ledger_service = service
 
     _auto_register_declared_pulling_sources(service)
+    run_at_boot(orch.state_service)
 
     logger.debug("✅ session_ledger_service initialized")
 

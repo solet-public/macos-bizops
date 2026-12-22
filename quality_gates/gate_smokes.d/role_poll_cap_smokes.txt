@@ -1,0 +1,6 @@
+# prb_0bdd490f (chg_1cc06655, upl_b0bc5791d248425480236c1d62fccbf3): the role-message poll filters the
+# re-emit cap in its query and reads through an index shaped like it; a confirm never counts past the cap.
+# All three run offline against in-memory state services.
+ananta/tests/llm/agent_messaging/role_drain_poll_cost_smoke.py
+ananta/tests/llm/agent_messaging/role_drain_query_shape_smoke.py
+ananta/tests/llm/agent_messaging/role_confirm_cap_smoke.py

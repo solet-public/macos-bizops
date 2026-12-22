@@ -61,10 +61,11 @@ from solet_cli.tests._step5_support import (  # noqa: E402
 
 
 def _previous_template_digests(template: str) -> list[str]:
-    """The manifest keeps the digest a launcher had before the unnamed-launch default."""
+    """Keep digests from before the unnamed-launch default and the preserved launch directory."""
     if template not in _UNNAMED_LAUNCH_DEFAULT_HUNKS:
         return []
-    return [digest_of(_before_unnamed_launch_default(template, template_bytes(template)))]
+    with_cd = _before_launch_directory_stays(template, template_bytes(template))
+    return [digest_of(_before_unnamed_launch_default(template, with_cd)), digest_of(with_cd)]
 
 
 def retirement_artifacts() -> list[dict[str, Any]]:
@@ -181,6 +182,21 @@ _UNNAMED_LAUNCH_DEFAULT_HUNKS: dict[str, tuple[tuple[str, str], ...]] = {
 }
 
 
+_LAUNCH_DIRECTORY_STAYS_HUNK = (
+    '# The session stays in the folder the user launched from. Record it for the\n# bridges; clone-owned files are reached by absolute path, never by cd.\nexport SOLET_LAUNCH_DIRECTORY="$PWD"\n',
+    '# Capture the user\'s folder before entering the clone for project settings.\nexport SOLET_LAUNCH_DIRECTORY="$PWD"\ncd {{CLONE_DIR_ZSH}} || exit 1\n',
+)
+
+
+def _before_launch_directory_stays(name: str, content: bytes) -> bytes:
+    """Restore the launcher text that changed into the clone."""
+    if name not in _UNNAMED_LAUNCH_DEFAULT_HUNKS:
+        return content
+    current, before = _LAUNCH_DIRECTORY_STAYS_HUNK
+    assert current.encode() in content, f"{name}: launcher text changed; update the launch-directory hunk"
+    return content.replace(current.encode(), before.encode(), 1)
+
+
 def _before_unnamed_launch_default(name: str, content: bytes) -> bytes:
     """Restore the base launcher text the unnamed-launch default replaced."""
     for current, base in _UNNAMED_LAUNCH_DEFAULT_HUNKS.get(name, ()):
@@ -198,7 +214,7 @@ def _legacy_controller_template(name: str) -> bytes:
     if name == "fleet_functions.zsh.template":
         content = (_ROOT / "plugins/github_midwife_plugin/tests/fixtures/fleet_functions_before_controller_retirement.zsh").read_bytes()
     else:
-        content = _before_unnamed_launch_default(name, template_bytes(name))
+        content = _before_unnamed_launch_default(name, _before_launch_directory_stays(name, template_bytes(name)))
     if name == "claude_launcher.template":
         content = content.replace(b"(the quality gate path)", b"(the Git-Controller gate path)", 1)
         comment = (

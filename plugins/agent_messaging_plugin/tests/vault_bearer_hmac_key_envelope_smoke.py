@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Unit smoke for the vault-read envelope bug (Dax Part 36 §36.2) —
-``agent_messaging_plugin.plugin._vault_retrieve_value`` and its caller
+``ananta.services.vault_service.retrieved_value.retrieved_value`` and its caller
 ``_load_or_create_bearer_hmac_key``.
 
 The bug: ``_load_or_create_bearer_hmac_key`` used to key its hit-branch on
@@ -35,12 +35,15 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 sys.path.insert(0, str(REPO_ROOT / "plugins" / "agent_messaging_plugin" / "src"))
 
+from ananta.services.vault_service.retrieved_value import (  # noqa: E402
+    VaultEnvelopeError,
+    retrieved_value,
+)
+
 from agent_messaging_plugin.plugin import (  # noqa: E402
     _BEARER_HMAC_KEY_VAULT_NAME,
     HMAC_KEY_BYTE_LENGTH,
-    VaultEnvelopeError,
     _load_or_create_bearer_hmac_key,
-    _vault_retrieve_value,
 )
 
 _passed = 0
@@ -88,8 +91,11 @@ class _FakeVault:
         }
 
     def store(
-        self, key: str, value: str,
-        tags: list[str] | None = None, metadata: dict[str, str] | None = None,
+        self,
+        key: str,
+        value: str,
+        tags: list[str] | None = None,
+        metadata: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         self._store[key] = value
         self.store_calls.append((key, value))
@@ -128,9 +134,12 @@ class _VaultErrorEnvelope:
             "data": {},
             "actions": [],
             "error": {
-                "type": "VaultError", "code": "ENCRYPTION_FAILED",
-                "message": "Keychain unavailable", "details": {},
-                "severity": "error", "timestamp": "2026-08-10T00:00:00+00:00",
+                "type": "VaultError",
+                "code": "ENCRYPTION_FAILED",
+                "message": "Keychain unavailable",
+                "details": {},
+                "severity": "error",
+                "timestamp": "2026-08-10T00:00:00+00:00",
             },
         }
 
@@ -141,7 +150,7 @@ class _VaultErrorEnvelope:
 def test_vault_retrieve_value_hit() -> None:
     vault = _FakeVault(existing={"k": "the-value"})
     _check(
-        _vault_retrieve_value(vault, "k") == "the-value",
+        retrieved_value(vault, "k") == "the-value",
         "a well-formed hit (action_status='completed', data.value present) returns the value",
     )
 
@@ -149,7 +158,7 @@ def test_vault_retrieve_value_hit() -> None:
 def test_vault_retrieve_value_miss() -> None:
     vault = _FakeVault()
     _check(
-        _vault_retrieve_value(vault, "missing-key") is None,
+        retrieved_value(vault, "missing-key") is None,
         "a well-formed miss (action_status='completed', data.found=False) returns None",
     )
 
@@ -157,26 +166,24 @@ def test_vault_retrieve_value_miss() -> None:
 def test_vault_retrieve_value_raises_on_imagined_status_envelope() -> None:
     raised = False
     try:
-        _vault_retrieve_value(_ImaginedStatusVault(), "k")
+        retrieved_value(_ImaginedStatusVault(), "k")
     except VaultEnvelopeError:
         raised = True
     _check(
         raised,
-        "the imagined {'status': 'success'} shape (no action_status key) is "
-        "NOT a recognized completed envelope -- raises loud, never reads as a hit or a miss",
+        "the imagined {'status': 'success'} shape (no action_status key) is NOT a recognized completed envelope -- raises loud, never reads as a hit or a miss",
     )
 
 
 def test_vault_retrieve_value_raises_on_real_vault_error() -> None:
     raised = False
     try:
-        _vault_retrieve_value(_VaultErrorEnvelope(), "k")
+        retrieved_value(_VaultErrorEnvelope(), "k")
     except VaultEnvelopeError:
         raised = True
     _check(
         raised,
-        "action_status='error' (a real vault error, e.g. keychain unavailable) "
-        "raises loud -- never silently reads as 'key absent'",
+        "action_status='error' (a real vault error, e.g. keychain unavailable) raises loud -- never silently reads as 'key absent'",
     )
 
 

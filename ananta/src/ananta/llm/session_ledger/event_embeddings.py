@@ -26,6 +26,16 @@ grammar cannot reach a JSON subfield, so that exclusion happens here in
 Python (:func:`is_embeddable_event`). Codex ``worklog`` messages share the
 same storage shape but are user-visible activity narration, not internal
 thinking, so they stay embeddable.
+
+Injected boilerplate stays out of the index (prb_9046eec0). A Claude
+user line the vendor itself declares injected is stored with
+``content_json={"subtype": "vendor_injected", ...}`` (``vendor/claude_code.py``)
+and is excluded like ``reasoning``. Claude delivery notices carry the
+``platform_notice`` subtype and are excluded the same way. An event whose text is on the exclusion map
+the operator records (:mod:`event_embedding_exclusions`) is not embedded, except the
+one copy an entry keeps. The writer reads that map once per drain fire, once per
+``embed_missing_events`` call and once per direct ``embed_event`` call; a failed
+read halts the drain fire rather than embed a text a clean-up removed.
 """
 
 from __future__ import annotations
@@ -43,6 +53,7 @@ from ananta.llm.session_ledger.event_embedding_checkpoint import (
     finish_sweep,
     prepare_sweep,
 )
+from ananta.llm.session_ledger.event_embedding_exclusions import EventEmbeddingExclusions
 from ananta.llm.session_ledger.event_embedding_pacing import DutyCycle, PacingSettings
 from ananta.llm.session_ledger.schema import EVENT_VECTOR_NAMESPACE
 from ananta.llm.session_ledger.search import project_event_window_row
@@ -74,10 +85,12 @@ EVENT_CHUNK_OVERLAP_CHARS = 512
 EVENT_MAX_CHUNKS = 16
 
 # ``content_json.subtype`` values excluded from embedding: internal
-# thinking that happens to share the ASSISTANT-MESSAGE storage shape.
+# thinking that happens to share the ASSISTANT-MESSAGE storage shape
+# (Codex ``reasoning``), Claude vendor-injected lines, and platform delivery
+# notices (the latter two set by ``vendor/claude_code.py``; prb_9046eec0).
 # Codex ``worklog`` (same shape) is deliberately NOT here — it is
 # user-visible activity narration.
-EXCLUDED_MESSAGE_SUBTYPES = frozenset({"reasoning"})
+EXCLUDED_MESSAGE_SUBTYPES = frozenset({"reasoning", "vendor_injected", "platform_notice"})
 
 # Every Nth drain fire is a RECONCILIATION full-sweep (cursor ignored, whole
 # corpus re-checked) rather than an incremental forward pass. This is the
@@ -92,6 +105,11 @@ _RECONCILE_EVERY_FIRES = 144
 
 # Embedded after an event fails: if even this fails the embedder is down, not the event (iss_6aa96266).
 _EMBEDDER_PROBE_TEXT = "embedder health probe"
+
+# What the page path's per-event embed re-checks against: nothing, because ``_embed_missing_in_page`` already applied
+# the map read once for the fire or call. Reading the map again per event would cost a KV read each and, inside
+# ``_embed_event_or_skip``'s handler, turn a failed read into a skipped event instead of a halted fire (prb_9046eec0).
+_MAP_APPLIED_BY_PAGE = EventEmbeddingExclusions()
 
 # The user-facing message roles (operator scope ruling 2026-07-06).
 EMBEDDABLE_EVENT_ROLES = frozenset(
@@ -121,15 +139,17 @@ def _content_json_subtype(content_json: object) -> str | None:
     return None
 
 
-def is_embeddable_event(row: dict[str, Any]) -> bool:
-    """Apply the operator scope filter to one raw ``__event`` row.
+def is_embeddable_event(row: dict[str, Any], exclusions: EventEmbeddingExclusions | None = None) -> bool:
+    """Apply the operator scope filter, and the recorded exclusion map when given, to one raw ``__event`` row.
 
     MESSAGE events from user/assistant with non-blank inline content, minus
-    the internal-thinking subtypes (see module docstring). The event_type +
+    the excluded subtypes (see module docstring) and minus the texts the
+    ``exclusions`` map excludes. Omitting the map EMBEDS excluded texts: every
+    path that stores vectors passes the map it read. The event_type +
     role + content-presence legs are ALSO expressed in the candidate read's
     SQL filter; this predicate re-checks them so a caller holding an
     arbitrary row (e.g. ``embed_event`` invoked directly) gets the same
-    scope, and adds the JSON-subfield leg SQL cannot express.
+    scope, and adds the JSON-subfield and map legs SQL cannot express.
     """
     if row.get("event_type") != EventType.MESSAGE.value:
         return False
@@ -138,7 +158,9 @@ def is_embeddable_event(row: dict[str, Any]) -> bool:
     content = row.get("content_text")
     if not isinstance(content, str) or not content.strip():
         return False
-    return _content_json_subtype(row.get("content_json")) not in EXCLUDED_MESSAGE_SUBTYPES
+    if _content_json_subtype(row.get("content_json")) in EXCLUDED_MESSAGE_SUBTYPES:
+        return False
+    return exclusions is None or not exclusions.excludes(row)
 
 
 def chunk_event_content(text: str, budget: TokenBudget | None = None) -> list[str]:
@@ -391,7 +413,7 @@ class EventEmbeddingWriter:
     # Write — one event
     # ------------------------------------------------------------------
 
-    def embed_event(self, event_row: dict[str, Any], *, replaces_chunks: int = 0) -> dict[str, Any]:
+    def embed_event(self, event_row: dict[str, Any], *, replaces_chunks: int = 0, exclusions: EventEmbeddingExclusions | None = None) -> dict[str, Any]:
         """Chunk + embed + store one embeddable ``__event`` row.
 
         Idempotent under retry: events are append-only immutable, so the
@@ -401,12 +423,14 @@ class EventEmbeddingWriter:
         presence discriminator only exists once at least one chunk landed.
         ``replaces_chunks`` (a chunking-policy backfill) also deletes the old
         policy's chunk ids past the new count, so no stale tail survives.
+        Without ``exclusions`` the recorded exclusion map is read once here.
         """
         self._require_services()
         event_id = str(event_row["id"])
-        if not is_embeddable_event(event_row):
+        exclusions = self._repository.get_event_embedding_exclusions() if exclusions is None else exclusions
+        if not is_embeddable_event(event_row, exclusions):
             raise ValueError(
-                f"event {event_id} is outside the embeddable scope (MESSAGE + user/assistant + non-blank content, minus excluded subtypes {sorted(EXCLUDED_MESSAGE_SUBTYPES)})",
+                f"event {event_id} is outside the embeddable scope (MESSAGE + user/assistant + non-blank content, minus excluded subtypes {sorted(EXCLUDED_MESSAGE_SUBTYPES)} and texts on the recorded exclusion map)",
             )
         phase = "generation"
         try:
@@ -464,8 +488,8 @@ class EventEmbeddingWriter:
         """Embed up to ``batch_limit`` not-yet-embedded events, newest first.
 
         Pages the candidate read (SQL legs of the scope filter), applies the
-        Python leg (:func:`is_embeddable_event` — the reasoning-subtype
-        exclusion), asks the vector store which chunk-0 external_ids are
+        Python legs (:func:`is_embeddable_event` — the excluded subtypes and
+        the exclusion map, read once per call), asks the vector store which chunk-0 external_ids are
         missing, and embeds those events. Newest-first so fresh conversation
         content becomes searchable before the historical backlog. Bounded
         per call — the caller (operator backfill now, the Lane-1 drain
@@ -474,6 +498,7 @@ class EventEmbeddingWriter:
         self._require_services()
         if batch_limit < 1:
             raise ValueError("embed_missing_events batch_limit must be >= 1")
+        exclusions = self._repository.get_event_embedding_exclusions()
         tally = {
             "candidates_scanned": 0,
             "events_embedded": 0,
@@ -496,7 +521,7 @@ class EventEmbeddingWriter:
                 break
             tally["candidates_scanned"] += len(rows)
             cursor = (rows[-1]["event_at"], rows[-1]["id"])
-            self._embed_missing_in_page(rows, batch_limit=batch_limit, tally=tally)
+            self._embed_missing_in_page(rows, batch_limit=batch_limit, tally=tally, exclusions=exclusions)
             if len(rows) < page_size:
                 exhausted = True
                 break
@@ -508,10 +533,11 @@ class EventEmbeddingWriter:
         *,
         batch_limit: int | None,
         tally: dict[str, int],
+        exclusions: EventEmbeddingExclusions,
         backfill: PolicyBackfill | None = None,
         fire: DrainFire | None = None,
     ) -> None:
-        """Embed the not-yet-embedded embeddable events of one candidate page.
+        """Embed the not-yet-embedded embeddable events of one candidate page; ``exclusions`` is the map the caller read.
 
         ``batch_limit=None`` embeds every missing event in the page with no cap
         — the drain path (:meth:`drain_missing_events`), which bounds work by
@@ -521,7 +547,7 @@ class EventEmbeddingWriter:
         :func:`policy_backfill_chunks`).  ``fire.fresh`` holds the events this fire already embedded under
         the current policy; they are never embedded twice, and a successful embed joins it.
         """
-        embeddable = [row for row in rows if is_embeddable_event(dict(row))]
+        embeddable = [row for row in rows if is_embeddable_event(dict(row), exclusions)]
         tally["events_skipped_filtered"] += len(rows) - len(embeddable)
         if not embeddable:
             return
@@ -614,17 +640,15 @@ class EventEmbeddingWriter:
         halted_on_error = False
         pending_readback_available = True
         try:
+            exclusions = self._repository.get_event_embedding_exclusions()
             fire = self._repository.bump_event_embed_drain_counter()
             active, pending = prepare_sweep(self._repository, policy, scheduled=fire % _RECONCILE_EVERY_FIRES == 0)
             reconcile = active is not None
-            active, pending = _walk_fire(self, page_size, policy, (active, pending), tally)
-        except Exception:
+            active, pending = _walk_fire(self, page_size, policy, (active, pending), tally, exclusions)
+        except Exception as exc:
             halted_on_error = True
             tally["events_deferred"] += 1
-            logger.exception(
-                "drain_missing_events: deferred page=%d; durable progress retained; next heartbeat retries",
-                tally["pages"] + 1,
-            )
+            logger.exception("drain_missing_events: deferred page=%d (%s); durable progress retained; next heartbeat retries", tally["pages"] + 1, exc)
             try:
                 pending = self._repository.get_event_embed_checkpoint()
             except Exception:
@@ -900,9 +924,10 @@ def _already_current(
 
 @dataclass(slots=True)
 class DrainFire:
-    """One drain fire's state: its duty-cycle pacer and the events it embedded under the current policy."""
+    """One drain fire's state: its duty-cycle pacer, the exclusion map read for it, and the events it embedded under the current policy."""
 
     pacer: DutyCycle
+    exclusions: EventEmbeddingExclusions
     fresh: set[str] = field(default_factory=set)
     started_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
     started: float = field(default_factory=time.monotonic)
@@ -938,15 +963,17 @@ def _walk_fire(
     policy: str,
     checkpoints: tuple[SweepCheckpoint | None, SweepCheckpoint | None],
     tally: dict[str, int],
+    exclusions: EventEmbeddingExclusions,
 ) -> tuple[SweepCheckpoint | None, SweepCheckpoint | None]:
     """One fire's walk: new arrivals past the cursor first, then the active sweep or the incremental pass.
 
     A corpus re-walk must not hold new conversation content back (prb_f6964132); ``fire.fresh`` keeps an
-    arrival embedded by the first pass from being embedded again by the sweep in the same fire.
+    arrival embedded by the first pass from being embedded again by the sweep in the same fire. Both passes
+    apply the exclusion map the fire read once (prb_9046eec0).
     """
     active, pending = checkpoints
     cursor = writer._repository.get_event_embed_cursor()
-    fire = DrainFire(_make_pacer(writer))
+    fire = DrainFire(_make_pacer(writer), exclusions)
     try:
         if active is not None and cursor is not None:
             _drain_sweep_pages(writer, page_size, policy, (None, pending), (cursor, ""), None, tally, fire)
@@ -1005,7 +1032,7 @@ def _drain_sweep_pages(
         tally["candidates_scanned"] += len(rows)
         _log_drain_page("start", tally, page_after, active is not None, pending)
         failures = tally["events_failed"]
-        writer._embed_missing_in_page(rows, batch_limit=None, tally=tally, backfill=backfill, fire=fire)
+        writer._embed_missing_in_page(rows, batch_limit=None, tally=tally, exclusions=fire.exclusions, backfill=backfill, fire=fire)
         after = (str(rows[-1]["imported_at"]), str(rows[-1]["id"]))
         if chunk_policy(writer._input_budget()) != policy:
             raise RuntimeError("event embedding policy changed during sweep; stale generation refused")
@@ -1036,7 +1063,7 @@ def _embed_event_or_skip(
     types. Store/delete/unknown failures propagate and leave the page retryable.
     """
     try:
-        outcome = writer.embed_event(dict(row), replaces_chunks=replaces)
+        outcome = writer.embed_event(dict(row), replaces_chunks=replaces, exclusions=_MAP_APPLIED_BY_PAGE)
     except Exception as exc:
         tally["events_failed"] += 1
         phase = next((note.split("=", 1)[1] for note in getattr(exc, "__notes__", []) if note.startswith("event_embedding_phase=")), "unknown")

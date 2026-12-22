@@ -12,6 +12,8 @@ import re
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
+from .coordination_receipt_repair import RESULT_KIND as RECEIPT_REPAIR_KIND
+from .coordination_receipt_repair import repair_coordination_receipt
 from .errors import InvocationError, ManagerError
 from .existing_install_doctor import run_doctor
 from .existing_install_inspection import (
@@ -31,15 +33,14 @@ _RESULT_KINDS = {
     "update": "existing_install_update",
     "inspect": "existing_install_inspection",
     "doctor": "existing_install_doctor",
+    "repair-coordination-receipt": RECEIPT_REPAIR_KIND,
     "reconcile": "existing_install_reconcile",
 }
 _CHECKPOINT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="solet-manager", description="Solet Manager contract foundation."
-    )
+    parser = argparse.ArgumentParser(prog="solet-manager", description="Solet Manager contract foundation.")
     parser.add_argument("--version", action="version", version=f"solet-manager {MANAGER_VERSION}")
     commands = parser.add_subparsers(dest="command")
     inspect = commands.add_parser("inspect", help="Read-only classification of an existing Solet checkout; runs no target code (unlike `solet inspect`).")
@@ -57,11 +58,7 @@ def build_parser() -> argparse.ArgumentParser:
     imported.add_argument("--json", action="store_true", dest="as_json")
     update = commands.add_parser(
         "update",
-        help=(
-            "Preview or apply the exact enrolled-channel update. Below source_advanced the source "
-            "axis moves (Step 4); at source_advanced --dry-run renders the runtime plan and --yes "
-            "executes or resumes it under its own approval fingerprint (Step 5)."
-        ),
+        help=("Preview or apply the exact enrolled-channel update. Below source_advanced the source axis moves (Step 4); at source_advanced --dry-run renders the runtime plan and --yes executes or resumes it under its own approval fingerprint (Step 5)."),
     )
     update.add_argument("name")
     update_mode = update.add_mutually_exclusive_group(required=True)
@@ -73,6 +70,13 @@ def build_parser() -> argparse.ArgumentParser:
     doctor = commands.add_parser("doctor", help="Diagnose an imported instance under the contract its state selects (candidate, verified, or diagnostic); target-read-only.")
     doctor.add_argument("name")
     doctor.add_argument("--json", action="store_true", dest="as_json")
+    receipt = commands.add_parser("repair-coordination-receipt", help="Preview or publish the receipt for an already-loaded, verified re-hosted Claude cache.")
+    receipt.add_argument("name")
+    receipt_mode = receipt.add_mutually_exclusive_group(required=True)
+    receipt_mode.add_argument("--dry-run", action="store_true")
+    receipt_mode.add_argument("--yes", action="store_true")
+    receipt.add_argument("--approval-fingerprint")
+    receipt.add_argument("--json", action="store_true", dest="as_json")
     reconcile = commands.add_parser("reconcile", help="Recover a terminal update: plan/mint a successor, abandon or retire before the fast-forward, or release a stale pointer.")
     reconcile.add_argument("name")
     reconcile_mode = reconcile.add_mutually_exclusive_group(required=True)
@@ -149,6 +153,13 @@ def _instance_name(args: argparse.Namespace) -> str:
     return name
 
 
+def _receipt_repair_result(args: argparse.Namespace, manager_paths: ManagerPaths) -> CommandResult:
+    if args.dry_run and args.approval_fingerprint is not None:
+        raise InvocationError("--dry-run takes no approval fingerprint")
+    request = UpdateRequest(_instance_name(args), manager_paths)
+    return repair_coordination_receipt(request, apply=args.yes, approved=args.approval_fingerprint)
+
+
 def _update_result(args: argparse.Namespace, manager_paths: ManagerPaths) -> CommandResult:
     name = _instance_name(args)
     selections: dict[str, JsonValue] = {}
@@ -192,6 +203,7 @@ _COMMANDS: dict[str, Callable[[argparse.Namespace, ManagerPaths], CommandResult]
     "import": _import_result,
     "update": _update_result,
     "doctor": _doctor_result,
+    "repair-coordination-receipt": _receipt_repair_result,
     "reconcile": _reconcile_result,
     "inspect": _inspect_result,
 }

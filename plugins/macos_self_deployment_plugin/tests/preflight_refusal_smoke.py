@@ -25,18 +25,22 @@ Run:
 
 from __future__ import annotations
 
+import os
 import sys
 import tempfile
+import unittest
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import patch
 
 _PLUGIN_SRC = Path(__file__).resolve().parents[1] / "src"
 _REPO_ROOT = Path(__file__).resolve().parents[3]
-for _p in (str(_PLUGIN_SRC), str(_REPO_ROOT / "ananta" / "src")):
+for _p in (str(_PLUGIN_SRC), str(_REPO_ROOT / "ananta" / "src"), str(_REPO_ROOT)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from macos_self_deployment_plugin.constants import COLOR_BLUE  # noqa: E402
+from macos_self_deployment_plugin.constants import COLOR_BLUE, ENV_SOLET_RELEASE_ID  # noqa: E402
 from macos_self_deployment_plugin.preflight_probe_runner import ProbeOutcome  # noqa: E402
 from macos_self_deployment_plugin.release_manager import (  # noqa: E402
     CandidatePaths,
@@ -49,6 +53,8 @@ from macos_self_deployment_plugin.schema_preflight import (  # noqa: E402
     SchemaChange,
 )
 from macos_self_deployment_plugin.swap_orchestrator import SwapOrchestrator  # noqa: E402
+
+from plugins.macos_self_deployment_plugin.tests.release_pointer_divergence_smoke import ReleasePointerDivergenceSmoke  # noqa: E402
 
 
 def _smoke_green_probe(*, candidate: CandidatePaths, app_home: Path) -> ProbeOutcome:
@@ -92,7 +98,8 @@ class _StatusOnlyRouter:
 class _RecordingReleaseManager:
     """build_candidate records; cutover MUST NOT be called on the refusal path."""
 
-    def __init__(self) -> None:
+    def __init__(self, current_release: str | None = None) -> None:
+        self._current_release = current_release
         self.build_count = 0
         self.cutover_count = 0
         self.gc_count = 0
@@ -107,9 +114,10 @@ class _RecordingReleaseManager:
         *,
         manifest_etag: str = "",
         manifest_plugins: tuple[str, ...] | None = None,
-        schema_snapshot_fn: object = None,
+        schema_snapshot_fn: Callable[[Path], dict[str, object]] | None = None,
+        reconciliation_provenance: dict[str, str] | None = None,
     ) -> CandidatePaths:
-        del manifest_etag, manifest_plugins, schema_snapshot_fn
+        del manifest_etag, manifest_plugins, schema_snapshot_fn, reconciliation_provenance
         self.build_count += 1
         base = Path("/nonexistent/rel-refused")
         return CandidatePaths(
@@ -129,14 +137,14 @@ class _RecordingReleaseManager:
 
     @property
     def current_release(self) -> str | None:
-        return None
+        return self._current_release
 
     @property
     def previous_release(self) -> str | None:
         return None
 
     def current_schema_snapshot(self) -> dict[str, object] | None:
-        return None
+        return {} if self._current_release is not None else None
 
     def candidate_for(self, release_id: str) -> CandidatePaths:
         del release_id
@@ -168,9 +176,8 @@ def _non_additive_preflight(
     )
 
 
-def run_smoke() -> int:
-    print("=== preflight_refusal_smoke (§3/§8.7: non-additive schema → deploy REFUSED) ===")
-    release_mgr = _RecordingReleaseManager()
+def _check_refusal(serving_release: str | None, current_release: str | None) -> None:
+    release_mgr = _RecordingReleaseManager(current_release)
     spawn_calls: list[str] = []
 
     def fake_spawn(
@@ -207,21 +214,32 @@ def run_smoke() -> int:
         ready_poll_interval_seconds=0.01,
         runtime_dir=Path(_RUNTIME.name),
     )
-    result = orch.restart(
-        reason="refusal-smoke",
-        expected_etag="etag-x",
-        dry_run=False,
-        app_home=Path("/nonexistent/profile"),
-        self_instance_id="blue-id",
-        self_color=COLOR_BLUE,
-        set_active_targets=[],
-    )
+    with patch.dict(os.environ):
+        if serving_release is None:
+            os.environ.pop(ENV_SOLET_RELEASE_ID, None)
+        else:
+            os.environ[ENV_SOLET_RELEASE_ID] = serving_release
+        result = orch.restart(
+            reason="refusal-smoke",
+            expected_etag="etag-x",
+            dry_run=False,
+            app_home=Path("/nonexistent/profile"),
+            self_instance_id="blue-id",
+            self_color=COLOR_BLUE,
+            set_active_targets=[],
+        )
 
+    original_message = "schema preflight refused deploy — durable rollback only protects code over an additive schema. schema diff has 1 non-additive change(s) (rollback-UNSAFE):\n  - [column_removed] plugin.thing.gone: column dropped"
     _check(result.status.value == "failed", f"restart returned FAILED ({result.status})")
-    _check(
-        "schema preflight refused deploy" in result.message,
-        f"failure message names the schema-preflight refusal: {result.message[:120]!r}",
-    )
+    if serving_release is None and current_release is not None:
+        prefix, _, divergence = result.message.partition(" The serving release")
+        _check(prefix == original_message, "the original verdict precedes the divergence sentence")
+        _check(
+            divergence.startswith(f" is none and the current pointer names {current_release},") and "stale pointer" in divergence,
+            f"refusal names the missing serving release and stale current pointer: {result.message!r}",
+        )
+    else:
+        _check(result.message == original_message, f"original refusal is byte-identical: {result.message!r}")
     _check(
         release_mgr.build_count == 1,
         f"candidate WAS built before the gate ran: build_count={release_mgr.build_count}",
@@ -239,10 +257,20 @@ def run_smoke() -> int:
         f"GC ran even on the REFUSAL path (rejected candidates don't leak): {release_mgr.gc_count}",
     )
 
+
+def run_smoke() -> int:
+    print("=== preflight_refusal_smoke (§3/§8.7: non-additive schema → deploy REFUSED) ===")
+    for serving, current in ((None, None), (None, "rel-old"), ("rel-old", "rel-old")):
+        print(f"Serving release: {serving!r}, current release: {current!r}")
+        _check_refusal(serving, current)
+
     print(f"\npreflight_refusal_smoke: {_passed} passed, {len(_failed)} failed")
     for label in _failed:
         print(f"  FAILED: {label}")
-    return 1 if _failed else 0
+    # Exercise the standalone regression through this registered smoke.
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(ReleasePointerDivergenceSmoke)
+    divergence = unittest.TextTestRunner(verbosity=2).run(suite)
+    return 1 if _failed or not divergence.wasSuccessful() else 0
 
 
 if __name__ == "__main__":

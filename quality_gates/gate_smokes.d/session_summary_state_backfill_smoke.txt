@@ -1,0 +1,3 @@
+# prb_344cf9b6 (chg_562aed7a, upl_b86ead0451bd484a9fc4b0bc3ac56df3, plan S2b-1): the session summary-state column, its
+# partial index and the backfill verb that decides existing sessions. In-memory fake state, offline, under a second.
+ananta/tests/llm/session_ledger/session_summary_state_backfill_smoke.py

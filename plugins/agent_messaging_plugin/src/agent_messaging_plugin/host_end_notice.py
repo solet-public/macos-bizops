@@ -43,7 +43,11 @@ def notify_on_exit(
     solet_name: str,
     solet_bin: str,
 ) -> threading.Thread | None:
-    """Wait for one child exit and send an advisory end trigger."""
+    """Wait for one child exit and send an advisory end trigger.
+
+    An int status from ``wait`` (not a bool) rides the notice as ``exit_status``;
+    any other value is logged and left out.
+    """
     if not solet_name or not solet_bin:
         logger.warning("%s end notice for %s unavailable: missing solet name or CLI", host, host_ref)
         return None
@@ -55,9 +59,12 @@ def notify_on_exit(
             logger.warning("%s end notice for %s wait failed: %s", host, host_ref, exc)
             return
         logger.info("%s child %s exited with %s", host, host_ref, returncode)
+        arguments: dict[str, object] = {"host": host, "host_ref": host_ref}
+        if isinstance(returncode, int) and not isinstance(returncode, bool):
+            arguments["exit_status"] = returncode
         try:
             result = _run(
-                [solet_bin, "call", "--no-wait", NOTICE_PROCESS_KEY, json.dumps({"host": host, "host_ref": host_ref})],
+                [solet_bin, "call", "--no-wait", NOTICE_PROCESS_KEY, json.dumps(arguments)],
                 env={**os.environ, "SOLET_NAME": solet_name},
                 capture_output=True,
                 text=True,

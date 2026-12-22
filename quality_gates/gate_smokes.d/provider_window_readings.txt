@@ -1,0 +1,2 @@
+# Advisory provider window readings, replay, and bounded history.
+plugins/agent_messaging_plugin/tests/provider_window_readings_smoke.py

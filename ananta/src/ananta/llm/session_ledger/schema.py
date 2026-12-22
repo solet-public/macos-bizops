@@ -93,6 +93,21 @@ CONTENT_INLINE_TEXT_MAX_BYTES = 4096
 _TOOL_CALL_STATUS_VALUES = ("pending", "succeeded", "errored")
 
 
+class SessionSummaryState(StrEnum):
+    """A session's decided summary outcome; ``NULL`` in the column means pending.
+
+    ``summarized``: a live ``__summary`` row exists. ``trivial``: the drain
+    marked it with the trivial sentinel. ``excluded``: its source kind is not
+    summarized (``agent_messaging``). ``errored``: a summary attempt raised and
+    the drain parked it. A new session needs no writer: it starts ``NULL``.
+    """
+
+    SUMMARIZED = "summarized"
+    TRIVIAL = "trivial"
+    EXCLUDED = "excluded"
+    ERRORED = "errored"
+
+
 def _quoted_csv(values: tuple[str, ...]) -> str:
     return ", ".join(f"'{v}'" for v in values)
 
@@ -209,6 +224,12 @@ def _source_cursor_table() -> TableSchema:
                 unique=True,
                 where="cursor_scope = 'discovery'",
             ),
+            # Non-partial lookup index: read_cursor and write_cursor bind cursor_scope
+            # as a parameter, which the partial indexes above cannot serve.
+            IndexDefinition(
+                name="idx_cursor_lookup",
+                columns=["source_id", "cursor_scope", "scope_key"],
+            ),
         ],
     )
 
@@ -275,6 +296,12 @@ def _import_batch_table() -> TableSchema:
             IndexDefinition(
                 name="idx_batch_status",
                 columns=["status", "started_at"],
+            ),
+            # Serves usage_last_poll_at's max(finished_at) for one source with
+            # status='completed': the newest completed batch reads from the index end.
+            IndexDefinition(
+                name="idx_batch_source_status_finished",
+                columns=["source_id", "status", "finished_at"],
             ),
         ],
     )
@@ -370,6 +397,11 @@ def _session_table() -> TableSchema:
                     "race-free pattern."
                 ),
             ),
+            "summary_state": ColumnDefinition(
+                type=ColumnType.TEXT,
+                check=f"summary_state IS NULL OR summary_state IN ({_enum_csv(SessionSummaryState)})",
+                description=("SessionSummaryState value: the session's decided summary outcome. NULL means pending, so a new session is pending without any writer; idx_session_summary_pending lists the canonical pending sessions."),
+            ),
         },
         indexes=[
             IndexDefinition(
@@ -411,6 +443,15 @@ def _session_table() -> TableSchema:
                 name="idx_session_recipient_session_label",
                 columns=["recipient_session_label"],
                 where="recipient_session_label IS NOT NULL",
+            ),
+            # The summarize drain's pending sessions. Literal IS NULL tests
+            # only: the planner proves the predicate from the query without a
+            # bound value. is_deleted stays out of the predicate because the
+            # reads bind it as a parameter, which no partial predicate matches.
+            IndexDefinition(
+                name="idx_session_summary_pending",
+                columns=["last_event_at", "id"],
+                where="canonical_external_session_id IS NULL AND summary_state IS NULL",
             ),
         ],
     )
@@ -677,6 +718,10 @@ def _tool_call_table() -> TableSchema:
             IndexDefinition(
                 name="idx_tool_call_session_called",
                 columns=["session_id", "called_at"],
+            ),
+            IndexDefinition(
+                name="idx_tool_call_call_event",
+                columns=["call_event_id"],
             ),
         ],
     )
@@ -1023,10 +1068,10 @@ def get_session_ledger_summary_embeddings_schema() -> SchemaDefinition:
 
     Registered alongside :func:`get_session_ledger_schema` in
     ``CoreSchemaDefinitions.get_all_core_schemas()``. The split namespace
-    keeps summary vectors out of the shared
-    ``pgvector_service_plugin__embeddings`` table so ``search_sessions``
-    returns only session summaries (rejected Option A from Task #8 report
-    on search-result-pollution grounds).
+    keeps summary vectors out of the ``memory_vectors`` namespace used by
+    memory recall and knowledge search, so ``search_sessions`` returns only
+    session summaries (rejected Option A from Task #8 report on
+    search-result-pollution grounds).
     """
     return SchemaDefinition(
         namespace=SUMMARY_VECTOR_NAMESPACE,
@@ -1137,6 +1182,7 @@ __all__ = [
     "TABLE_SUMMARY",
     "TABLE_SUMMARY_EMBEDDINGS",
     "TABLE_TOOL_CALL",
+    "SessionSummaryState",
     "build_session_ledger_event_embeddings_schema",
     "get_session_ledger_schema",
     "get_session_ledger_summary_embeddings_schema",

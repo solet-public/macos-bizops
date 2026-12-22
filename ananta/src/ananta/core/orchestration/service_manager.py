@@ -502,7 +502,7 @@ class ServiceManager:
 
             # Initialize flow service (requires FlowManager)
             if self.flow_manager:
-                self.flow_service = FlowService(self.flow_manager, self.state_service)
+                self.flow_service = FlowService(self.flow_manager, self.state_service, app_home=self.app_home)
                 logger.debug("ServiceManager: FlowService initialized")
             else:
                 raise ValueError("FlowManager not available for flow_service initialization")

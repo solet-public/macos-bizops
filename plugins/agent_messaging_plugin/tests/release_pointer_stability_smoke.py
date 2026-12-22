@@ -30,7 +30,7 @@ Named mutations this suite must catch:
 * dropping the stat/exec check, so a non-existent rewrite is handed to a
   worker;
 * the stabilization being applied at ``expose_worker_cli`` only, leaving
-  ``watch_sidecar_argv``/``worker_path`` (and therefore registration itself)
+  ``watch_sidecar_argv``/``managed_worker_path`` (and therefore registration itself)
   still version-pinned;
 * any regression of the Repair-4 property: a dangling pointer must never
   break a session that would otherwise resolve ``solet-bridge`` from PATH, and must
@@ -56,7 +56,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -68,10 +68,10 @@ from agent_messaging_plugin import solet_cli  # noqa: E402
 from agent_messaging_plugin.solet_cli import (  # noqa: E402
     CURRENT_LINK_NAME,
     expose_worker_cli,
+    managed_worker_path,
     resolve_solet_bin,
     stable_release_path,
     watch_sidecar_argv,
-    worker_path,
 )
 
 _passed = 0
@@ -108,7 +108,7 @@ def _make_executable(directory: Path, name: str) -> Path:
 
 
 @contextmanager
-def _managed_release_root(releases: Path) -> Iterator[None]:
+def _managed_release_root(releases: Path) -> Generator[None]:
     """Bind resolver ownership checks to this smoke's synthetic instance."""
     original = solet_cli.ANANTA_RELEASES_ROOT
     solet_cli.ANANTA_RELEASES_ROOT = releases.parent
@@ -163,6 +163,7 @@ def test_versioned_path_is_rewritten_onto_the_stable_pointer() -> None:
 def test_survives_a_deploy_swap_that_reaps_the_old_release() -> None:
     print("\nDEPLOY-SWAP SIMULATION: old release removed, pointer moved")
     with tempfile.TemporaryDirectory() as tmp:
+        runtime = _make_executable(Path(tmp), "codex")
         releases = Path(tmp) / "releases" / "testsolet"
         releases.mkdir(parents=True)
         old = _make_release(releases, "rel-20260816T152738Z-dd0ebb517")
@@ -173,16 +174,16 @@ def test_survives_a_deploy_swap_that_reaps_the_old_release() -> None:
         env: dict[str, str] = {"PATH": "/usr/bin:/bin"}
         with _managed_release_root(releases):
             resolved_old = resolve_solet_bin(
-                str(old), python_executable=str(python_stub),
+                str(old),
+                python_executable=str(python_stub),
             )
         expose_worker_cli(env, resolved_old)
         pinned_cli = env["AGENT_WAKE_CLI"]
         pinned_path = env["PATH"]
+        bounded_path = managed_worker_path(pinned_cli, str(runtime))
         sidecar = watch_sidecar_argv(resolved_old, agent_id="claude_code", spool=True)
         _check(
-            "rel-20260816T152738Z-dd0ebb517" not in pinned_cli
-            and "rel-20260816T152738Z-dd0ebb517" not in pinned_path
-            and "rel-20260816T152738Z-dd0ebb517" not in sidecar[0],
+            "rel-20260816T152738Z-dd0ebb517" not in pinned_cli and "rel-20260816T152738Z-dd0ebb517" not in pinned_path and "rel-20260816T152738Z-dd0ebb517" not in sidecar[0],
             "no spawn surface carries a release id: env, PATH prepend, sidecar argv",
         )
 
@@ -206,11 +207,13 @@ def test_survives_a_deploy_swap_that_reaps_the_old_release() -> None:
             "the worker's AGENT_WAKE_CLI still names a file AFTER the deploy",
         )
         ran = subprocess.run(
-            [pinned_cli], capture_output=True, text=True, check=False,
+            [pinned_cli],
+            capture_output=True,
+            text=True,
+            check=False,
         )
         _check(
-            ran.returncode == 0
-            and ran.stdout.strip() == "rel-20260817T005356Z-b518d3138",
+            ran.returncode == 0 and ran.stdout.strip() == "rel-20260817T005356Z-b518d3138",
             "and it EXECUTES, now serving the new release",
         )
         _check(
@@ -219,12 +222,11 @@ def test_survives_a_deploy_swap_that_reaps_the_old_release() -> None:
         )
         _check(
             Path(sidecar[0]).is_file(),
-            "the registration sidecar's argv[0] survives too "
-            "(registration, not just wake)",
+            "the registration sidecar's argv[0] survives too (registration, not just wake)",
         )
         _check(
-            shutil.which("solet-bridge", path=worker_path(pinned_cli)) is not None,
-            "worker_path() — the Codex shell_environment_policy PATH — survives",
+            shutil.which("solet-bridge", path=bounded_path) == pinned_cli,
+            "the bounded Codex hook PATH retains the stable bridge spelling across cutover",
         )
 
 
@@ -291,13 +293,12 @@ def test_non_release_paths_and_degraded_inputs_are_untouched() -> None:
         (releases / CURRENT_LINK_NAME).symlink_to("rel-never-existed")
         _check(
             stable_release_path(str(cli)) == str(cli),
-            "a BROKEN current pointer is untouched and does not raise "
-            "(Repair-4: a dangling pointer never breaks a working session)",
+            "a BROKEN current pointer is untouched and does not raise (Repair-4: a dangling pointer never breaks a working session)",
         )
 
 
 @contextmanager
-def _path_exactly(value: str) -> Iterator[None]:
+def _path_exactly(value: str) -> Generator[None]:
     """Pin ``PATH`` for the duration of the block.
 
     EVERY rung below is ambient-PATH sensitive, because ``resolve_solet_bin``
@@ -332,7 +333,8 @@ def test_resolution_rungs_all_stabilize() -> None:
 
         with _managed_release_root(releases):
             _check(
-                CURRENT_LINK_NAME in Path(
+                CURRENT_LINK_NAME
+                in Path(
                     resolve_solet_bin(str(cli), python_executable=str(python_stub)),
                 ).parts,
                 "explicit override is stabilized",
@@ -341,7 +343,8 @@ def test_resolution_rungs_all_stabilize() -> None:
             # which is how a materialized release with a minimal PATH resolves.
             with _path_exactly(str(empty_dir)):
                 from_sibling = resolve_solet_bin(
-                    None, python_executable=str(python_stub),
+                    None,
+                    python_executable=str(python_stub),
                 )
             _check(
                 CURRENT_LINK_NAME in Path(from_sibling).parts,
@@ -351,14 +354,16 @@ def test_resolution_rungs_all_stabilize() -> None:
             # a PATH containing only the release bin dir.
             with _path_exactly(bin_dir):
                 _check(
-                    CURRENT_LINK_NAME in Path(
+                    CURRENT_LINK_NAME
+                    in Path(
                         resolve_solet_bin(None, python_executable=str(python_stub)),
                     ).parts,
                     "the PATH-discovery rung is stabilized",
                 )
             with _path_exactly(str(empty_dir)):
                 unresolvable = resolve_solet_bin(
-                    None, python_executable="/nope/python3",
+                    None,
+                    python_executable="/nope/python3",
                 )
             _check(
                 unresolvable == "",
@@ -366,7 +371,7 @@ def test_resolution_rungs_all_stabilize() -> None:
             )
 
 
-def _adapter_solet_bin_readers() -> list[tuple[str, object]]:
+def _adapter_solet_bin_readers() -> list[tuple[str, Callable[[str | None, Path, str], Callable[[], str]]]]:
     """The four spawn adapters, each as ``(name, factory)``.
 
     ``factory`` takes the constructor's ``solet_bin`` override and returns a
@@ -384,27 +389,38 @@ def _adapter_solet_bin_readers() -> list[tuple[str, object]]:
     )
     from agent_messaging_plugin.tmux_adapter import TmuxHostDriver  # noqa: PLC0415
 
-    def _tmux(cli: str | None, cwd: Path, python_executable: str) -> object:
+    def _tmux(cli: str | None, cwd: Path, python_executable: str) -> Callable[[], str]:
         d = TmuxHostDriver(
-            solet_bin=cli, solet_name="testsolet", cwd=cwd,
+            solet_bin=cli,
+            solet_name="testsolet",
+            cwd=cwd,
             python_executable=python_executable,
         )
         return lambda: d._solet_bin  # noqa: SLF001
-    def _headless(cli: str | None, cwd: Path, python_executable: str) -> object:
+
+    def _headless(cli: str | None, cwd: Path, python_executable: str) -> Callable[[], str]:
         d = HeadlessHostDriver(
-            solet_bin=cli, solet_name="testsolet", cwd=cwd,
+            solet_bin=cli,
+            solet_name="testsolet",
+            cwd=cwd,
             python_executable=python_executable,
         )
         return lambda: d._solet_bin  # noqa: SLF001
-    def _codex_tmux(cli: str | None, cwd: Path, python_executable: str) -> object:
+
+    def _codex_tmux(cli: str | None, cwd: Path, python_executable: str) -> Callable[[], str]:
         d = CodexTmuxHostDriver(
-            solet_bin=cli, solet_name="testsolet", cwd=cwd,
+            solet_bin=cli,
+            solet_name="testsolet",
+            cwd=cwd,
             python_executable=python_executable,
         )
         return lambda: d._solet_bin  # noqa: SLF001
-    def _codex_app(cli: str | None, cwd: Path, python_executable: str) -> object:
+
+    def _codex_app(cli: str | None, cwd: Path, python_executable: str) -> Callable[[], str]:
         d = CodexAppServerHostDriver(
-            solet_bin=cli, solet_name="testsolet", cwd=cwd,
+            solet_bin=cli,
+            solet_name="testsolet",
+            cwd=cwd,
             python_executable=python_executable,
         )
         return lambda: d._solet_bin  # noqa: SLF001
@@ -431,21 +447,20 @@ def test_foreign_path_cannot_supply_an_in_instance_cli() -> None:
         sibling_releases = releases.parent / "B"
         sibling_release_cli = _make_release(sibling_releases, "rel-sibling")
         _point(sibling_releases, "rel-sibling")
-        sibling_current_cli = (
-            sibling_releases / CURRENT_LINK_NAME / "venv" / "bin" / "solet-bridge"
-        )
+        sibling_current_cli = sibling_releases / CURRENT_LINK_NAME / "venv" / "bin" / "solet-bridge"
         similar_root_cli = _make_release(
-            root / "releases-similar" / "A", "rel-similar",
+            root / "releases-similar" / "A",
+            "rel-similar",
         )
         foreign_bin = root / "opt" / "homebrew" / "bin"
         foreign_cli = _make_executable(foreign_bin, "solet-bridge")
         keg_cli = _make_executable(
-            root / "opt" / "homebrew" / "Cellar" / "solet" / "1.0" / "libexec"
-            / "venv" / "bin",
+            root / "opt" / "homebrew" / "Cellar" / "solet" / "1.0" / "libexec" / "venv" / "bin",
             "solet-bridge",
         )
         arbitrary_venv_cli = _make_executable(
-            root / "vendor" / "venv" / "bin", "solet-bridge",
+            root / "vendor" / "venv" / "bin",
+            "solet-bridge",
         )
         with _managed_release_root(releases):
             for label, foreign in (
@@ -456,8 +471,10 @@ def test_foreign_path_cannot_supply_an_in_instance_cli() -> None:
                 with _path_exactly(str(Path(foreign).parent)):
                     _check(
                         resolve_solet_bin(
-                            None, python_executable=str(instance_python),
-                        ) == expected_cli,
+                            None,
+                            python_executable=str(instance_python),
+                        )
+                        == expected_cli,
                         f"{label}: direct resolution rejects foreign PATH before the instance CLI",
                     )
                     for adapter_name, factory in _adapter_solet_bin_readers():
@@ -474,21 +491,27 @@ def test_foreign_path_cannot_supply_an_in_instance_cli() -> None:
                 with _path_exactly(str(Path(foreign).parent)):
                     _check(
                         resolve_solet_bin(
-                            str(foreign), python_executable=str(instance_python),
-                        ) == "",
+                            str(foreign),
+                            python_executable=str(instance_python),
+                        )
+                        == "",
                         f"{label}: explicit foreign instance CLI is rejected",
                     )
                     _check(
                         resolve_solet_bin(
-                            None, python_executable=str(instance_python),
-                        ) == expected_cli,
+                            None,
+                            python_executable=str(instance_python),
+                        )
+                        == expected_cli,
                         f"{label}: foreign PATH falls through only to A's owned CLI",
                     )
 
             _check(
                 resolve_solet_bin(
-                    str(similar_root_cli), python_executable=str(instance_python),
-                ) == "",
+                    str(similar_root_cli),
+                    python_executable=str(instance_python),
+                )
+                == "",
                 "a rel-* CLI under releases-similar/A is rejected despite the matching shape",
             )
 
@@ -501,31 +524,38 @@ def test_active_environment_and_release_family_prove_ownership() -> None:
         developer_bin = root / "checkout" / ".venv" / "bin"
         developer_cli = _make_executable(developer_bin, "solet-bridge")
         framework_python = _make_executable(
-            root / "opt" / "homebrew" / "Cellar" / "python@3.13" / "bin", "python3",
+            root / "opt" / "homebrew" / "Cellar" / "python@3.13" / "bin",
+            "python3",
         )
         developer_python = developer_bin / "python3"
         developer_python.symlink_to(framework_python)
         nested_foreign_cli = _make_executable(
-            root / "checkout" / "vendor" / "venv" / "bin", "solet-bridge",
+            root / "checkout" / "vendor" / "venv" / "bin",
+            "solet-bridge",
         )
         with _path_exactly(str(Path(nested_foreign_cli).parent)):
             _check(
                 resolve_solet_bin(
                     str(nested_foreign_cli),
                     python_executable=str(developer_python),
-                ) == "",
+                )
+                == "",
                 "an explicit nested foreign venv is rejected despite living under the checkout",
             )
             _check(
                 resolve_solet_bin(
-                    str(developer_cli), python_executable=str(developer_python),
-                ) == str(developer_cli),
+                    str(developer_cli),
+                    python_executable=str(developer_python),
+                )
+                == str(developer_cli),
                 "the active Python environment's venv CLI is accepted",
             )
             _check(
                 resolve_solet_bin(
-                    None, python_executable=str(developer_python),
-                ) == str(developer_cli),
+                    None,
+                    python_executable=str(developer_python),
+                )
+                == str(developer_cli),
                 "a nested foreign venv on PATH falls through to the active venv sibling",
             )
 
@@ -535,27 +565,33 @@ def test_active_environment_and_release_family_prove_ownership() -> None:
         active_python = _make_executable(active_cli.parent, "python3")
         peer_cli = _make_release(releases, "rel-peer")
         nested_release_foreign_cli = _make_executable(
-            releases / "rel-peer" / "vendor" / "venv" / "bin", "solet-bridge",
+            releases / "rel-peer" / "vendor" / "venv" / "bin",
+            "solet-bridge",
         )
         _point(releases, "rel-active")
         with _managed_release_root(releases):
             _check(
                 resolve_solet_bin(
-                    str(active_cli), python_executable=str(active_python),
-                ) == str(releases / CURRENT_LINK_NAME / "venv" / "bin" / "solet-bridge"),
+                    str(active_cli),
+                    python_executable=str(active_python),
+                )
+                == str(releases / CURRENT_LINK_NAME / "venv" / "bin" / "solet-bridge"),
                 "the active release is stabilized through current",
             )
             _check(
                 resolve_solet_bin(
-                    str(peer_cli), python_executable=str(active_python),
-                ) == str(peer_cli),
+                    str(peer_cli),
+                    python_executable=str(active_python),
+                )
+                == str(peer_cli),
                 "a rel-* CLI in the active instance's release root is accepted without skew rewrite",
             )
             _check(
                 resolve_solet_bin(
                     str(nested_release_foreign_cli),
                     python_executable=str(active_python),
-                ) == "",
+                )
+                == "",
                 "a nested venv beneath rel-* is rejected as a foreign environment",
             )
 
@@ -588,13 +624,14 @@ def test_adapter_reresolves_after_a_flip_that_followed_construction() -> None:
             _point(releases, "rel-20260817T005356Z-b518d3138")
             _check(
                 stable_release_path(str(incoming)) == str(incoming),
-                f"{name}: negative control — the rewrite really does refuse "
-                f"during skew, so construction cannot have stabilized early",
+                f"{name}: negative control — the rewrite really does refuse during skew, so construction cannot have stabilized early",
             )
 
             with _managed_release_root(releases):
                 read_spawn_surface = factory(  # type: ignore[operator]
-                    str(incoming), Path(tmp), str(incoming_python),
+                    str(incoming),
+                    Path(tmp),
+                    str(incoming_python),
                 )
 
                 # CUTOVER COMPLETES, ~4 minutes after construction.
@@ -602,13 +639,11 @@ def test_adapter_reresolves_after_a_flip_that_followed_construction() -> None:
                 after_flip = read_spawn_surface()
                 _check(
                     "rel-20260817T133803Z-606323923" not in after_flip,
-                    f"{name}: no release id survives in the spawn surface after the "
-                    f"flip (got {after_flip})",
+                    f"{name}: no release id survives in the spawn surface after the flip (got {after_flip})",
                 )
                 _check(
                     CURRENT_LINK_NAME in Path(after_flip).parts,
-                    f"{name}: the spawn surface goes through `current`, so it was "
-                    f"re-resolved and not cached at construction",
+                    f"{name}: the spawn surface goes through `current`, so it was re-resolved and not cached at construction",
                 )
 
 
@@ -632,7 +667,9 @@ def test_adapter_survives_the_next_cutover_that_reaps_its_own_release() -> None:
             _point(releases, "rel-20260816T152738Z-dd0ebb517")
             with _managed_release_root(releases):
                 read_spawn_surface = factory(  # type: ignore[operator]
-                    str(built_with), Path(tmp), str(built_with_python),
+                    str(built_with),
+                    Path(tmp),
+                    str(built_with_python),
                 )
 
                 # A later deploy: new release materialized, `current` swaps onto it,
@@ -642,28 +679,30 @@ def test_adapter_survives_the_next_cutover_that_reaps_its_own_release() -> None:
                 shutil.rmtree(releases / "rel-20260816T152738Z-dd0ebb517")
                 _check(
                     not Path(built_with).exists(),
-                    f"{name}: negative control — the construction-time release is "
-                    f"genuinely gone",
+                    f"{name}: negative control — the construction-time release is genuinely gone",
                 )
 
                 surface = read_spawn_surface()
                 env: dict[str, str] = {"PATH": "/usr/bin:/bin"}
                 expose_worker_cli(env, surface)
                 sidecar = watch_sidecar_argv(
-                    surface, agent_id="claude_code", spool=True,
+                    surface,
+                    agent_id="claude_code",
+                    spool=True,
                 )
                 _check(
                     Path(env["AGENT_WAKE_CLI"]).is_file(),
                     f"{name}: AGENT_WAKE_CLI still names a file after the reap",
                 )
                 ran = subprocess.run(
-                    [env["AGENT_WAKE_CLI"]], capture_output=True, text=True, check=False,
+                    [env["AGENT_WAKE_CLI"]],
+                    capture_output=True,
+                    text=True,
+                    check=False,
                 )
                 _check(
-                    ran.returncode == 0
-                    and ran.stdout.strip() == "rel-20260817T133803Z-606323923",
-                    f"{name}: and it EXECUTES, serving the new release "
-                    f"(rc={ran.returncode}, out={ran.stdout.strip()!r})",
+                    ran.returncode == 0 and ran.stdout.strip() == "rel-20260817T133803Z-606323923",
+                    f"{name}: and it EXECUTES, serving the new release (rc={ran.returncode}, out={ran.stdout.strip()!r})",
                 )
                 _check(
                     shutil.which("solet-bridge", path=env["PATH"]) is not None,

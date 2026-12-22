@@ -1,0 +1,19 @@
+{
+  "process_key": "plugin::engine_client_plugin::report_lane_effect",
+  "display_name": "Report a lane effect claim",
+  "description": "The effect owner reports the state of claim Q of grant E. Parameters are grant_id, claim_id and state, one of open, retained or reconciled. Reserved may move to any of them, open to retained or reconciled, and retained to reconciled. Settlement finalizes cleanup only when no claim is reserved or open, and keeps the workspace while a claim is retained.",
+  "embedding_description": "How does the native effect owner tell the lane workspace journal whether a claim is still open, retained with ambiguous custody, or reconciled, so that settlement cleans the workspace only when actual custody permits?",
+  "processor_policy_category": "edge",
+  "result_processor_customizations": {
+    "action_label": "Report lane effect",
+    "result_type": "report_lane_effect_result",
+    "result_description": "data.receipt shows the claim's new state. The receipt carries journal_version, supplier_id, store_id, generation, request_id, transmission_id, grant_id, repository_id, approved_https, commit, workspace_id, state, reason, claims (claim_id and state) and resources (kind, origin, state). It carries no local path, raw Git output or credential.",
+    "presentation_guidance": "Show the claim and its state.",
+    "output_action_guidance": "After reconciled or retained, the engine's next settle_lane_grant can finish."
+  },
+  "error_processor_customizations": {
+    "action_context": "Only the effect owner knows whether its native claim still runs; the journal records its report under the grant lock.",
+    "error_interpretation": "claim_unknown: the claim was never reserved. claim_state_conflict: the move is not allowed from the current state. invalid_claim_state: state is not open, retained or reconciled. grant_unknown: no journal for this grant. journal_unavailable: a local failure, logged on the developer host; retry later.",
+    "recovery_guidance": "Read the receipt with read_lane_receipt before acting again. A refusal names a portable code only; the rejected value stays on this host."
+  }
+}
