@@ -57,7 +57,7 @@ def _normalize_value(value: Any) -> Any:
 
     ``datetime`` / ``date`` -> ISO-8601 string; everything else passes
     through unchanged.  Mirrors ``postgres_state_management_plugin``'s
-    ``_serialize_for_json`` so callers see the same shape from both
+    ``statement_values.serialize_for_json`` so callers see the same shape from both
     backends.
     """
     if isinstance(value, datetime | date):
@@ -98,11 +98,7 @@ class InMemoryStore:
         # Includes soft-deleted rows: Postgres UNIQUE indexes don't know
         # about ``is_deleted``, and callers must see the same rejection
         # shape from both backends.
-        self._unique_indexes: dict[str, dict[Any, str]] = {
-            col_name: {}
-            for col_name, col_def in self._schema.columns.items()
-            if col_def.unique
-        }
+        self._unique_indexes: dict[str, dict[Any, str]] = {col_name: {} for col_name, col_def in self._schema.columns.items() if col_def.unique}
         self._id_prefix: str = schema.id_prefix or "row"
 
     # ------------------------------------------------------------------
@@ -121,8 +117,7 @@ class InMemoryStore:
     def update(self, conditions: Row, updates: Row) -> int:
         if not updates:
             raise EmptyUpdateError(
-                "update() requires a non-empty updates dict; "
-                "use touch() to bump updated_at only",
+                "update() requires a non-empty updates dict; use touch() to bump updated_at only",
             )
         normalized = {k: _normalize_value(v) for k, v in updates.items()}
         with self._lock:
@@ -239,7 +234,8 @@ class InMemoryStore:
             value = row.get(col_name)
             if value is None or value == "":
                 raise NotNullViolationError(
-                    col_name, table=self._schema.table_name,
+                    col_name,
+                    table=self._schema.table_name,
                 )
 
     def _check_unique(self, row: Row, *, exclude_id: str | None) -> None:
@@ -251,7 +247,9 @@ class InMemoryStore:
             if existing_id is None or existing_id == exclude_id:
                 continue
             raise UniqueViolationError(
-                col_name, value, table=self._schema.table_name,
+                col_name,
+                value,
+                table=self._schema.table_name,
             )
 
     def _index_unique(self, row: Row) -> None:
@@ -273,20 +271,14 @@ class InMemoryStore:
         if not conditions:
             return [(row_id, row) for row_id, row in self._rows.items()]
         normalized = {k: _normalize_value(v) for k, v in conditions.items()}
-        return [
-            (row_id, row)
-            for row_id, row in self._rows.items()
-            if _row_matches(row, normalized)
-        ]
+        return [(row_id, row) for row_id, row in self._rows.items() if _row_matches(row, normalized)]
 
     def _find_by_conflict(
-        self, data: Row, conflict_columns: list[str],
+        self,
+        data: Row,
+        conflict_columns: list[str],
     ) -> Row | None:
-        conditions = {
-            col: _normalize_value(data[col])
-            for col in conflict_columns
-            if col in data
-        }
+        conditions = {col: _normalize_value(data[col]) for col in conflict_columns if col in data}
         if len(conditions) != len(conflict_columns):
             return None
         for _, row in self._iter_matching(conditions):

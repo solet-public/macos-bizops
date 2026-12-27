@@ -6,7 +6,7 @@ caller's DURABLE role (reconnect-surviving) instead of a system scheduler, and b
 surfacing a ROLE reply-to on the recipient's envelope. This smoke drives the four
 real seams end-to-end with stubs:
 
-  * **item 1 — consume-side lift** (``ActionProcessor._lift_inference_vertex_identity``):
+  * **item 1 — consume-side lift** (``ActionCallContext.lift_inference_vertex_identity``):
     the caller's ``inference_vertex_role`` + originating ``inference_vertex_session_id``
     are lifted from the flow's ``trigger_data`` into the plugin handler ``state``.
     Guards: no flow_id / roleless / absent trigger_data leave ``state`` untouched.
@@ -39,7 +39,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 sys.path.insert(0, str(REPO_ROOT / "plugins" / "agent_messaging_plugin" / "src"))
 
-from ananta.core.actions.action_processor import ActionProcessor  # noqa: E402
+from ananta.core.actions.action_call_context import ActionCallContext  # noqa: E402
 from ananta.llm.agent_messaging.models import (  # noqa: E402
     RoleMessagePersisted,
     TextPart,
@@ -50,6 +50,8 @@ _ROW_CREATED_AT = "2026-08-01T00:00:00.000001+00:00"
 
 from _real_state_fake import RealShapeState  # noqa: E402
 
+from agent_messaging_plugin import constants as constants_module  # noqa: E402
+from agent_messaging_plugin import peer_delivery, role_send_sender  # noqa: E402
 from agent_messaging_plugin import plugin as plugin_module  # noqa: E402
 from agent_messaging_plugin.bridge_sessions import (  # noqa: E402
     DEFAULT_BINDING_LIVENESS_WINDOW_S,
@@ -63,12 +65,15 @@ from agent_messaging_plugin.peer_dispatch import (  # noqa: E402
 )
 from agent_messaging_plugin.peer_registry import PeerUnreachableError  # noqa: E402
 from agent_messaging_plugin.peer_role_management import ResolvedRole  # noqa: E402
-from agent_messaging_plugin.plugin import _resolve_role_send_sender  # noqa: E402
+from agent_messaging_plugin.role_send_sender import _resolve_role_send_sender  # noqa: E402
 
 # A deliberately arbitrary, operator-defined-shaped role string with punctuation,
 # unicode and spaces — proves the code paths treat role names as OPAQUE (never
 # enumerated, never special-cased), per the operator's binding constraint.
 _ARBITRARY_ROLE = "zz-Ω arbitrary/role #7!"
+
+# Every sender id the platform itself uses, read from the modules that define them.
+_SYSTEM_SENDERS = sorted({value for module in (constants_module, plugin_module) for name, value in vars(module).items() if name.startswith("SYSTEM_") and name.endswith("_ID") and isinstance(value, str) and ":" in value})
 
 _passed = 0
 _failed: list[str] = []
@@ -85,7 +90,7 @@ def _check(condition: object, label: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# item 1 — ActionProcessor._lift_inference_vertex_identity (real method)
+# item 1 — ActionCallContext.lift_inference_vertex_identity (real method)
 # ---------------------------------------------------------------------------
 
 
@@ -96,12 +101,12 @@ class _FakeAction:
         self.flow_id = flow_id
 
 
-class _LiftProc(ActionProcessor):
-    """ActionProcessor with a stubbed flow-lookup — exercises the REAL lift.
+class _LiftProc(ActionCallContext):
+    """ActionCallContext with a stubbed flow-lookup — exercises the REAL lift.
 
     Bypasses the heavy constructor (the lift depends only on
-    ``_get_flow_trigger_data``), so this drives the exact method
-    ``_execute_plugin_method`` calls, not a reimplementation.
+    ``get_flow_trigger_data``), so this drives the exact method
+    ``execute_plugin_method`` calls, not a reimplementation.
     """
 
     def __init__(
@@ -113,7 +118,7 @@ class _LiftProc(ActionProcessor):
         self._trigger_data = trigger_data
         self._raises = raises
 
-    def _get_flow_trigger_data(self, flow_id: str) -> dict[str, Any] | None:
+    def get_flow_trigger_data(self, flow_id: str) -> dict[str, Any] | None:
         if self._raises:
             raise ValueError("malformed trigger_data json")
         return self._trigger_data
@@ -128,7 +133,7 @@ def test_lift_populates_role_and_origin() -> None:
         },
     )
     state: dict[str, object] = {"session_id": "s", "flow_id": "f"}
-    proc._lift_inference_vertex_identity(state, _FakeAction("f"))  # type: ignore[arg-type]
+    proc.lift_inference_vertex_identity(state, _FakeAction("f"))  # type: ignore[arg-type]
     _check(
         state.get("inference_vertex_role") == _ARBITRARY_ROLE,
         "lift: arbitrary role copied opaquely into state",
@@ -143,12 +148,12 @@ def test_lift_guards() -> None:
     # no flow_id → no lookup, no lift
     proc = _LiftProc({"inference_vertex_role": "R"})
     s1: dict[str, object] = {}
-    proc._lift_inference_vertex_identity(s1, _FakeAction(""))  # type: ignore[arg-type]
+    proc.lift_inference_vertex_identity(s1, _FakeAction(""))  # type: ignore[arg-type]
     _check("inference_vertex_role" not in s1, "lift guard: no flow_id → no lift")
     # roleless trigger_data → nothing added
     proc2 = _LiftProc({"authenticated_principal": {"client_id": "x"}})
     s2: dict[str, object] = {}
-    proc2._lift_inference_vertex_identity(s2, _FakeAction("f"))  # type: ignore[arg-type]
+    proc2.lift_inference_vertex_identity(s2, _FakeAction("f"))  # type: ignore[arg-type]
     _check(
         "inference_vertex_role" not in s2 and "inference_vertex_session_id" not in s2,
         "lift guard: roleless trigger_data → no keys added",
@@ -156,7 +161,7 @@ def test_lift_guards() -> None:
     # absent trigger_data → nothing added
     proc3 = _LiftProc(None)
     s3: dict[str, object] = {}
-    proc3._lift_inference_vertex_identity(s3, _FakeAction("f"))  # type: ignore[arg-type]
+    proc3.lift_inference_vertex_identity(s3, _FakeAction("f"))  # type: ignore[arg-type]
     _check(not s3, "lift guard: absent trigger_data → state untouched")
 
 
@@ -168,7 +173,7 @@ def test_lift_survives_malformed_trigger_data() -> None:
     state: dict[str, object] = {"session_id": "s", "flow_id": "f"}
     raised = False
     try:
-        proc._lift_inference_vertex_identity(state, _FakeAction("f"))  # type: ignore[arg-type]
+        proc.lift_inference_vertex_identity(state, _FakeAction("f"))  # type: ignore[arg-type]
     except Exception:  # noqa: BLE001 — the whole point is it must NOT propagate
         raised = True
     _check(not raised, "lift: malformed/faulted trigger_data → does NOT raise (non-role flows safe)")
@@ -188,11 +193,11 @@ class _RaisingStateService:
 
 
 def _patch_resolve(monkey: object | None) -> None:
-    """Set plugin_module.resolve_role_binding to a fake (or restore the real one)."""
-    plugin_module.resolve_role_binding = monkey  # type: ignore[assignment]
+    """Set role_send_sender.resolve_role_binding to a fake (or restore the real one)."""
+    role_send_sender.resolve_role_binding = monkey  # type: ignore
 
 
-_REAL_RESOLVE = plugin_module.resolve_role_binding
+_REAL_RESOLVE = role_send_sender.resolve_role_binding
 
 
 def test_sender_role_with_provenance() -> None:
@@ -301,20 +306,22 @@ def test_reply_hint_instance_form() -> None:
     )
 
 
-def test_reply_hint_omitted_for_scheduler_sentinel() -> None:
+def test_reply_hint_omitted_for_every_system_sender() -> None:
     """T1: a hint that cannot be answered is worse than none.
 
-    ``system:scheduler`` is the sender stamp of a send with no caller identity; it
-    is not an address anyone holds, so a reply instruction naming it reaches no one.
+    A ``system:`` id is the stamp of a message the platform sends; it is not an
+    address anyone holds, so a reply instruction naming it reaches no one.
     """
-    hint = build_wake_reply_hint(
-        reply_to_role="",
-        sender_agent_id="system",
-        sender_agent_instance_id="system:scheduler",
-        thread_id="agt-x",
-        message_id="agm-x",
-    )
-    _check(hint == "", "reply-hint(scheduler sentinel): NO reply instruction (system:scheduler is not a routable address)")
+    _check({"system:scheduler", "system:job-completion", "system:role-handover"} <= set(_SYSTEM_SENDERS), "system senders: the three that send today are found")
+    for sender in _SYSTEM_SENDERS:
+        hint = build_wake_reply_hint(
+            reply_to_role="",
+            sender_agent_id="system",
+            sender_agent_instance_id=sender,
+            thread_id="agt-x",
+            message_id="agm-x",
+        )
+        _check(hint == "", f"reply-hint({sender}): NO reply instruction (not a routable address)")
 
 
 def test_reply_hint_kept_for_registered_instance_and_role() -> None:
@@ -382,7 +389,7 @@ def test_scheduler_sender_flows_to_no_hint() -> None:
 class _FakeService:
     def __init__(self) -> None:
         self.persisted: list[dict[str, Any]] = []
-        self.delivered: list[str] = []
+        self.role_delivery = self
 
     def persist_role_message(self, **kwargs: Any) -> RoleMessagePersisted:
         self.persisted.append(kwargs)
@@ -390,9 +397,6 @@ class _FakeService:
             message_id=str(kwargs["message_id"]),
             created_at=_ROW_CREATED_AT,
         )
-
-    def mark_delivered(self, *, external_id: str) -> None:
-        self.delivered.append(external_id)
 
 
 def _live_binding() -> BridgeBinding:
@@ -562,8 +566,9 @@ def test_forward_prose_has_no_trailing_blank_lines_without_hint() -> None:
     The caller used to join ``"\\n\\n" + hint`` unconditionally, so an omitted hint
     would have left two trailing newlines on every scheduler-originated message.
     """
-    prose, _meta = _no_adapter_prose(sender_agent_id="system", sender_agent_instance_id="system:scheduler", message_id="arm-sentinel")
-    _check(prose == "ping", "no-adapter scheduler-sentinel send: prose is exactly the delivered prose (no hint, no trailing newline)")
+    for sender in _SYSTEM_SENDERS:
+        prose, _meta = _no_adapter_prose(sender_agent_id="system", sender_agent_instance_id=sender, message_id="arm-sentinel")
+        _check(prose == "ping", f"no-adapter {sender} send: prose is exactly the delivered prose (no hint, no trailing newline)")
     # Control: a registered instance still gets "\n\n" + its hint, byte for byte.
     prose, meta = _no_adapter_prose(sender_agent_id="codex", sender_agent_instance_id="agi-sender", message_id="arm-registered")
     _check(
@@ -592,11 +597,11 @@ def _wake_envelope(*, sender_agent_id: str, sender_agent_instance_id: str, sende
     plugin: Any = plugin_module.AgentMessagingPlugin()
     plugin._bridge_manager = manager
     plugin._peer_registry = _FakePeerRegistry(online=True, adapter=None)
-    patched_module: Any = plugin_module
+    patched_module: Any = peer_delivery
     real_find = patched_module._find_claude_code_bridge_by_parent_pid
     patched_module._find_claude_code_bridge_by_parent_pid = lambda **_kwargs: _WakeBridge()
     try:
-        plugin.wake(
+        plugin._peer_delivery().wake(
             recipient_parent_pid=4242,
             delivered_prose="ping",
             sender_agent_id=sender_agent_id,
@@ -621,6 +626,11 @@ def test_wake_envelope_has_no_hint_for_scheduler_sentinel() -> None:
     _check(
         envelope == '[peer:system "System (Scheduler)" instance=system:scheduler] ping',
         "wake envelope, scheduler sentinel: header and prose only (no reply instruction, no trailing newline)",
+    )
+    envelope = _wake_envelope(sender_agent_id="system", sender_agent_instance_id="system:job-completion", sender_session_label="System (job completion)")
+    _check(
+        envelope == '[peer:system "System (job completion)" instance=system:job-completion] ping',
+        "wake envelope, job completion: header and prose only",
     )
     envelope = _wake_envelope(sender_agent_id="codex", sender_agent_instance_id="agi-sender", sender_session_label="worker")
     _check(
@@ -656,7 +666,6 @@ def test_return_leg_survives_reconnect() -> None:
         len(service.persisted) == 1 and service.persisted[0]["important"] is True,
         "return leg: persist-first — envelope durable BEFORE resolve (survives reconnect)",
     )
-    _check(not service.delivered, "return leg: delivered NOT flipped at send")
 
 
 def test_forward_leg_delivers_woke_native() -> None:
@@ -694,7 +703,7 @@ def main() -> int:
     test_sender_scheduler_sentinel()
     test_reply_hint_role_form()
     test_reply_hint_instance_form()
-    test_reply_hint_omitted_for_scheduler_sentinel()
+    test_reply_hint_omitted_for_every_system_sender()
     test_reply_hint_kept_for_registered_instance_and_role()
     test_scheduler_sender_flows_to_no_hint()
     test_forward_leg_carries_role_reply_to()

@@ -14,6 +14,7 @@ from .adapters import (
 )
 from .contract_reconciliation import recover_contract_reconciliation
 from .contracts import ContractBundle, target_contract_directory
+from .doctor_postgres_pin_census import missing_vector_repair
 from .errors import StateConflictError
 from .flow import active_probe_ids
 from .models import CheckpointStatus, CommandResult, ExitCode, InstanceRecord, JsonValue
@@ -69,7 +70,8 @@ def start_instance(
             ),
         )
         if applied.checkpoint_status is not CheckpointStatus.APPLIED:
-            return start_stop(name, record.to_dict(), applied, [])
+            hint = missing_vector_repair(name, target) or _postgres_repair(transaction, bundle, adapter_registry, invoke, timeout)
+            return start_stop(name, record.to_dict(), applied, [], postgres_repair=hint)
         postconditions, failed = _run_postconditions(
             transaction=transaction,
             bundle=bundle,
@@ -86,6 +88,7 @@ def start_instance(
                 failed,
                 postconditions,
                 applied=applied,
+                postgres_repair=missing_vector_repair(name, target) or _postgres_repair(transaction, bundle, adapter_registry, invoke, timeout),
             )
         return _verified_start(name, record, applied, postconditions)
 
@@ -114,12 +117,7 @@ def _pinned_identities_match(
     transaction: Transaction,
     record: InstanceRecord,
 ) -> bool:
-    return (
-        transaction.target == record.target
-        and transaction.flow_id == record.flow_id
-        and transaction.flow_source_revision == record.flow_source_revision
-        and transaction.flow_contract_digest == record.flow_contract_digest
-    )
+    return transaction.target == record.target and transaction.flow_id == record.flow_id and transaction.flow_source_revision == record.flow_source_revision and transaction.flow_contract_digest == record.flow_contract_digest
 
 
 def _approval_fingerprint(transaction: Transaction) -> str:
@@ -204,15 +202,10 @@ def _active_postconditions(
     decisions = transaction.answers.get("decisions")
     if not isinstance(decisions, dict):
         raise StateConflictError("transaction decisions are not an object")
-    declared = tuple(
-        cast(str, probe_id)
-        for probe_id in cast(list[JsonValue], contract["postcondition_probe_refs"])
-    )
+    declared = tuple(cast(str, probe_id) for probe_id in cast(list[JsonValue], contract["postcondition_probe_refs"]))
     active = active_probe_ids(bundle, decisions, declared)
     if not active:
-        raise StateConflictError(
-            "start has no active identity postcondition for the recorded decisions"
-        )
+        raise StateConflictError("start has no active identity postcondition for the recorded decisions")
     return active
 
 
@@ -235,6 +228,40 @@ def _verified_start(
     )
 
 
+def _postgres_repair(
+    transaction: Transaction,
+    bundle: ContractBundle,
+    registry: AdapterRegistry,
+    invoke: AdapterInvoker,
+    timeout: int,
+) -> str | None:
+    """A diagnostic failure preserves the original start refusal."""
+    try:
+        decisions = transaction.answers.get("decisions")
+        if not isinstance(decisions, dict) or "postgres_ready" not in bundle.probes:
+            return None
+        if "postgres_ready" not in active_probe_ids(bundle, decisions, ("postgres_ready",)):
+            return None
+        definition = bundle.probes["postgres_ready"]
+        result = invoke(
+            registry,
+            runner=cast(str, definition["runner"]),
+            request=_request(
+                transaction=transaction,
+                bundle=bundle,
+                operation_id="postgres_ready",
+                operation_ref=cast(str, definition["probe_ref"]),
+                phase="probe",
+                purpose="post_apply",
+                approval=None,
+                timeout=max(timeout, 90),
+            ),
+        )
+        return result.repair if result.checkpoint_status is CheckpointStatus.BLOCKED else None
+    except Exception:
+        return None
+
+
 def start_stop(
     name: str,
     record: dict[str, JsonValue],
@@ -242,18 +269,23 @@ def start_stop(
     postconditions: list[JsonValue],
     *,
     applied: OperationResult | None = None,
+    postgres_repair: str | None = None,
 ) -> CommandResult:
     return CommandResult(
         kind="instance_start",
         status=result.checkpoint_status.value,
         message=f"Start did not satisfy its declared postconditions for {name!r}.",
-        exit_code=(
-            ExitCode.FAILED
-            if result.checkpoint_status is CheckpointStatus.FAILED
-            else ExitCode.HUMAN_ACTION
-        ),
+        exit_code=(ExitCode.FAILED if result.checkpoint_status is CheckpointStatus.FAILED else ExitCode.HUMAN_ACTION),
         error_kind=result.error_kind or "start_not_applied",
-        repair=result.repair or "Repair the failed declared start condition and retry.",
+        repair=" ".join(
+            filter(
+                None,
+                (
+                    postgres_repair,
+                    result.repair or "Repair the failed declared start condition and retry.",
+                ),
+            )
+        ),
         data={
             "instance": record,
             "apply_result": (result if applied is None else applied).to_dict(),

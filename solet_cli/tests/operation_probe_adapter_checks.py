@@ -8,6 +8,7 @@ import sys
 import tempfile
 from dataclasses import replace
 from pathlib import Path
+from typing import cast
 from unittest.mock import patch
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -32,7 +33,9 @@ from operation_probe_adapter_support import (
 )
 from solet_manager import preview_engine  # noqa: E402
 from solet_manager.adapters import (  # noqa: E402
+    AdapterRegistry,
     OperationRequest,
+    OperationResult,
 )
 from solet_manager.contracts import ContractBundle  # noqa: E402
 from solet_manager.doctor_inference_qualification import (  # noqa: E402
@@ -45,6 +48,7 @@ from solet_manager.inference_probe_policy import (  # noqa: E402
     advisory_inference_probe_result,
 )
 from solet_manager.models import CheckpointStatus  # noqa: E402
+from solet_manager.plan_builder import PlannedOperation  # noqa: E402
 from solet_manager.transaction import (  # noqa: E402
     load_transaction,
 )
@@ -85,6 +89,7 @@ def planned_action_drift_uses_operation_route() -> None:
         _postgres_route_split_regressions(bundle, root)
         _approved_inventory_action_regression(bundle, root)
         _true_drift_regression(bundle, root)
+        _actionless_inventory_regression(bundle, root)
         _contract_route_closure_and_probe_purity(bundle, root)
         _post_apply_block_regression(bundle, root)
         from operation_attempt_reconciliation_smoke import interrupted_apply_reconciliation_regression
@@ -121,9 +126,7 @@ def _install_postgresql_route_split_regression(
     finally:
         bundle.probes[blocked_probe]["remediation_operation_refs"] = original_remediation
     _require(
-        terminal.terminal_result is not None
-        and terminal.terminal_result.error_kind == "postgres_probe_not_verified"
-        and terminal.transaction.result_kind != "probe_drift",
+        terminal.terminal_result is not None and terminal.terminal_result.error_kind == "postgres_probe_not_verified" and terminal.transaction.result_kind != "probe_drift",
         "install_postgresql preserves its declared blocked error when remediation does not apply",
     )
     _require(
@@ -151,10 +154,7 @@ def _install_postgresql_route_split_regression(
         "install_postgresql remediation named by its probe reaches apply",
     )
     _require(
-        all(
-            attempt["operation_id"] == install.operation_id
-            for attempt in remediable.transaction.operation_attempts
-        ),
+        all(attempt["operation_id"] == install.operation_id for attempt in remediable.transaction.operation_attempts),
         "declared probe and operation-route inventory preserve parent journal attribution",
     )
 
@@ -176,13 +176,11 @@ def _configure_postgresql_route_split_regression(
         configure_adapter,
     )
     _require(
-        configured.terminal_result is None
-        and any(request.phase == "apply" for _runner, request in configure_adapter.requests),
+        configured.terminal_result is None and any(request.phase == "apply" for _runner, request in configure_adapter.requests),
         "configure_postgresql uses its parent route and remediates its declared policy probe",
     )
     _require(
-        configure_adapter.error_kind
-        in [attempt["error_kind"] for attempt in configured.transaction.operation_attempts],
+        configure_adapter.error_kind in [attempt["error_kind"] for attempt in configured.transaction.operation_attempts],
         "configure_postgresql journals its declared policy error under the parent operation",
     )
 
@@ -197,8 +195,7 @@ def _no_drift_controls(bundle: ContractBundle, root: Path) -> None:
         environment_adapter,
     )
     _require(
-        environment_result.terminal_result is None
-        and any(request.phase == "apply" for _runner, request in environment_adapter.requests),
+        environment_result.terminal_result is None and any(request.phase == "apply" for _runner, request in environment_adapter.requests),
         "build_instance_environment remains a no-drift apply control",
     )
 
@@ -211,8 +208,7 @@ def _no_drift_controls(bundle: ContractBundle, root: Path) -> None:
         connector_adapter,
     )
     _require(
-        connector_result.terminal_result is None
-        and any(request.phase == "apply" for _runner, request in connector_adapter.requests),
+        connector_result.terminal_result is None and any(request.phase == "apply" for _runner, request in connector_adapter.requests),
         "connector operation compares its parent inventory rather than its actionless probe",
     )
     _inference_probe_policy_regression(bundle, root)
@@ -229,19 +225,13 @@ def _inference_probe_policy_regression(
     adapter = _RouteSplitAdapter(inference, inference_pre_probe_timeout=True)
     outcome = _run_pending_case(bundle, root / "inference-pre-probe-timeout", inference, adapter)
     timeout_attempt = outcome.transaction.operation_attempts[0]
-    advisories = collect_inference_pre_probe_timeout_advisories(outcome.transaction)
+    advisories = cast("list[dict[str, object]]", collect_inference_pre_probe_timeout_advisories(outcome.transaction))
     _require(
-        outcome.terminal_result is None
-        and adapter.apply_calls == 1
-        and outcome.transaction.operation_statuses[inference.operation_id]
-        is CheckpointStatus.VERIFIED,
+        outcome.terminal_result is None and adapter.apply_calls == 1 and outcome.transaction.operation_statuses[inference.operation_id] is CheckpointStatus.VERIFIED,
         "inference pre-probe timeout keeps the served-model configuration on its apply path",
     )
     _require(
-        timeout_attempt["phase"] == "pre_probe"
-        and timeout_attempt["checkpoint_status"] == CheckpointStatus.VERIFIED.value
-        and timeout_attempt["error_kind"] == ADVISORY_ERROR_KIND
-        and timeout_attempt["timed_out"] is True,
+        timeout_attempt["phase"] == "pre_probe" and timeout_attempt["checkpoint_status"] == CheckpointStatus.VERIFIED.value and timeout_attempt["error_kind"] == ADVISORY_ERROR_KIND and timeout_attempt["timed_out"] is True,
         "inference pre-probe timeout remains durably recorded as an advisory",
     )
     _require(
@@ -249,7 +239,8 @@ def _inference_probe_policy_regression(
         and advisories[0]["check_id"] == "doctor::inference_configuration_pre_probe"
         and advisories[0]["status"] == "warn"
         and advisories[0]["blocking"] is False
-        and advisories[0]["observed"] == {
+        and advisories[0]["observed"]
+        == {
             "checkpoint_status": CheckpointStatus.VERIFIED.value,
             "error_kind": ADVISORY_ERROR_KIND,
             "timed_out": True,
@@ -281,13 +272,11 @@ def _preview_and_inventory_inference_probe_regressions(
                 transaction,
                 bundle,
                 preview,
-                _FixtureRegistry(),
+                cast("AdapterRegistry", _FixtureRegistry()),
             )
         preview_result = preview_results[inference.operation_id]
         _require(
-            preview_result.checkpoint_status is CheckpointStatus.VERIFIED
-            and preview_result.error_kind == ADVISORY_ERROR_KIND
-            and not preview_failures,
+            preview_result.checkpoint_status is CheckpointStatus.VERIFIED and preview_result.error_kind == ADVISORY_ERROR_KIND and not preview_failures,
             f"preview {error_kind} is advisory for the selected served inference model",
         )
         inventory_adapter = _RouteSplitAdapter(
@@ -302,10 +291,7 @@ def _preview_and_inventory_inference_probe_regressions(
             inventory_adapter,
         )
         _require(
-            outcome.terminal_result is None
-            and inventory_adapter.apply_calls == 1
-            and outcome.transaction.operation_statuses[inference.operation_id]
-            is CheckpointStatus.VERIFIED,
+            outcome.terminal_result is None and inventory_adapter.apply_calls == 1 and outcome.transaction.operation_statuses[inference.operation_id] is CheckpointStatus.VERIFIED,
             f"repeat inventory {error_kind} cannot block inference configuration",
         )
 
@@ -322,6 +308,7 @@ def _all_inference_probe_kinds_are_advisory(bundle: ContractBundle, root: Path) 
         ("identity_stage_entry", "service_interface::inference_service.qualify", "stage_entry"),
         ("identity_stage_exit", "service_interface::inference_service.qualify", "stage_exit"),
     )
+    requests: list[OperationRequest] = []
     for label, operation_ref, purpose in controls:
         request = OperationRequest(
             request_id="00000000-0000-4000-8000-000000000007",
@@ -331,7 +318,7 @@ def _all_inference_probe_kinds_are_advisory(bundle: ContractBundle, root: Path) 
             probe_purpose=purpose,
             attempt=1,
             name="operation-probe",
-            target=root / label,
+            target=str(root / label),
             flow_id=bundle.flow_id,
             flow_source_revision=bundle.source_revision,
             answers_fingerprint="sha256:" + "a" * 64,
@@ -340,6 +327,7 @@ def _all_inference_probe_kinds_are_advisory(bundle: ContractBundle, root: Path) 
             timeout_seconds=30,
             public_inputs={},
         )
+        requests.append(request)
         for error_kind, timed_out in (("adapter_timeout", True), ("adapter_empty_content", False)):
             observed = advisory_inference_probe_result(
                 answers,
@@ -354,10 +342,10 @@ def _all_inference_probe_kinds_are_advisory(bundle: ContractBundle, root: Path) 
                 ),
             )
             _require(
-                observed.checkpoint_status is CheckpointStatus.VERIFIED
-                and observed.error_kind == ADVISORY_ERROR_KIND,
+                observed.checkpoint_status is CheckpointStatus.VERIFIED and observed.error_kind == ADVISORY_ERROR_KIND,
                 f"{label} {error_kind} is advisory for the selected served inference model",
             )
+    request = requests[-1]
     exact_refusal = advisory_inference_probe_result(
         answers,
         request,
@@ -369,8 +357,7 @@ def _all_inference_probe_kinds_are_advisory(bundle: ContractBundle, root: Path) 
         _result(request, CheckpointStatus.FAILED, error_kind="adapter_timeout"),
     )
     _require(
-        exact_refusal.checkpoint_status is CheckpointStatus.FAILED
-        and embedding.checkpoint_status is CheckpointStatus.FAILED,
+        exact_refusal.checkpoint_status is CheckpointStatus.FAILED and embedding.checkpoint_status is CheckpointStatus.FAILED,
         "exact inference identity refusal and embedding qualification remain decisive",
     )
     journal_attempts = tuple(
@@ -393,19 +380,18 @@ def _all_inference_probe_kinds_are_advisory(bundle: ContractBundle, root: Path) 
         }
         for label, _operation_ref, _purpose in controls[5:]
     )
-    doctor_advisories = collect_inference_probe_advisories(
-        replace(
-            transaction,
-            operation_attempts=journal_attempts,
-            stage_probe_attempts=stage_attempts,
-        )
+    doctor_advisories = cast(
+        "list[dict[str, object]]",
+        collect_inference_probe_advisories(
+            replace(
+                transaction,
+                operation_attempts=journal_attempts,
+                stage_probe_attempts=stage_attempts,
+            )
+        ),
     )
     _require(
-        len(doctor_advisories) == len(controls)
-        and all(
-            item["status"] == "warn" and item["blocking"] is False
-            for item in doctor_advisories
-        ),
+        len(doctor_advisories) == len(controls) and all(item["status"] == "warn" and item["blocking"] is False for item in doctor_advisories),
         "doctor exposes every journaled inference probe result as advisory",
     )
 
@@ -474,27 +460,16 @@ def _true_drift_regression(bundle: ContractBundle, root: Path) -> None:
         refreshed=refreshed,
     )
     _require(
-        outcome.terminal_result is not None
-        and outcome.terminal_result.error_kind == "probe_drift"
-        and outcome.terminal_result.data["approval_fingerprint"] == refreshed,
+        outcome.terminal_result is not None and outcome.terminal_result.error_kind == "probe_drift" and outcome.terminal_result.data["approval_fingerprint"] == refreshed,
         "changed parent action reports probe_drift with the refreshed approval fingerprint",
     )
     _require(
-        refreshed != approval
-        and not any(request.phase == "apply" for _runner, request in adapter.requests),
+        refreshed != approval and not any(request.phase == "apply" for _runner, request in adapter.requests),
         "true parent-route drift cannot apply or return its rejected fingerprint",
     )
-    reloaded = load_transaction(
-        root / "true-drift" / "state" / "transactions" / "operation-probe.json"
-    )
+    reloaded = load_transaction(root / "true-drift" / "state" / "transactions" / "operation-probe.json")
     _require(
-        reloaded is not None
-        and reloaded.operation_statuses[operation.operation_id]
-        is CheckpointStatus.AWAITING_USER
-        and reloaded.result_kind == "probe_drift"
-        and reloaded.operation_attempts[-1]["phase"] == "pre_probe"
-        and reloaded.operation_attempts[-1]["checkpoint_status"]
-        != CheckpointStatus.AWAITING_USER.value,
+        reloaded is not None and reloaded.operation_statuses[operation.operation_id] is CheckpointStatus.AWAITING_USER and reloaded.result_kind == "probe_drift" and reloaded.operation_attempts[-1]["phase"] == "pre_probe" and reloaded.operation_attempts[-1]["checkpoint_status"] != CheckpointStatus.AWAITING_USER.value,
         "probe-drift refusal journal reloads with its no-action pre-probe attempt",
     )
 
@@ -510,6 +485,41 @@ def _true_drift_regression(bundle: ContractBundle, root: Path) -> None:
         ),
         "probe_drift rejects a refreshed fingerprint equal to the rejected approval",
     )
+
+
+class _ActionlessInventory(_RouteSplitAdapter):
+    """The host names no action for an operation whose action was approved."""
+
+    def __init__(self, operation: PlannedOperation, status: CheckpointStatus, *, failed: bool = False) -> None:
+        super().__init__(operation)
+        self.status = status
+        self.failed = failed
+
+    def _parent_pre_apply_result(self, request: OperationRequest) -> OperationResult:
+        if self.failed:
+            return _result(request, CheckpointStatus.FAILED, error_kind="fixture_probe_failed")
+        return _result(request, self.status)
+
+
+def _actionless_inventory_regression(bundle: ContractBundle, root: Path) -> None:
+    """Verified with nothing to run is done; every other silence is still drift."""
+
+    cases = (
+        ("verified-silent", "ensure_index_lm_studio_inference", CheckpointStatus.VERIFIED, False, False),
+        ("pending-silent", "ensure_index_lm_studio_inference", CheckpointStatus.PENDING, False, True),
+        ("advisory-silent", "configure_lm_studio_inference", CheckpointStatus.VERIFIED, True, True),
+    )
+    for label, operation_id, status, failed, drifts in cases:
+        operation = _operation(bundle, operation_id)
+        adapter = _ActionlessInventory(operation, status, failed=failed)
+        outcome = _run_pending_case(bundle, root / label, operation, adapter)
+        drifted = outcome.terminal_result is not None and outcome.terminal_result.error_kind == "probe_drift"
+        _require(drifted is drifts and adapter.apply_calls == 0, f"{label}: drift {drifted}, apply calls {adapter.apply_calls}")
+        if not drifts:
+            _require(
+                outcome.terminal_result is None and outcome.transaction.operation_statuses[operation_id] is CheckpointStatus.VERIFIED,
+                f"{label} counts as verified",
+            )
 
 
 def _contract_route_closure_and_probe_purity(
@@ -554,19 +564,11 @@ def _assert_operation_route_reprobe(
     )
     parent_probes = _parent_pre_apply_probes(adapter, operation)
     _require(
-        outcome.terminal_result is None
-        and parent_probes
-        and all(
-            _is_safe_parent_reprobe(operation, runner, request)
-            for runner, request in parent_probes
-        ),
+        outcome.terminal_result is None and bool(parent_probes) and all(_is_safe_parent_reprobe(operation, runner, request) for runner, request in parent_probes),
         f"{operation_id} drift inventory re-probes its own route as a dry run",
     )
     _require(
-        all(
-            request.request_id not in adapter.mutated_request_ids
-            for _runner, request in parent_probes
-        ),
+        all(request.request_id not in adapter.mutated_request_ids for _runner, request in parent_probes),
         f"{operation_id} parent pre-apply probe is side-effect-free in its runner fixture",
     )
     return operation.runner
@@ -593,16 +595,11 @@ def _post_apply_block_regression(bundle: ContractBundle, root: Path) -> None:
         result_kind="probe_drift",
     )
     _require(
-        blocked.terminal_result is not None
-        and blocked.terminal_result.error_kind == "postgres_probe_not_verified",
+        blocked.terminal_result is not None and blocked.terminal_result.error_kind == "postgres_probe_not_verified",
         "blocked declared postcondition retains its probe error kind",
     )
     _require(
-        any(
-            attempt["phase"] == "apply"
-            and attempt["checkpoint_status"] == CheckpointStatus.APPLIED.value
-            for attempt in blocked.transaction.operation_attempts
-        ),
+        any(attempt["phase"] == "apply" and attempt["checkpoint_status"] == CheckpointStatus.APPLIED.value for attempt in blocked.transaction.operation_attempts),
         "post-apply block retains the successful apply attempt",
     )
     _require(
@@ -622,8 +619,6 @@ def _post_apply_block_regression(bundle: ContractBundle, root: Path) -> None:
         resumed_adapter,
     )
     _require(
-        resumed.terminal_result is None
-        and not resumed_adapter.mutated_request_ids
-        and len(legacy_adapter.mutated_request_ids) == 1,
+        resumed.terminal_result is None and not resumed_adapter.mutated_request_ids and len(legacy_adapter.mutated_request_ids) == 1,
         "a repaired contract resumes a legacy post-apply block without re-applying",
     )

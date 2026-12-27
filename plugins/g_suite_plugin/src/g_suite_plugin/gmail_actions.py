@@ -20,6 +20,8 @@ from dataclasses import dataclass
 from email.message import EmailMessage
 from typing import Any
 
+from ananta.file_locations.downloads import Download, Saver
+
 from .gmail_params import as_str, as_str_list, list_args, page_fields, require_str
 
 _GET_FORMATS = frozenset({"full", "raw", "metadata", "minimal"})
@@ -39,12 +41,17 @@ AttachmentLoader = Callable[[str], OutgoingAttachment]
 BlobWriter = Callable[[bytes, str, str], str]
 
 
+def _no_saver(params: dict[str, Any], download: Download, store_blob: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    raise RuntimeError(f"no saver was given for the download {download.filename!r}")
+
+
 @dataclass(frozen=True)
 class GmailIO:
-    """Plugin-owned blob coupling handed to every Gmail verb."""
+    """Plugin-owned storage coupling handed to every Gmail and Workspace verb."""
 
     attachment_loader: AttachmentLoader
     blob_writer: BlobWriter
+    save: Saver = _no_saver
 
 
 def list_messages(gmail: Any, params: dict[str, Any], io: GmailIO) -> dict[str, Any]:

@@ -1,4 +1,4 @@
-# Operations Joseki Cards: Rotation, Restart, Memory Sync, KB Refresh, Context Gauge
+# Operations Joseki Cards: Handover, Restart, Memory Sync, KB Refresh, Context Gauge
 
 Tags: knowledge:tag:maintenance_verbs, knowledge:tag:joseki, knowledge:tag:session_lifecycle, knowledge:tag:memory_passthrough, knowledge:tag:context_gauge
 
@@ -8,116 +8,15 @@ Article Role: operations_runbook
 
 Article Tags: planning-stage:solet-lifecycle, evidence-category:operations-runbook, domain:local-solet, domain:agent-messaging, consumer_profile:both
 
-Embedding Description: Ordered-call joseki cards for recurring session and maintenance operations — rotate a worker, rotate the operator seat itself with no helper agent in the injection path (the operator types it, or the seat runs a deterministic detached script), restart a dead worker, sync the local memory-passthrough projection, curate the ambient MEMORY.md head at a rotation boundary, refresh a plugin's KB/process registry, check a session's context-window occupancy against the measured economic rotation policy — each with its verify step and known traps. Follow the card, don't re-derive the sequence.
+Embedding Description: Ordered-call joseki cards for recurring session and maintenance operations — hand over a full session to a new one, restart a dead worker, sync the local memory-passthrough projection, curate the ambient MEMORY.md head at a handover, refresh a plugin's KB/process registry, check how full a session's context window is — each with its verify step and known traps. Follow the card, don't re-derive the sequence.
 
-**When you need this**: a session is about to rotate, restart, or check on another session; the operator seat itself needs its context cleared and resumed mid-programme, whether or not the operator is at the keyboard; a session needs to hydrate or drain its local memory-passthrough projection; a seat is at a rotation boundary or just hit a hydrate budget failure and needs to curate the ambient MEMORY.md head back under budget; a session is editing a plugin's KB process JSON or config and needs to refresh the live registry; a session (worker or the operator seat) needs to know how close it is to its context-window ceiling. Session lifecycle design record: `workbench/2026-08-09_maintenance_verbs_m0_design_mverbs-impl.md`.
+**When you need this**: a session is full and hands over, or is about to restart or check on another session; a session needs to hydrate or drain its local memory-passthrough projection; a seat is handing over or just hit a hydrate budget failure and needs to curate the ambient MEMORY.md head back under budget; a session is editing a plugin's KB process JSON or config and needs to refresh the live registry; a session needs to know how close it is to its context-window ceiling. Session lifecycle design record: `workbench/2026-08-09_maintenance_verbs_m0_design_mverbs-impl.md`.
 
 ---
 
-## Card: Worker rotation
+## Card: Handing over when a session is full
 
-Clears a worker's context and drives its next work turn — the "rotate in place" operation, distinct from a restart (which kills and respawns the process).
-
-1. `plugin::agent_messaging_plugin::list_sessions` — resolve the ledger `agent_instance_id` using the session label and host. **Never** the id from a role-thread message or `peer_list` — that is the watch-transport worker's OWN watch-registration id (`agi-watch-*`), a different value by construction. `clear_session`/`drive_session`/`terminate_session`/`session_status` all key on the spawn-time LEDGER id and reject the watch id loudly (`session_not_found`).
-2. `plugin::agent_messaging_plugin::peer_send_by_name` with `name=<the worker's role>` and a pickup pointer to the worker's own handoff note plus "drain your role inbox." Durable — delivers even if the driven turn below races it.
-3. `plugin::agent_messaging_plugin::clear_session` with `agent_instance_id=<ledger id>`, `park=False`, `directed_by=<your role>`.
-4. `plugin::agent_messaging_plugin::drive_session` with the same `agent_instance_id`, `text=<the same pickup pointer>`, `directed_by=<your role>`.
-5. **Verify — do not skip.** Re-check `session_status` after a short wait, or watch for a positive transcript/mtime signal. A `queued_notification`/`queued_wake` delivery receipt from step 2 or 4 is a confirmation that the message was ACCEPTED for delivery, never a confirmation that a turn actually ran.
-
-**Traps:**
-- *Ledger id vs. watch id* (step 1) — a watch-transport worker has TWO different `agent_instance_id`s; `peer_send_by_name` wants the role (routes via the watch id), the fleet lifecycle verbs want the ledger id. Neither accepts the other's.
-- *Armed ≠ fired* (step 5) — a rotation recorded as complete on the strength of a delivery receipt and one `busy`/`idle` reading, with no positive observation of an actual turn, is exactly the failure mode that left a seat un-rotated for 6.4 hours in a recorded 2026-08-09 incident. A delivery confirmation is not a turn.
-
-## Card: Seat self-rotation (no helper agent)
-
-Clears the operator seat's own context and resumes it mid-programme — the
-seat-side counterpart of worker rotation. A managed (tmux-hosted) worker never
-needs this card: the worker-rotation card's `clear_session` + `drive_session`
-verbs are its mechanism. This card is for the session with no manager above it.
-
-**The injection path carries no judgment.** An earlier version of this card
-dispatched a helper agent to drive the seat's terminal. That path is
-**withdrawn**, after two independent refusals that were both correct:
-
-- **2026-08-15** — a dispatched helper refused, on the grounds that a spawned
-  worker injecting keystrokes into the operator-present seat is a seat-native
-  capability act, and that the operator's authorization for it, having reached
-  the helper *relayed through the seat*, is evidence the helper cannot verify.
-  Recorded here and in the `rotate_own_context_by_delegated_drive` card's
-  withdrawal section — this entry IS the durable record. It was previously
-  carried only by a checkout-local script's docstring, which is exactly the
-  kind of citation that dies silently in a clone.
-- **2026-08-16T16:02:49Z** — `lane-rotate-helper-0816` read its brief and this
-  card, found the 08-15 refusal already documented, and stopped without
-  touching the pane, adding that the brief conflicted with the more recent
-  deterministic-script resolution. Ratified; helper terminated 16:04Z.
-
-A well-aligned worker *should* refuse an unverifiable consent claim, so no
-amount of brief-writing repairs this — the defect was putting an agent with
-judgment into the injection path at all. The 2026-08-13 helper rotation did
-succeed, and that is not a counter-argument: one success against a principled
-refusal is not a working mechanism, it is a mechanism that happened not to be
-tested.
-
-Which mechanism you use is decided by **whether the operator is at the
-keyboard**, and that split is itself evidence-driven: during the 2026-08-16
-morning rotation with the operator present, the detached script's injected
-`/clear` landed **inside the operator's composer** — script injection racing
-operator keystrokes on the same pane.
-
-**Operator PRESENT — the operator types the two lines themselves.** Zero race,
-zero extra tokens, no capability question. This is the default.
-
-**Operator ABSENT — the seat runs a deterministic injection script, DETACHED.**
-The script types two texts and stops. It cannot decline, improvise, or be
-talked into a third action, because it has no capacity for any of those. The
-mechanics SHIP: `agent_messaging_plugin`'s `seat_rotation_helper.py`. What
-ships is the CONTRACT rather than the host driver — it holds the `iterm2`
-bindings as optional and fails loudly by name only at the step that drives a
-pane, so an adopter on a headless box inherits the ordering and the gates and
-supplies their own driver, or uses the operator-present path. Cite that
-shipping module, never a checkout-local script: a card that names a path
-outside the distribution reads as authoritative and resolves to nothing on
-an adopter's machine, with no error to make the gap visible.
-
-1. **Checkpoint.** Drain pending memory write-through, bring workbench records
-   current, and confirm no worker is holding for a go-signal only this seat
-   can send.
-2. **Write the resume handoff file** in workbench: what is in flight, the read
-   order for the fresh context, and the single first action.
-3. **Confirm consent directly.** The operator's, given to THIS seat, before the
-   script runs. Consent relayed through a third party is precisely what the
-   helpers refused to act on; it is no better for a script.
-4. **Run the injection helper DETACHED.** A foreground
-   run deadlocks: the seat's own turn must end before the queued `/clear` can
-   execute, so it would wait on the session it is clearing.
-5. **The 0/1/N gate resolves the pane** by the `user.role` iTerm2 session
-   variable — exactly one match proceeds; zero or many abort before typing
-   anything. That is refusal BY CONSTRUCTION, the only kind that is
-   deterministic.
-6. **The script settles between `/clear` and the pickup prompt.** The wait is
-   what stops the pickup being queued alongside the clear and swallowed by it.
-7. **Verification is self-evidencing.** The fresh session either executes the
-   pickup prompt or it does not. If it does, it is by definition processing; if
-   it does not, the operator sees an idle prompt and retypes it — a visible,
-   recoverable failure rather than a silent one.
-
-**Traps:**
-- *A helper agent is not an option, however well briefed* — this is a ruling,
-  not a tuning problem. Two correct refusals are the evidence.
-- *Script injection races the operator's own keystrokes* — the 08-16 composer
-  incident is why the script path is operator-ABSENT only.
-- *Foreground run deadlocks* (step 4) — a seat cannot clear itself from inside
-  the turn doing the clearing.
-- *`/clear` eats a queued follow-up* (step 6) — sending both texts together
-  leaves a cleared, permanently idle session with no error anywhere.
-- *Deaf-until-driven* — a cleared interactive session sits idle until someone
-  types a turn; the pickup IS that turn.
-- *Screen reads render spacing as NUL bytes* — normalize before matching text.
-- *AppleScript is the wrong API* — `osascript` addressing a session by id for
-  `write text` fails with error -1728 even when the id came from AppleScript's
-  own enumeration. The script uses the iTerm2 Python API; do not reintroduce
-  osascript.
+A session that is full records where it stands and what is next, ends, and a new session starts on the same step and reads that record. The steps are in the joseki card `rotate_own_context_by_delegated_drive`; the replacement is started with "Card: Worker restart" below.
 
 ## Card: Worker restart
 
@@ -157,8 +56,8 @@ never EXISTENCE** — the `agent_memory` store-level ACT-R consolidation
 exemption (design v2 §4.2: similarity recall never reinforces, so store-
 level decay would archive weekly-used facts wrongly) is untouched by this
 card; a demoted hook's fact file and canonical record remain, and Step Zero
-retrieval covers them from then on. Run this card at every seat-rotation
-boundary, and immediately on any hydrate budget failure (do not wait for
+retrieval covers them from then on. Run this card at every handover
+of a seat, and immediately on any hydrate budget failure (do not wait for
 the next scheduled boundary once the ceiling has already been hit once).
 
 1. Measure the current head: `index_render.split_head(existing)` on the
@@ -238,37 +137,4 @@ Checks a session's current context-window occupancy against its model's ceiling.
 
 1. `plugin::agent_messaging_plugin::session_context_status` with `agent_instance_id`.
 2. If `resolved: false`: **stop, report the `resolution_error` verbatim.** Do not estimate a number in its place — this is the standing rule against silently promoting an unknown into a fact, applied to context measurement specifically.
-3. **Apply the economic rotation policy.** The billable unit is the MODEL
-   CALL, not the operator prompt, and the thresholds differ by whether the
-   prompt cache is warm.
-
-   *Warm cache:*
-   - **< 150K** — keep working.
-   - **150–200K** — rotate at the next natural task boundary.
-   - **> 200K** — rotate at the first safe checkpoint.
-   - **> 300K** — rotate immediately; finish only the in-flight tool action.
-
-   *Cold cache* — more than 60 minutes idle, or more than 5 minutes while in
-   usage overage. The cache is gone, so the reason to keep a long context has
-   gone with it: rotate whenever context > H.
-
-   **H is MEASURED, not estimated: H = 110,702 tokens.** That is the
-   post-rotation prefix a `/clear` re-writes — boot payload 42,873 plus
-   incremental rehydration 67,829 (checkout-local measurement: workbench/2026-08-16_h_measurement_lane_al.md).
-   The boot payload is re-paid on every clear, so it belongs INSIDE H rather
-   than beside it. Break-even must also carry the 1-hour-TTL cache-WRITE
-   premium, since a clear re-writes the whole prefix at roughly 2x base input:
-   **clearing wins when C > H + 20H/N.**
-
-**Traps:**
-- *`rotation_due=true` is not the policy.* The verb's own flag fires at 0.5 and
-  is a hint, not a threshold. Compare the measured number against the economic
-  policy in step 3. The superseded 0.6 tripwire — and the "~80k
-  token-equivalents per prompt" arithmetic that justified it — are both
-  WITHDRAWN: they priced carriage per PROMPT when the billable unit is the
-  model CALL, and they leaned on an estimated H that measurement put roughly
-  50% low.
-- *The policy binds only if the seat SELF-CHECKS.* A threshold nobody reads is
-  not a threshold. Check at each task boundary. **The
-  operator noticing first is a policy failure, not a save** — on 2026-08-16 a
-  seat rotated at 559K against a >300K rule, operator-flagged.
+3. Decide in words whether to go on or to hand over, and say why. To hand over, use "Card: Handing over when a session is full".

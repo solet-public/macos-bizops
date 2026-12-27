@@ -75,7 +75,9 @@ def _state() -> StateManagementInterface:
 
 def _fresh_peer_registry() -> PeerRegistry:
     store: Store = open_store(
-        get_peer_binding_schema(), namespace=PEER_BINDING_NAMESPACE, backend="in_memory",
+        get_peer_binding_schema(),
+        namespace=PEER_BINDING_NAMESPACE,
+        backend="in_memory",
     )
     return PeerRegistry(bindings_store=store)
 
@@ -116,7 +118,9 @@ def _service(state: StateManagementInterface) -> AgentMessagingService:
 
 
 def _client(
-    manager: BridgeSessionManager, registry: PeerRegistry, state: StateManagementInterface,
+    manager: BridgeSessionManager,
+    registry: PeerRegistry,
+    state: StateManagementInterface,
 ) -> TestClient:
     app = FastAPI()
     register_routes(
@@ -132,7 +136,11 @@ def _client(
 
 
 def _claim(
-    state: StateManagementInterface, *, role: str, agi: str, session_id: str,
+    state: StateManagementInterface,
+    *,
+    role: str,
+    agi: str,
+    session_id: str,
 ) -> None:
     # §9 CUTOVER: seed the v4 role_binding table (the live claim path post-cutover).
     claim_role_binding_v4(
@@ -178,10 +186,16 @@ def _open_bridge(manager: BridgeSessionManager) -> str:
 
 
 def _predecessor(registry: PeerRegistry, agi: str = "agi-X") -> None:
-    registry.register(BridgeBinding(
-        bridge_id="agc-dead", agent_id="claude_code", agent_instance_id=agi,
-        session_label="session-label", parent_pid=123, agent_session_id="sess-1",
-    ))
+    registry.register(
+        BridgeBinding(
+            bridge_id="agc-dead",
+            agent_id="claude_code",
+            agent_instance_id=agi,
+            session_label="session-label",
+            parent_pid=123,
+            agent_session_id="sess-1",
+        )
+    )
 
 
 def test_registration_refresh_rejects_changed_holder() -> None:
@@ -197,8 +211,7 @@ def test_registration_refresh_rejects_changed_holder() -> None:
 
     client = _client(manager, registry, state)
     with patch.object(registry, "register", side_effect=race):
-        response = _register(client, _open_bridge(manager), agent_instance_id="agi-new",
-                             agent_session_id="sess-1", parent_pid=123, session_role="R")
+        response = _register(client, _open_bridge(manager), agent_instance_id="agi-new", agent_session_id="sess-1", parent_pid=123, session_role="R")
     _check(response.status_code == 200, "changed-holder registration remains 200")
     _check(resolve_role_binding(state, "R").agent_instance_id == "agi-racer", "expected-holder CAS preserves concurrent pointer")
     _check(response.json().get("self_refresh") == "no_roles", "lost expected-holder CAS affects zero roles")
@@ -232,8 +245,7 @@ def test_reconnect_repoints_resolution() -> None:
     bridge_id = _open_bridge(manager)
     with TestCase().assertLogs("agent_messaging_plugin", level="ERROR") as logs:
         resp = _register(client, bridge_id, agent_instance_id="agi-Y", agent_session_id="sess-1")
-    _check(all(s in " ".join(logs.output) for s in ("role=R", "session=sess-1", "new=agi-Y", "unverified")),
-           "no predecessor/no parent still rotates with ERROR attribution advisory")
+    _check(all(s in " ".join(logs.output) for s in ("role=R", "session=sess-1", "new=agi-Y", "unverified")), "no predecessor/no parent still rotates with ERROR attribution advisory")
     _check(resp.status_code == 200, "reconnect register returns 200")
     _check(resp.json().get("self_refresh") == "rerouted:1", "self_refresh token = rerouted:1")
     _check(
@@ -246,7 +258,7 @@ def test_backlog_redelivers_across_strand() -> None:
     manager, registry, state = _bridge_manager(), _fresh_peer_registry(), _state()
     _claim(state, role="R", agi="agi-X", session_id="sess-1")
     service = _service(state)
-    service.persist_role_message(
+    service.role_delivery.persist_role_message(
         recipient_kind="role",
         recipient_key="R",
         message_id="arm-backlog",
@@ -258,7 +270,7 @@ def test_backlog_redelivers_across_strand() -> None:
     )
     client = _client(manager, registry, state)
     _register(client, _open_bridge(manager), agent_instance_id="agi-Y", agent_session_id="sess-1")
-    owed = service.list_undelivered_for_instance(agent_instance_id="agi-Y", limit=50)
+    owed = service.role_delivery.list_undelivered_for_instance(agent_instance_id="agi-Y", limit=50)
     _check(
         len(owed) == 1 and owed[0].get("recipient_key") == "R",
         "backlog for R re-delivers to the reconnected holder (agi-Y) after the re-point",
@@ -281,8 +293,7 @@ def test_multi_role_single_cas() -> None:
         "single register re-points BOTH roles (rerouted:2)",
     )
     _check(
-        resolve_role_binding(state, "R1").agent_instance_id == "agi-Y"
-        and resolve_role_binding(state, "R2").agent_instance_id == "agi-Y",
+        resolve_role_binding(state, "R1").agent_instance_id == "agi-Y" and resolve_role_binding(state, "R2").agent_instance_id == "agi-Y",
         "one session-id CAS re-points ALL held roles (R1 + R2) to agi-Y",
     )
 
@@ -337,7 +348,9 @@ def test_empty_register_uses_preserved_session_id_for_self_refresh() -> None:
         "preserved agent_session_id feeds state-table self-refresh",
     )
     _check(
-        client.get(f"/api/v1/bridge/{bridge_id}/current_identity").json().get(
+        client.get(f"/api/v1/bridge/{bridge_id}/current_identity")
+        .json()
+        .get(
             "agent_session_id",
         )
         == "sess-1",
@@ -461,16 +474,14 @@ def test_peer_binding_captures_session_id() -> None:
     b1 = _open_bridge(manager)
     _register(client, b1, agent_instance_id="agi-Y", agent_session_id="sess-1")
     _check(
-        client.get(f"/api/v1/bridge/{b1}/current_identity").json().get("agent_session_id")
-        == "sess-1",
+        client.get(f"/api/v1/bridge/{b1}/current_identity").json().get("agent_session_id") == "sess-1",
         "PEER_BINDING captures agent_session_id → current_identity surfaces it (was '' pre-S1)",
     )
     b2 = _open_bridge(manager)
     r2 = _register(client, b2, agent_instance_id="agi-Z", agent_session_id="")
     _check(r2.status_code == 200, "empty agent_session_id: register still 200")
     _check(
-        client.get(f"/api/v1/bridge/{b2}/current_identity").json().get("agent_session_id")
-        == "",
+        client.get(f"/api/v1/bridge/{b2}/current_identity").json().get("agent_session_id") == "",
         "PEER_BINDING captures empty agent_session_id as empty (no fail)",
     )
 

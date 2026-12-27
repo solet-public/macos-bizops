@@ -11,6 +11,7 @@ from typing import Literal
 from .lm_studio_deadline import ServedDeadline, _deadline_evidence, call_budget, check_deadline, record_command, run_with_deadline
 from .lm_studio_index_readback import CliReceipt, IndexReadback, LoadedReadback, _identity, _identity_from_stat, alias_path, parse_rows, select_index_rows, select_loaded_rows
 from .lm_studio_models import (
+    BASE_URL,
     ModelArtifact,
     artifact_present,
     cli_available,
@@ -110,7 +111,46 @@ def local_artifact_result(
     if source is None:
         return result(request, status="blocked", error_kind="lm_studio_local_source_invalid", retry_safe=False, repair=repair)
     status = "verified" if request.phase == "probe" else "applied"
-    return result(request, status=status, evidence_items=[evidence(evidence_id="lm_studio_local_qwen_bytes", kind="filesystem", status="verified", summary="Approved local Qwen destination matches reviewed bytes", observed=[f"source={source.canonical_source_path}", f"staged={source.staged_path}", f"sha256={source.observed_sha256}"], expected=model.sha256, source="Manager-issued local source handoff")])
+    return result(
+        request,
+        status=status,
+        evidence_items=[
+            evidence(
+                evidence_id="lm_studio_local_qwen_bytes",
+                kind="filesystem",
+                status="verified",
+                summary="Approved local Qwen destination matches reviewed bytes",
+                observed=[f"source={source.canonical_source_path}", f"staged={source.staged_path}", f"sha256={source.observed_sha256}"],
+                expected=model.sha256,
+                source="Manager-issued local source handoff",
+            )
+        ],
+    )
+
+
+def model_action(suffix: str, observed: str, model: ModelArtifact, path: Path) -> JsonObject:
+    """The action for one model step, built only from what is known before any step runs.
+
+    The Manager runs a step only when the host still names the approved action, so
+    the preview that waits, the preview that does not and pre-apply share it.
+    """
+
+    target = f"{model.api_identifier} ({model.size_bytes} bytes): {path}"
+    if suffix.startswith("load_"):
+        target += f"; GPU off at {BASE_URL}" + ("; context 8192" if model.role == "inference" else "")
+    return planned_action(action_id=f"lm_studio.{suffix}", title=f"LM Studio: {suffix.replace('_', ' ')}", mutation_kind="host_provisioning", target=target, evidence_ref=f"lm_studio_{observed}")
+
+
+def _index_step_action(runtime: Runtime, model: ModelArtifact, source: VerifiedLocalSource) -> JsonObject:
+    if source.origin == "vendor_verified":
+        return model_action("ensure_index_inference", "inference_model_indexed", model, source.staged_path)
+    return index_action(runtime, source)
+
+
+def load_step_action(model: ModelArtifact, source: VerifiedLocalSource, readback: IndexReadback) -> JsonObject:
+    if source.origin == "vendor_verified":
+        return model_action("load_inference", "inference_model_served", model, source.staged_path)
+    return load_action(model, readback)
 
 
 def index_action(runtime: Runtime, source: VerifiedLocalSource) -> JsonObject:
@@ -120,6 +160,18 @@ def index_action(runtime: Runtime, source: VerifiedLocalSource) -> JsonObject:
         mutation_kind="host_provisioning",
         target=f"source={source.canonical_source_path}; index_alias={alias_path(runtime.home)}; sha256={source.expected_sha256}",
         evidence_ref="lm_studio_inference_model_indexed",
+    )
+
+
+def _index_plan_evidence(runtime: Runtime, source: VerifiedLocalSource) -> JsonObject:
+    return evidence(
+        evidence_id="lm_studio_inference_index_plan",
+        kind="host",
+        status="pending",
+        summary="The reviewed Qwen file will be indexed by a hard link",
+        observed=[f"source={source.canonical_source_path}", f"index_alias={alias_path(runtime.home)}", f"sha256={source.expected_sha256}"],
+        expected="one LM Studio key for the reviewed bytes",
+        source="reviewed destination bytes",
     )
 
 
@@ -210,7 +262,7 @@ def inference_index(
     if readback.status == "invalid":
         return index_failure(request, readback, repair)
     if request.phase == "probe":
-        return result(request, status="pending", actions=[index_action(runtime, source)], repair=repair)
+        return result(request, status="pending", actions=[_index_step_action(runtime, model, source)], evidence_items=[_index_plan_evidence(runtime, source)], repair=repair)
     imported = import_verified(runtime, model, source)
     if imported.status != "indexed":
         return index_failure(request, imported, repair)
@@ -488,8 +540,6 @@ def same_index(before: IndexReadback, after: IndexReadback) -> bool:
     return after.status == "indexed" and (before.model_key, before.destination, before.file_identity) == (after.model_key, after.destination, after.file_identity)
 
 
-
-
 def loaded_result(
     request: AdapterRequest,
     model: ModelArtifact,
@@ -507,7 +557,7 @@ def loaded_result(
     if loaded.status in {"transport_unknown", "visibility_lag"}:
         return result(request, status="blocked", error_kind=loaded.error_kind, retry_safe=False, repair=repair)
     if request.phase == "probe":
-        return result(request, status="pending", actions=[load_action(model, indexed)], repair=repair)
+        return result(request, status="pending", actions=[load_step_action(model, source, indexed)], evidence_items=[index_evidence(model, source, indexed)], repair=repair)
     return None
 
 

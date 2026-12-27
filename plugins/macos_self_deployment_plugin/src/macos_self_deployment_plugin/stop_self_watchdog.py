@@ -30,8 +30,8 @@ target is gone, or its pid was reused) ends the sequence without
 signalling.
 
 Lives as a sibling module to :mod:`drain_sentinel` so it's easy to
-test (the plugin injects an alternate spawner via
-``set_watchdog_spawner_for_smoke``; :func:`run_signal_sequence` takes
+test (a smoke injects an alternate spawner through the plugin's
+``watchdog_spawner`` field; :func:`run_signal_sequence` takes
 injected probe/kill/sleep seams).
 """
 

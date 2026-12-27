@@ -42,6 +42,7 @@ from ananta.core.orchestration.service_bindings import (  # noqa: E402
 from ananta.error_handling import FrameworkError  # noqa: E402
 from ananta.services.schema_manager import SchemaManager  # noqa: E402
 from ananta.services.state_service import StateService  # noqa: E402
+from ananta.services.state_service.record_fields import RecordFields  # noqa: E402
 from ananta.services.string_generation_operations.string_generation_service import StringGenerationService  # noqa: E402
 from ananta.types.schema_types import (  # noqa: E402
     ColumnDefinition,
@@ -71,9 +72,7 @@ class _RecordingLifecycle:
     def __init__(self) -> None:
         self.calls: list[tuple[str, dict[str, object]]] = []
 
-    def install_plugin_schema(
-        self, namespace: str, schema_payload: dict[str, object]
-    ) -> dict[str, object]:
+    def install_plugin_schema(self, namespace: str, schema_payload: dict[str, object]) -> dict[str, object]:
         self.calls.append((namespace, schema_payload))
         return {"status": "installed"}
 
@@ -82,10 +81,7 @@ class _ExplodingStateService:
     """create_schema MUST NOT be called — the legacy direct-create path is gone."""
 
     def create_schema(self, namespace: str, schema: dict[str, object]) -> dict[str, object]:
-        raise AssertionError(
-            f"state_service.create_schema called for {namespace} (schema={schema!r}) — the "
-            "legacy fallback should be deleted; init must route through plugin_schema_service"
-        )
+        raise AssertionError(f"state_service.create_schema called for {namespace} (schema={schema!r}) — the legacy fallback should be deleted; init must route through plugin_schema_service")
 
 
 def _schema_def() -> SchemaDefinition:
@@ -102,8 +98,7 @@ def _schema_def() -> SchemaDefinition:
 
 def test_plugin_schema_service_is_required() -> None:
     """plugin_schema_service is in REQUIRED_SERVICES → missing binding fails loud."""
-    _check(ServiceName.PLUGIN_SCHEMA_SERVICE in REQUIRED_SERVICES,
-           "PLUGIN_SCHEMA_SERVICE is in REQUIRED_SERVICES")
+    _check(ServiceName.PLUGIN_SCHEMA_SERVICE in REQUIRED_SERVICES, "PLUGIN_SCHEMA_SERVICE is in REQUIRED_SERVICES")
 
     sb = ServiceBindings(app_home="/tmp")
     sb._loaded = True  # noqa: SLF001 — white-box: bypass load() to inject bindings
@@ -142,19 +137,19 @@ def test_initialize_schemas_routes_through_lifecycle_only() -> None:
         plugin_schema_service=cast("Any", lifecycle),
     )
     mgr.initialize_schemas([_schema_def()])  # _ExplodingStateService raises if legacy path runs
-    _check(len(lifecycle.calls) == 1 and lifecycle.calls[0][0] == "slice4_probe",
-           f"install_plugin_schema called once for the namespace; got {[c[0] for c in lifecycle.calls]}")
-    _check(lifecycle.calls and "thing" in str(lifecycle.calls[0][1]),
-           "install_plugin_schema received the serialized schema payload (canonical dict incl. the table)")
-    _check("slice4_probe" in mgr.list_schemas(),
-           "namespace recorded in the schema registry after lifecycle install")
+    _check(len(lifecycle.calls) == 1 and lifecycle.calls[0][0] == "slice4_probe", f"install_plugin_schema called once for the namespace; got {[c[0] for c in lifecycle.calls]}")
+    _check(lifecycle.calls and "thing" in str(lifecycle.calls[0][1]), "install_plugin_schema received the serialized schema payload (canonical dict incl. the table)")
+    _check("slice4_probe" in mgr.list_schemas(), "namespace recorded in the schema registry after lifecycle install")
 
 
 def test_legacy_dead_code_removed() -> None:
     """The legacy fallback methods + orphaned DDL-string renderers are gone."""
     for attr in (
-        "_create_namespace_schema", "_create_table_schema", "_create_table_indexes",
-        "_register_schema_metadata", "_convert_table_schema_to_dict",
+        "_create_namespace_schema",
+        "_create_table_schema",
+        "_create_table_indexes",
+        "_register_schema_metadata",
+        "_convert_table_schema_to_dict",
     ):
         _check(not hasattr(SchemaManager, attr), f"SchemaManager.{attr} removed")
     _check(not hasattr(TableSchema, "get_index_sqls"), "TableSchema.get_index_sqls removed")
@@ -162,20 +157,21 @@ def test_legacy_dead_code_removed() -> None:
     _check(not hasattr(IndexDefinition, "to_sql"), "IndexDefinition.to_sql removed")
     # The IndexDefinition DATA fields the live ddl_renderer consumes must remain.
     idx = IndexDefinition(name="i", columns=["a"], unique=True, using="gin")
-    _check(idx.unique and idx.using == "gin",
-           "IndexDefinition dataclass + fields (consumed by the live ddl_renderer) preserved")
+    _check(idx.unique and idx.using == "gin", "IndexDefinition dataclass + fields (consumed by the live ddl_renderer) preserved")
 
 
 def _assert_registry_prefixes(state: StateService) -> None:
-    assert state._get_table_id_prefix("slice4_probe", "thing") == "thg"  # noqa: SLF001
-    assert state._get_table_id_prefix("slice4_probe", "other") == "oth"  # noqa: SLF001
-    assert str(state.prepare_record("slice4_probe", "thing", {})["id"]).startswith("thg-")
-    assert str(state.prepare_record("slice4_probe", "other", {})["id"]).startswith("oth-")
+    assert state.fields._get_table_id_prefix("slice4_probe", "thing") == "thg"  # noqa: SLF001
+    assert state.fields._get_table_id_prefix("slice4_probe", "other") == "oth"  # noqa: SLF001
+    assert str(state.fields.prepare_record("slice4_probe", "thing", {})["id"]).startswith("thg-")
+    assert str(state.fields.prepare_record("slice4_probe", "other", {})["id"]).startswith("oth-")
 
 
 def _assert_conflict_refused(
-    manager: SchemaManager, lifecycle: _RecordingLifecycle,
-    state: StateService, second: SchemaDefinition,
+    manager: SchemaManager,
+    lifecycle: _RecordingLifecycle,
+    state: StateService,
+    second: SchemaDefinition,
 ) -> None:
     conflict = replace(second, tables={"other": replace(second.tables["other"], id_prefix="bad")})
     try:
@@ -185,7 +181,7 @@ def _assert_conflict_refused(
     else:
         raise AssertionError("conflicting table declaration must fail")
     assert len(lifecycle.calls) == 2, "conflict must be refused before lifecycle install"
-    assert state._get_table_id_prefix("slice4_probe", "other") == "oth"  # noqa: SLF001
+    assert state.fields._get_table_id_prefix("slice4_probe", "other") == "oth"  # noqa: SLF001
 
 
 def test_piecewise_schema_registry() -> None:
@@ -197,8 +193,8 @@ def test_piecewise_schema_registry() -> None:
     second = replace(first, tables={"other": replace(first.tables["thing"], table_name="other", id_prefix="oth")})
     manager.initialize_schemas([first, second])
     state = StateService.__new__(StateService)
-    state._schema_manager = manager  # noqa: SLF001
-    state._string_generation_service = StringGenerationService()  # noqa: SLF001
+    state.fields = RecordFields(StringGenerationService())
+    state.fields._schema_manager = manager  # noqa: SLF001
     _assert_registry_prefixes(state)
     assert len(lifecycle.calls) == 2
     assert set(cast("dict[str, object]", lifecycle.calls[0][1]["tables"])) == {"thing"}

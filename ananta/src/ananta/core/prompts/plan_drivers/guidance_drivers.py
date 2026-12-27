@@ -34,15 +34,19 @@ class ProcessDataLookup(Protocol):
     def get_process_data(self, process_key: str) -> dict[str, object] | None: ...
 
     def get_schema_visible_keys(
-        self, step: ParsedPlanStep,
+        self,
+        step: ParsedPlanStep,
     ) -> set[str] | None: ...
 
     def get_required_keys(
-        self, step: ParsedPlanStep,
+        self,
+        step: ParsedPlanStep,
     ) -> set[str]: ...
 
     def resolve_delivery_attachment(
-        self, plan_state: PlanState, step: ParsedPlanStep,
+        self,
+        plan_state: PlanState,
+        step: ParsedPlanStep,
     ) -> str | None: ...
 
 
@@ -65,7 +69,8 @@ class DiscoveryProcessDataLookup:
         return result if isinstance(result, dict) else None
 
     def get_schema_visible_keys(
-        self, step: ParsedPlanStep,
+        self,
+        step: ParsedPlanStep,
     ) -> set[str] | None:
         from ananta.core.plans.work_product_policies import (
             get_all_owned_output_slots,
@@ -75,10 +80,7 @@ class DiscoveryProcessDataLookup:
             extract_invocation_arg_properties,
         )
 
-        plugin_keys = [
-            k for k in step.process_keys
-            if k.startswith("plugin::") and not k.endswith("::post_message")
-        ]
+        plugin_keys = [k for k in step.process_keys if k.startswith("plugin::") and not k.endswith("::post_message")]
         if not plugin_keys:
             return None
 
@@ -98,20 +100,20 @@ class DiscoveryProcessDataLookup:
         return visible
 
     def get_required_keys(
-        self, step: ParsedPlanStep,
+        self,
+        step: ParsedPlanStep,
     ) -> set[str]:
         """Return required argument keys for the step's plugin processes."""
-        plugin_keys = [
-            k for k in step.process_keys
-            if k.startswith("plugin::") and not k.endswith("::post_message")
-        ]
+        plugin_keys = [k for k in step.process_keys if k.startswith("plugin::") and not k.endswith("::post_message")]
         required: set[str] = set()
         for key in plugin_keys:
             required |= self._lookup_required_properties(key)
         return required
 
     def resolve_delivery_attachment(
-        self, plan_state: PlanState, step: ParsedPlanStep,
+        self,
+        plan_state: PlanState,
+        step: ParsedPlanStep,
     ) -> str | None:
         from ananta.core.plans.windowing import ACTIVE_WBS_HEADER_RE
         from ananta.core.plans.work_product_runtime import resolve_latest_delivery_attachment
@@ -119,10 +121,7 @@ class DiscoveryProcessDataLookup:
         from ananta.core.plans.work_products import WorkProductRegister
         from ananta.core.prompts.plan_drivers.wbs_bindings import resolve_wbs_step_number
 
-        has_pm = any(
-            k == "<POST_MESSAGE>" or k.endswith("::post_message")
-            for k in step.process_keys
-        )
+        has_pm = any(k == "<POST_MESSAGE>" or k.endswith("::post_message") for k in step.process_keys)
         if not has_pm:
             return None
         wbs_num = resolve_wbs_step_number(step)
@@ -142,10 +141,7 @@ class DiscoveryProcessDataLookup:
         run_id = run_match.group(1) if run_match else None
         store = WorkProductStoreAdapter(self._state, work_product_run_id=run_id)
         data = store.load_register(wbs_match.group(1))
-        register = (
-            WorkProductRegister.deserialize(data) if data
-            else WorkProductRegister()
-        )
+        register = WorkProductRegister.deserialize(data) if data else WorkProductRegister()
         return resolve_latest_delivery_attachment(register, wbs_num)
 
     def _lookup_declared_properties(self, process_key: str) -> set[str]:
@@ -193,18 +189,9 @@ def format_step_identification(
     preamble is not shown — the canonical format is just "Your current
     step is:" pointing at the target.
     """
-    is_await = (
-        active_step is not None
-        and active_step.number != step.number
-        and not active_step.process_keys
-    )
+    is_await = active_step is not None and active_step.number != step.number and not active_step.process_keys
     if active_step is not None and active_step.number != step.number and not is_await:
-        return (
-            "The active plan is currently paused at:\n"
-            f"{active_step.summary()}\n\n"
-            "Resume with the next executable step:\n"
-            f"{step.summary()}"
-        )
+        return f"The active plan is currently paused at:\n{active_step.summary()}\n\nResume with the next executable step:\n{step.summary()}"
     return f"Your current step is:\n{step.summary()}"
 
 
@@ -220,10 +207,7 @@ def format_step_action_list(step: ParsedPlanStep) -> str:
     if step.has_planning_extension:
         visible = list(step.process_keys)
     else:
-        visible = [
-            k for k in step.process_keys
-            if not k.endswith("::upsert_plan")
-        ]
+        visible = [k for k in step.process_keys if not k.endswith("::upsert_plan")]
         if not visible:
             visible = list(step.process_keys)
     lines = [f"This step requires exactly {len(visible)} action(s):"]
@@ -264,30 +248,21 @@ def build_focused_step_instruction(
 
     # Sub-step guidance.  Keep GUIDANCE_ARTICLE/GUIDANCE_SECTION
     # visible in the driver so the model sees which article applies.
-    # Only strip legacy PLAYBOOK metadata.
-    sub_lines = [
-        line
-        for line in step.lines[1:]
-        if not line.strip().startswith(("PLAYBOOK:", "PLAYBOOK_SECTION:"))
-    ]
+    sub_lines = step.lines[1:]
     if sub_lines:
         parts.append("\n".join(sub_lines))
 
     # Tail: execution format instruction
-    if step.playbook_section_id:
-        parts.append(
-            "The playbook section loaded above contains the guidance "
-            "for this step. Follow it to determine what to retrieve, "
-            "what to decide, and how to communicate."
-        )
-    elif step.process_keys:
+    if step.process_keys:
         parts.append(format_step_action_list(step))
     else:
         parts.append("Execute this step using the declared processes.")
 
     if not has_reinforcement:
         enrich_step_parts(
-            step, parts, plan_state,
+            step,
+            parts,
+            plan_state,
             session_id=session_id,
             process_lookup=process_lookup,
             observation_process_key=observation_process_key,
@@ -315,7 +290,8 @@ def enrich_step_parts(
     """
     if not step.guidance_article and process_lookup is not None:
         search_guidance = get_search_pre_action_guidance(
-            step, process_lookup,
+            step,
+            process_lookup,
             observation_process_key=observation_process_key,
         )
         if search_guidance:
@@ -327,7 +303,8 @@ def enrich_step_parts(
 
     if plan_state is not None and process_lookup is not None:
         bound_block = _lift_bound_arguments(
-            plan_state, step,
+            plan_state,
+            step,
             session_id=session_id,
             process_lookup=process_lookup,
         )
@@ -456,22 +433,21 @@ def build_wbs_execution_guardrails(
     lines: list[str] = []
     if not is_delivery:
         lines.append("Do not emit `post_message` on this turn.")
-    lines.extend([
-        "Do not emit `patch_work_breakdown_structure` on this turn.",
-        "Do not emit `patch_work_manifest` on this turn.",
-        "Do not emit `register_authored_work_breakdown_structure` on this turn.",
-        "Do not return full document rewrites on this turn.",
-    ])
+    lines.extend(
+        [
+            "Do not emit `patch_work_breakdown_structure` on this turn.",
+            "Do not emit `patch_work_manifest` on this turn.",
+            "Do not emit `register_authored_work_breakdown_structure` on this turn.",
+            "Do not return full document rewrites on this turn.",
+        ]
+    )
 
     # Check for continuation tail -- if Phase N+1 steps exist
     # after the current step, add the continuation guardrail.
     plan_text = plan_state.focused_plan_text
     if plan_text and "Create the Phase" in plan_text:
         lines.append("")
-        lines.append(
-            "Leave the already-authored next-phase planning steps "
-            "in place."
-        )
+        lines.append("Leave the already-authored next-phase planning steps in place.")
 
     return "\n".join(lines)
 
@@ -564,19 +540,20 @@ def build_driver_messages(
     ``user_prompt_replacement`` is ``None`` when no change is needed,
     otherwise it replaces the existing user prompt.
     """
-    use_delegation = (
-        step_has_delegated_artifact(step, process_lookup)
-        and not step.has_planning_extension
-    )
+    use_delegation = step_has_delegated_artifact(step, process_lookup) and not step.has_planning_extension
 
     if use_delegation:
         content = _build_delegation_driver(
-            plan_state, instruction, reinforcement,
+            plan_state,
+            instruction,
+            reinforcement,
             raw_observation_dict=raw_observation_dict,
         )
     else:
         content = append_to_observation(
-            tool_observation or "", instruction, reinforcement,
+            tool_observation or "",
+            instruction,
+            reinforcement,
         )
 
     return [], content
@@ -648,8 +625,4 @@ def render_resolved_intake_handoff(plan_state: PlanState) -> str:
     intake_text = plan_state.focused_resolved_intake_text
     if not intake_text:
         return ""
-    return (
-        "Resolved intake state (authoritative for blocker fields and "
-        "deliberate defaults):\n\n"
-        + intake_text.strip()
-    )
+    return "Resolved intake state (authoritative for blocker fields and deliberate defaults):\n\n" + intake_text.strip()

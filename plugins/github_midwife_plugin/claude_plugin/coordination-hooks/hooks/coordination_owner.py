@@ -184,10 +184,20 @@ def _validate_owner_receipt(receipt: dict[str, object], environ: Mapping[str, st
         raise ValueError("receipt checksum is invalid")
 
 
-def _selected_root(receipt: dict[str, object], environ: Mapping[str, str]) -> Path:
+def _recorded_roots(receipt: dict[str, object]) -> list[str]:
+    surfaces = receipt.get("surfaces")
+    if not isinstance(surfaces, list):
+        return []
+    return [root for surface in surfaces if isinstance(surface, dict) and isinstance(root := surface.get("hook_root"), str)]
+
+
+def _selected_root(receipt: dict[str, object], environ: Mapping[str, str], executing_file: str) -> Path:
     designated = environ.get(_GAUGE_ENV, "").strip()
     if not designated:
-        return _absolute_directory(receipt.get("default_hook_root"), "default_hook_root")
+        # Claude runs a plugin of a folder marketplace from that folder, not from
+        # its cache copy: with no designated copy, the recorded one that runs.
+        running = Path(executing_file).resolve(strict=True).parent
+        return running if str(running) in _recorded_roots(receipt) else _absolute_directory(receipt.get("default_hook_root"), "default_hook_root")
     reporter = _absolute_file(designated, _GAUGE_ENV)
     if reporter.name != _CAPABILITIES["context_watch"]:
         raise ValueError("designated reporter basename is invalid")
@@ -214,10 +224,11 @@ def _matching_surface(receipt: dict[str, object], selected_root: Path) -> dict[s
     return matching
 
 
-def _verify_execution(capability: str, executing_file: str, selected_root: Path) -> None:
+def _verify_execution(capability: str, executing_file: str, selected_root: Path, recorded: list[str]) -> None:
     expected = (selected_root / _CAPABILITIES[capability]).resolve(strict=True)
-    if Path(executing_file).resolve(strict=True) != expected:
-        raise ValueError("executing hook is not the selected owner-qualified capability")
+    running = Path(executing_file).resolve(strict=True)
+    if running != expected:
+        raise ValueError(f"executing hook is not the selected owner-qualified capability: it runs from {running.parent}, selected is {selected_root}, the receipt records {', '.join(recorded)}")
 
 
 def verify(capability: str, executing_file: str, environ: Mapping[str, str] | None = None) -> OwnershipResult:
@@ -232,9 +243,9 @@ def verify(capability: str, executing_file: str, environ: Mapping[str, str] | No
     try:
         receipt, _receipt_path, app_home = _verify_receipt_path(env)
         _validate_owner_receipt(receipt, env)
-        selected_root = _selected_root(receipt, env)
+        selected_root = _selected_root(receipt, env, executing_file)
         _validate_surface(_matching_surface(receipt, selected_root), selected_root)
-        _verify_execution(capability, executing_file, selected_root)
+        _verify_execution(capability, executing_file, selected_root, _recorded_roots(receipt))
         return OwnershipResult(True, True, marker_root=app_home / "data/coordination-hooks/claude/runtime")
     except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
         return OwnershipResult(False, True, f"coordination ownership refusal: {exc}")

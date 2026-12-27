@@ -1,0 +1,10 @@
+# Ranks are not measured: the article is indexed after deployment.
+article_path: knowledge_bases/agent_messaging_plugin/04_use_the_solet_from_a_session.md
+consumer_profile: both
+min_rank: 3
+forbidden_min_rank: 4
+target_queries:
+  - how do I use the solet from the command line
+  - which command shows whether my message was read
+  - what do call schema inbox watch and wake do
+forbidden_queries: []

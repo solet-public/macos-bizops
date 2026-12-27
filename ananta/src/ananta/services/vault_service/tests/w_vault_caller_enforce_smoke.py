@@ -101,7 +101,7 @@ def _smoke_01_registry_metadata_requires_call_context() -> None:
     )
     # Also verify a sample of OTHER vault verbs carry the flag — guards
     # against an accidental single-method opt-in.
-    for verb in ("store", "rename", "vault_init", "oauth_client_list"):
+    for verb in ("store_from_file", "rename", "vault_create_recovery", "oauth_client_list"):
         full = f"service_interface::vault_service::{verb}"
         e = processes.get(full)
         if not isinstance(e, dict):
@@ -123,10 +123,14 @@ def _make_minimal_macos_vault_plugin() -> Any:
     helpers that we monkeypatch."""
     # The plugin's constants resolve scoped keys eagerly and fail closed when
     # the caller has not supplied SOLET_NAME.
+    from macos_vault_plugin.keychain_secrets import KeychainSecrets
     from macos_vault_plugin.plugin import MacosVaultPlugin
+    from macos_vault_plugin.secret_sources import SecretSources
+    from macos_vault_plugin.vault_lock import VaultLock
 
     plugin = object.__new__(MacosVaultPlugin)
     plugin.logger = logging.getLogger("w_vault_caller_enforce_smoke.vault")
+    plugin._secrets = KeychainSecrets("macos_vault_plugin", None, plugin.logger)
 
     # Stub the substrate calls so structural methods reach the impl
     # paths without needing a real vault. Any of these may be called by
@@ -143,20 +147,20 @@ def _make_minimal_macos_vault_plugin() -> Any:
             "timestamp": "",
         }
 
-    plugin._retrieve_impl = lambda key: _not_found(key)
-    plugin._store_impl = lambda key, _value, _tags, _metadata: {
+    plugin._secrets.retrieve_impl = lambda key: _not_found(key)
+    plugin._secrets.store_impl = lambda key, _value, _tags, _metadata: {
         "action_status": "completed",
         "data": {"key": key},
         "error": None,
         "timestamp": "",
     }
-    plugin._exists_impl = lambda key: {
+    plugin._secrets.exists_impl = lambda key: {
         "action_status": "completed",
         "data": {"key": key, "exists": False},
         "error": None,
         "timestamp": "",
     }
-    plugin._delete_impl = lambda key: _not_found(key)
+    plugin._secrets.delete_impl = lambda key: _not_found(key)
 
     class _StubKeyMgr:
         def unlock(self, passphrase: str) -> None:
@@ -168,14 +172,10 @@ def _make_minimal_macos_vault_plugin() -> Any:
         def get_status(self) -> dict[str, Any]:
             return {"initialized": True, "unlocked": True}
 
-    plugin._get_key_manager = lambda: _StubKeyMgr()
-    plugin._crypto = None
-    plugin._success = lambda data: {
-        "action_status": "completed",
-        "data": dict(data),
-        "error": None,
-        "timestamp": "",
-    }
+    sources = SecretSources(plugin._secrets)
+    plugin._lock = VaultLock("macos_vault_plugin", plugin.logger, sources.read_secret_file)
+    plugin._lock.get_key_manager = lambda: _StubKeyMgr()
+    plugin._lock.unlock_configured = lambda manager: manager.unlock("test")
     return plugin
 
 
@@ -239,7 +239,7 @@ def _smoke_04_operator_principal_positive() -> None:
         _check(False, f"operator should bypass namespace check: {e}")
     # Operator can also unlock (operator-only verb).
     try:
-        plugin.unlock("test", call_context=op_ctx)
+        plugin.unlock(call_context=op_ctx)
         _check(True, "operator: unlock passes (operator-only verb allows operator)")
     except VaultAccessDeniedError as e:
         _check(False, f"operator should be allowed to unlock: {e}")
@@ -256,7 +256,6 @@ def _smoke_05_plugin_principal_calling_operator_only() -> None:
         "plugin-principal calling unlock",
         VaultAccessDeniedError,
         plugin.unlock,
-        "test",
         call_context=plugin_ctx,
     )
 
@@ -319,22 +318,22 @@ def _smoke_07_external_bridge_principal_kind() -> None:
 
 def _smoke_08_operator_mcp_principal_stamping() -> None:
     print("\nSmoke 8: operator-MCP direct path — ActionProcessor stamps operator")
-    # Brief §6.1: ActionProcessor._build_call_context should default to
+    # Brief §6.1: ActionCallContext.build_call_context should default to
     # CallContext.for_operator() for direct operator MCP entry
     # (source_plugin=None AND no flow / no authenticated principal).
     # Inspect the path directly rather than spinning up ActionProcessor.
-    from ananta.core.actions.action_processor import ActionProcessor
+    from ananta.core.actions.action_call_context import ActionCallContext
 
     class _FakeAction:
         source_plugin: str | None = None
         flow_id: str | None = None
         id: str = "test-action"
 
-    fake_self: Any = object.__new__(ActionProcessor)
-    fake_self._get_flow_trigger_data = lambda _flow_id: {}
+    fake_self: Any = object.__new__(ActionCallContext)
+    fake_self.get_flow_trigger_data = lambda _flow_id: {}
 
     action_no_plugin: Any = _FakeAction()
-    ctx = ActionProcessor._build_call_context(fake_self, action_no_plugin)  # type: ignore[arg-type]
+    ctx = ActionCallContext.build_call_context(fake_self, action_no_plugin)  # type: ignore[arg-type]
     _check(
         ctx.principal_kind == "operator" and ctx.calling_plugin is None,
         f"direct operator MCP defaults to for_operator() (actual: principal_kind={ctx.principal_kind!r}, calling_plugin={ctx.calling_plugin!r})",
@@ -346,7 +345,7 @@ def _smoke_08_operator_mcp_principal_stamping() -> None:
         id: str = "test-2"
 
     action_with_plugin: Any = _FakeActionFromPlugin()
-    ctx2 = ActionProcessor._build_call_context(fake_self, action_with_plugin)  # type: ignore[arg-type]
+    ctx2 = ActionCallContext.build_call_context(fake_self, action_with_plugin)  # type: ignore[arg-type]
     _check(
         ctx2.principal_kind == "plugin" and ctx2.calling_plugin == "plugin_X",
         f"queued action with source_plugin stamps for_plugin (actual: {ctx2.principal_kind!r}, calling_plugin={ctx2.calling_plugin!r})",

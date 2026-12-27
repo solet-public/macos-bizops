@@ -273,7 +273,7 @@ class StateManagementInterface(ABC):
             - ``table``: target table (identifier-safe)
             - ``filters``: same grammar as :meth:`query_state` (equality /
               ``= ANY`` / ``{"op": "is_null"|"is_not_null"}`` / the Gap-A
-              range ops). NO auto ``is_deleted`` exclusion (mirrors
+              range ops / ``json_array_contains``). NO auto ``is_deleted`` exclusion (mirrors
               ``query_state``, NOT ``query_ordered``) — a caller wanting
               live-only rows passes ``is_deleted=0`` itself; assuming
               auto-exclude yields a silently-wrong count. A ``column`` key is
@@ -350,7 +350,11 @@ class StateManagementInterface(ABC):
               ``query_state``): scalar → ``col = %s``; list → ``col = ANY``;
               ``{"op": "is_null"|"is_not_null"}`` → NULL test; and the Gap-A
               AND-range op ``{"op": "lt"|"lte"|"gt"|"gte", "value": X}`` →
-              ``col <op> %s`` (a half-open range, e.g. ``called_at >= since``)
+              ``col <op> %s`` (a half-open range, e.g. ``called_at >= since``);
+              ``{"op": "json_array_contains", "value": S}`` →
+              ``(col)::jsonb @> '["S"]'`` (JSON array membership; ``S`` a
+              non-empty ``str`` with no U+0000 or surrogate, else refused
+              before any row is read)
             - ``order_by``: composite ``[(column, dir), …]`` with a single
               shared ``dir ∈ {asc, desc}`` and ≥ 2 columns (the last is the
               total-order tie-break)

@@ -1,16 +1,12 @@
 #!/usr/bin/env python3
 """Unit smoke for the D1 platform sweep (``session_sweep.py``) — the
-``on_tick`` rider that fires+delivers armed
-``deadline`` dependency edges, and prunes stale ``session_role_claim`` rows
-(Architect ratification #3). Also covers the ``retire_session`` crash-mid-
-retire redrive leg (Coordinator-Dawn's explicit fold-in — both touch the
-same states, so one file measures both).
+``on_tick`` rider that prunes stale ``session_role_claim`` rows
+(Architect ratification #3).
 
-``sweep_deadline_dependencies`` is a pure function against
-``RealShapeState``, with a controlled clock (no real time in a sweep test). The dependency-delivery + pruner legs use REAL
+The pruner legs use REAL
 ``BridgeSessionManager``/``PeerRegistry`` instances (in-process, no server) —
 the same technique ``direct_wake_outbox_smoke.py`` uses for REL-05 — so the
-resolve-then-append delivery path is exercised for real, not stubbed.
+registry resolution path is exercised for real, not stubbed.
 
 Run:
     SOLET_NAME=<name>-test .venv/bin/python3 \
@@ -38,19 +34,19 @@ from _real_state_fake import CapEnforcingState, RealShapeState  # noqa: E402
 from ananta.llm.agent_messaging.role_binding import AGENT_ROLE_BINDING_NAMESPACE  # noqa: E402
 from ananta.services.store import Store, open_store  # noqa: E402
 
+from agent_messaging_plugin import (  # noqa: E402
+    plugin_startup,
+    session_spawn_params,
+)
 from agent_messaging_plugin.bridge_sessions import BridgeSessionManager  # noqa: E402
 from agent_messaging_plugin.models import BridgeBinding, BridgeSessionState  # noqa: E402
 from agent_messaging_plugin.peer_registry import PeerRegistry  # noqa: E402
 from agent_messaging_plugin.schema import (  # noqa: E402
-    CONDITION_DEADLINE,
-    CONDITION_SESSION_TERMINAL,
     LIFECYCLE_IDLE,
     LIFECYCLE_LIVE,
-    LIFECYCLE_RETIRED,
     LIFECYCLE_SPAWNING,
     LIFECYCLE_TERMINATED,
     PEER_BINDING_NAMESPACE,
-    TABLE_SESSION_DEPENDENCY,
     TABLE_SESSION_ROLE_CLAIM,
     get_peer_binding_schema,
     session_role_claim_external_id,
@@ -66,13 +62,11 @@ from agent_messaging_plugin.session_lifecycle_store import (  # noqa: E402
     transition_lifecycle_state,
 )
 from agent_messaging_plugin.session_lifecycle_verbs import (  # noqa: E402
-    retire_session,
     terminate_session,
 )
 from agent_messaging_plugin.session_sweep import (  # noqa: E402
     SessionRoleClaimPruner,
     last_report_alive,
-    sweep_deadline_dependencies,
 )
 
 T0 = datetime(2026, 8, 3, 12, 0, 0, tzinfo=UTC)
@@ -139,6 +133,7 @@ def _spawn_live(
             host="operator",
             report_by_seconds=report_by_seconds,
             spawned_by_instance_id=spawned_by_instance_id,
+            agent_runtime="claude_code",
         ),
     )
     if report_by_override is not None:
@@ -172,9 +167,8 @@ def _register_live_binding(
     agent_instance_id: str,
     agent_session_id: str = "",
 ) -> str:
-    """Same pattern ``test_deadline_dependency_fires_and_delivers`` uses —
-    a real bridge + a real peer registry binding, no server, so the
-    resolve-then-append delivery path is exercised for real, not stubbed.
+    """A real bridge + a real peer registry binding, no server, so the
+    registry resolution path is exercised for real, not stubbed.
 
     ``agent_session_id`` is what a real registration carries (the launcher's
     exported ``$AGENT_SESSION_ID``); it defaults to empty so every pre-GAU-26
@@ -218,8 +212,6 @@ def test_sweep_tick_never_marks_a_live_session_overdue_or_tells_its_spawner() ->
     ``live``, the spawning row stays ``spawning`` and unmarked, and the
     spawner's bridge receives no overdue, registration-overdue or spawn notice."""
 
-    import agent_messaging_plugin.plugin as plugin_mod
-
     state = _state()
     reg = _peer_registry()
     mgr = _bridge_manager()
@@ -248,12 +240,12 @@ def test_sweep_tick_never_marks_a_live_session_overdue_or_tells_its_spawner() ->
         _get_state_service=lambda: state,
         _peer_registry=reg,
         _bridge_manager=mgr,
-        _session_role_claim_pruner=None,
+        _servers=SimpleNamespace(session_role_claim_pruner=None),
     )
     with (
-        patch.object(plugin_mod, "_run_session_claude_mapping_riders"),
+        patch.object(session_spawn_params, "_run_session_claude_mapping_riders"),
     ):
-        plugin_mod.AgentMessagingPlugin._run_session_lifecycle_sweep(cast("Any", fake_self))  # noqa: SLF001
+        plugin_startup._run_session_lifecycle_sweep(fake_self._get_state_service, lambda: (fake_self._peer_registry, fake_self._bridge_manager), cast("Any", getattr(fake_self, "_servers", None)), session_spawn_params._run_session_claude_mapping_riders)
     _check(
         read_managed_session(state, "agi-clockless-worker")["lifecycle_state"] == LIFECYCLE_LIVE,
         "a live row whose report_by passed stays live after the sweep tick (the clock does not mark it overdue)",
@@ -268,185 +260,6 @@ def test_sweep_tick_never_marks_a_live_session_overdue_or_tells_its_spawner() ->
     _check(
         sent == [],
         f"the spawner's bridge receives no overdue, registration-overdue or spawn notice from a timer (got {sent!r})",
-    )
-
-
-# ---------------------------------------------------------------------------
-# sweep_deadline_dependencies
-# ---------------------------------------------------------------------------
-
-
-def _seed_dependency(
-    state: StateManagementInterface,
-    *,
-    row_id: str,
-    condition_kind: str,
-    condition_ref: str,
-    waiter_instance_id: str = "",
-    fired_at: str | None = None,
-) -> None:
-    state.write_state(
-        AGENT_ROLE_BINDING_NAMESPACE,
-        {
-            "table": TABLE_SESSION_DEPENDENCY,
-            "record": {
-                "id": row_id,
-                "external_id": row_id,
-                "condition_kind": condition_kind,
-                "condition_ref": condition_ref,
-                "waiter_instance_id": waiter_instance_id,
-                "fired_at": fired_at,
-            },
-        },
-    )
-
-
-def test_deadline_dependency_not_yet_due_skipped() -> None:
-    state = _state()
-    reg = _peer_registry()
-    mgr = _bridge_manager()
-    future = (T0 + timedelta(seconds=60)).isoformat()
-    _seed_dependency(
-        state,
-        row_id="sdp-future",
-        condition_kind=CONDITION_DEADLINE,
-        condition_ref=future,
-    )
-    fired = sweep_deadline_dependencies(state, peer_registry=reg, bridge_manager=mgr, now=T0)
-    _check(fired == 0, "a deadline still in the future is not fired")
-
-
-def test_deadline_dependency_fires_and_delivers() -> None:
-    state = _state()
-    reg = _peer_registry()
-    mgr = _bridge_manager()
-    _spawn_live(state, agent_instance_id="agi-waiter")
-    # The D1 registration hook that would normally backfill agent_id onto a
-    # managed_session row does not exist yet (Reviewer-A's independent
-    # finding, out of scope for this slice — headless-adapter work) — set it
-    # directly here to exercise the delivery path AS IF that hook existed.
-    state.update_state(
-        AGENT_ROLE_BINDING_NAMESPACE,
-        {"table": "managed_session", "filters": {"agent_instance_id": "agi-waiter"}},
-        {"agent_id": "claude_code"},
-    )
-    bridge_id = mgr.open(solet_name="", parent_pid=1).bridge_id
-    reg.register(
-        BridgeBinding(
-            bridge_id=bridge_id,
-            agent_id="claude_code",
-            agent_instance_id="agi-waiter",
-            session_label="Waiter",
-            parent_pid=1,
-        ),
-    )
-    past = (T0 - timedelta(seconds=5)).isoformat()
-    _seed_dependency(
-        state,
-        row_id="sdp-1",
-        condition_kind=CONDITION_DEADLINE,
-        condition_ref=past,
-        waiter_instance_id="agi-waiter",
-    )
-    fired = sweep_deadline_dependencies(state, peer_registry=reg, bridge_manager=mgr, now=T0)
-    _check(fired == 1, "a past-deadline armed edge is fired exactly once")
-    queried = cast(
-        "dict[str, Any]",
-        state.query_state(
-            AGENT_ROLE_BINDING_NAMESPACE,
-            {"table": TABLE_SESSION_DEPENDENCY, "filters": {"id": "sdp-1"}},
-        ),
-    )
-    rows = queried["data"]["records"]
-    _check(rows[0]["fired_at"] is not None, "fired_at is stamped on the edge")
-    _, events = _bridge(mgr, bridge_id).events_after(-1)
-    _check(
-        len(events) == 1 and events[0].event_type == "session_dependency_wake" and "deadline" in events[0].content,
-        f"the waiter's bridge gets exactly one delivered wake event (got {events!r})",
-    )
-    again = sweep_deadline_dependencies(state, peer_registry=reg, bridge_manager=mgr, now=T0)
-    _, events2 = _bridge(mgr, bridge_id).events_after(events[-1].cursor)
-    _check(
-        again == 0 and events2 == [],
-        "a re-run does not re-fire or re-deliver an already-fired edge",
-    )
-
-
-def test_deadline_dependency_unmanaged_waiter_still_delivers() -> None:
-    """RED-FIRST (phase-2 slice 3, the phase-1 unified finding — seat
-    log-proven 2026-08-05 00:13:27Z on edge sdp-2nm84y6h8k21s): a
-    watch-transport waiter registered directly in the peer registry (no
-    ``managed_session`` row of its own -- the dominant shape for a watch-arm
-    subject or any other non-spawn_session-managed session) must still get
-    the wake delivered. Before this fix, ``_deliver_dependency_wake``
-    resolved the waiter's ``agent_id`` ONLY via its ``managed_session`` row
-    (``_managed_session_agent_id``) and returned on an empty result BEFORE
-    ever consulting the peer registry -- so an unmanaged, watch-registered
-    waiter got a 'no managed_session row' WARNING and no delivery, for all
-    three condition kinds. Matches the observed live identity shape
-    (``agi-watch-...``)."""
-    state = _state()
-    reg = _peer_registry()
-    mgr = _bridge_manager()
-    # The waiter is registered in the peer registry directly -- no
-    # _spawn_live() call for it at all, so it has NO managed_session row.
-    bridge_id = _register_live_binding(
-        reg,
-        mgr,
-        agent_instance_id="agi-watch-92a6ae0e3e134e5e11774007",
-    )
-    past = (T0 - timedelta(seconds=5)).isoformat()
-    _seed_dependency(
-        state,
-        row_id="sdp-unmanaged-waiter",
-        condition_kind=CONDITION_DEADLINE,
-        condition_ref=past,
-        waiter_instance_id="agi-watch-92a6ae0e3e134e5e11774007",
-    )
-    fired = sweep_deadline_dependencies(state, peer_registry=reg, bridge_manager=mgr, now=T0)
-    _check(fired == 1, "the deadline edge fires")
-    _, events = _bridge(mgr, bridge_id).events_after(-1)
-    _check(
-        len(events) == 1 and events[0].event_type == "session_dependency_wake" and "deadline" in events[0].content,
-        f"RED-vs-GREEN: an UNMANAGED (watch-registered) waiter still gets the wake delivered (got {events!r}) -- before this fix, resolution went only through the waiter's managed_session row and silently found nothing to notify",
-    )
-
-
-def test_deadline_dependency_unresolvable_waiter_is_best_effort() -> None:
-    state = _state()
-    reg = _peer_registry()
-    mgr = _bridge_manager()
-    # No managed_session row at all for this waiter — agent_id is unknowable.
-    past = (T0 - timedelta(seconds=5)).isoformat()
-    _seed_dependency(
-        state,
-        row_id="sdp-2",
-        condition_kind=CONDITION_DEADLINE,
-        condition_ref=past,
-        waiter_instance_id="agi-ghost",
-    )
-    fired = sweep_deadline_dependencies(state, peer_registry=reg, bridge_manager=mgr, now=T0)
-    _check(
-        fired == 1,
-        "the edge still fires (state) even though delivery cannot be resolved",
-    )
-
-
-def test_deadline_dependency_without_a_waiter_is_logged_noop() -> None:
-    state = _state()
-    reg = _peer_registry()
-    mgr = _bridge_manager()
-    past = (T0 - timedelta(seconds=5)).isoformat()
-    _seed_dependency(
-        state,
-        row_id="sdp-3",
-        condition_kind=CONDITION_DEADLINE,
-        condition_ref=past,
-    )
-    fired = sweep_deadline_dependencies(state, peer_registry=reg, bridge_manager=mgr, now=T0)
-    _check(
-        fired == 1,
-        "an edge with no waiter_instance_id still fires; delivery is a no-op, not a crash",
     )
 
 
@@ -641,38 +454,6 @@ def test_pruner_pages_claims_without_a_target_query_state_read() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_retire_session_crash_mid_retire_is_redrivable() -> None:
-    """Simulates a crash BETWEEN retire_session's steps: the row is already
-    'terminated' (step 1 done, by a prior crashed attempt or a plain
-    terminate_session call) and an armed session_terminal dependency edge is
-    still un-fired (step 3 not done) — re-running retire_session must finish
-    the job: fire the pending edge and complete terminated -> retired.
-    """
-    state = _state()
-    _spawn_live(state, agent_instance_id="agi-crash")
-    terminate_session(state, agent_instance_id="agi-crash", directed_by="operator:none")
-    _seed_dependency(
-        state,
-        row_id="sdp-crash",
-        condition_kind=CONDITION_SESSION_TERMINAL,
-        condition_ref="agi-crash",
-        waiter_instance_id="agi-waiter-crash",
-    )
-    _check(
-        read_managed_session(state, "agi-crash")["lifecycle_state"] == LIFECYCLE_TERMINATED,
-        "setup: the row is 'terminated' but NOT yet 'retired' (simulating the crash point)",
-    )
-    result = retire_session(state, agent_instance_id="agi-crash", directed_by="operator:none")
-    _check(
-        result["already_retired"] is False and result["dependencies_fired"] == 1 and result["host_action"] == "not_attempted",
-        f"re-running retire_session finishes the job: fires the pending edge and completes the transition without re-attempting the host (got {result!r})",
-    )
-    _check(
-        read_managed_session(state, "agi-crash")["lifecycle_state"] == LIFECYCLE_RETIRED,
-        "the row reaches 'retired' despite the simulated mid-retire crash",
-    )
-
-
 # ---------------------------------------------------------------------------
 # Registration-overdue marks on existing rows
 # ---------------------------------------------------------------------------
@@ -694,6 +475,7 @@ def _spawn_unregistered(
             label="lane-z",
             host="headless",
             spawned_by_instance_id=spawned_by_instance_id,
+            agent_runtime="claude_code",
         ),
     )
     state.update_state(
@@ -862,7 +644,15 @@ def test_the_sweep_tick_tells_no_session_about_its_own_gauge() -> None:
     plugin._peer_registry = reg  # noqa: SLF001
     plugin._bridge_manager = mgr  # noqa: SLF001
     with patch.object(plugin, "_require_service", return_value=SimpleNamespace(peer_send=_record_peer_send)):
-        plugin._on_sweep_tick()  # noqa: SLF001
+        plugin_startup._on_sweep_tick(
+            plugin._get_state_service,
+            lambda: plugin_startup._run_session_lifecycle_sweep(
+                plugin._get_state_service,
+                lambda: (plugin._peer_registry, plugin._bridge_manager),
+                plugin._servers,
+                session_spawn_params._run_session_claude_mapping_riders,
+            ),
+        )
     _check(not persisted, f"no durable notice is written to any session's inbox (saw {len(persisted)})")
     for label, bridge_id in (
         ("the measured worker", worker_bridge_id),
@@ -877,18 +667,12 @@ def test_the_sweep_tick_tells_no_session_about_its_own_gauge() -> None:
 
 
 def main() -> int:
-    test_deadline_dependency_not_yet_due_skipped()
-    test_deadline_dependency_fires_and_delivers()
-    test_deadline_dependency_unmanaged_waiter_still_delivers()
-    test_deadline_dependency_unresolvable_waiter_is_best_effort()
-    test_deadline_dependency_without_a_waiter_is_logged_noop()
     test_pruner_terminal_managed_session_pruned_immediately()
     test_pruner_live_managed_session_never_pruned()
     test_pruner_live_registered_session_never_pruned()
     test_pruner_absence_within_grace_window_not_pruned()
     test_pruner_absence_past_grace_window_pruned()
     test_pruner_pages_claims_without_a_target_query_state_read()
-    test_retire_session_crash_mid_retire_is_redrivable()
     test_sweep_tick_never_marks_a_live_session_overdue_or_tells_its_spawner()
     test_registration_late_registration_clears_the_mark()
 

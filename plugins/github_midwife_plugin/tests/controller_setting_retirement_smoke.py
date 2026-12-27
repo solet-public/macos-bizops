@@ -61,11 +61,12 @@ from solet_cli.tests._step5_support import (  # noqa: E402
 
 
 def _previous_template_digests(template: str) -> list[str]:
-    """Keep digests from before the unnamed-launch default and the preserved launch directory."""
+    """Digests from before the watcher start, the unnamed-launch default and the preserved launch directory."""
     if template not in _UNNAMED_LAUNCH_DEFAULT_HUNKS:
         return []
-    with_cd = _before_launch_directory_stays(template, template_bytes(template))
-    return [digest_of(_before_unnamed_launch_default(template, with_cd)), digest_of(with_cd)]
+    before_watcher = _before_watcher(template, template_bytes(template))
+    with_cd = _before_launch_directory_stays(template, _before_agent_identity(template, before_watcher))
+    return [digest_of(before_watcher), digest_of(_before_unnamed_launch_default(template, with_cd)), digest_of(with_cd)]
 
 
 def retirement_artifacts() -> list[dict[str, Any]]:
@@ -121,7 +122,12 @@ def check_fresh_plan(root: Path) -> None:
     shipped = json.loads((_ROOT / KB / "existing_install_flow.json").read_text())
     actual = {row["artifact_id"]: row for row in shipped["managed_artifacts"]}
     for artifact in retirement_artifacts():
-        assert actual.get(artifact["artifact_id"]) == artifact, artifact["artifact_id"]
+        row, expected = dict(actual[artifact["artifact_id"]]), dict(artifact)
+        listed, derived = (
+            row.pop("previous_template_digests"),
+            expected.pop("previous_template_digests"),
+        )
+        assert row == expected and set(derived) <= set(listed), artifact["artifact_id"]
 
 
 def _document(baseline: Release) -> dict[str, Any]:
@@ -188,6 +194,69 @@ _LAUNCH_DIRECTORY_STAYS_HUNK = (
 )
 
 
+# The Claude launcher's end before it exported the identity and started the watcher.
+_CHAINED_EXEC_TAIL = (
+    'SOLET_NAME="{{SOLET_NAME}}" \\\n'
+    'AGENT_IDENTITY="claude_code" \\\n'
+    'AGENT_SESSION_LABEL="$label" \\\n'
+    'AGENT_SESSION_ID="ases-$(date +%s)-$$-${RANDOM}" \\\n'
+    'AGENT_WAKE_CLI="{{SOLET_NAME}}" \\\n'
+    'AGENT_COORDINATION_RECEIPT_PATH="{{CLONE_DIR}}/profile/data/coordination-hooks/claude/installation.v1.json" \\\n'
+    "SHELL=/bin/bash \\\n"
+    'exec claude --name "$label" "${extra_flags[@]}"\n'
+)
+
+
+def _before_watcher(name: str, content: bytes) -> bytes:
+    """Restore the launcher text from before it minted an instance id and started a watcher."""
+    if name == "codex_launcher.template":
+        current = b"""export AGENT_INSTANCE_ID="agi-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \\n')"\n"""
+        assert current in content, f"{name}: launcher text changed; update the watcher restore"
+        return content.replace(current, b"", 1)
+    if name != "claude_launcher.template":
+        return content
+    start = b'export SOLET_NAME="{{SOLET_NAME}}"\n'
+    assert start in content, f"{name}: launcher text changed; update the watcher restore"
+    content = content[: content.index(start)] + _CHAINED_EXEC_TAIL.encode()
+    for current_comment, before in (
+        (
+            b"# exports it for the claude process.\n",
+            b"# exports it for the claude process. An existing clone receives this line only\n# after hydration Step 2 is re-run.\n",
+        ),
+        (
+            b"# the launcher names the runtime it starts, as the Codex launcher exports codex.\n",
+            b"# the launcher names the runtime it starts, as the Codex launcher exports codex.\n# A launcher rendered before this line arrives only when hydration Step 2 is\n# re-run; until then, pass --agent-id claude_code to watch.\n",
+        ),
+    ):
+        assert current_comment in content, f"{name}: launcher text changed; update the watcher restore"
+        content = content.replace(current_comment, before, 1)
+    return content
+
+
+# The Claude launcher's peer-kind lines (chg_cc341da9), absent from every older render.
+_AGENT_IDENTITY_HUNKS: dict[str, tuple[tuple[str, str], ...]] = {
+    "claude_launcher.template": (
+        (
+            "# Peer kind: `{{SOLET_NAME}} watch` and the MCP bridge refuse a session with no\n"
+            "# AGENT_IDENTITY (agent_identity_missing) instead of reading it as Claude, so\n"
+            "# the launcher names the runtime it starts, as the Codex launcher exports codex.\n"
+            "# A launcher rendered before this line arrives only when hydration Step 2 is\n"
+            "# re-run; until then, pass --agent-id claude_code to watch.\n",
+            "",
+        ),
+        ('AGENT_IDENTITY="claude_code" \\\n', ""),
+    ),
+}
+
+
+def _before_agent_identity(name: str, content: bytes) -> bytes:
+    """Restore the launcher text from before it named its peer kind."""
+    for current, before in _AGENT_IDENTITY_HUNKS.get(name, ()):
+        assert current.encode() in content, f"{name}: launcher text changed; update the agent-identity hunks"
+        content = content.replace(current.encode(), before.encode(), 1)
+    return content
+
+
 def _before_launch_directory_stays(name: str, content: bytes) -> bytes:
     """Restore the launcher text that changed into the clone."""
     if name not in _UNNAMED_LAUNCH_DEFAULT_HUNKS:
@@ -214,7 +283,8 @@ def _legacy_controller_template(name: str) -> bytes:
     if name == "fleet_functions.zsh.template":
         content = (_ROOT / "plugins/github_midwife_plugin/tests/fixtures/fleet_functions_before_controller_retirement.zsh").read_bytes()
     else:
-        content = _before_unnamed_launch_default(name, _before_launch_directory_stays(name, template_bytes(name)))
+        older = _before_agent_identity(name, _before_watcher(name, template_bytes(name)))
+        content = _before_unnamed_launch_default(name, _before_launch_directory_stays(name, older))
     if name == "claude_launcher.template":
         content = content.replace(b"(the quality gate path)", b"(the Git-Controller gate path)", 1)
         comment = (

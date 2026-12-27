@@ -29,6 +29,7 @@ from ananta.llm.agent_messaging.models import MessageKind, MessageRole, TextPart
 from ananta.llm.session_ledger import polling_driver, summarize  # noqa: E402
 from ananta.llm.session_ledger.types import CursorScope  # noqa: E402
 from ananta.services.state_service import StateService  # noqa: E402
+from ananta.services.state_service.record_fields import RecordFields  # noqa: E402
 from default_knowledge_plugin import kb_lifecycle  # noqa: E402
 
 NOW = datetime(2026, 10, 4, tzinfo=UTC)
@@ -100,8 +101,8 @@ class TransactionalStandardFields(unittest.TestCase):
                 factory = cast(Callable[[object], StateService], module._LiveStateAdapter)
                 adapter = factory(object())
                 self.assertIsInstance(adapter, StateService, "fixture_real_state_service")
-                self.assertIs(adapter.prepare_record.__func__, StateService.prepare_record, "fixture_inherited_population")
-                record = adapter.prepare_record("core", "agent_message", {"id": "agm-explicit"})
+                self.assertIs(adapter.fields.prepare_record.__func__, RecordFields.prepare_record, "fixture_inherited_population")
+                record = adapter.fields.prepare_record("core", "agent_message", {"id": "agm-explicit"})
                 self.assertEqual(record["id"], "agm-explicit")
                 self.assertEqual(record["name"], "agm-explicit")
                 self.assertEqual(record["namespace"], "core")
@@ -162,7 +163,7 @@ class TransactionalStandardFields(unittest.TestCase):
                 patch.object(kb_lifecycle, "resolve_manifest", return_value=manifest),
                 patch.object(kb_lifecycle, "get_install_record", return_value=None),
                 patch.object(kb_lifecycle, "index_files", return_value=(["mem-test"], 1)),
-                patch.object(state, "generate_id", return_value="kin-explicit"),
+                patch.object(state.fields, "generate_id", return_value="kin-explicit"),
             ):
                 result = kb_lifecycle.install_kb("sample", None, root, state, object(), object(), budget=None)
         record = check_record(self, state, "kin-", "sample")
@@ -178,10 +179,10 @@ class TransactionalStandardFields(unittest.TestCase):
         for record in (explicit_id, explicit_all):
             with self.subTest(record=record):
                 before = dict(record)
-                self.assertEqual(stub.prepare_record("core", "agent_message", record), real.prepare_record("core", "agent_message", record), "stub_population_parity")
+                self.assertEqual(stub.fields.prepare_record("core", "agent_message", record), real.fields.prepare_record("core", "agent_message", record), "stub_population_parity")
                 self.assertEqual(record, before, "stub_input_unchanged")
         with self.assertRaises(ValueError, msg="stub_missing_id_fails"):
-            stub.prepare_record("core", "agent_message", {"name": "no-id"})
+            stub.fields.prepare_record("core", "agent_message", {"name": "no-id"})
 
 
 if __name__ == "__main__":

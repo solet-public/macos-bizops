@@ -6,6 +6,8 @@ import json
 import logging
 import os
 import re
+import sys
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import cast
@@ -15,7 +17,12 @@ from solet_setup_contracts.hook_interpreter_pin import CLAUDE_HOOK_MANIFEST, COD
 
 from .apple_setup_adapter import pinned_asset_error
 from .launchagent_status import launchagent_health
-from .llama_cpp_setup import embeddings_entry_error
+from .llama_cpp_setup import (
+    embeddings_entry_error,
+    embeddings_entry_serves,
+    openai_embeddings_entry,
+    write_embeddings_entry,
+)
 from .profile_implementations import IMPLEMENTATION_DECISIONS
 from .setup_adapter_contract import (
     AdapterRequest,
@@ -428,14 +435,14 @@ def coreai_autostart_deferral(target: Path) -> str | None:
 def autostart_deferral(target: Path, embeddings_implementation: str | None) -> str | None:
     """Return why the first boot must wait, or None.
 
-    The Core AI gate is unchanged. On the llama.cpp path the solet also waits
-    for the ``openai_embeddings`` address-book entry, which the models stage
-    writes after Genesis (iss_aec1ef16).
+    The Core AI gate is unchanged. On the llama.cpp and LM Studio paths the
+    solet also waits for the ``openai_embeddings`` address-book entry, which
+    the models stage writes after Genesis (iss_aec1ef16).
     """
     deferral = coreai_autostart_deferral(target)
-    if deferral is not None or embeddings_implementation != "llama_cpp":
+    if deferral is not None or embeddings_implementation not in {"llama_cpp", "lm_studio"}:
         return deferral
-    return embeddings_entry_error(target)
+    return embeddings_entry_error(target, embeddings_implementation)
 
 
 def materialized_plugin_roster(target: Path) -> tuple[str, ...]:
@@ -458,6 +465,47 @@ def materialized_plugin_roster(target: Path) -> tuple[str, ...]:
     if not all(isinstance(plugin, str) for plugin in roster):
         raise CoreAIRosterError(f"materialized runtime manifest has a non-string plugin: {path}")
     return cast(tuple[str, ...], roster)
+
+
+_HEALTH_POLL_INTERVAL_SECONDS = 1.0
+# Kept back from the operation's own limit so that the adapter returns its result.
+_START_WAIT_RESERVE_SECONDS = 15
+_STILL_STARTING = "the solet is still starting; run the same command again to go on"
+
+
+def wait_for_target_health(
+    request: AdapterRequest,
+    runtime: Runtime,
+    *,
+    budget_seconds: float,
+    monotonic: Callable[[], float] | None = None,
+    sleep: Callable[[float], None] | None = None,
+) -> bool:
+    """Poll the started target's bridge health until it answers healthy or the budget lapses."""
+
+    now = time.monotonic if monotonic is None else monotonic
+    pause = time.sleep if sleep is None else sleep
+    deadline = now() + budget_seconds
+    while True:
+        remaining = deadline - now()
+        if remaining <= 0:
+            return False
+        # The answer grows with use and only ``status`` is kept, so none of it is cut off.
+        outcome = runtime.run(
+            (str(request.target / ".venv/bin/solet-bridge"), "health"),
+            timeout_seconds=max(1, min(10, int(remaining) + 1)),
+            cwd=request.target,
+            extra_env={"SOLET_NAME": request.name},
+            output_limit=sys.maxsize,
+        )
+        if outcome.ok:
+            try:
+                healthy = json.loads(outcome.stdout).get("status") == "healthy"
+            except (json.JSONDecodeError, AttributeError):
+                healthy = False
+            if healthy:
+                return True
+        pause(_HEALTH_POLL_INTERVAL_SECONDS)
 
 
 def _genesis(request: AdapterRequest, runtime: Runtime) -> JsonObject:
@@ -513,6 +561,7 @@ def _genesis_apply(request: AdapterRequest, runtime: Runtime, autostart: bool) -
     # The roster follows the implementation decisions the Manager projects (iss_3a2a74ea); an
     # absent decision keeps the profile template's own roster for that service.
     implementations = {decision: value for decision in IMPLEMENTATION_DECISIONS if request.operation_ref == "genesis::solet.run" and (value := public_string(request, decision)) is not None}
+    deadline = time.monotonic() + request.timeout_seconds - _START_WAIT_RESERVE_SECONDS
     outcome = runtime.run(
         (str(python), "-m", "github_midwife_plugin.genesis"),
         timeout_seconds=request.timeout_seconds,
@@ -527,7 +576,20 @@ def _genesis_apply(request: AdapterRequest, runtime: Runtime, autostart: bool) -
             **{f"SOLET_{decision.upper()}": str(value) for decision, value in implementations.items()},
         },
     )
-    return _apply_outcome(request, outcome, "genesis_failed")
+    applied = _apply_outcome(request, outcome, "genesis_failed")
+    starts_now = autostart and request.operation_ref == "genesis::autostart.install"
+    return _after_start(request, runtime, applied, deadline=deadline) if starts_now else applied
+
+
+def _after_start(request: AdapterRequest, runtime: Runtime, applied: JsonObject, *, deadline: float) -> JsonObject:
+    """Wait for the solet the LaunchAgent just started, so that the checks after this step find it up.
+
+    The step stays applied where the time runs out: the start itself succeeded.
+    """
+
+    if applied["checkpoint_status"] != "applied" or wait_for_target_health(request, runtime, budget_seconds=deadline - time.monotonic()):
+        return applied
+    return result(request, status="applied", retry_safe=True, repair=_STILL_STARTING)
 
 
 def _launchagent_deferral(request: AdapterRequest, *, autostart: bool, artifacts_valid: bool) -> str | None:
@@ -792,27 +854,53 @@ def _model_config(request: AdapterRequest, runtime: Runtime) -> JsonObject:
         )
     path = request.target / _MODEL_CONFIGS[request.operation_ref]
     current = read_json_object(path) or {}
-    satisfied = current.get("base_url") == base_url and current.get("model") == model
+    entry_serves = _selection_entry_serves(request, base_url, model)
+    if entry_serves is None:
+        return _blocked(request, "lm_studio_config_conflict", "The address-book seed is not readable; repair it, then retry.")
+    selection = {**current, "base_url": base_url, "model": model}
+    satisfied = selection == current and entry_serves
     if request.phase == "probe":
         if satisfied:
             return _verified(request, "model_config", "qualified model is configured", str(path))
-        return result(
-            request,
-            status="pending",
-            actions=[
-                planned_action(
-                    action_id="models.write_qualified_selection",
-                    title="Write the qualified model selection",
-                    mutation_kind="config_write",
-                    target=str(path),
-                    evidence_ref="model_config_drift",
-                )
-            ],
-            repair="Approve the exact non-secret model configuration shown.",
-        )
-    updated = dict(current)
-    updated.update({"base_url": base_url, "model": model})
-    runtime.atomic_write(path, json.dumps(updated, indent=2, sort_keys=True) + "\n", mode=0o600)
+        return _model_selection_pending(request, path)
+    if not entry_serves and not write_embeddings_entry(request.target, runtime, openai_embeddings_entry(base_url, model, "LM Studio")):
+        return _blocked(request, "lm_studio_config_write_failed", "Address-book seed readback differs; inspect it before retrying.")
+    return _write_model_selection(request, runtime, path, selection)
+
+
+def _selection_entry_serves(request: AdapterRequest, base_url: str, model: str) -> bool | None:
+    """Whether the address book already serves this selection; ``None`` if unreadable.
+
+    ``openai_embeddings_plugin`` reads its endpoint from the address book only;
+    the inference selection needs no entry.
+    """
+
+    if request.operation_ref != "setup::models.configure_lm_studio_embeddings":
+        return True
+    return embeddings_entry_serves(request.target, base_url, model)
+
+
+def _model_selection_pending(request: AdapterRequest, path: Path) -> JsonObject:
+    """Name the one write the user approves for this selection."""
+
+    return result(
+        request,
+        status="pending",
+        actions=[
+            planned_action(
+                action_id="models.write_qualified_selection",
+                title="Write the qualified model selection",
+                mutation_kind="config_write",
+                target=str(path),
+                evidence_ref="model_config_drift",
+            )
+        ],
+        repair="Approve the exact non-secret model configuration shown.",
+    )
+
+
+def _write_model_selection(request: AdapterRequest, runtime: Runtime, path: Path, selection: JsonObject) -> JsonObject:
+    runtime.atomic_write(path, json.dumps(selection, indent=2, sort_keys=True) + "\n", mode=0o600)
     return result(request, status="applied", retry_safe=True)
 
 
@@ -865,11 +953,6 @@ def solet_call(
         cwd=request.target,
         extra_env={"SOLET_NAME": request.name},
     )
-
-
-def solet_call_succeeded(outcome: CommandOutcome) -> bool:
-    payload = _solet_result(outcome)
-    return payload is not None and payload.get("success") is True and payload.get("error") is None
 
 
 def solet_data_string(outcome: CommandOutcome, key: str) -> str | None:

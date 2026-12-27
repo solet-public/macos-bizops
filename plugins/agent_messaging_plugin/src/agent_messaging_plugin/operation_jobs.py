@@ -39,8 +39,6 @@ REGISTERED_OPERATIONS = frozenset(
         "peer_inbox",
         "retire_role",
         "peer_send",
-        "set_autonomic_slot",
-        "reconcile_operator_session_liveness",
         "clear_session",
         "compact_session",
         "drive_session",

@@ -79,9 +79,7 @@ def emit_create_table_ops(
 
     if table.with_history:
         logger.warning(
-            "with_history=True ignored for %s.%s — history-table generation is not "
-            "implemented yet (tracked follow-up). The flag is recorded in the "
-            "schema snapshot for a future migration.",
+            "with_history=True ignored for %s.%s — history-table generation is not implemented yet (tracked follow-up). The flag is recorded in the schema snapshot for a future migration.",
             namespace,
             table.table_name,
         )
@@ -104,9 +102,7 @@ def emit_drop_table_op(
 ) -> sql.Composed:
     """Emit ``DROP TABLE IF EXISTS`` for one table. Used by the purge path."""
     full_table_name = build_table_name(namespace, table_name)
-    return sql.SQL("DROP TABLE IF EXISTS {}").format(
-        sql.Identifier(schema_name, full_table_name)
-    )
+    return sql.SQL("DROP TABLE IF EXISTS {}").format(sql.Identifier(schema_name, full_table_name))
 
 
 def emit_add_column_op(
@@ -122,9 +118,7 @@ def emit_add_column_op(
     """
     full_table_name = build_table_name(namespace, table_name)
     column_fragment = _emit_column(column_name, column_def)
-    return sql.SQL("ALTER TABLE {} ADD COLUMN {}").format(
-        sql.Identifier(schema_name, full_table_name), column_fragment
-    )
+    return sql.SQL("ALTER TABLE {} ADD COLUMN {}").format(sql.Identifier(schema_name, full_table_name), column_fragment)
 
 
 def emit_drop_column_op(
@@ -135,9 +129,7 @@ def emit_drop_column_op(
 ) -> sql.Composed:
     """Emit ``ALTER TABLE … DROP COLUMN`` for one column."""
     full_table_name = build_table_name(namespace, table_name)
-    return sql.SQL("ALTER TABLE {} DROP COLUMN {}").format(
-        sql.Identifier(schema_name, full_table_name), sql.Identifier(column_name)
-    )
+    return sql.SQL("ALTER TABLE {} DROP COLUMN {}").format(sql.Identifier(schema_name, full_table_name), sql.Identifier(column_name))
 
 
 def emit_drop_not_null_op(
@@ -161,7 +153,9 @@ def emit_drop_not_null_op(
 
 
 def build_default_check_constraint_name(
-    namespace: str, table_name: str, column_name: str,
+    namespace: str,
+    table_name: str,
+    column_name: str,
 ) -> str:
     """Default Postgres-assigned constraint name for an inline column CHECK.
 
@@ -224,7 +218,9 @@ def emit_add_check_constraint_op(
 
 
 def build_default_unique_constraint_name(
-    namespace: str, table_name: str, column_name: str,
+    namespace: str,
+    table_name: str,
+    column_name: str,
 ) -> str:
     """Default Postgres-assigned constraint name for an inline column UNIQUE.
 
@@ -287,9 +283,7 @@ def emit_drop_index_op(
     bare logical ``IndexDefinition.name``. Multiple tables in a namespace can
     share a logical index name, so the bare name is ambiguous.
     """
-    return sql.SQL("DROP INDEX IF EXISTS {}").format(
-        sql.Identifier(schema_name, physical_index_name)
-    )
+    return sql.SQL("DROP INDEX IF EXISTS {}").format(sql.Identifier(schema_name, physical_index_name))
 
 
 def resolve_index_name(namespace: str, table_name: str, logical_index_name: str) -> str:
@@ -319,9 +313,7 @@ def resolve_index_name(namespace: str, table_name: str, logical_index_name: str)
 # --- private helpers -------------------------------------------------------
 
 
-def _emit_create_table(
-    schema_name: str, full_table_name: str, table: TableSchema
-) -> sql.Composed:
+def _emit_create_table(schema_name: str, full_table_name: str, table: TableSchema) -> sql.Composed:
     """Render the CREATE TABLE statement for ``table``."""
     column_parts: list[sql.Composed] = []
     for col_name, col_def in table.columns.items():
@@ -333,9 +325,7 @@ def _emit_create_table(
         )
 
     body = sql.SQL(", ").join(column_parts)
-    return sql.SQL("CREATE TABLE IF NOT EXISTS {} ({})").format(
-        sql.Identifier(schema_name, full_table_name), body
-    )
+    return sql.SQL("CREATE TABLE IF NOT EXISTS {} ({})").format(sql.Identifier(schema_name, full_table_name), body)
 
 
 def _emit_column(col_name: str, col_def: ColumnDefinition) -> sql.Composed:
@@ -460,11 +450,7 @@ def _render_auto_timestamp(col_name: str, col_def: ColumnDefinition) -> sql.Comp
     ``__CONTRACT:auto_timestamp_on_update__`` placeholders remains the way
     for non-pair columns to request the auto-stamp.
     """
-    if (
-        col_def.type == ColumnType.DATETIME
-        and col_name in {"created_at", "updated_at"}
-        and col_def.default is None
-    ):
+    if col_def.type == ColumnType.DATETIME and col_name in {"created_at", "updated_at"} and col_def.default is None:
         return sql.SQL("DEFAULT (NOW() AT TIME ZONE 'UTC')")
     return None
 
@@ -502,17 +488,29 @@ def _emit_updated_at_trigger(schema_name: str, full_table_name: str) -> sql.Comp
     Drops any existing trigger of the same name first so the op is idempotent.
     """
     trigger_name = f"{full_table_name}_update_updated_at"
-    return sql.SQL(
-        "DROP TRIGGER IF EXISTS {trig} ON {tbl}; "
-        "CREATE TRIGGER {trig} "
-        "BEFORE UPDATE ON {tbl} "
-        "FOR EACH ROW "
-        "EXECUTE FUNCTION {fn}();"
-    ).format(
+    return sql.SQL("DROP TRIGGER IF EXISTS {trig} ON {tbl}; CREATE TRIGGER {trig} BEFORE UPDATE ON {tbl} FOR EACH ROW EXECUTE FUNCTION {fn}();").format(
         trig=sql.Identifier(trigger_name),
         tbl=sql.Identifier(schema_name, full_table_name),
         fn=sql.Identifier(schema_name, "update_updated_at_column"),
     )
+
+
+def _index_key_term(key: str, index: IndexDefinition) -> sql.Composable:
+    """Render one index key: ``(<expression>)`` for an expression key, else the column.
+
+    The expression is declaration text, like ``where``, never caller input.
+    The key's operator class follows when one is declared.
+    """
+    expressions = index.expression_columns or {}
+    opclasses = index.column_operator_classes or {}
+    term: sql.Composable = (
+        sql.SQL("({})").format(sql.SQL(expressions[key]))  # type: ignore[arg-type]
+        if key in expressions
+        else sql.Identifier(key)
+    )
+    if key in opclasses:
+        term = sql.SQL("{} {}").format(term, sql.SQL(opclasses[key]))  # type: ignore[arg-type]
+    return term
 
 
 def _emit_create_index(
@@ -532,6 +530,9 @@ def _emit_create_index(
       annotation (e.g. ``{"content_text": "gin_trgm_ops"}``). Emitted
       inline against the column in the column list.
     * ``index.where`` — partial-index predicate (already supported).
+    * ``index.expression_columns`` — a key named here renders as
+      ``(<expression>)`` in place of the column identifier, then its
+      operator class when one is declared.
 
     The M21 trigram-search ``idx_event_content_text_trgm`` IndexDefinition
     was the first to exercise ``using`` + ``column_operator_classes``;
@@ -548,19 +549,7 @@ def _emit_create_index(
         if index.using
         else sql.SQL("")
     )
-    opclasses = index.column_operator_classes or {}
-    col_terms: list[sql.Composable] = []
-    for c in index.columns:
-        if c in opclasses:
-            col_terms.append(
-                sql.SQL("{} {}").format(
-                    sql.Identifier(c),
-                    sql.SQL(opclasses[c]),  # type: ignore[arg-type]
-                )
-            )
-        else:
-            col_terms.append(sql.Identifier(c))
-    column_list = sql.SQL(", ").join(col_terms)
+    column_list = sql.SQL(", ").join(_index_key_term(key, index) for key in index.columns)
 
     # W5.E §5.2 G2: render ``WITH (k = v, ...)`` index reloptions when
     # the IndexDefinition carries build-time tuning (HNSW ``m`` /
@@ -583,10 +572,7 @@ def _emit_create_index(
 
     if index.where:
         where_sql = sql.SQL(index.where)  # type: ignore[arg-type]
-        return sql.SQL(
-            "CREATE {uniq}INDEX IF NOT EXISTS {idx} ON {tbl}{using} "
-            "({cols}){with_opts} WHERE {where}"
-        ).format(
+        return sql.SQL("CREATE {uniq}INDEX IF NOT EXISTS {idx} ON {tbl}{using} ({cols}){with_opts} WHERE {where}").format(
             uniq=unique,
             idx=sql.Identifier(physical_name),
             tbl=sql.Identifier(schema_name, full_table_name),
@@ -596,10 +582,7 @@ def _emit_create_index(
             where=where_sql,
         )
 
-    return sql.SQL(
-        "CREATE {uniq}INDEX IF NOT EXISTS {idx} ON {tbl}{using} "
-        "({cols}){with_opts}"
-    ).format(
+    return sql.SQL("CREATE {uniq}INDEX IF NOT EXISTS {idx} ON {tbl}{using} ({cols}){with_opts}").format(
         uniq=unique,
         idx=sql.Identifier(physical_name),
         tbl=sql.Identifier(schema_name, full_table_name),

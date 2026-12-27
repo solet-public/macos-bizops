@@ -53,7 +53,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "plugins" / "macos_self_deployment_plugin" / "src"))
 sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 
-from macos_self_deployment_plugin import process_identity  # noqa: E402
+from macos_self_deployment_plugin import process_identity, stand_by  # noqa: E402
 from macos_self_deployment_plugin.heartbeat_lifecycle import (  # noqa: E402
     _run_steady_state_heartbeat,
 )
@@ -65,6 +65,10 @@ from macos_self_deployment_plugin.pending_finisher import (  # noqa: E402
     write_pending_finisher,
 )
 from macos_self_deployment_plugin.router_client import RouterClient  # noqa: E402
+
+# No test reaches the real launchd: the kickstart is recorded instead.
+_LAUNCHD_CALLS: list[list[str]] = []
+stand_by.run_launchctl = lambda command: _LAUNCHD_CALLS.append(command) or 0
 
 _passed = 0
 _failed: list[str] = []
@@ -216,12 +220,16 @@ def test_loop_reaps_drain_expired_alive_prior(tmp: Path) -> None:
         logger, handler = _fresh_logger()
         stop_event = threading.Event()
         thread = _start_loop(
-            client=router, path=path, current_lookup=lambda: _CANDIDATE_REL,
-            logger=logger, stop_event=stop_event,
+            client=router,
+            path=path,
+            current_lookup=lambda: _CANDIDATE_REL,
+            logger=logger,
+            stop_event=stop_event,
         )
         try:
             reaped = _poll_until(
-                lambda: read_pending_finisher(path) is None, timeout=_OUTCOME_DEADLINE_SECONDS,
+                lambda: read_pending_finisher(path) is None,
+                timeout=_OUTCOME_DEADLINE_SECONDS,
             )
         finally:
             stop_event.set()
@@ -253,8 +261,11 @@ def test_loop_does_not_kill_when_not_durable(tmp: Path) -> None:
         stop_event = threading.Event()
         # current != candidate → SKIPPED_NOT_DURABLE: the live prior MUST survive.
         thread = _start_loop(
-            client=router, path=path, current_lookup=lambda: "rel-OTHER",
-            logger=logger, stop_event=stop_event,
+            client=router,
+            path=path,
+            current_lookup=lambda: "rel-OTHER",
+            logger=logger,
+            stop_event=stop_event,
         )
         try:
             ticked = _poll_until(lambda: bool(router.heartbeats), timeout=_OUTCOME_DEADLINE_SECONDS)
@@ -283,8 +294,11 @@ def test_loop_noops_when_record_already_cleared(tmp: Path) -> None:
         logger, handler = _fresh_logger()
         stop_event = threading.Event()
         thread = _start_loop(
-            client=router, path=path, current_lookup=lambda: _CANDIDATE_REL,
-            logger=logger, stop_event=stop_event,
+            client=router,
+            path=path,
+            current_lookup=lambda: _CANDIDATE_REL,
+            logger=logger,
+            stop_event=stop_event,
         )
         try:
             ticked = _poll_until(lambda: bool(router.heartbeats), timeout=_OUTCOME_DEADLINE_SECONDS)

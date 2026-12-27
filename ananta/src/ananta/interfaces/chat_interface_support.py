@@ -44,10 +44,7 @@ def prepare_start_action_definition(
 
     # FAIL-FAST: Template engine is required for proper operation
     if not template_engine:
-        raise RuntimeError(
-            "Template engine not available. This indicates a startup sequence issue - "
-            "action_preparation_service may not be initialized on the orchestrator."
-        )
+        raise RuntimeError("Template engine not available. This indicates a startup sequence issue - template_engine may not be set on the orchestrator.")
 
     context = compilation_context_builder.build_context(session_id=session_id, flow_id=flow_id)
     context.setdefault("runtime_args", {})
@@ -55,9 +52,7 @@ def prepare_start_action_definition(
 
     # Debug logging for template resolution
     runtime_args = context.get("runtime_args", {})
-    logger.debug(
-        f"TEMPLATE_RESOLUTION: runtime_args keys = {list(runtime_args.keys()) if isinstance(runtime_args, dict) else 'not a dict'}"
-    )
+    logger.debug(f"TEMPLATE_RESOLUTION: runtime_args keys = {list(runtime_args.keys()) if isinstance(runtime_args, dict) else 'not a dict'}")
     if isinstance(runtime_args, dict):
         pass
 
@@ -123,10 +118,7 @@ def _build_io_post_message_key(io_namespace: str | None) -> str:
         RuntimeError: If io_namespace is not provided.
     """
     if not io_namespace:
-        raise RuntimeError(
-            "io_namespace is required for inject_default_result_processor. "
-            "The calling IO plugin must pass its own namespace."
-        )
+        raise RuntimeError("io_namespace is required for inject_default_result_processor. The calling IO plugin must pass its own namespace.")
     return f"plugin::{io_namespace}::post_message"
 
 
@@ -181,17 +173,9 @@ def _resolve_template_engine(plugin: PluginBase) -> Any | None:
     if not orchestrator:
         logger.error("TEMPLATE_ENGINE_RESOLVE: orchestrator is None")
         return None
-    action_prep_service = getattr(orchestrator, "action_preparation_service", None)
-    if not action_prep_service:
-        logger.error("TEMPLATE_ENGINE_RESOLVE: action_preparation_service is None on orchestrator")
-        return None
-    template_engine = getattr(action_prep_service, "template_engine", None)
+    template_engine = getattr(orchestrator, "template_engine", None)
     if not template_engine:
-        logger.error(
-            "TEMPLATE_ENGINE_RESOLVE: template_engine is None on action_preparation_service"
-        )
-    else:
-        pass
+        logger.error("TEMPLATE_ENGINE_RESOLVE: template_engine is None on orchestrator")
     return template_engine
 
 

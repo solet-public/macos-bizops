@@ -1,0 +1,7 @@
+{
+  "process_key": "service_interface::blob_storage_service::ensure_blob_cleanup_schedule",
+  "display_name": "Ensure weekly blob cleanup",
+  "description": "Install or reconcile the weekly apply schedule for stray blob files. A paused schedule stays paused.",
+  "embedding_description": "Make sure the weekly schedule that removes stray blob files exists: every Monday at 03:17 UTC it runs cleanup_orphaned_files with apply on. Creates it when missing, replaces a drifted one and leaves a paused one paused. A solet whose blobs are in S3 answers skipped, having no local files to clean.",
+  "is_async": false
+}

@@ -28,25 +28,27 @@ from __future__ import annotations
 import logging
 import os
 from datetime import UTC, datetime
-from pathlib import Path
+from threading import Lock
 from typing import TYPE_CHECKING, Any
 
 from ananta.core.runtime.port_manager import get_runtime_dir
+from ananta.llm.agent_messaging.role_binding import AGENT_ROLE_BINDING_NAMESPACE
+from ananta.llm.agent_messaging.state_results import require_records
 
 # session_lifecycle_control and session_lifecycle_verbs import each other. Entering
 # through verbs is the order that resolves, so a caller may import this module first.
 from . import session_lifecycle_verbs  # noqa: F401  # pyright: ignore[reportUnusedImport]
-from .codex_window_ingest import record_ended_codex_window
 from .host_end_notice import HostObservation, observe_tmux_session
 from .model_cell_enablement import record_provider_exhaustion_rule
-from .provider_refusal import IgnoredRefusal, RefusedProvider, final_refusal_for_session
-from .schema import LIFECYCLE_SPAWNING, LIFECYCLE_TERMINATED, SESSION_HOST_HEADLESS
-from .session_claude_mapping_store import list_session_claude_mappings
+from .provider_refusal import IgnoredRefusal, RefusedProvider
+from .role_binding_store import list_roles_for_agent_instance
+from .runtime_capabilities import TURN_END_WORK_REPORT_CAPABILITY
+from .schema import LIFECYCLE_IDLE, LIFECYCLE_LIVE, LIFECYCLE_OVERDUE, LIFECYCLE_SPAWNING, LIFECYCLE_TERMINATED
 from .session_end_reason import FAILED, FINISHED, REFUSED_BY_PROVIDER, UNKNOWN, end_reason_of
-from .session_hosts import AGENT_RUNTIME_CLAUDE_CODE, AGENT_RUNTIME_CODEX, DEFAULT_AGENT_RUNTIME, OPERATOR_HOST, resolve_host_driver
+from .session_hosts import OPERATOR_HOST, EndedWindowHost, EndRefusalHost, resolve_host_driver, row_agent_runtime, runtime_capability, runtime_host
 from .session_launch_jobs import owner_is_gone
 from .session_launch_store import owner_alive
-from .session_lifecycle_control import _fire_session_terminal_dependencies  # pyright: ignore[reportPrivateUsage]  # noqa: PLC2701
+from .session_lifecycle_control import terminate_live_session
 from .session_lifecycle_store import (
     _OBSERVATION_FIELDS,  # pyright: ignore[reportPrivateUsage]  # noqa: PLC2701
     SessionNotFoundError,
@@ -56,73 +58,141 @@ from .session_lifecycle_store import (
     transition_lifecycle_state,
 )
 from .session_list import _LIVE_STATES  # pyright: ignore[reportPrivateUsage]  # noqa: PLC2701
-from .session_runtime_files import remove_files_without_live_session
+from .session_runtime_files import end_session_runtime_files, remove_files_without_live_session
 from .session_supply_store import DECISION_STARTED, ClaimIntegrityError, abandon_unstarted, read_claim
-from .session_temp_folders import sweep_ended_session_temp_folders
+from .tmux_launch_fault import fault_text
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from ananta.core.state.async_job_manager import AsyncJobManager
     from ananta.interfaces.state_management_interface import StateManagementInterface
 
 _HOSTS_WITH_NOTICE = ("tmux", "headless")
+_JOB_DONE_REASON = "ended: its turn ended and nothing it had started was running"
+_JOB_DONE_LOCK = Lock()
+_JOB_DONE_IN_FLIGHT: dict[str, bool] = {}
 # What a session may say about its own end; the other reasons are the solet's to record.
 _SELF_REPORTED_OUTCOMES = (FINISHED, FAILED)
 ORPHAN_END_WHY = "host launch never began; launch owner gone"
 logger = logging.getLogger(__name__)
 
 
-def codex_sessions_root() -> Path:
-    """The service user's read-only Codex rollout tree."""
-    home = Path.home()
-    if not home.is_absolute():
-        raise RuntimeError("The service user's home directory is unavailable")
-    return home / ".codex" / "sessions"
+def _job_done_in_flight(agent_instance_id: str) -> bool:
+    with _JOB_DONE_LOCK:
+        return _JOB_DONE_IN_FLIGHT.get(agent_instance_id, False)
 
 
-def _record_codex_end(state: StateManagementInterface, row: Mapping[str, Any], *, refresh: bool = False) -> None:
-    if row.get("agent_runtime") != AGENT_RUNTIME_CODEX:
+def finish_quiet_session(
+    state: StateManagementInterface,
+    agent_instance_id: str,
+    *,
+    directed_by: str,
+    channel_is_clear: Callable[[], bool],
+) -> dict[str, Any]:
+    """Coalesce concurrent Stop signals for the same session."""
+    with _JOB_DONE_LOCK:
+        if agent_instance_id in _JOB_DONE_IN_FLIGHT:
+            return {"ended": False}
+        _JOB_DONE_IN_FLIGHT[agent_instance_id] = False
+    stopping: Mapping[str, Any] | None = None
+    try:
+        row = read_managed_session(state, agent_instance_id)
+        if not _quiet_after_mail(state, row, channel_is_clear):
+            return {"ended": False}
+        with _JOB_DONE_LOCK:
+            _JOB_DONE_IN_FLIGHT[agent_instance_id] = True
+        stopping = row
+        result = terminate_live_session(state, row, directed_by=directed_by, end_reason=FINISHED, human_reason=_JOB_DONE_REASON)
+        return {"ended": result.get("already_terminal") is False, **result}
+    except Exception as exc:  # noqa: BLE001 — a failed completion signal leaves the lane available
+        logger.warning("job-done %s: %s", agent_instance_id, " ".join(str(exc).splitlines())[:400])
+    finally:
+        with _JOB_DONE_LOCK:
+            del _JOB_DONE_IN_FLIGHT[agent_instance_id]
+    if stopping is None:
+        return {"ended": False}
+    return _recover_quiet_session_end(state, agent_instance_id, stopping, directed_by=directed_by)
+
+
+def _recover_quiet_session_end(state: StateManagementInterface, agent_instance_id: str, stopping: Mapping[str, Any], *, directed_by: str) -> dict[str, Any]:
+    """Recheck the one host whose close notice may have been skipped."""
+    try:
+        row = read_managed_session(state, agent_instance_id)
+        if row.get("lifecycle_state") in _LIVE_STATES and (row["host"], row["host_ref"]) == (stopping["host"], stopping["host_ref"]):
+            outcome = end_records_if_gone(state, [row], cause="the job-done stop could not record its end", directed_by=directed_by)
+            return {"ended": agent_instance_id in outcome["ended"]}
+    except Exception as exc:  # noqa: BLE001 — a failed recheck leaves the record for the normal lifecycle paths
+        logger.warning("job-done recovery %s: %s", agent_instance_id, " ".join(str(exc).splitlines())[:400])
+    return {"ended": False}
+
+
+def _quiet_after_mail(
+    state: StateManagementInterface,
+    row: Mapping[str, Any],
+    channel_is_clear: Callable[[], bool],
+) -> bool:
+    from .delivery_drive import TABLE_DELIVERY_PICKUP  # noqa: PLC0415 — delivery drive imports the lifecycle facade
+
+    if row.get("ends_when_done") is not True or row.get("host") not in _HOSTS_WITH_NOTICE:
+        return False
+    if runtime_capability(str(row.get("agent_runtime") or ""), TURN_END_WORK_REPORT_CAPABILITY) is not True:
+        return False
+    if row.get("lifecycle_state") not in (LIFECYCLE_LIVE, LIFECYCLE_IDLE, LIFECYCLE_OVERDUE) or not row.get("host_ref"):
+        return False
+    instance = str(row["agent_instance_id"])
+    if list_roles_for_agent_instance(state, instance):
+        return False
+    filters = {"recipient_instance": instance, "role_name": ""}
+    # The instance id is minted at spawn and never reused for a later start.
+    read = state.query_state(
+        AGENT_ROLE_BINDING_NAMESPACE,
+        {"table": TABLE_DELIVERY_PICKUP, "filters": {**filters, "pending": False, "phase": "inbox_returned"}, "limit": 1},
+    )
+    if not require_records(read):
+        return False
+    pending = state.query_state(
+        AGENT_ROLE_BINDING_NAMESPACE,
+        {"table": TABLE_DELIVERY_PICKUP, "filters": {**filters, "pending": True}, "limit": 1},
+    )
+    return not require_records(pending) and channel_is_clear()
+
+
+def _record_ended_window(state: StateManagementInterface, row: Mapping[str, Any], *, refresh: bool = False) -> None:
+    host = runtime_host(str(row.get("agent_runtime") or ""), EndedWindowHost)
+    if host is None:
         return
     instance = str(row["agent_instance_id"])
     try:
         ended = read_managed_session(state, instance) if refresh else row
         if ended["lifecycle_state"] != LIFECYCLE_TERMINATED:
             return
-        advisory = record_ended_codex_window(state, ended, codex_sessions_root(), datetime.now(UTC))
+        advisory = host.record_ended_window(state, ended, datetime.now(UTC))
     except Exception:  # noqa: BLE001 — telemetry cannot undo a committed end
         advisory = "end_telemetry_unavailable"
     if advisory is not None:
-        logger.warning("Codex provider window for %s: %s", instance, advisory)
+        logger.warning("Provider window for %s: %s", instance, advisory)
 
 
 def _record_host_ends(state: StateManagementInterface, rows: Sequence[Mapping[str, Any]], ended_instances: set[str]) -> None:
     for row in rows:
         if row["agent_instance_id"] in ended_instances:
-            _record_codex_end(state, row, refresh=True)
-
-
-def _claude_refusal(state: StateManagementInterface, instance: str) -> RefusedProvider | IgnoredRefusal:
-    home = Path(os.environ.get("HOME", ""))
-    if not home.is_absolute():
-        return IgnoredRefusal("transcript_home_unavailable")
-    mappings = list_session_claude_mappings(state, instance)
-    if not mappings:
-        return IgnoredRefusal("transcript_mapping_absent")
-    latest = max(mappings, key=lambda mapping: datetime.fromisoformat(str(mapping["captured_at"])))
-    return final_refusal_for_session(home / ".claude" / "projects", str(latest["claude_session_id"]), datetime.now(UTC))
+            _record_ended_window(state, row, refresh=True)
 
 
 def _read_end_refusal(state: StateManagementInterface, row: Mapping[str, Any]) -> RefusedProvider | None:
-    if row.get("agent_runtime") != AGENT_RUNTIME_CLAUDE_CODE or row.get("host") == SESSION_HOST_HEADLESS:
+    host = runtime_host(str(row.get("agent_runtime") or ""), EndRefusalHost)
+    if host is None:
         return None
     instance = str(row["agent_instance_id"])
     try:
-        result = _claude_refusal(state, instance)
+        result = host.read_end_refusal(state, row, datetime.now(UTC))
     except Exception:  # noqa: BLE001 — unavailable telemetry leaves the end reason unchanged
         result = IgnoredRefusal("end_telemetry_unavailable")
+    if result is None:
+        return None
     if result.advisory is not None:
-        logger.warning("Claude provider refusal for %s: %s", instance, result.advisory)
+        logger.warning("Provider refusal for %s: %s", instance, result.advisory)
     return result if isinstance(result, RefusedProvider) else None
 
 
@@ -132,7 +202,7 @@ def _record_end_refusal(state: StateManagementInterface, instance: str, refusal:
     except Exception:  # noqa: BLE001 — telemetry cannot undo a committed end
         advisory = "refusal_rule_write_failed"
     if advisory is not None:
-        logger.warning("Claude provider refusal for %s: %s", instance, advisory)
+        logger.warning("Provider refusal for %s: %s", instance, advisory)
 
 
 class SessionEndError(Exception):
@@ -161,10 +231,10 @@ def observe_host(row: Mapping[str, Any], *, tmux: Sequence[str] | None = None) -
 
 def _observe_headless(row: Mapping[str, Any], host_ref: str) -> HostObservation:
     try:
-        driver, _host = resolve_host_driver("headless", str(row.get("agent_runtime") or DEFAULT_AGENT_RUNTIME))
+        driver, _host = resolve_host_driver("headless", row_agent_runtime(row))
         alive = driver.alive(host_ref)
     except Exception as exc:  # noqa: BLE001 — a probe fault is unknown, never gone
-        return HostObservation("unknown", f"{type(exc).__name__}: {exc}")
+        return HostObservation("unknown", fault_text(exc))
     if alive is True:
         return HostObservation("present", f"headless process {host_ref} is running")
     if alive is False:
@@ -190,7 +260,7 @@ def _observe_harness_pid(host_ref: str) -> HostObservation:
     except PermissionError:
         return HostObservation("present", f"harness process {pid} is running (not ours to signal)")
     except (OSError, OverflowError) as exc:
-        return HostObservation("unknown", f"{type(exc).__name__}: {exc}")
+        return HostObservation("unknown", fault_text(exc))
     return HostObservation("present", f"harness process {pid} is running")
 
 
@@ -207,8 +277,8 @@ def end_session_record(
 
     False means the record changed since ``row`` was read (the compare-and-set
     lost): nothing was written. True means it is terminated with ``reason_kind``
-    as its typed reason, its audit row is written and every armed
-    ``session_terminal`` edge waiting on it has fired.
+    as its typed reason, its audit row is written and its runtime
+    files have ended.
     """
     now = datetime.now(UTC).isoformat()
     agent_instance_id = str(row["agent_instance_id"])
@@ -234,7 +304,7 @@ def end_session_record(
         )
     except StaleLifecycleStateError:
         return False
-    _fire_session_terminal_dependencies(state, agent_instance_id=agent_instance_id, fired_at=now)
+    end_session_runtime_files(agent_instance_id)
     return True
 
 
@@ -290,6 +360,9 @@ def end_records_if_gone(
             observed[key] = observe_host(row, tmux=tmux)
         observation = observed[key]
         if observation.state == "gone":
+            if _job_done_in_flight(agent_instance_id):
+                changed_meanwhile.append(agent_instance_id)
+                continue
             ended_now = end_record(
                 state,
                 row,
@@ -422,20 +495,13 @@ def _end_orphan_launches(
 
 
 def _sweep_session_files(state: StateManagementInterface) -> dict[str, Any]:
-    """Remove the runtime files and the Claude temp folders of every instance with no record still live, and count what happened."""
+    """Remove the runtime files of every instance with no record still live, and count what happened."""
     live = {str(row["agent_instance_id"]) for row in list_managed_sessions(state, {"lifecycle_state": list(_LIVE_STATES)})}
     removal = remove_files_without_live_session(get_runtime_dir(), live)
-    folders = sweep_ended_session_temp_folders(state, live)
     return {
         "removed": len(removal.removed),
         "kept_locked": len(removal.kept_locked),
         "failed": len(removal.failed),
-        "temp_folders": {
-            "removed": len(folders.removed),
-            "unmapped": len(folders.unmapped),
-            "kept_live": len(folders.kept_live),
-            "failed": len(folders.failed),
-        },
     }
 
 
@@ -455,10 +521,8 @@ def check_session_records(
 
     With ``sweep_session_files``, once the gone records are ended, the runtime folder is
     swept too: the watch and wake files of every instance with no record still live go
-    (a family whose watcher holds its lock stays), and ``session_files`` counts them. The
-    Claude temp folders of every session whose instances have all ended go too, counted
-    under ``session_files["temp_folders"]``; folders no record names stay and are counted.
-    Off by default, so only the live start check ever reads the folders.
+    (a family whose watcher holds its lock stays), and ``session_files`` counts them.
+    Off by default, so only the live start check ever reads the folder.
     """
     rows = list_managed_sessions(state, {"lifecycle_state": list(_LIVE_STATES)})
     result = end_records_if_gone(
@@ -581,7 +645,7 @@ def end_reported_session(
     except SessionNotFoundError as exc:
         raise SessionEndError("session_not_found", f"no managed session {instance!r}") from exc
     if row["lifecycle_state"] not in _LIVE_STATES:
-        _record_codex_end(state, row)
+        _record_ended_window(state, row)
         return {
             "agent_instance_id": instance,
             "ended": False,
@@ -600,7 +664,7 @@ def end_reported_session(
     )
     after = read_managed_session(state, instance)
     if ended:
-        _record_codex_end(state, after)
+        _record_ended_window(state, after)
     return {
         "agent_instance_id": instance,
         "ended": ended,

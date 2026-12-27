@@ -32,6 +32,7 @@ failures carry the plugin's fixed topology-safe messages instead.
 
 from __future__ import annotations
 
+import glob
 import os
 import re
 import shutil
@@ -286,6 +287,16 @@ def option_args(
     return args
 
 
+def _client_directories() -> list[tuple[int, str]]:
+    directories: list[tuple[int, str]] = []
+    for pattern in CLIENT_BIN_FALLBACK_DIRS:
+        for directory in glob.glob(pattern):
+            version = os.path.basename(os.path.dirname(directory)).split("@")[-1]
+            if version.isdecimal():
+                directories.append((int(version), directory))
+    return directories
+
+
 def resolve_tool(name: str, bin_dir: str) -> str:
     """The client program: client_bin_dir if configured, else PATH, else standard dirs."""
     if bin_dir:
@@ -299,7 +310,8 @@ def resolve_tool(name: str, bin_dir: str) -> str:
     found = shutil.which(name)
     if found:
         return found
-    for directory in CLIENT_BIN_FALLBACK_DIRS:
+    directories = _client_directories()
+    for _, directory in sorted(directories, reverse=True):
         candidate = os.path.join(directory, name)
         if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
             return candidate

@@ -45,8 +45,8 @@ eight-second registration and two-second child bounds, so it observes only
 already-present delivery. This synchronous shape can force continuation and
 never reads or relays peer-message
 CONTENT itself (same discipline as the Claude sibling's `wake_waiter.py`);
-its own two subprocesses are argv-only calls to the launcher-provided
-`AGENT_WAKE_CLI` (`wake`, then `call report_inbox_consumption`), never a
+its own subprocess is an argv-only call to the launcher-provided
+`AGENT_WAKE_CLI` (`wake`), never a
 shell command.
 
 ## Trust boundary
@@ -331,8 +331,11 @@ root: `cap_bytes`, `cap_files`, `cap_file_size`, `store_bytes`, `disk_floor`,
 `Stop` budget, the 8 second deadline of `PostToolUse` and `SessionStart`, the 2.5
 second `SessionEnd` budget and the one second lock wait are fixed in the code. An
 invalid or unreadable file falls back to the defaults and says so on stderr. Going
-over the cap never refuses a save. At most once an hour the `Stop` hook runs a
-prune pass, which deletes only inside the store.
+over the cap never refuses a save. At most once an hour the `Stop` hook runs one
+slice of a prune pass, which deletes only inside the store and only saves whose own
+content is proven delivered. It also compresses the plain file lists of saves older than a
+day, each removed only after the compressed one was read back with the save's own digest.
+The size notice uses the size the last prune recorded.
 
 ### Failure modes
 
@@ -421,8 +424,7 @@ observation (`solet-bridge wake --max-wait 0`) with an eight-second registration
 Multiple matching
 hooks may run concurrently; reporter rows therefore carry both
 `reporter_surface` and a content-generation integer rather than assuming
-this source copy is unique — `inbox_consumer.py`'s own `report_inbox_consumption`
-rows carry `reporter_surface` for the same reason.
+this source copy is unique.
 
 ## Failure modes
 
@@ -440,7 +442,7 @@ rows carry `reporter_surface` for the same reason.
   no-op, same precondition shape as the reporter but a DIFFERENT failure
   posture (see below).
 - Partially armed inbox consumer, or any inbox-consumer subprocess failure
-  (`wake` spawn error, `report_inbox_consumption` call failure): fixed-prefix
+  (`wake` spawn error): fixed-prefix
   stderr, but exit `0` — deliberately NOT fail-loud like the reporter. This
   hook's whole value is its ability to gate a turn via its JSON decision
   body; an untested interaction between a nonzero exit and Codex honoring
@@ -628,7 +630,7 @@ self-addressed send is not evidence for them.
 | repo marketplace resolves to this plugin and manifest metadata is consistent | `tests/marketplace_consistency_smoke.py` |
 | reporter uses the latest positive post-compaction native measurement, refuses identity mismatch, and never invents cache state | development-checkout behavioral smoke for the reporter (not shipped) |
 | `context_status_reporter.py` is the single declared async subprocess exception; every other `Stop` entry carries no `async` key | `tests/manifest_consistency_smoke.py`'s inventory and source contract |
-| `inbox_consumer.py` gates the fleet precondition, observes pending/empty/unknown via zero-wait `wake`, reports only known pending/empty results, never drains the inbox, decodes decision:block only when pending, and always exits 0 | `plugins/github_midwife_plugin/codex_plugin/coordination-hooks/tests/inbox_consumer_smoke.py` |
+| `inbox_consumer.py` gates the fleet precondition, observes pending/empty/unknown via zero-wait `wake`, never drains the inbox, decodes decision:block only when pending, and always exits 0 | `plugins/github_midwife_plugin/codex_plugin/coordination-hooks/tests/inbox_consumer_smoke.py` |
 | a synchronous Stop hook's `decision:block` actually forces Codex to continue a turn, and an async hook's decision is discarded, on real codex-0.149.0 | a dev-checkout workbench evidence report (live, isolated, not part of this shipped suite) |
 
 | `recovery_codex.py` prints nothing on `PostToolUse`, `Stop` and `SessionEnd`; prints only `systemMessage` and `additionalContext` on `PreToolUse` and `SessionStart`, validated against the output schemas embedded in Codex 0.163.0; exits 0 on every fault fixture and below Python 3.11; saves before a discarding command in string, array and shell-wrapped array form; treats `apply_patch` edits as the session's own; writes no bytecode; registers each entry with its declared matcher, timeout and async flag while the four earlier handlers stay byte-identical; and three named mutations (drop `async`, add output, add decision) each fail on their own assertion. Fixtures are synthetic and validated against the same embedded input schemas. | `recovery_codex_adapter_smoke.py` |

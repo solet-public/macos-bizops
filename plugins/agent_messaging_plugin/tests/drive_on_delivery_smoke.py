@@ -83,36 +83,19 @@ from agent_messaging_plugin.peer_dispatch import (  # noqa: E402
     dispatch_peer_send,
     dispatch_role_send,
 )
-from agent_messaging_plugin.peer_registry import PeerUnreachableError  # noqa: E402
 from agent_messaging_plugin.peer_role_management import ResolvedRole  # noqa: E402
 from agent_messaging_plugin.schema import (  # noqa: E402
-    CONDITION_DEADLINE,
-    CONDITION_SESSION_TERMINAL,
     LIFECYCLE_IDLE,
     LIFECYCLE_LIVE,
     LIFECYCLE_OVERDUE,
     LIFECYCLE_PARKED,
     LIFECYCLE_SPAWNING,
 )
-from agent_messaging_plugin.session_lifecycle_control import (  # noqa: E402
-    _fire_session_terminal_dependencies,  # noqa: PLC2701 -- the terminal-edge fire is a private helper; its notice is the behaviour under test
-)
 from agent_messaging_plugin.session_lifecycle_store import (  # noqa: E402
     ManagedSessionSpec,
-    backfill_registration,
     insert_managed_session,
     read_managed_session,
     transition_lifecycle_state,
-)
-from agent_messaging_plugin.session_lifecycle_verbs import (  # noqa: E402
-    ArmSessionDependencyRequest,
-)
-from agent_messaging_plugin.session_lifecycle_verbs import (  # noqa: E402
-    arm_session_dependency as verb_arm_session_dependency,
-)
-from agent_messaging_plugin.session_sweep import (  # noqa: E402
-    EVENT_SESSION_DEPENDENCY_WAKE,
-    sweep_deadline_dependencies,
 )
 
 _passed = 0
@@ -204,12 +187,12 @@ def _install_fake_host(
         park_interrupt=park_interrupt,
         raise_on_delivery_drive_thread=raise_on_delivery_drive_thread,
     )
-    session_hosts._REGISTRY[_TEST_HOST] = driver  # noqa: SLF001 -- test-only monkeypatch  # pyright: ignore[reportArgumentType]
+    session_hosts._REGISTRY[(session_hosts.AGENT_RUNTIME_CLAUDE_CODE, _TEST_HOST)] = driver  # noqa: SLF001 -- test-only monkeypatch  # pyright: ignore[reportArgumentType]
     return driver
 
 
 def _remove_fake_host() -> None:
-    session_hosts._REGISTRY.pop(_TEST_HOST, None)  # noqa: SLF001
+    session_hosts._REGISTRY.pop((session_hosts.AGENT_RUNTIME_CLAUDE_CODE, _TEST_HOST), None)  # noqa: SLF001
 
 
 class _FakeMessagingService:
@@ -326,56 +309,6 @@ class _FaultNthQueryState(RealShapeState):
         return super().query_ordered(namespace, query)
 
 
-def _bound_binding(agent_instance_id: str, *, bridge_id: str) -> BridgeBinding:
-    return BridgeBinding(
-        bridge_id=bridge_id,
-        agent_id="claude_code",
-        agent_instance_id=agent_instance_id,
-        session_label=agent_instance_id,
-        parent_pid=4242,
-    )
-
-
-class _FakeMultiPeerRegistry:
-    """Sweep-reroute tests (smoke f + steward leg) need MULTIPLE distinct,
-    independently-registered waiters/stewards, unlike the fixed single-
-    recipient ``_FakePeerRegistry`` above — a real mini-registry, not a
-    hardcoded stub."""
-
-    def __init__(self, *, adapter: _FakeWakeAdapter | None = None) -> None:
-        self._by_instance: dict[str, BridgeBinding] = {}
-        self._adapter = adapter
-
-    def register(
-        self,
-        agent_instance_id: str,
-        *,
-        bridge_id: str,
-        wake_capable: bool = True,
-        watcher_declared: bool = False,
-    ) -> None:
-        self._by_instance[agent_instance_id] = replace(
-            _bound_binding(agent_instance_id, bridge_id=bridge_id),
-            wake_capable=wake_capable,
-            watcher_declared=watcher_declared,
-        )
-
-    def wake_adapter_for(self, agent_id: str) -> _FakeWakeAdapter | None:
-        """The native wake adapter, when this registry was built with one."""
-        del agent_id
-        return self._adapter
-
-    def resolve(self, agent_id: str, agent_instance_id: str | None) -> BridgeBinding:
-        del agent_id
-        binding = self._by_instance.get(agent_instance_id or "")
-        if binding is None:
-            raise PeerUnreachableError(f"no binding registered for {agent_instance_id!r}")
-        return binding
-
-    def resolve_by_agent_instance_id(self, agent_instance_id: str) -> BridgeBinding | None:
-        return self._by_instance.get(agent_instance_id)
-
-
 # --- dead-spool retirement fixtures (codex-0147, 2026-08-13) ---
 # peer_dispatch.py's dispatch-side spool tee (formerly named
 # _tee_spool_if_wake_incapable) is retired: stock Codex's Stop hook cannot
@@ -461,6 +394,9 @@ class _FakeRoleMessagingService:
     """Minimal persist_role_message stand-in, same shape as role_dispatch_smoke.py's
     own _FakeService -- dispatch_role_send's persist/notify logic is not under
     test here, only the (now-absent) spool tee that used to ride after it."""
+
+    def __init__(self) -> None:
+        self.role_delivery = self
 
     def persist_role_message(self, **kwargs: Any) -> RoleMessagePersisted:
         return RoleMessagePersisted(message_id=str(kwargs["message_id"]), created_at="")
@@ -688,6 +624,7 @@ def _insert(
             label="delivery-target",
             session_origin="spawned",
             host=host,
+            agent_runtime="claude_code",
         ),
     )
 
@@ -1209,62 +1146,6 @@ def test_managed_recipient_without_driver_is_visible() -> None:
     )
 
 
-def test_sweep_deadline_edge_drives_a_live_managed_waiter() -> None:
-    """(f) — sweep_deadline_dependencies fires an armed edge and drives the
-    managed waiter's channel ALONGSIDE the existing append_event (ruling 1,
-    2026-08-04 sign-off: never instead of it). Also proves the two lanes
-    compose: the row this test arms is written by the REAL
-    arm_session_dependency verb, not hand-inserted, then fired by the REAL
-    sweep."""
-    waiter = "agi-sweep-waiter01"
-    driver = _install_fake_host()
-    try:
-        state = _state()
-        _insert(state, agent_instance_id=waiter)
-        # _deliver_dependency_wake resolves via the row's OWN agent_id column
-        # (a pre-existing quirk of that function, distinct from
-        # drive_on_delivery's read-by-instance-id) -- a fresh
-        # insert_managed_session row carries no agent_id until the real
-        # spawned process registers; backfill_registration is what a real
-        # registration does, so this mirrors a genuinely LIVE managed
-        # session, not a half-spawned one.
-        # backfill_registration ALSO fires the spawning -> live edge (the
-        # registration hook's own job) -- no separate manual transition
-        # needed, calling both would race the row's own state.
-        backfill_registration(
-            state,
-            agent_instance_id=waiter,
-            agent_id="claude_code",
-            agent_session_id="ases-sweep-waiter01",
-        )
-        past_deadline = "2020-01-01T00:00:00+00:00"
-        armed = verb_arm_session_dependency(
-            state,
-            ArmSessionDependencyRequest(
-                waiter_instance_id=waiter,
-                condition_kind=CONDITION_DEADLINE,
-                condition_ref=past_deadline,
-            ),
-        )
-        _check(armed.get("armed") is True, "the deadline edge armed cleanly via the real verb")
-
-        registry = _FakeMultiPeerRegistry()
-        registry.register(waiter, bridge_id="agc-sweep-waiter")
-        manager = _FakeBridgeManager()
-        fired = sweep_deadline_dependencies(state, peer_registry=registry, bridge_manager=manager)  # type: ignore[arg-type]
-        _check(fired == 1, f"sweep_deadline_dependencies fired exactly 1 edge (got {fired})")
-        _check(
-            len(manager.events) == 1 and manager.events[0][1] == EVENT_SESSION_DEPENDENCY_WAKE,
-            "the existing session_dependency_wake append_event STILL fires (ALONGSIDE, not replaced)",
-        )
-        _check(
-            len(driver.channel.sent) == 1 and "drain peer_inbox" in driver.channel.sent[0],
-            "the managed waiter's driver channel ALSO receives a drive-on-delivery notice",
-        )
-    finally:
-        _remove_fake_host()
-
-
 # ---------------------------------------------------------------------------
 # prb_57c118ad (r74 K3-B1): the send seam skips the "delivery waiting" pane
 # notice when the recipient's live channel carries the message. The notice
@@ -1451,134 +1332,6 @@ def test_channel_carries_message_truth_table() -> None:
     _check(not channel_carries_message(watcher, native_wake_adapter=True), "(e) a watcher is a pull consumer: no channel surfaces it")
 
 
-# ---------------------------------------------------------------------------
-# prb_57c118ad (r74 K3-D1): the callers that remain after the clock sweeps
-# were removed. The dependency-wake sweep appends a bridge event and then
-# drives its waiter; the session_terminal fire drives its waiter and appends
-# nothing. The pane notice follows the sweep's event only when that event did
-# not reach a live channel (same rule as the send seam), and always follows
-# the terminal fire, which has no event to rely on.
-# ---------------------------------------------------------------------------
-
-_WAKE_WAITER = "agi-dep-wake-waiter"
-
-
-class _RaisingBridgeManager(_FakeBridgeManager):
-    """A bridge whose append_event fails: the event reached no channel."""
-
-    def append_event(self, bridge_id: str, event: str, prose: str, meta: dict[str, object]) -> None:
-        del bridge_id, event, prose, meta
-        raise RuntimeError("bridge append refused")
-
-
-def _arm_live_waiter(
-    state: StateManagementInterface,
-    *,
-    condition_kind: str,
-    condition_ref: str,
-) -> None:
-    """A live managed waiter (registered the way a spawned session registers)
-    with one armed dependency edge, written through the real arm verb."""
-    _insert(state, agent_instance_id=_WAKE_WAITER)
-    backfill_registration(
-        state,
-        agent_instance_id=_WAKE_WAITER,
-        agent_id="claude_code",
-        agent_session_id="ases-dep-wake-waiter",
-    )
-    armed = verb_arm_session_dependency(
-        state,
-        ArmSessionDependencyRequest(
-            waiter_instance_id=_WAKE_WAITER,
-            condition_kind=condition_kind,
-            condition_ref=condition_ref,
-        ),
-    )
-    _check(armed.get("armed") is True, f"{condition_kind} edge armed cleanly via the real verb")
-
-
-def _sweep_wake(registry: _FakeMultiPeerRegistry, manager: _FakeBridgeManager) -> tuple[int, list[str]]:
-    """Fire one past-deadline edge through the real sweep; return how many fired
-    and the pane notices the waiter's driver channel received."""
-    driver = _install_fake_host()
-    try:
-        state = _state()
-        _arm_live_waiter(state, condition_kind=CONDITION_DEADLINE, condition_ref="2020-01-01T00:00:00+00:00")
-        fired = sweep_deadline_dependencies(state, peer_registry=registry, bridge_manager=manager)  # type: ignore[arg-type]
-        return fired, list(driver.channel.sent)
-    finally:
-        _remove_fake_host()
-
-
-def test_dependency_wake_to_channel_carried_waiter_gets_no_pane_notice() -> None:
-    """(f) The wake event reached a live channel (adapter registered,
-    wake_capable, not a watcher): typing 'delivery waiting' would only repeat it."""
-    registry = _FakeMultiPeerRegistry(adapter=_FakeWakeAdapter())
-    registry.register(_WAKE_WAITER, bridge_id="agc-dep-wake")
-    manager = _FakeBridgeManager()
-    fired, notices = _sweep_wake(registry, manager)
-    _check(fired == 1, f"(f) the sweep fired exactly 1 edge (got {fired})")
-    _check(
-        len(manager.events) == 1 and manager.events[0][1] == EVENT_SESSION_DEPENDENCY_WAKE,
-        "(f) the wake event is still appended to the waiter's bridge",
-    )
-    _check(notices == [], f"(f) a channel-carried waiter gets no pane notice (got {notices})")
-
-
-def test_dependency_wake_without_a_surfacing_channel_still_gets_pane_notice() -> None:
-    """(g) wake_capable=False, a watcher, and no adapter: the event surfaces
-    nothing, so the notice is that waiter's only wake and is typed as before."""
-    cases = (
-        ("wake_capable=false", {"wake_capable": False}, True),
-        ("watcher", {"watcher_declared": True}, True),
-        ("no adapter registered", {}, False),
-    )
-    for label, flags, with_adapter in cases:
-        registry = _FakeMultiPeerRegistry(adapter=_FakeWakeAdapter() if with_adapter else None)
-        registry.register(_WAKE_WAITER, bridge_id="agc-dep-wake", **flags)  # type: ignore[arg-type]
-        manager = _FakeBridgeManager()
-        fired, notices = _sweep_wake(registry, manager)
-        _check(fired == 1 and len(manager.events) == 1, f"(g) {label}: the edge fired and the event was appended")
-        _check(
-            len(notices) == 1 and "drain peer_inbox" in notices[0],
-            f"(g) {label}: exactly one pane notice reaches the waiter (got {notices})",
-        )
-
-
-def test_dependency_wake_whose_event_append_failed_still_gets_pane_notice() -> None:
-    """(h) A channel-carried waiter whose event append raised got nothing on
-    its channel, so the notice must still follow."""
-    registry = _FakeMultiPeerRegistry(adapter=_FakeWakeAdapter())
-    registry.register(_WAKE_WAITER, bridge_id="agc-dep-wake")
-    fired, notices = _sweep_wake(registry, _RaisingBridgeManager())
-    _check(fired == 1, "(h) the edge fired although the wake append failed")
-    _check(
-        len(notices) == 1 and "drain peer_inbox" in notices[0],
-        f"(h) a failed append leaves the pane notice as the only wake (got {notices})",
-    )
-
-
-def test_terminal_edge_waiter_always_gets_pane_notice() -> None:
-    """(i) The session_terminal fire appends no event, so nothing reached any
-    channel and the notice is the only wake, for every kind of waiter."""
-    driver = _install_fake_host()
-    try:
-        state = _state()
-        _arm_live_waiter(state, condition_kind=CONDITION_SESSION_TERMINAL, condition_ref="agi-awaited-session")
-        fired = _fire_session_terminal_dependencies(
-            state,
-            agent_instance_id="agi-awaited-session",
-            fired_at=datetime.now(UTC).isoformat(),
-        )
-        _check(fired == 1, f"(i) the session_terminal edge fired (got {fired})")
-        _check(
-            len(driver.channel.sent) == 1 and "drain peer_inbox" in driver.channel.sent[0],
-            f"(i) the waiter gets its pane notice, no event reached a channel (got {driver.channel.sent})",
-        )
-    finally:
-        _remove_fake_host()
-
-
 def main() -> int:
     print("=== drive-on-delivery lane smoke (slices 1-2) ===")
     test_eligible_recipient_channel_receives_notice_alongside_notify()
@@ -1597,7 +1350,6 @@ def main() -> int:
     test_watcher_identity_ambiguity_never_drives()
     test_state_service_none_never_raises()
     test_managed_recipient_without_driver_is_visible()
-    test_sweep_deadline_edge_drives_a_live_managed_waiter()
     test_wake_capable_recipient_writes_no_spool()
     test_wake_incapable_dispatch_writes_no_spool()
     test_wake_incapable_role_send_writes_no_spool()
@@ -1606,10 +1358,6 @@ def main() -> int:
     test_watcher_with_adapter_still_gets_pane_notice()
     test_role_send_channel_carried_gets_no_pane_notice()
     test_channel_carries_message_truth_table()
-    test_dependency_wake_to_channel_carried_waiter_gets_no_pane_notice()
-    test_dependency_wake_without_a_surfacing_channel_still_gets_pane_notice()
-    test_dependency_wake_whose_event_append_failed_still_gets_pane_notice()
-    test_terminal_edge_waiter_always_gets_pane_notice()
     print(f"\n{_passed} passed, {len(_failed)} failed")
     if _failed:
         for label in _failed:

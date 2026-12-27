@@ -5,8 +5,8 @@ folder, each named ``<solet>.<agent instance id>`` plus one suffix (``SUFFIXES``
 ``local_cli/spool.py`` is their writer). Nothing deleted them, so a folder meant to
 hold one family per live session held one per session ever started. This module is
 the one place that deletes them, and it is called at the two moments a family stops
-being needed: a session's terminal event (``_fire_session_terminal_dependencies``
-in ``session_lifecycle_control``) and the solet's start check
+being needed: a session's terminal event (``terminate_session``
+and ``end_session_record``) and the solet's start check
 (``check_session_records`` in ``session_end``).
 
 A family is the regular files directly in the folder whose names are one stem plus

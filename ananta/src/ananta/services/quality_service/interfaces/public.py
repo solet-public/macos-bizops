@@ -352,45 +352,6 @@ class QualitySmokeProofPublicAPI(ABC):
         """Revalidate a current frozen input key before reinstating a clean proof."""
         ...
 
-    @service_interface_process(
-        is_async=True,
-        name="trigger_full_smoke_battery",
-        provider=PROVIDER,
-        is_discoverable=True,
-        parameters={
-            "trigger": ParameterMetadata(type=ParameterType.STRING, required=False, description="trigger for trigger_full_smoke_battery."),
-        },
-        return_value_schema=registered_job_return_schema(ReturnValueSchema(type=ParameterType.OBJECT, description="Request a full battery run of the newest master commit; it runs once, after any run in progress.")),
-        processor_policy_category=ProcessorPolicyCategory.EDGE_SINK,
-        result_processor_customizations=MergeResultProcessorCustomizations(result_type="trigger_full_smoke_battery_result"),
-        error_processor_customizations=MergeErrorProcessorCustomizations(retryable=False),
-        requires_call_context=True,
-    )
-    @abstractmethod
-    def trigger_full_smoke_battery(self, trigger: str = "manual", *, call_context: CallContext | None = None) -> dict[str, Any]:
-        """Request a full battery run of the newest master commit; it runs once, after any run in progress."""
-        ...
-
-    @service_interface_process(
-        is_async=True,
-        name="list_full_smoke_campaigns",
-        provider=PROVIDER,
-        is_discoverable=True,
-        parameters={
-            "finished_after": ParameterMetadata(type=ParameterType.STRING, required=False, description="Exclusive ISO-8601 timestamp with a timezone; only campaigns that finished after it are listed. Pass the previous page's next_finished_after to continue."),
-            "limit": ParameterMetadata(type=ParameterType.INTEGER, required=False, description="Most campaigns to return, from 1 to 100; defaults to 50."),
-        },
-        return_value_schema=registered_job_return_schema(ReturnValueSchema(type=ParameterType.OBJECT, description="Read closed full-battery campaign records, oldest first, without changing them.")),
-        processor_policy_category=ProcessorPolicyCategory.EDGE,
-        result_processor_customizations=MergeResultProcessorCustomizations(result_type="list_full_smoke_campaigns_result"),
-        error_processor_customizations=MergeErrorProcessorCustomizations(retryable=False),
-        requires_call_context=True,
-    )
-    @abstractmethod
-    def list_full_smoke_campaigns(self, finished_after: str | None = None, limit: int = 50, *, call_context: CallContext | None = None) -> dict[str, Any]:
-        """Read closed full-battery campaign records, oldest first, without changing them."""
-        ...
-
 
 class QualityServicePublicAPI(QualitySmokeProofPublicAPI):
     """AI-discoverable quality-gate + smoke execution surface.

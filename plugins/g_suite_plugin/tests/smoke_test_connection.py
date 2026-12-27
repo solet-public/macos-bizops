@@ -35,6 +35,8 @@ def main() -> int:
     assert data["account"] == "operator@example.com", result
     assert data["account_tier"] == "workspace_user", result
     assert data["granted_scopes"] == ["https://www.googleapis.com/auth/gmail.modify"], result
+    # The grant above predates openid: it needs none, so it is not told to reconnect for it.
+    assert data["missing_default_scopes"] and "openid" not in data["missing_default_scopes"], result
     assert calls == [("getProfile", "me")], calls
     assert "drive" not in repr(calls).lower()
 

@@ -5,13 +5,13 @@ Every ``@service_interface_process`` / ``@platform_process`` decorated method
 is callable over ``process_call``, and the act-time dispatch contract rejects
 non-dict returns:
 
-- service_interface path: ``ActionProcessor._execute_standard_service_method``
+- service_interface path: ``ServiceCalls.invoke_standard_service_target``
   raises ``FrameworkError`` on any non-dict return
-  (``ananta/src/ananta/core/actions/action_processor.py:848``). Dataclass
-  instances are exempt — the dispatch auto-serializes them via
-  ``dataclasses.asdict`` (``:844-845``, the D2-closure DTO pattern).
-- plugin path: ``ActionProcessor._execute_plugin_action`` raises on any
-  non-dict return (``:443``) and additionally requires the full ActionResult
+  (``ananta/src/ananta/core/actions/service_calls.py``). Dataclass
+  instances are exempt — the same method auto-serializes them via
+  ``dataclasses.asdict`` (the D2-closure DTO pattern).
+- plugin path: ``PluginCalls.execute_plugin_action`` raises on any
+  non-dict return and additionally requires the full ActionResult
   field set. There is NO dataclass auto-serialization on this path.
 
 A decorated verb whose return annotation is not a dict is therefore dead on
@@ -179,7 +179,9 @@ _UNION_REASON = "union return — the non-dict arm dies at dispatch"
 
 
 def _classify_string_annotation(
-    value: str, decorator: str, index: _SymbolIndex,
+    value: str,
+    decorator: str,
+    index: _SymbolIndex,
 ) -> str | None:
     """Parse a quoted annotation and classify its inner expression."""
     try:
@@ -214,21 +216,20 @@ def _classify_symbol(name: str, decorator: str, index: _SymbolIndex) -> str | No
     is_typeddict = name in index.typeddict_names
     is_dataclass = name in index.dataclass_names
     if is_typeddict and is_dataclass and decorator != _SERVICE_DECORATOR:
-        return (
-            f"ambiguous return '{name}' (TypedDict AND dataclass definitions "
-            "in-tree) on the plugin path — fail closed"
-        )
+        return f"ambiguous return '{name}' (TypedDict AND dataclass definitions in-tree) on the plugin path — fail closed"
     if is_typeddict:
         return None  # TypedDict IS a plain dict at runtime
     if is_dataclass:
         if decorator == _SERVICE_DECORATOR:
-            return None  # auto-serialized at action_processor.py:844
+            return None  # auto-serialized at service_calls.py
         return "dataclass return on the plugin path (no auto-serialization)"
     return f"non-dict return '{name}'"
 
 
 def _classify_return(
-    annotation: ast.expr, decorator: str, index: _SymbolIndex,
+    annotation: ast.expr,
+    decorator: str,
+    index: _SymbolIndex,
 ) -> str | None:
     """None when the annotation satisfies the dispatch contract, else a reason."""
     if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
@@ -262,13 +263,12 @@ def _load_allowlist(path: Path) -> frozenset[tuple[str, str]]:
 
 
 def _is_allowlisted(
-    file_path: Path, func_name: str, allowlist: frozenset[tuple[str, str]],
+    file_path: Path,
+    func_name: str,
+    allowlist: frozenset[tuple[str, str]],
 ) -> bool:
     candidate = file_path.as_posix()
-    return any(
-        candidate.endswith(entry_file) and func_name == entry_func
-        for entry_file, entry_func in allowlist
-    )
+    return any(candidate.endswith(entry_file) and func_name == entry_func for entry_file, entry_func in allowlist)
 
 
 def _scan(
@@ -295,9 +295,7 @@ def _scan(
             if reason is None:
                 continue
             returns = ast.unparse(node.returns) if node.returns else "<missing>"
-            allowlisted = (
-                False if raw else _is_allowlisted(path, node.name, allowlist)
-            )
+            allowlisted = False if raw else _is_allowlisted(path, node.name, allowlist)
             findings.append(
                 _Finding(
                     file_path=path,
@@ -316,10 +314,7 @@ def _print_findings(findings: list[_Finding]) -> None:
     for f in findings:
         kind = "service_interface" if f.decorator == _SERVICE_DECORATOR else "plugin"
         marker = " [allowlisted]" if f.allowlisted else ""
-        print(
-            f"RETURN-SHAPE ({kind}): {f.file_path}:{f.lineno} "
-            f"def {f.func_name}(...) -> {f.returns} — {f.reason}{marker}"
-        )
+        print(f"RETURN-SHAPE ({kind}): {f.file_path}:{f.lineno} def {f.func_name}(...) -> {f.returns} — {f.reason}{marker}")
 
 
 def _report(
@@ -329,17 +324,13 @@ def _report(
     allowlist_active: bool,
 ) -> int:
     if not findings:
-        print(
-            f"OK: {decorated_count} decorated verb(s) across {file_count} file(s), "
-            "0 return-shape violations."
-        )
+        print(f"OK: {decorated_count} decorated verb(s) across {file_count} file(s), 0 return-shape violations.")
         return 0
     total = len(findings)
     blocking = [f for f in findings if not f.allowlisted]
     if allowlist_active:
         print(
-            f"\n{total} return-shape violation(s) "
-            f"({total - len(blocking)} allowlisted; {len(blocking)} still failing).",
+            f"\n{total} return-shape violation(s) ({total - len(blocking)} allowlisted; {len(blocking)} still failing).",
             file=sys.stderr,
         )
         return 2 if blocking else 0
@@ -356,21 +347,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "--allowlist",
         type=Path,
         default=None,
-        help=(
-            "Tracked-debt register: one `<file_path>::<function_name>` per "
-            "line (POSIX-suffix-matched path, bare function name — the "
-            "radon_cc_check convention). Allowlisted findings still print; "
-            "they do not contribute to the exit-2 verdict. Removing an entry "
-            "is the unit of remediation progress."
-        ),
+        help=("Tracked-debt register: one `<file_path>::<function_name>` per line (POSIX-suffix-matched path, bare function name — the radon_cc_check convention). Allowlisted findings still print; they do not contribute to the exit-2 verdict. Removing an entry is the unit of remediation progress."),
     )
     parser.add_argument(
         "--raw",
         action="store_true",
-        help=(
-            "Diagnostic flag: same measurement, allowlist IGNORED — every "
-            "violation contributes to the exit-2 verdict."
-        ),
+        help=("Diagnostic flag: same measurement, allowlist IGNORED — every violation contributes to the exit-2 verdict."),
     )
     return parser
 

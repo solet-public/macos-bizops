@@ -1,0 +1,18 @@
+{
+  "process_key": "plugin::platform_health_plugin::ensure_old_records_schedule",
+  "display_name": "Ensure old records schedule",
+  "description": "Takes no parameters. Submits a job and returns data {job_id, status: queued}; read the outcome with service_interface::job_service::get_job. Creates the cron (every six hours at :45, tag old_records) that fires delete_old_records with confirm true, unless a schedule with that tag exists. Every start of the solet asks for it, unless cleanup_schedules_off in config/plugins/ananta.json names old_records. Not discoverable via search: a deploy-time wiring call.",
+  "embedding_description": "Make sure the recurring schedule exists that deletes finished database records, actions, results and flow tokens, once they are older than thirty days. Asked for at every start and changes nothing when the schedule is already there.",
+  "result_processor_customizations": {
+    "action_label": "Ensure old records schedule",
+    "result_type": "old_records_schedule_ensure_result",
+    "result_description": "job_id and status=queued. job.result.data holds status (created or already_present) and tag, plus cron_expression and schedule_id when just created.",
+    "presentation_guidance": "already_present is the normal outcome on every start after the first."
+  },
+  "error_processor_customizations": {
+    "action_context": "The scheduling_service call failed, which is distinct from a completed call reporting already_present.",
+    "error_interpretation": "Most likely the verb ran before startup created scheduling_service, or the scheduler is unresponsive.",
+    "recovery_guidance": "Confirm the scheduling_service binding is healthy, then call again."
+  },
+  "is_async": true
+}

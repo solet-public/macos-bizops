@@ -1,0 +1,2 @@
+# chg_213820f7 (prb_6bc1aa70): an old wake line echoed above an empty Claude prompt must not block the next wake.
+plugins/agent_messaging_plugin/tests/echo_boundary_smoke.py

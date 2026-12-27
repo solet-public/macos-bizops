@@ -1,11 +1,11 @@
 """Attachment verb implementations — the blob-bridge (umbrella design §2.1).
 
 Content flows in through ``blob_key`` params ONLY (resolved via the injected
-``attachment_loader``) and out through the injected ``blob_writer`` ONLY. NO verb
-here accepts a local filesystem path — an agent-invokable local-file read on a
-verb that writes to an external Jira issue is a secret-exfiltration primitive
-(the g_suite Phase-2 lesson). ``download_attachment`` returns an
-``attachment_blob_key`` referencing the stored bytes.
+``attachment_loader``). No upload accepts a local filesystem path — an
+agent-invokable local-file read on a verb that writes to an external Jira issue
+is a secret-exfiltration primitive (the g_suite Phase-2 lesson).
+``download_attachment`` hands the bytes to the injected ``save``, which writes a
+file or, on request, returns an ``attachment_blob_key`` through ``blob_writer``.
 
 Own-copy dataclass/type — this module defines its own ``OutgoingAttachment`` and
 loader/writer types; it does NOT import from any other plugin.
@@ -17,6 +17,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from io import BytesIO
 from typing import Any
+
+from ananta.file_locations.downloads import Download, Saver
 
 from .constants import BLOB_NAMESPACE
 
@@ -40,8 +42,9 @@ def download_attachment(
     client: Any,
     params: dict[str, Any],
     blob_writer: BlobWriter,
+    save: Saver,
 ) -> dict[str, Any]:
-    """Download a Jira attachment into blob storage; return its attachment_blob_key."""
+    """Download a Jira attachment; return where ``save`` put it."""
     attachment_id = _require_str(params, "attachment_id")
     attachment = client.attachment(attachment_id)
     raw = _resource_raw(attachment)
@@ -51,14 +54,8 @@ def download_attachment(
     if not isinstance(content, (bytes, bytearray)):
         raise ValueError(f"Jira returned non-bytes content for attachment '{attachment_id}'")
     data = bytes(content)
-    blob_key = blob_writer(data, filename, mime)
-    return {
-        "attachment_blob_key": blob_key,
-        "namespace": BLOB_NAMESPACE,
-        "filename": filename,
-        "mime": mime,
-        "size": len(data),
-    }
+    saved = save(params, Download(data, filename, "jira_attachment"), lambda: {"attachment_blob_key": blob_writer(data, filename, mime), "namespace": BLOB_NAMESPACE})
+    return {"filename": filename, "mime": mime, "size": len(data), **saved}
 
 
 def add_attachment(
@@ -77,9 +74,7 @@ def add_attachment(
     blob_key = _require_str(params, "blob_key")
     attachment = attachment_loader(blob_key)
     filename = _as_str(params.get("filename")) or attachment.filename
-    result = client.add_attachment(
-        issue=key, attachment=BytesIO(attachment.content), filename=filename
-    )
+    result = client.add_attachment(issue=key, attachment=BytesIO(attachment.content), filename=filename)
     return {"attachment_id": _as_str(getattr(result, "id", None)), "filename": filename}
 
 

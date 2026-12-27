@@ -64,11 +64,12 @@ BRIDGE_PROCESS_ALLOWLIST: dict[str, re.Pattern[str]] = {
     "knowledge": re.compile(r"^service_interface::knowledge_service::(install|reinstall|remove|refresh)[a-z0-9_]*$"),
     "knowledge.read": re.compile(re.escape(KNOWLEDGE_SEARCH_PROCESS_KEY)),
     "self_deployment.attest": re.compile(re.escape(ATTEST_PROCESS_KEY)),
+    "state.read": re.compile(r"^service_interface::state_service::(describe_schema|count)$"),
 }
 #: Kinds that may mutate platform state; the doctor never invokes one (Step 6 F-DOC-2).
 BRIDGE_WRITE_KINDS = frozenset({"migration", "knowledge"})
 #: Kinds the doctor may invoke; ``health`` is the bridge's own subcommand (``bridge_health``).
-BRIDGE_READ_KINDS = frozenset({"migration.read", "knowledge.read", "self_deployment.attest", "health"})
+BRIDGE_READ_KINDS = frozenset({"migration.read", "knowledge.read", "self_deployment.attest", "state.read", "health"})
 PS_VECTOR = ("/bin/ps", "-axo", "pid=,lstart=,command=")
 _OPERATIONS_BY_REF = {item.operation_ref: item for item in EXISTING_OPERATIONS}
 _BRIDGE_TIMEOUT_SECONDS = 120

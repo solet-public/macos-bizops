@@ -30,36 +30,33 @@ COMPACT_FUTURE_STEPS = 2
 _NON_WBS_FULL_WINDOW_THRESHOLD = 10
 
 # Header detection regexes — shared with graft logic.
-PLAYBOOK_HEADER_RE = re.compile(r"^PLAYBOOK:\s*(\S+)", re.MULTILINE)
 WORK_MANIFEST_HEADER_RE = re.compile(
-    r"^WORK_MANIFEST:\s*(\S+)", re.MULTILINE,
+    r"^WORK_MANIFEST:\s*(\S+)",
+    re.MULTILINE,
 )
 ACTIVE_WBS_HEADER_RE = re.compile(r"^ACTIVE_WBS:\s*(\S+)", re.MULTILINE)
 ACTIVE_WORK_PRODUCT_RUN_RE = re.compile(
-    r"^ACTIVE_WORK_PRODUCT_RUN:\s*(\S+)", re.MULTILINE,
+    r"^ACTIVE_WORK_PRODUCT_RUN:\s*(\S+)",
+    re.MULTILINE,
 )
 
 
 def _detect_plan_refs(
     plan_text: str,
-    playbook_ref: str | None,
-) -> tuple[str | None, str | None, str | None, str | None]:
-    """Extract manifest, WBS, run, and playbook refs from plan text."""
-    if playbook_ref is None:
-        playbook_ref = extract_playbook_ref_from_plan(plan_text)
+) -> tuple[str | None, str | None, str | None]:
+    """Extract manifest, WBS, and run refs from plan text."""
     manifest_match = WORK_MANIFEST_HEADER_RE.search(plan_text)
     manifest_ref = manifest_match.group(1) if manifest_match else None
     wbs_match = ACTIVE_WBS_HEADER_RE.search(plan_text)
     wbs_ref = wbs_match.group(1) if wbs_match else None
     run_match = ACTIVE_WORK_PRODUCT_RUN_RE.search(plan_text)
     run_ref = run_match.group(1) if run_match else None
-    return manifest_ref, wbs_ref, run_ref, playbook_ref
+    return manifest_ref, wbs_ref, run_ref
 
 
 def build_plan_window(
     plan_text: str,
     plan_ref: str | None = None,
-    playbook_ref: str | None = None,
 ) -> str:
     """Build a focused summary of the plan for memory.
 
@@ -78,15 +75,14 @@ def build_plan_window(
     if not parsed.steps:
         return plan_text
 
-    manifest_ref, wbs_ref, run_ref, playbook_ref = _detect_plan_refs(
-        plan_text, playbook_ref,
-    )
+    manifest_ref, wbs_ref, run_ref = _detect_plan_refs(plan_text)
     timestamp = datetime.datetime.now(tz=datetime.UTC).strftime(
         "%Y-%m-%dT%H:%M:%SZ",
     )
     refs = {
-        "plan_ref": plan_ref, "playbook_ref": playbook_ref,
-        "manifest_ref": manifest_ref, "wbs_ref": wbs_ref,
+        "plan_ref": plan_ref,
+        "manifest_ref": manifest_ref,
+        "wbs_ref": wbs_ref,
         "work_product_run_ref": run_ref,
     }
     current = parsed.current_step
@@ -95,15 +91,24 @@ def build_plan_window(
     if has_wbs and current is not None:
         if has_completed_wbs_before_step(parsed, current.number):
             return _build_checkpoint_excerpt_window(
-                timestamp, parsed, current, **refs,
+                timestamp,
+                parsed,
+                current,
+                **refs,
             )
         return _build_projected_plan_window(
-            timestamp, parsed, current, **refs,
+            timestamp,
+            parsed,
+            current,
+            **refs,
         )
 
     if len(parsed.steps) > _NON_WBS_FULL_WINDOW_THRESHOLD and current is not None:
         return _build_non_wbs_horizon_window(
-            timestamp, parsed, current, **refs,
+            timestamp,
+            parsed,
+            current,
+            **refs,
         )
 
     sections = render_plan_sections(parsed.steps, **refs)
@@ -116,7 +121,6 @@ def build_plan_window(
 def render_plan_sections(
     steps: tuple[ParsedPlanStep, ...],
     plan_ref: str | None,
-    playbook_ref: str | None = None,
     manifest_ref: str | None = None,
     wbs_ref: str | None = None,
     work_product_run_ref: str | None = None,
@@ -135,8 +139,6 @@ def render_plan_sections(
         lines.append(f"ACTIVE_WBS: {wbs_ref}")
     if work_product_run_ref:
         lines.append(f"ACTIVE_WORK_PRODUCT_RUN: {work_product_run_ref}")
-    if playbook_ref:
-        lines.append(f"PLAYBOOK: {playbook_ref}")
     if plan_ref:
         lines.append(f"Full plan: {plan_ref}")
     for i, step in enumerate(steps):
@@ -148,23 +150,14 @@ def render_plan_sections(
     return lines
 
 
-def extract_playbook_ref_from_plan(plan_text: str) -> str | None:
-    """Extract the PLAYBOOK header reference from plan text."""
-    match = PLAYBOOK_HEADER_RE.search(plan_text)
-    return match.group(1) if match else None
-
-
 def has_wbs_execution_steps(parsed: ParsedPlan) -> bool:
     """Check if any step in the plan contains WBS Step markers."""
-    return any(
-        "WBS Step" in ln
-        for s in parsed.steps
-        for ln in s.lines
-    )
+    return any("WBS Step" in ln for s in parsed.steps for ln in s.lines)
 
 
 def has_completed_wbs_before_step(
-    parsed: ParsedPlan, current_number: int,
+    parsed: ParsedPlan,
+    current_number: int,
 ) -> bool:
     """Check if any completed WBS step precedes the current step."""
     for s in parsed.steps:
@@ -182,7 +175,6 @@ def _build_window_header(
     timestamp: str,
     *,
     plan_ref: str | None,
-    playbook_ref: str | None,
     manifest_ref: str | None,
     wbs_ref: str | None,
     work_product_run_ref: str | None = None,
@@ -195,8 +187,6 @@ def _build_window_header(
         lines.append(f"ACTIVE_WBS: {wbs_ref}")
     if work_product_run_ref:
         lines.append(f"ACTIVE_WORK_PRODUCT_RUN: {work_product_run_ref}")
-    if playbook_ref:
-        lines.append(f"PLAYBOOK: {playbook_ref}")
     if plan_ref:
         lines.append(f"Full plan: {plan_ref}")
     return lines
@@ -216,17 +206,13 @@ def _build_checkpoint_excerpt_window(
     current: ParsedPlanStep,
     *,
     plan_ref: str | None,
-    playbook_ref: str | None,
     manifest_ref: str | None,
     wbs_ref: str | None,
     work_product_run_ref: str | None = None,
 ) -> str:
     """Checkpoint excerpt: current + 2 future steps + completion summary."""
     completed_count = sum(1 for s in parsed.steps if s.is_completed)
-    summary = (
-        f"Earlier {completed_count} execution steps "
-        "completed successfully."
-    )
+    summary = f"Earlier {completed_count} execution steps completed successfully."
 
     horizon: list[ParsedPlanStep] = []
     collecting = False
@@ -244,8 +230,9 @@ def _build_checkpoint_excerpt_window(
 
     lines = _build_window_header(
         timestamp,
-        plan_ref=plan_ref, playbook_ref=playbook_ref,
-        manifest_ref=manifest_ref, wbs_ref=wbs_ref,
+        plan_ref=plan_ref,
+        manifest_ref=manifest_ref,
+        wbs_ref=wbs_ref,
         work_product_run_ref=work_product_run_ref,
     )
     lines.append("")
@@ -326,7 +313,6 @@ def _build_projected_plan_window(
     current: ParsedPlanStep,
     *,
     plan_ref: str | None,
-    playbook_ref: str | None,
     manifest_ref: str | None,
     wbs_ref: str | None,
     work_product_run_ref: str | None = None,
@@ -341,17 +327,23 @@ def _build_projected_plan_window(
     visible_steps = parsed.steps[first_wbs_idx:]
 
     horizon, future_count = _collect_horizon_steps(
-        visible_steps, current.number, PROJECTED_FUTURE_HORIZON,
+        visible_steps,
+        current.number,
+        PROJECTED_FUTURE_HORIZON,
     )
 
     lines = _build_window_header(
         timestamp,
-        plan_ref=plan_ref, playbook_ref=playbook_ref,
-        manifest_ref=manifest_ref, wbs_ref=wbs_ref,
+        plan_ref=plan_ref,
+        manifest_ref=manifest_ref,
+        wbs_ref=wbs_ref,
         work_product_run_ref=work_product_run_ref,
     )
     _append_horizon_steps_and_remainder(
-        lines, horizon, future_count, PROJECTED_FUTURE_HORIZON,
+        lines,
+        horizon,
+        future_count,
+        PROJECTED_FUTURE_HORIZON,
     )
 
     return "\n".join(lines)
@@ -367,7 +359,6 @@ def _build_non_wbs_horizon_window(
     current: ParsedPlanStep,
     *,
     plan_ref: str | None,
-    playbook_ref: str | None,
     manifest_ref: str | None,
     wbs_ref: str | None,
     work_product_run_ref: str | None = None,
@@ -380,14 +371,17 @@ def _build_non_wbs_horizon_window(
     completed_count = sum(1 for s in parsed.steps if s.is_completed)
 
     horizon, future_count = _collect_horizon_steps(
-        parsed.steps, current.number, _NON_WBS_FUTURE_HORIZON,
+        parsed.steps,
+        current.number,
+        _NON_WBS_FUTURE_HORIZON,
         skip_completed_before_current=True,
     )
 
     lines = _build_window_header(
         timestamp,
-        plan_ref=plan_ref, playbook_ref=playbook_ref,
-        manifest_ref=manifest_ref, wbs_ref=wbs_ref,
+        plan_ref=plan_ref,
+        manifest_ref=manifest_ref,
+        wbs_ref=wbs_ref,
         work_product_run_ref=work_product_run_ref,
     )
     if completed_count > 0:
@@ -396,7 +390,10 @@ def _build_non_wbs_horizon_window(
             f"Earlier {completed_count} step(s) completed successfully.",
         )
     _append_horizon_steps_and_remainder(
-        lines, horizon, future_count, _NON_WBS_FUTURE_HORIZON,
+        lines,
+        horizon,
+        future_count,
+        _NON_WBS_FUTURE_HORIZON,
         remainder_label="step(s)",
     )
 

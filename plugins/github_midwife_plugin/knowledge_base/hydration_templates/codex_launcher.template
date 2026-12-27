@@ -61,6 +61,7 @@ else
   claim_args=(--role "$AGENT_ROLE")
 fi
 export AGENT_SESSION_ID="ases-$(date +%s)-$$-${RANDOM}"
+export AGENT_INSTANCE_ID="agi-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
 export AGENT_WAKE_CLI="{{SOLET_NAME}}"
 export FLEET_TRANSPORT="${{{SOLET_NAME}}_FLEET_TRANSPORT:-watch}"
 unset GIT_CONTROLLER_NAME

@@ -65,26 +65,29 @@ sys.path.insert(0, str(ROOT / "plugins" / "agent_messaging_plugin" / "src"))
 sys.path.insert(0, str(ROOT / "ananta" / "tests" / "core" / "actions"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import ananta.core.actions.action_factory as action_factory  # noqa: E402
-from ananta.core.actions.action_factory import validate_process_arguments  # noqa: E402
+from ananta.core.actions import process_arguments  # noqa: E402
 from ananta.core.actions.action_processor import ActionProcessor  # noqa: E402
+from ananta.core.actions.process_arguments import validate_process_arguments  # noqa: E402
 from ananta.core.plugins.plugin_manager import PluginManager  # noqa: E402
 from async_job_fixture_support import JobState  # noqa: E402 - resolved at runtime by the sys.path.insert calls above
-from session_launch_fixture_support import action, finish_fixture, plugin_fixture  # noqa: E402
+from session_launch_fixture_support import action, finish_fixture, plugin_fixture, run_qualification  # noqa: E402
 
 import agent_messaging_plugin.operation_jobs as operation_jobs  # noqa: E402
 import agent_messaging_plugin.session_hosts as session_hosts  # noqa: E402
 import agent_messaging_plugin.session_lifecycle_verbs as lifecycle_verbs  # noqa: E402
-from agent_messaging_plugin.plugin import AgentMessagingPlugin, _SessionLifecyclePolicyConfig, _spawn_session_request_from_params  # noqa: E402
+from agent_messaging_plugin import fleet_qualification  # noqa: E402
+from agent_messaging_plugin.bridge_runtime_config import _SessionLifecyclePolicyConfig  # noqa: E402
+from agent_messaging_plugin.plugin import AgentMessagingPlugin  # noqa: E402
 from agent_messaging_plugin.schema import (  # noqa: E402
     TABLE_MANAGED_SESSION,
     TABLE_MODEL_CAPABILITY_CELL,
     TABLE_MODEL_CELL_POLICY,
 )
 from agent_messaging_plugin.session_lifecycle_verbs import SpawnSessionRequest  # noqa: E402
+from agent_messaging_plugin.session_spawn_params import _spawn_session_request_from_params  # noqa: E402
 
 _PROCESS_KEY = "plugin::agent_messaging_plugin::spawn_session"
-_RUNTIME = session_hosts.DEFAULT_AGENT_RUNTIME
+_RUNTIME = session_hosts.AGENT_RUNTIME_CLAUDE_CODE
 _MODEL = "claude-fixture-model"
 _EFFORT = "high"
 _CALLER = "agi-generic-smoke-caller"
@@ -144,7 +147,7 @@ class _RecordingDriver:
         return self.channel
 
     def capability_report(self) -> dict[str, object]:
-        return {}
+        return {"applies_provider_env": True}  # it stands in for the tmux driver
 
     def verify_config(self) -> list[str]:
         return []
@@ -190,7 +193,7 @@ class _LaunchDriver(_RecordingDriver):
         return self.refusing_channel
 
     def capability_report(self) -> dict[str, object]:
-        return {"first_turn_on_launch": True}
+        return {"first_turn_on_launch": True, "applies_provider_env": True}  # it stands in for the tmux driver
 
 
 class _Fixture:
@@ -230,8 +233,8 @@ class _Fixture:
     def call(self, verb: str, params: dict[str, Any], *, caller: str | None) -> dict[str, Any]:
         processor = ActionProcessor(PluginManager())
         trigger = {"inference_vertex_session_id": caller} if caller else {}
-        with patch.object(processor, "_get_flow_trigger_data", return_value=trigger):
-            return cast(dict[str, Any], processor._execute_plugin_method(self.plugin, verb, params, action(verb)))  # noqa: SLF001
+        with patch.object(processor.call_context, "get_flow_trigger_data", return_value=trigger):
+            return cast(dict[str, Any], processor.plugin_calls.execute_plugin_method(self.plugin, verb, params, action(verb)))  # noqa: SLF001
 
     def spawn(self, params: dict[str, Any], *, caller: str | None) -> tuple[dict[str, Any], dict[str, Any]]:
         """Submit a spawn and return its receipt and the job's stored envelope."""
@@ -453,7 +456,7 @@ def case_h_work_contract_verbs_are_gone() -> None:
     with _fixture() as fx:
         declared = set(fx.plugin.get_edge_process_definitions())
     _check(not declared & set(_RETIRED_WORK_VERBS), f"(h) the plugin declares none of the eight verbs (got {sorted(declared & set(_RETIRED_WORK_VERBS))})")
-    _check(action_factory._SESSION_START_PROCESSES == frozenset({"plugin::agent_messaging_plugin::spawn_session"}), f"(h) spawn_session is the only session-start process (got {sorted(action_factory._SESSION_START_PROCESSES)})")  # noqa: SLF001
+    _check(process_arguments._SESSION_START_PROCESSES == frozenset({"plugin::agent_messaging_plugin::spawn_session"}), f"(h) spawn_session is the only session-start process (got {sorted(process_arguments._SESSION_START_PROCESSES)})")  # noqa: SLF001
     leftovers = {"managed_dispatch_status", "report_managed_dispatch"} & set(operation_jobs.REGISTERED_OPERATIONS)
     _check(not leftovers, f"(h) the registered operations hold neither status nor report (got {sorted(leftovers)})")
 
@@ -517,6 +520,7 @@ _GENERIC_FIELDS = frozenset(
         "visibility",
         "local_name",
         "report_by_seconds",
+        "ends_when_done",  # Opt-in to ending the session after a quiet turn.
         "transport",
         "provider_env",
         "degraded_hooks_acknowledged",
@@ -582,7 +586,7 @@ def case_s1_d_no_register_cli_or_git_across_the_verbs() -> None:
     with _fixture() as fx, ExitStack() as stack:
         fx.seed_cell(_MODEL)
         qualification = _RecordingDriver()
-        stack.enter_context(patch.dict(session_hosts._REGISTRY, {(_RUNTIME, session_hosts.QUALIFICATION_HOST): qualification}))  # noqa: SLF001 -- test seam
+        stack.enter_context(patch.dict(session_hosts._REGISTRY, {(session_hosts.QUALIFICATION_HOST, session_hosts.QUALIFICATION_HOST): qualification}))  # noqa: SLF001 -- test seam
         stack.enter_context(patch.object(subprocess, "run", _guarded(subprocess.run, violations)))
         stack.enter_context(patch.object(subprocess, "Popen", _guarded(subprocess.Popen, violations)))
         for name in targets:
@@ -592,10 +596,11 @@ def case_s1_d_no_register_cli_or_git_across_the_verbs() -> None:
         listed = fx.call("list_sessions", {"host": session_hosts.DEFAULT_HOST}, caller=_CALLER)
         _check(listed.get("action_status") == "completed", f"(s1-d) list_sessions completes (got {_error_code(listed)})")
         plugin = fx.plugin
-        plugin._qualify_fleet_worker = lambda *args: (True, True, None)  # noqa: SLF001 -- the watch leg needs a live bridge; the spawn leg is under test
-        plugin._retire_qualification_worker = lambda *args: None  # noqa: SLF001
+        # The watch leg needs a live bridge. The spawn leg is under test.
+        stack.enter_context(patch.object(fleet_qualification, "_qualify_fleet_worker", return_value=(True, True, None)))
+        stack.enter_context(patch.object(fleet_qualification, "_retire_qualification_worker", return_value=None))
         plugin.peer_release_role = lambda *args: {"action_status": "completed", "data": {}}
-        qualified = plugin.qualify_fleet({}, {})
+        qualified = run_qualification(plugin)
         _check(qualified.get("action_status") == "completed", f"(s1-d) qualify_fleet completes (got {_error_code(qualified)}: {(qualified.get('error') or {}).get('message')})")
         _check(len(qualification.specs) == 1 and "workspace" not in qualification.specs[0], "(s1-d) qualify_fleet launched one qualification host with no working directory")
         _check(violations == [], f"(s1-d) no register CLI or git argv was executed (saw {violations})")
@@ -640,7 +645,7 @@ def case_n_explicit_empty_allowlist_stays_empty() -> None:
     for label, overrides, expected in (("explicit [] reaches the host spec as empty", {"allowed_tools": []}, ()), ("an omitted value reaches the host spec as the default", {}, ("tool-a",))):
         with _fixture() as fx:
             fx.seed_cell(_MODEL)
-            fx.plugin._build_session_lifecycle_policy_config = lambda: policy  # noqa: SLF001 -- test seam: plugin.yaml names a default
+            fx.plugin.config_provider = cast(Any, {"default_allowed_tools": list(policy.default_allowed_tools), "headless_permission_mode": policy.headless_permission_mode, "default_fleet_transport": policy.default_fleet_transport})  # test seam: plugin.yaml names a default
             receipt, envelope = fx.spawn(fx.generic_params(**overrides), caller=_CALLER)
             started = envelope.get("action_status") == "completed" and len(fx.driver.specs) == 1
             _check(started, f"(n) the spawn completes (got {_error_code(receipt) or _error_code(envelope)})")
@@ -746,7 +751,7 @@ def _check_missing_codex_workspace(driver: session_hosts.HostDriver, spec: dict[
     try:
         driver.spawn({**spec, "workspace": str(missing)})
     except session_hosts.HostCannotSpawnError as exc:
-        _check(str(missing) in str(exc) and not run.called and not factory.called, "Codex host refuses the missing workspace before launch")
+        _check("not an existing directory" in str(exc) and str(missing) not in str(exc) and not run.called and not factory.called, "Codex host refuses the missing workspace before launch")
     else:
         _check(False, "Codex host refuses the missing workspace before launch")
 

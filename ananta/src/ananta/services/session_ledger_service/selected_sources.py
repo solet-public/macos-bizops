@@ -70,17 +70,12 @@ def qualify_selected_sources(
     requested_answers_fingerprint: str,
     record: SelectedSourceRecord,
     registered_source_kinds: set[str],
-    backfill_counts: dict[str, int],
-    retrieval_by_kind: dict[str, bool],
 ) -> dict[str, Any]:
     """Return source-local facts only after the answer record is authenticated."""
 
     target_identity_matched = record.name == name and _same_path(record.target, target)
     observed_fingerprint = canonical_sha256(record.answers)
-    answers_fingerprint_matched = (
-        observed_fingerprint == record.answers_fingerprint
-        and observed_fingerprint == requested_answers_fingerprint
-    )
+    answers_fingerprint_matched = observed_fingerprint == record.answers_fingerprint and observed_fingerprint == requested_answers_fingerprint
     result: dict[str, Any] = {
         "record_source": record.record_source,
         "target_identity_matched": target_identity_matched,
@@ -105,26 +100,10 @@ def qualify_selected_sources(
             "selected": source in selected,
             "consented": consent_key in consented,
             "registered": source_kind in registered_source_kinds,
-            "backfill_count": backfill_counts.get(source_kind, 0),
-            "retrieval_ok": retrieval_by_kind.get(source_kind, False),
         }
         for source, consent_key, source_kind in _SOURCE_SPECS
     ]
     return result
-
-
-def selected_and_consented_source_kinds(record: SelectedSourceRecord) -> tuple[str, ...]:
-    """Return the measured source kinds allowed to receive a retrieval probe."""
-
-    decisions = record.answers.get("decisions")
-    consents = record.answers.get("consents")
-    selected = _selected_sources(decisions)
-    consented = _consented_sources(consents)
-    return tuple(
-        source_kind
-        for source, consent_key, source_kind in _SOURCE_SPECS
-        if source in selected and consent_key in consented
-    )
 
 
 def _same_path(recorded: str, requested: Path) -> bool:

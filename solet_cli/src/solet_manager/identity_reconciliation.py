@@ -17,13 +17,11 @@ from .models import CommandResult, ExitCode, InstanceRecord, JsonValue
 from .paths import ManagerPaths
 from .reconciliation_ceremony import run_reconciliation_ceremony
 from .registry import InstanceRegistry
-from .state_io import atomic_replace_bytes, atomic_write_json, load_json_object
+from .state_io import atomic_replace_bytes, atomic_write_json, instance_lock, load_json_object
 from .target_git import run_target_git
 from .transaction import Transaction, load_transaction, target_install_state_projection
 
-_RECEIPT_KEYS = frozenset(
-    {"schema_version", "name", "target", "seed", "preview_fingerprint", "state", "files"}
-)
+_RECEIPT_KEYS = frozenset({"schema_version", "name", "target", "seed", "preview_fingerprint", "state", "files"})
 _RECEIPT_FILE_KEYS = frozenset(
     {
         "path",
@@ -124,18 +122,12 @@ class IdentityReconciliationManager:
             )
         receipt_before = reconciliation_receipt_before_flow_source_revision(self._paths, name)
         if receipt_before is None:
-            raise StateConflictError(
-                "identity reconciliation requires an existing terminal contract reconciliation receipt"
-            )
+            raise StateConflictError("identity reconciliation requires an existing terminal contract reconciliation receipt")
         if receipt_before != new_revision:
-            raise StateConflictError(
-                "identity reconciliation receipt before-image does not agree with the seed commit"
-            )
+            raise StateConflictError("identity reconciliation receipt before-image does not agree with the seed commit")
         revisions = self._target_revision_probe(Path(record.target))
         if revisions.head != new_revision or revisions.main != new_revision:
-            raise StateConflictError(
-                "identity reconciliation requires target HEAD and main to agree with the seed commit"
-            )
+            raise StateConflictError("identity reconciliation requires target HEAD and main to agree with the seed commit")
         revised_transaction = transaction.reconciled_identity(flow_source_revision=new_revision)
         revised_record = self._registry.reconciled_identity_record(
             record,
@@ -192,9 +184,7 @@ class IdentityReconciliationManager:
         atomic_write_json(receipt_path, receipt)
         for replacement in fresh.files:
             if replacement.path.read_bytes() != replacement.before:
-                raise StateConflictError(
-                    f"identity reconciliation target changed before promotion: {replacement.path}"
-                )
+                raise StateConflictError(f"identity reconciliation target changed before promotion: {replacement.path}")
             atomic_replace_bytes(replacement.path, replacement.after, mode=replacement.mode)
         _verify_after_files(fresh.files)
         applied = dict(receipt)
@@ -217,6 +207,11 @@ class IdentityReconciliationManager:
 
 
 def recover_identity_reconciliation(paths: ManagerPaths, name: str) -> bool:
+    with instance_lock(paths.registry_lock_path):
+        return _recover_identity_reconciliation(paths, name)
+
+
+def _recover_identity_reconciliation(paths: ManagerPaths, name: str) -> bool:
     """Recover an interrupted identity migration to authenticated before-images."""
 
     receipt_path = _receipt_path(paths, name)
@@ -235,9 +230,7 @@ def recover_identity_reconciliation(paths: ManagerPaths, name: str) -> bool:
         atomic_write_json(receipt_path, terminal)
         return True
     if any(value not in {old, new} for value, old, new in zip(current, before, after, strict=True)):
-        raise StateConflictError(
-            "identity reconciliation recovery found bytes outside its authenticated before/after set"
-        )
+        raise StateConflictError("identity reconciliation recovery found bytes outside its authenticated before/after set")
     for replacement in files:
         atomic_replace_bytes(replacement.path, replacement.before, mode=replacement.mode)
     terminal = dict(raw)
@@ -250,16 +243,8 @@ def _validate_stored_agreement(record: InstanceRecord, transaction: Transaction)
     answers_revision = transaction.answers.get("flow_source_revision")
     if not isinstance(answers_revision, str):
         raise StateConflictError("identity reconciliation requires an answers flow_source_revision")
-    if (
-        record.target != transaction.target
-        or record.flow_id != transaction.flow_id
-        or record.flow_source_revision != transaction.flow_source_revision
-        or answers_revision != transaction.flow_source_revision
-        or record.seed_commit != transaction.seed.commit
-    ):
-        raise StateConflictError(
-            "identity reconciliation requires registry, journal, answers, and seed identities to agree"
-        )
+    if record.target != transaction.target or record.flow_id != transaction.flow_id or record.flow_source_revision != transaction.flow_source_revision or answers_revision != transaction.flow_source_revision or record.seed_commit != transaction.seed.commit:
+        raise StateConflictError("identity reconciliation requires registry, journal, answers, and seed identities to agree")
 
 
 def _replacement_files(
@@ -283,9 +268,7 @@ def _replacement_files(
     )
 
 
-def _registry_payload(
-    raw: dict[str, JsonValue], old: InstanceRecord, updated: InstanceRecord
-) -> dict[str, JsonValue]:
+def _registry_payload(raw: dict[str, JsonValue], old: InstanceRecord, updated: InstanceRecord) -> dict[str, JsonValue]:
     instances = raw.get("instances")
     if not isinstance(instances, dict) or instances.get(old.name) != old.to_dict():
         raise StateConflictError("registry changed before identity reconciliation promotion")
@@ -301,19 +284,13 @@ def _replacement_json_file(path: Path, value: dict[str, JsonValue]) -> _Replacem
             after=_json_bytes(value),
         )
     except OSError as exc:
-        raise StateConflictError(
-            f"required identity state file is unavailable: {path}: {exc}"
-        ) from exc
+        raise StateConflictError(f"required identity state file is unavailable: {path}: {exc}") from exc
 
 
 def _target_revisions(target: Path) -> TargetRevision:
     completed = run_target_git(("-C", str(target), "rev-parse", "HEAD", "main"), inherit_environment=True)
     values = completed.stdout.decode("utf-8", "replace").splitlines()
-    if (
-        completed.returncode != 0
-        or len(values) != 2
-        or not all(_GIT_REVISION.fullmatch(value) for value in values)
-    ):
+    if completed.returncode != 0 or len(values) != 2 or not all(_GIT_REVISION.fullmatch(value) for value in values):
         raise StateConflictError("identity reconciliation could not establish target HEAD and main")
     return TargetRevision(head=values[0], main=values[1])
 
@@ -377,12 +354,7 @@ def _parse_receipt_file(value: JsonValue) -> _Replacement:
         raise StateError("identity reconciliation receipt file does not match the closed v1 schema")
     path = value.get("path")
     mode = value.get("mode")
-    if (
-        not isinstance(path, str)
-        or not Path(path).is_absolute()
-        or isinstance(mode, bool)
-        or not isinstance(mode, int)
-    ):
+    if not isinstance(path, str) or not Path(path).is_absolute() or isinstance(mode, bool) or not isinstance(mode, int):
         raise StateError("identity reconciliation receipt file identity is invalid")
     before = _decode(value.get("before_base64"))
     after = _decode(value.get("after_base64"))

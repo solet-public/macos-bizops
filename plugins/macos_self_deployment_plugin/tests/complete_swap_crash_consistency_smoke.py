@@ -49,8 +49,11 @@ sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 
 from ananta.core.runtime import drain_sentinel as core_drain_sentinel  # noqa: E402
 from ananta.interfaces.lifecycle_result_types import RestartStatus  # noqa: E402
-from macos_self_deployment_plugin import plugin as plugin_module  # noqa: E402
-from macos_self_deployment_plugin import process_identity  # noqa: E402
+from macos_self_deployment_plugin import (  # noqa: E402
+    process_identity,
+    runtime_paths,
+    stand_by,
+)
 from macos_self_deployment_plugin.constants import (  # noqa: E402
     FINISHER_ESCALATION_NEEDS_INTERVENTION,
 )
@@ -589,16 +592,16 @@ def test_complete_swap_normal_path(runtime_dir: Path) -> None:
     if path.resolve().parent != runtime_dir.resolve():
         raise AssertionError("complete_swap smoke record escaped its temporary runtime")
     plugin = MacosSelfDeploymentPlugin()
-    plugin._solet_name = solet  # noqa: SLF001
-    plugin._router_client = None  # noqa: SLF001 — unregister becomes a skip, identity is the focus
+    plugin.self_runtime.solet_name = solet  # noqa: SLF001
+    plugin.self_runtime.router_client = None  # noqa: SLF001 — unregister becomes a skip, identity is the focus
     try:
         # (a) record ABSENT → idempotent no-op (the backstop already converged).
         clear_pending_finisher(path)
         with (
             patch.object(core_drain_sentinel, "get_runtime_dir", return_value=runtime_dir),
-            patch.object(plugin_module, "_runtime_dir", return_value=runtime_dir),
+            patch.object(runtime_paths, "runtime_dir", return_value=runtime_dir),
         ):
-            if plugin_module._runtime_dir().resolve() != runtime_dir.resolve():
+            if runtime_paths.runtime_dir().resolve() != runtime_dir.resolve():
                 raise AssertionError("complete_swap resolved outside its temporary runtime")
             data = plugin.complete_swap(prior_pid=os.getpid(), prior_instance_id="example-blue-1", prior_color="blue")
         _check(data["prior_exit_observed"] is False, "absent record reports exit evidence")
@@ -612,9 +615,9 @@ def test_complete_swap_normal_path(runtime_dir: Path) -> None:
         write_pending_finisher(path, _rec(pid=os.getpid(), token="Thu Jan  1 00:00:00 1970"))
         with (
             patch.object(core_drain_sentinel, "get_runtime_dir", return_value=runtime_dir),
-            patch.object(plugin_module, "_runtime_dir", return_value=runtime_dir),
+            patch.object(runtime_paths, "runtime_dir", return_value=runtime_dir),
         ):
-            if plugin_module._runtime_dir().resolve() != runtime_dir.resolve():
+            if runtime_paths.runtime_dir().resolve() != runtime_dir.resolve():
                 raise AssertionError("complete_swap resolved outside its temporary runtime")
             data = plugin.complete_swap(prior_pid=os.getpid(), prior_instance_id="example-blue-1", prior_color="blue")
         _check(
@@ -632,9 +635,9 @@ def test_complete_swap_normal_path(runtime_dir: Path) -> None:
             write_pending_finisher(path, _rec(pid=sleeper.pid, token=token))
             with (
                 patch.object(core_drain_sentinel, "get_runtime_dir", return_value=runtime_dir),
-                patch.object(plugin_module, "_runtime_dir", return_value=runtime_dir),
+                patch.object(runtime_paths, "runtime_dir", return_value=runtime_dir),
             ):
-                if plugin_module._runtime_dir().resolve() != runtime_dir.resolve():
+                if runtime_paths.runtime_dir().resolve() != runtime_dir.resolve():
                     raise AssertionError("complete_swap resolved outside its temporary runtime")
                 data = plugin.complete_swap(prior_pid=sleeper.pid, prior_instance_id="example-blue-1", prior_color="blue")
             sleeper.wait(timeout=5)
@@ -656,7 +659,7 @@ def test_complete_swap_normal_path(runtime_dir: Path) -> None:
 def test_complete_swap_unavailable_identity(runtime_dir: Path) -> None:
     print("scenario 8: complete_swap retains a live prior whose identity probe timed out")
     plugin = MacosSelfDeploymentPlugin()
-    plugin._solet_name = "b2identitytimeout"  # noqa: SLF001
+    plugin.self_runtime.solet_name = "b2identitytimeout"  # noqa: SLF001
     path = pending_finisher_path(runtime_dir, "b2identitytimeout")
     with _spawn_sleeper() as sleeper:
         try:
@@ -666,9 +669,9 @@ def test_complete_swap_unavailable_identity(runtime_dir: Path) -> None:
             write_pending_finisher(path, record)
             with (
                 patch.object(core_drain_sentinel, "get_runtime_dir", return_value=runtime_dir),
-                patch.object(plugin_module, "_runtime_dir", return_value=runtime_dir),
+                patch.object(runtime_paths, "runtime_dir", return_value=runtime_dir),
                 patch.object(process_identity.subprocess, "run", side_effect=subprocess.TimeoutExpired("ps", 5)) as probe,
-                patch.object(plugin, "_signal_and_wait") as terminate,
+                patch.object(plugin.completion, "signal_and_wait") as terminate,
             ):
                 data = plugin.complete_swap(record.prior_pid, record.prior_instance_id, record.prior_color)
                 probe.assert_called_once()
@@ -697,16 +700,16 @@ def test_complete_swap_unavailable_identity(runtime_dir: Path) -> None:
 def test_complete_swap_missing_stored_token(runtime_dir: Path) -> None:
     print("scenario 9: complete_swap retains an unverified prior with no stored token")
     plugin = MacosSelfDeploymentPlugin()
-    plugin._solet_name = "b2missingstoredtoken"  # noqa: SLF001
+    plugin.self_runtime.solet_name = "b2missingstoredtoken"  # noqa: SLF001
     path = pending_finisher_path(runtime_dir, "b2missingstoredtoken")
     record = _rec(token=None)
     try:
         with (
             patch.object(core_drain_sentinel, "get_runtime_dir", return_value=runtime_dir),
-            patch.object(plugin_module, "_runtime_dir", return_value=runtime_dir),
+            patch.object(runtime_paths, "runtime_dir", return_value=runtime_dir),
             patch.object(process_identity, "start_token", return_value="tok-live"),
             patch.object(process_identity, "process_exited", return_value=False) as exited,
-            patch.object(plugin, "_signal_and_wait") as terminate,
+            patch.object(plugin.completion, "signal_and_wait") as terminate,
         ):
             write_pending_finisher(path, record)
             data = plugin.complete_swap(record.prior_pid, record.prior_instance_id, record.prior_color)
@@ -771,6 +774,58 @@ def test_backstop_unavailable_identity(tmp: Path) -> None:
             terminate.assert_not_called()
 
 
+def test_finishers_start_the_job(runtime_dir: Path, tmp: Path) -> None:
+    print("scenario 11: both finishers start the launchd job once, after the prior has ended")
+    solet = "b2startjob"
+    command = ["/bin/launchctl", "kickstart", f"gui/{os.getuid()}/local.solet.{solet}"]
+    plugin = MacosSelfDeploymentPlugin()
+    plugin.self_runtime.solet_name = solet  # noqa: SLF001
+    path = pending_finisher_path(runtime_dir, solet)
+    calls: list[tuple[list[str], bool]] = []
+    with _spawn_sleeper() as sleeper:
+
+        def _record_call(argv: list[str]) -> int:
+            calls.append((argv, sleeper.poll() is not None))
+            return 0
+
+        try:
+            write_pending_finisher(path, _rec(pid=sleeper.pid, token=None))
+            with (
+                patch.object(core_drain_sentinel, "get_runtime_dir", return_value=runtime_dir),
+                patch.object(runtime_paths, "runtime_dir", return_value=runtime_dir),
+                patch.object(stand_by, "run_launchctl", _record_call),
+            ):
+                plugin.complete_swap(sleeper.pid, "example-blue-1", "blue")
+                _check(calls == [], "complete_swap with the record kept starts nothing")
+                write_pending_finisher(path, _rec(pid=sleeper.pid, token=process_identity.start_token(sleeper.pid)))
+                plugin.complete_swap(sleeper.pid, "example-blue-1", "blue")
+                _check(calls == [(command, True)], "complete_swap starts the job once, after the prior ended")
+        finally:
+            if sleeper.poll() is None:
+                sleeper.kill()
+            clear_pending_finisher(path)
+
+    path = pending_finisher_path(tmp, solet)
+    router = _FakeRouter(status_payload=_router_status(active="example-green-2", known=("example-blue-1",)))
+    dead = _spawn_sleeper()
+    dead.kill()
+    dead.wait(timeout=5)
+    started: list[list[str]] = []
+    write_pending_finisher(path, _rec(pid=dead.pid))
+    with patch.object(stand_by, "run_launchctl", lambda argv: started.append(argv) or 0):
+        for current in ("rel-other", _CANDIDATE_REL):
+            _run_pending_finisher_backstop(
+                client=cast("RouterClient", router),
+                self_instance_id="example-green-2",
+                pending_finisher_file=path,
+                current_release_lookup=lambda current=current: current,
+                logger=_LOGGER,
+            )
+            if current == "rel-other":
+                _check(started == [], "backstop with the record kept starts nothing")
+    _check(started == [command], "backstop starts the job once when it converges")
+
+
 def main() -> int:
     print("=== complete_swap_crash_consistency_smoke (B2 round-2) ===")
     ananta_scratch = Path.home() / ".ananta"
@@ -778,6 +833,8 @@ def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="b2_smoke_", dir=str(ananta_scratch)))
     runtime_dir = tmp / "runtime"
     runtime_dir.mkdir()
+    launchctl = patch.object(stand_by, "run_launchctl", return_value=0)
+    launchctl.start()
     try:
         test_module_round_trip(tmp)
         test_reconcile_matrix()
@@ -789,7 +846,9 @@ def main() -> int:
         test_complete_swap_unavailable_identity(runtime_dir)
         test_complete_swap_missing_stored_token(runtime_dir)
         test_backstop_unavailable_identity(tmp)
+        test_finishers_start_the_job(runtime_dir, tmp)
     finally:
+        launchctl.stop()
         runtime_dir.rmdir()
         for child in tmp.iterdir():
             child.unlink()

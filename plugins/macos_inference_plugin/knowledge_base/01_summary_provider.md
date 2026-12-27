@@ -5,11 +5,8 @@ Silicon and Python 3.13. It does not depend on or replace the source of
 `default_inference_plugin`. Select it explicitly in a reviewed seed/transition
 and bind `inference_service` to it for qualified local summary callers.
 
-The framework owns planning, action parsing and routing. Autonomic completions
-stay with the frontier `sys:autonomic` session or its durable deferred queue.
-Do not configure a completion-provider fallback to this plugin. This plugin has no action
-execution API. The required protocol method `propose_name` raises an explicit
-unsupported-operation error; naming and other unqualified direct callers need
+The framework owns planning, action parsing and routing. Use a provider that
+supports action output for planning completions. This plugin provides local summaries. Unqualified direct callers need
 separate routing review. Generic action-output defaults are refused.
 
 ## Configuration and lifecycle

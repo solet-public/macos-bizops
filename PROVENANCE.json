@@ -354,13 +354,20 @@
       "seed_id": "dd22a7e6-2ded-5d2f-adf3-af9d6d380628",
       "source_commit": "3d0d697ded284e2c0285df36437f35310babb5b3",
       "source_date": "2026-12-21T17:49:00-07:00"
+    },
+    {
+      "manifest_sha256": "95d5b49ecf9ae731dd2e22e3666f7ee84ad44b0014acd3e88c49f2c020c14361",
+      "origin_id": "31bfa93c-fe20-4988-b019-f8186684e88e",
+      "seed_id": "24f9b846-d5f8-5a3f-99f4-b5dac80e2761",
+      "source_commit": "9cf41dc2bbab2240eb7e24cb26534629ee9d26eb",
+      "source_date": "2026-12-22T07:19:32-07:00"
     }
   ],
   "manifest_sha256": "95d5b49ecf9ae731dd2e22e3666f7ee84ad44b0014acd3e88c49f2c020c14361",
   "origin_id": "31bfa93c-fe20-4988-b019-f8186684e88e",
   "schema_version": 1,
-  "seed_id": "24f9b846-d5f8-5a3f-99f4-b5dac80e2761",
+  "seed_id": "0b702d31-41eb-50cf-beec-76251e536436",
   "signature": null,
-  "source_commit": "9cf41dc2bbab2240eb7e24cb26534629ee9d26eb",
-  "source_date": "2026-12-22T07:19:32-07:00"
+  "source_commit": "8cdce74d9dac174b7266b3cd52af9015221b260c",
+  "source_date": "2026-12-27T08:09:46-07:00"
 }

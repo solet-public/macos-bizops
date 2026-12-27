@@ -23,7 +23,7 @@ def run_session_source_boot_registration_regression(
     command_outcome: Any,
     check: Callable[[object, str], None],
 ) -> None:
-    """Verify and poll an enabled boot-created source without public re-registration."""
+    """Verify an enabled boot-created source without public re-registration or an import."""
     request = adapter_request.from_dict(
         raw_request(
             target,
@@ -119,33 +119,10 @@ def run_session_source_boot_registration_regression(
         ),
         "",
     )
-    poll_command = (
-        bridge,
-        "call",
-        "service_interface::session_ledger_service::poll_source",
-        json.dumps({"source_id": "source-boot"}, separators=(",", ":")),
-        "--wait",
-    )
-    runtime.responses[poll_command] = command_outcome(
-        0,
-        False,
-        1,
-        json.dumps(
-            {
-                "result": {
-                    "success": True,
-                    "action_status": "completed",
-                    "actions": [],
-                    "error": None,
-                }
-            }
-        ),
-        "",
-    )
     applied = operation_handlers()[request.operation_ref](request, runtime)
     check(
-        applied["checkpoint_status"] == "applied" and all(command[2] != "service_interface::session_ledger_service::register_source" for command in runtime.commands if len(command) > 2),
-        "setup verifies and polls the boot-created source without public re-registration",
+        applied["checkpoint_status"] == "applied" and all(command[2] == "service_interface::session_ledger_service::list_sources" for command in runtime.commands if len(command) > 2 and command[1] == "call"),
+        "setup verifies the boot-created source without public re-registration and without an import",
     )
 
 
@@ -567,15 +544,15 @@ def run_bridge_job_readback_checks(target: Path, runtime: Any, request: AdapterR
         job["status"] = status
         configure()
         outcome = setup.solet_call(request, runtime, key, {})
-        assert not setup.solet_call_succeeded(outcome), f"setup accepted {status} job"
+        assert setup._solet_success_payload(outcome) is None, f"setup accepted {status} job"
         assert not doctor._call_succeeded(outcome), f"doctor accepted {status} job"
     job.update(status="completed", error={"message": "worker failed"})
     configure()
     outcome = doctor._solet_call(request, runtime, key, {})
-    assert not setup.solet_call_succeeded(outcome) and not doctor._call_succeeded(outcome), "failed job is never a successful probe"
+    assert setup._solet_success_payload(outcome) is None and not doctor._call_succeeded(outcome), "failed job is never a successful probe"
     job.update(error=None, result={"action_status": "error", "error": {"message": "action failed"}})
     configure()
     outcome = doctor._solet_call(request, runtime, key, {})
-    assert not setup.solet_call_succeeded(outcome) and not doctor._call_succeeded(outcome), "failed original action is never a successful probe"
+    assert setup._solet_success_payload(outcome) is None and not doctor._call_succeeded(outcome), "failed original action is never a successful probe"
     timed_out = CommandOutcome(0, True, 1, json.dumps(receipt), "job timed out")
-    assert not setup.solet_call_succeeded(timed_out) and not doctor._call_succeeded(timed_out), "CLI job timeout is never success"
+    assert setup._solet_success_payload(timed_out) is None and not doctor._call_succeeded(timed_out), "CLI job timeout is never success"

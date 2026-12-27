@@ -241,7 +241,7 @@ cc20d5c4de436973665467c3b529443a46cb96a794c9961578f7788a5ca41a67 e8e9f62f9cf3767
 631e6703d283972fbc82879e9e6f8624781ca7c09d425429f543edf572899909 7c63f7758db563e7b5b1c5a39f350a7381502338ee9617ae57b17033471485e8
 0d36d0a0038a227558630e25113288b034adbbc327f41a20c8581169e271165e efc64c2fe6621e54f7d47d744c58ef025ae3d1a86b6f3553a0c74151f61d4e71 d440090e167e6a4ddae7699d54097e4d530c61fd720113122992e312b2fa5358
 fa10851b4c9399c29a083bbe1bb77dfca5f3879bfaf08184a18190d1bc6eec17 0448986b0f75d672cd8f9fb6c5af85206afbdfc94f82fd7c3052916bcc811816
-4f4076ac69e90b11acc3e9aa419a3ddc94cc6f1cdea1b746ba37d3f29a683156 d4ab70a7d1f9252929304b8056772c4831e8781d67e54ebef61e39d6dfc1ae35 7cea84f30f769fbec5d4f575c552be01e6f208b82e10f34de2d5df331676536b
+4f4076ac69e90b11acc3e9aa419a3ddc94cc6f1cdea1b746ba37d3f29a683156
 """.split()
 ) - frozenset(
     {
@@ -262,7 +262,6 @@ _DETECTOR_DEFINITION_LINE_ANCHORS: frozenset[str] = frozenset(
 051ac5b94c894b578fd7e9c0ed780fc15ae77fa150730ecf8bc53a76dd28164b
 0f965818baf201a613ca1b72b1f37000e3168d27f4497d2af5042cf0819cfdb8
 129a23303aa32ee904947594fa256c3aeeed8f45af8cf7b62ba9616b53867d0c
-1e498d08cad308eef179ba06587c2fe90bbc14e045cbe741707fc930cbcfe14d
 28d82afbe2aeeea73a82b6ccab49358108a67b513c8e63654ea0fc42d75de90e
 2946d6cb94cf584b11df434c5c88c07194ef69f3f3e8eaf380d24f0aafd7fb8c
 2d2475ddf16d4d34a6557fffd6878915fb54b9d8a88c41e9674f3a6d2fdc9e14
@@ -826,7 +825,8 @@ def _valid_bundle_definition(definition: object) -> bool:
     if not isinstance(definition, dict):
         return False
     plugins = definition.get("plugins")
-    return definition.get("profile_template") == CANONICAL and isinstance(plugins, list) and len(plugins) == 36 and len({str(item) for item in plugins}) == 36 and "github_midwife_plugin" in plugins and "seed_factory_plugin" not in plugins
+    # The BizOps roster dropped one plugin when session_bridge_plugin retired.
+    return definition.get("profile_template") == CANONICAL and isinstance(plugins, list) and len(plugins) == 35 and len({str(item) for item in plugins}) == 35 and "github_midwife_plugin" in plugins and "seed_factory_plugin" not in plugins
 
 
 def _bundle_contract_violations(factory_kb: Path) -> list[str]:
@@ -835,7 +835,7 @@ def _bundle_contract_violations(factory_kb: Path) -> list[str]:
     if not isinstance(bundles, dict):
         return ["capability_bundles.yaml has no bundles mapping"]
     if not _valid_bundle_definition(bundles.get(CANONICAL)):
-        violations.append("canonical bundle/template/36-plugin lockstep is invalid")
+        violations.append("canonical bundle/template/35-plugin lockstep is invalid")
     violations.extend(f"retired bundle alias remains live: {retired}" for retired in _RETIRED if retired in bundles)
     return violations
 

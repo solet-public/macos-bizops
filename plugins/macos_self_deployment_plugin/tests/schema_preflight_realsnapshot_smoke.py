@@ -117,7 +117,7 @@ def _drop_one_column(snapshot: _Snapshot) -> tuple[_Snapshot, str]:
 
 def _make_plugin() -> MacosSelfDeploymentPlugin:
     plugin = MacosSelfDeploymentPlugin()
-    plugin._solet_name = "smoke"  # noqa: SLF001
+    plugin.self_runtime.solet_name = "smoke"  # noqa: SLF001
     return plugin
 
 
@@ -128,7 +128,7 @@ def _preflight(
     current_release_exists: bool,
 ) -> Any:
     """Call the pure gate, casting the nested snapshot dicts at the trust boundary."""
-    return plugin._schema_preflight(  # noqa: SLF001
+    return plugin.swaps.schema_preflight(  # noqa: SLF001
         _candidate(candidate_snapshot),
         current_snapshot=cast("dict[str, object] | None", current_snapshot),
         current_release_exists=current_release_exists,

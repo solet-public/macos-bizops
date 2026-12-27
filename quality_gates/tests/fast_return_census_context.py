@@ -33,6 +33,7 @@ from fast_return_census_vault import CensusVault as CensusVault
 
 from quality_gates.private_test_pg import FixtureConfig, load_fixture, pg_binary, without_libpq
 
+_STATE_PARTS = {"fields": ("prepare_record", "generate_id", "generate_unique_string", "set_schema_manager"), "key_values": ("set_key_value", "get_key_value", "delete_key_value", "list_key_values"), "schemas": ("create_schema",)}
 _WRITE_PREFIXES = ("write", "update", "delete", "create", "install", "drop", "set", "clear", "execute", "upsert", "insert", "increment")
 _GUARDED_STARTS = frozenset({"actr_memory_plugin", "agent_messaging_plugin", "claude_code_cloud_session_source_plugin", "codex_cloud_session_source_plugin", "comfyui_image_generation_plugin", "default_scheduling_plugin", "marketo_plugin", "platform_health_plugin"})
 
@@ -254,6 +255,13 @@ class RecordingState:
         self.calls = calls if calls is not None else []
         self.local = threading.local()
         self.instrument(target)
+        self.instrument_parts(target)
+
+    def instrument_parts(self, state: Any) -> None:
+        for part_name, names in _STATE_PARTS.items():
+            part = getattr(state, part_name)
+            for name in names:
+                setattr(part, name, self.record(name, getattr(part, name)))
 
     def instrument(self, target: Any) -> None:
         target.calls = self.calls
@@ -342,7 +350,10 @@ def _control_threads(plugin_class: type[Any]) -> frozenset[str]:
     job target stays parked.
     """
     names = set()
-    for module_name in (plugin_class.__module__, "actr_memory_plugin.plugin", "default_scheduling_plugin.plugin"):
+    module = plugin_class.__module__
+    if module == "agent_messaging_plugin.plugin":
+        module = "agent_messaging_plugin.plugin_startup"
+    for module_name in (module, "default_scheduling_plugin.plugin"):
         executor = getattr(sys.modules.get(module_name), "_F5_EXECUTOR", None)
         prefix = getattr(executor, "_thread_name_prefix", None)
         workers = getattr(executor, "_max_workers", 0)
@@ -446,7 +457,7 @@ class CensusContext:
     def wire(self, instance: Any) -> None:
         """Use production service setters and the orchestrator service registry."""
         instance.orchestrator_ref = SimpleNamespace(APP_HOME=str(self.app_home), config_manager=self.manager, plugin_manager=self.registry, get_service=self.get_service, get_process_registry=lambda: self.services["process_registry"], **self.services)
-        for service in ("state_service", "blob_storage_service", "embedding_service", "memory_service", "async_job_manager", "action_factory", "action_manager", "vault_service"):
+        for service in ("state_service", "blob_storage_service", "embedding_service", "memory_service", "async_job_manager", "action_factory", "vault_service"):
             setter = getattr(instance, f"set_{service}", None)
             value = self.vault if service == "vault_service" else self.services.get(service)
             if callable(setter) and value is not None:
@@ -508,7 +519,7 @@ class CensusContext:
         state = StateService(self.registry, app_home=str(self.app_home), state_plugin_name=plugin.name)
         RecordingState(state, self.schema)
         self.schemas = SchemaManager(state, plugin)
-        state.set_schema_manager(self.schemas)
+        state.fields.set_schema_manager(self.schemas)
         self.services["state_service"] = state
         self.services["async_job_manager"] = RecordingJobs(AsyncJobManager(state))
         self.services["vault_service"] = self.vault

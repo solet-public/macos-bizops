@@ -7,31 +7,17 @@ would only have popped the bridge — leaving the inference-provider sidecar,
 the ◆R2 tombstone, and the durable peer_binding row behind (silent-Qwen on
 the roleless lane + the 40+ zombie-row class). Cases:
 
-  A  run_full_bridge_cleanup: exact step order (sidecar clear → Trigger-2
-     hook → unregister); best-effort guards (a raising clear/hook never
-     blocks the unregister); None hooks tolerated.
+  A  run_full_bridge_cleanup: sidecar clear before unregister. Unregister
+     runs when the sidecar callback raises or is absent.
   B  BridgeLifecycleSweeper over a REAL BridgeSessionManager: an idle
      bridge is expired + fully cleaned, a fresh one untouched; the daemon
      thread ticks, stops, and stop() is idempotent.
-  C  ★ Trigger-2-on-sweep (deliberate decision, coordinator-concurred):
-     an idle-swept sys:autonomic holder fires grace succession — the
-     newest live provider-capable session claims, with EXACTLY ONE
-     new-holder notice and ZERO displaced notices (the swept prior is
-     genuinely ended; no double-fire with the REL-04 machinery).
-     The swept-roleless→tombstone→DEFER resolver behavior itself is
-     covered by session_inference_provider_smoke (case 3b); here the
-     cleanup's tombstoning step is asserted at the wiring level.
   D  purge_preboot_bindings: every persisted row (all pre-restart by
      construction at boot) is unregistered per source bridge.
   E  close-route convergence (TestClient): POST /close runs the SAME
      cleanup sequence — swept and closed are indistinguishable.
-  F  INF-06 wiring guard: the composed _on_sweep_tick INVOKES both forwarded
-     riders (sweep_serve_timeouts + gc_terminal_rows) AND the D1
-     session-lifecycle sweep, even when the INF-02 completion sweep raises —
-     a silent un-wiring is the stall this slice prevents, so it must be
-     regression-guarded. (A4, 2026-08-04: the REL-05 deaf-wake reconciler
-     rider retired from this tick; D1's session sweep is the surviving rider
-     this case now asserts survives a raising INF-02 sweep.)
+  F  Codex pickup and D1 session lifecycle sweeps both run. A fault in
+     either sweep does not escape the tick or prevent the other from running.
 
 Run:
     SOLET_NAME=<name>-test .venv/bin/python3 \
@@ -44,20 +30,18 @@ import sys
 import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 sys.path.insert(0, str(REPO_ROOT / "plugins" / "agent_messaging_plugin" / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from _real_state_fake import RealShapeState  # noqa: E402
-from ananta.llm.agent_messaging.role_binding import SYS_AUTONOMIC_SLOT  # noqa: E402
 from fastapi import FastAPI  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-from agent_messaging_plugin.autonomic_assignment import AutonomicAssignment  # noqa: E402
+from agent_messaging_plugin import plugin_startup  # noqa: E402
 from agent_messaging_plugin.bridge_lifecycle import (  # noqa: E402
     BridgeLifecycleSweeper,
     purge_preboot_bindings,
@@ -66,11 +50,6 @@ from agent_messaging_plugin.bridge_lifecycle import (  # noqa: E402
 from agent_messaging_plugin.bridge_sessions import BridgeSessionManager  # noqa: E402
 from agent_messaging_plugin.http_routes import register_routes  # noqa: E402
 from agent_messaging_plugin.models import BridgeBinding  # noqa: E402
-from agent_messaging_plugin.plugin import AgentMessagingPlugin  # noqa: E402
-from agent_messaging_plugin.role_binding_store import (  # noqa: E402
-    RoleBindingVacantError,
-    resolve_role_binding_v4,
-)
 
 _passed = 0
 _failed: list[str] = []
@@ -113,12 +92,11 @@ def _cleanup_order_cases() -> None:
     removed = run_full_bridge_cleanup(
         "br-1",
         inference_provider_clear=lambda _b: (calls.append("clear"), 1)[1],
-        autonomic_on_close=lambda _b: (calls.append("autonomic"), "scheduled")[1],
         unregister=lambda _b: (calls.append("unregister"), 2)[1],
     )
     _check(
-        calls == ["clear", "autonomic", "unregister"] and removed == 2,
-        "A1 order: sidecar clear → Trigger-2 hook → unregister (count returned)",
+        calls == ["clear", "unregister"] and removed == 2,
+        "A1 order: sidecar clear before unregister (count returned)",
     )
 
     def _boom(_bridge_id: str) -> int:
@@ -128,18 +106,16 @@ def _cleanup_order_cases() -> None:
     removed = run_full_bridge_cleanup(
         "br-2",
         inference_provider_clear=_boom,
-        autonomic_on_close=_boom,  # type: ignore[arg-type]
         unregister=lambda _b: (calls2.append("unregister"), 1)[1],
     )
     _check(
         calls2 == ["unregister"] and removed == 1,
-        "A2 best-effort: raising clear/hook never blocks the unregister",
+        "A2 best-effort: unregister still runs when sidecar clear raises",
     )
 
     removed = run_full_bridge_cleanup(
         "br-3",
         inference_provider_clear=None,
-        autonomic_on_close=None,
         unregister=lambda _b: 0,
     )
     _check(removed == 0, "A3 None hooks tolerated (unregister-only path)")
@@ -181,130 +157,6 @@ def _sweeper_cases() -> None:
     _check(
         tick_seen and thread_dead,
         "B2 daemon thread ticks, stop() joins and is idempotent",
-    )
-
-
-class _World:
-    """Mini-harness for the Trigger-2-on-sweep end-to-end case."""
-
-    def __init__(self) -> None:
-        self.state = RealShapeState()
-        self.bridges: list[Any] = []
-        self.bindings: dict[str, list[BridgeBinding]] = {}
-        self.live_providers: set[str] = set()
-        self.live_by_session: dict[str, BridgeBinding] = {}
-        self.notices: list[tuple[str, str]] = []
-        self.tombstoned: list[str] = []
-
-    def add(self, bridge_id: str, agi: str, sid: str, created_at: str) -> BridgeBinding:
-        bound = _binding(bridge_id, agi, sid)
-        self.bridges.append(
-            type("B", (), {"bridge_id": bridge_id, "created_at": created_at})(),
-        )
-        self.bindings[bridge_id] = [bound]
-        self.live_providers.add(agi)
-        self.live_by_session[sid] = bound
-        return bound
-
-    def assignment(self) -> AutonomicAssignment:
-        return AutonomicAssignment(
-            state_service=lambda: self.state,
-            list_active_bridges=lambda: list(self.bridges),
-            bindings_for_bridge=lambda bid: list(self.bindings.get(bid, [])),
-            live_binding_for_session=self.live_by_session.get,
-            has_live_provider=self.live_providers.__contains__,
-            send_notice=self._notice,
-            grace_seconds=30,
-            # INF-02 collaborators — inert here; the completion-handler
-            # matrix lives in autonomic_completion_smoke.py.
-            forward_completion=lambda _holder, _row: None,
-            serve_window_seconds=900,
-            # INF-06 collaborators — inert here; the forwarded sweep/drain/GC
-            # matrix lives in forward_vertex_redrive_smoke.py.
-            resubmit_vertex=lambda _flow, _method: False,
-            forward_serve_window_seconds=900,
-            forward_attempts_cap=5,
-            terminal_gc_after_seconds=172_800,
-        )
-
-    def _notice(
-        self,
-        *,
-        peer_id: str,
-        peer_agent_instance_id: str,
-        prose: str,
-        kind: str,
-    ) -> bool:
-        del peer_id, prose
-        self.notices.append((peer_agent_instance_id, kind))
-        return True
-
-    def clear_for_bridge(self, bridge_id: str) -> int:
-        """Models _clear_inference_providers_for_bridge: pop provider + tombstone."""
-        cleared = 0
-        for bound in self.bindings.get(bridge_id, []):
-            if bound.agent_instance_id in self.live_providers:
-                self.live_providers.discard(bound.agent_instance_id)
-                self.tombstoned.append(bound.agent_instance_id)
-                cleared += 1
-        return cleared
-
-    def unregister(self, bridge_id: str) -> int:
-        removed = len(self.bindings.get(bridge_id, []))
-        for bound in self.bindings.get(bridge_id, []):
-            self.live_by_session.pop(bound.agent_session_id, None)
-        self.bindings.pop(bridge_id, None)
-        self.bridges = [b for b in self.bridges if b.bridge_id != bridge_id]
-        return removed
-
-    def holder_agi(self) -> str | None:
-        try:
-            return resolve_role_binding_v4(
-                cast("Any", self.state),
-                SYS_AUTONOMIC_SLOT,
-            ).agent_instance_id
-        except RoleBindingVacantError:
-            return None
-
-
-def _trigger2_on_sweep_cases() -> None:
-    print("C — ★ swept sys:autonomic holder fires grace succession:")
-
-    world = _World()
-    assignment = world.assignment()
-    holder = world.add("br-h", "agi-h", "sid-h", "2026-07-03T01:00:00")
-    assignment.on_register(
-        agent_id=holder.agent_id,
-        agent_instance_id=holder.agent_instance_id,
-        agent_session_id=holder.agent_session_id,
-        session_label=holder.session_label,
-        provides_inference=True,
-    )
-    world.add("br-o", "agi-o", "sid-o", "2026-07-03T02:00:00")
-    world.notices.clear()
-    departed = resolve_role_binding_v4(cast("Any", world.state), SYS_AUTONOMIC_SLOT)
-
-    # The sweep path: full cleanup for the holder's bridge (as the sweeper
-    # would run it), then the grace timer body.
-    run_full_bridge_cleanup(
-        "br-h",
-        inference_provider_clear=world.clear_for_bridge,
-        autonomic_on_close=assignment.on_bridge_close,
-        unregister=world.unregister,
-    )
-    assignment.cancel_all()  # smoke drives the timer body directly below
-    _check(
-        world.tombstoned == ["agi-h"],
-        "C1 sweep cleanup TOMBSTONES the swept holder (silent-Qwen kill, wiring)",
-    )
-    token = assignment._succession_check(departed)  # noqa: SLF001 — drives the timer body
-    _check(
-        token == "succeeded" and world.holder_agi() == "agi-o",
-        "C2 succession after sweep: newest live provider-capable claims",
-    )
-    _check(
-        world.notices == [("agi-o", "autonomic-new-holder")],
-        "C3 exactly ONE new-holder notice, ZERO displaced (ended prior silent)",
     )
 
 
@@ -366,120 +218,53 @@ def _close_route_convergence_cases() -> None:
         agent_messaging_service=stub,
         config={"long_poll_timeout_seconds": 1},
         inference_provider_clear=lambda _b: (calls.append("clear"), 1)[1],
-        autonomic_on_close=lambda _b: (calls.append("autonomic"), "not_holder")[1],
     )
     with TestClient(app) as client:
         opened = client.post("/api/v1/bridge/open", json={})
         bridge_id = opened.json()["bridge_id"]
         closed = client.post(f"/api/v1/bridge/{bridge_id}/close", json={})
     _check(
-        closed.status_code == 200 and calls == ["clear", "autonomic", "unregister"] and manager.get(bridge_id) is None,
+        closed.status_code == 200 and calls == ["clear", "unregister"] and manager.get(bridge_id) is None,
         "E1 POST /close → identical cleanup sequence + bridge closed",
     )
 
 
-class _ForwardedRiderSpy:
-    """Stand-in for AutonomicAssignment.forwarded — records rider invocations."""
-
-    def __init__(self, calls: list[str]) -> None:
-        self._calls = calls
-
-    def sweep_serve_timeouts(self) -> tuple[int, int]:
-        self._calls.append("forwarded.sweep_serve_timeouts")
-        return (0, 0)
-
-    def gc_terminal_rows(self) -> int:
-        self._calls.append("forwarded.gc_terminal_rows")
-        return 0
-
-
-def _sweep_tick_forwarded_rider_cases() -> None:
-    """F — the composed sweeper tick INVOKES the INF-06 forwarded riders.
-
-    Regression-guard (reviewer RIDER-1): the forwarded serve-timeout sweep +
-    terminal-row GC ARE the recovery path for a died/timed-out holder; a future
-    silent un-wiring of them from ``_on_sweep_tick`` would silently reintroduce
-    the exact stall this slice exists to prevent, and nothing else guards the
-    wiring. Drives the REAL ``AgentMessagingPlugin._on_sweep_tick`` against a
-    duck-typed self and asserts BOTH forwarded riders fire — including when the
-    INF-02 completion sweep RAISES (the tick's per-rider fault-isolation must not
-    let one rider's fault skip the forwarded recovery riders).
-    """
-    print("F — _on_sweep_tick invokes the INF-06 forwarded riders:")
-
+def _sweep_tick_rider_cases() -> None:
+    print("F — Codex pickup and session lifecycle sweep wiring:")
     calls: list[str] = []
-    swept: list[str] = []
-    autonomic = SimpleNamespace(
-        completions=SimpleNamespace(
-            sweep_serve_timeouts=lambda: calls.append("completions.sweep"),
-        ),
-        forwarded=_ForwardedRiderSpy(calls),
-    )
-    fake_self = SimpleNamespace(
-        _autonomic_assignment=autonomic,
-        _run_session_lifecycle_sweep=lambda: swept.append("d1_sweep"),
-    )
-    AgentMessagingPlugin._on_sweep_tick(cast("Any", fake_self))  # noqa: SLF001
-    _check(
-        "forwarded.sweep_serve_timeouts" in calls and "forwarded.gc_terminal_rows" in calls,
-        "F1 _on_sweep_tick INVOKES both INF-06 forwarded riders (sweep + GC)",
-    )
-    _check(
-        swept == ["d1_sweep"],
-        "F1 _on_sweep_tick invokes the D1 session sweep -- an un-invoked rider does no work however well it is tested",
-    )
 
-    # A raising INF-02 completion sweep must NOT skip the forwarded riders or
-    # the D1 session-lifecycle sweep (per-rider fault-isolation).
-    def _boom() -> None:
-        raise RuntimeError("INF-02 sweep fault")
+    def _pickup(_state: object) -> None:
+        calls.append("pickup")
 
-    calls.clear()
-    swept.clear()
-    autonomic2 = SimpleNamespace(
-        completions=SimpleNamespace(sweep_serve_timeouts=_boom),
-        forwarded=_ForwardedRiderSpy(calls),
-    )
-    fake_self2 = SimpleNamespace(
-        _autonomic_assignment=autonomic2,
-        _run_session_lifecycle_sweep=lambda: swept.append("d1_sweep"),
-    )
-    AgentMessagingPlugin._on_sweep_tick(cast("Any", fake_self2))  # noqa: SLF001
-    _check(
-        "forwarded.sweep_serve_timeouts" in calls and "forwarded.gc_terminal_rows" in calls and swept == ["d1_sweep"],
-        "F2 a RAISING INF-02 sweep does not skip the forwarded riders / D1 sweep",
-    )
+    def _sessions() -> None:
+        calls.append("sessions")
 
-    # F3 — a raising D1 sweep is logged by the tick's own guard and never
-    # escapes it: the sweeper's single outer guard would otherwise abort the tick.
-    def _d1_boom() -> None:
-        raise RuntimeError("D1 sweep fault")
+    def _pickup_fault(state: object) -> None:
+        _pickup(state)
+        raise RuntimeError("pickup fault")
 
-    calls.clear()
-    swept.clear()
-    autonomic3 = SimpleNamespace(
-        completions=SimpleNamespace(sweep_serve_timeouts=lambda: calls.append("completions.sweep")),
-        forwarded=_ForwardedRiderSpy(calls),
-    )
-    fake_self3 = SimpleNamespace(
-        _autonomic_assignment=autonomic3,
-        _run_session_lifecycle_sweep=_d1_boom,
-    )
-    AgentMessagingPlugin._on_sweep_tick(cast("Any", fake_self3))  # noqa: SLF001
-    _check(
-        "forwarded.gc_terminal_rows" in calls and swept == [],
-        "F3 a RAISING D1 sweep does not escape _on_sweep_tick",
-    )
+    def _sessions_fault() -> None:
+        _sessions()
+        raise RuntimeError("session sweep fault")
+
+    for label, pickup, sessions in (
+        ("F1 both sweep riders run in order", _pickup, _sessions),
+        ("F2 session sweep still runs after a pickup fault", _pickup_fault, _sessions),
+        ("F3 a session sweep fault does not escape the tick", _pickup, _sessions_fault),
+    ):
+        calls.clear()
+        with patch.object(plugin_startup, "sweep_codex_pickups", side_effect=pickup):
+            plugin_startup._on_sweep_tick(lambda: None, sessions)
+        _check(calls == ["pickup", "sessions"], label)
 
 
 def main() -> int:
     print("=== REL-09 bridge-lifecycle full-cleanup smoke ===")
     _cleanup_order_cases()
     _sweeper_cases()
-    _trigger2_on_sweep_cases()
     _purge_cases()
     _close_route_convergence_cases()
-    _sweep_tick_forwarded_rider_cases()
+    _sweep_tick_rider_cases()
     total = _passed + len(_failed)
     print(f"\n{_passed}/{total} checks passed")
     if _failed:

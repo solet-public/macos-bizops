@@ -49,7 +49,7 @@ class ContextRegistryService:
         Raises:
             FrameworkError: If stored context_id doesn't exist in context_streams.
         """
-        result = self._state_service.get_key_value(
+        result = self._state_service.key_values.get_key_value(
             namespace=NAMESPACE,
             key=plugin_namespace,
             scope="GLOBAL",
@@ -61,33 +61,24 @@ class ContextRegistryService:
             existing_id = str(existing)
             context = self.get_context(existing_id)
             if context:
-                logger.debug(
-                    f"Plugin root context for '{plugin_namespace}' found: {existing_id}"
-                )
+                logger.debug(f"Plugin root context for '{plugin_namespace}' found: {existing_id}")
                 return existing_id
             # Orphaned key-value entry - context_streams was cleared but key-value wasn't.
             # Auto-recover by creating a fresh context (fall through to creation below).
-            logger.warning(
-                f"STALE_CONTEXT_DETECTED: Plugin root context for '{plugin_namespace}' "
-                f"has orphaned key-value entry pointing to non-existent context_streams "
-                f"record. Old context_id: {existing_id}. Creating fresh context."
-            )
+            logger.warning(f"STALE_CONTEXT_DETECTED: Plugin root context for '{plugin_namespace}' has orphaned key-value entry pointing to non-existent context_streams record. Old context_id: {existing_id}. Creating fresh context.")
 
         context_id = self.create_context(
             context_type=ContextType.SOLET,
             label=f"Plugin Root Context: {plugin_namespace}",
         )
 
-        self._state_service.set_key_value(
+        _ = self._state_service.key_values.set_key_value(
             namespace=NAMESPACE,
             key=plugin_namespace,
             scope="GLOBAL",
             value=context_id,
         )
-        logger.debug(
-            f"Created plugin root context for '{plugin_namespace}': {context_id} "
-            f"(was_refresh={existing is not None})"
-        )
+        logger.debug(f"Created plugin root context for '{plugin_namespace}': {context_id} (was_refresh={existing is not None})")
         return context_id
 
     def create_context(

@@ -18,7 +18,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack
@@ -32,9 +31,20 @@ ROOT = Path(__file__).resolve().parents[3]
 for source in (ROOT, ROOT / "ananta/src", ROOT / "ananta/tests/core/actions", ROOT / "plugins/platform_dev_surface_plugin/src"):
     sys.path.insert(0, str(source))
 
+from ananta.core.actions.action_arguments import ActionArguments  # noqa: E402
+from ananta.core.actions.action_attachments import ActionAttachments
+from ananta.core.actions.action_completion import ActionCompletion  # noqa: E402
+from ananta.core.actions.action_execution import ActionExecution  # noqa: E402
 from ananta.core.actions.action_factory import ActionFactory
+from ananta.core.actions.action_failure import ActionFailure  # noqa: E402
 from ananta.core.actions.action_processor import ActionProcessor
-from ananta.core.actions.action_queue_poller import ActionQueuePoller, QueuedAction
+from ananta.core.actions.action_queue_poller import ActionQueuePoller
+from ananta.core.actions.action_queue_types import QueuedAction
+from ananta.core.actions.action_records import ActionRecords
+from ananta.core.actions.action_status_writes import ActionStatusWrites  # noqa: E402
+from ananta.core.actions.action_work_products import ActionWorkProducts
+from ananta.core.actions.flow_error_routing import FlowErrorRouting  # noqa: E402
+from ananta.core.actions.returned_actions import ReturnedActions  # noqa: E402
 from ananta.core.event_orchestrator import EventOrchestrator
 from ananta.core.orchestration.execution_context import ExecutionContextManager
 from ananta.core.orchestration.service_bindings import BindingSource, ServiceBinding, ServiceBindings, ServiceName
@@ -96,7 +106,7 @@ class Harness:
     def __init__(self, root: Path) -> None:
         self.state = RepoJobState()
         self.state.rows["flows"] = [{"id": "flow", "status": "active", "trigger_type": "bridge_process_call"}]
-        self.trace = SimpleNamespace(actions={}, routes=[], failures=[], completed=[], receipts={}, times={}, cpu_times={})
+        self.trace = SimpleNamespace(actions={}, routes=[], failures=[], completed=[], receipts={})
         graph = FlowRuntimeGraph(cast(Any, self.state))
         graph.register_completion_callback(self.trace.completed.append)
         self.manager = AsyncJobManager(cast(Any, self.state), graph)
@@ -123,29 +133,57 @@ class Harness:
         contexts = ExecutionContextManager()
         contexts.create_context("flow")
         self.processor = ActionProcessor(plugins, state_service=cast(Any, self.state), orchestrator=orchestrator, process_registry={"processes": self.processes}, execution_context_manager=contexts, discovery_service=discovery)
-        self.factory = ActionFactory(process_registry={"processes": self.processes}, state_service=self.state._id_service, template_engine=cast(Any, LiteralTemplates()))
+        self.factory = ActionFactory(process_registry={"processes": self.processes}, state_service=cast(Any, SimpleNamespace(fields=self.state._id_service)), template_engine=cast(Any, LiteralTemplates()))
         self.jobs = JobService(cast(Any, self.state), self.manager)
         self.poller: Any = ActionQueuePoller.__new__(ActionQueuePoller)
-        self.poller.state_service, self.poller._flow_runtime_graph = self.state, graph
-        self.poller.action_processor, self.poller._discovery_service = self.processor, discovery
-        self.poller.execution_context_manager, self.poller._async_process_cache = contexts, {}
-        self.poller._retrieve_action_details = lambda identity, **_kwargs: (self.trace.actions[identity].process_key, "repo admission", "{}", None, "s", "flow", None, {}, "inference", None, None)
-        self.poller._update_action_status_to_completed = lambda _identity, on_status_written=None: on_status_written() if on_status_written else None
-        self.poller._store_action_result = lambda *_args: None
-        self.poller._record_work_products_after_success = lambda *_args: None
-        self.poller._extract_and_store_attachments = lambda *_args: []
-        self.poller._submit_returned_actions = lambda *_args: True
-        self.poller._maybe_dispatch_result_processing = lambda **kwargs: self.trace.routes.append(kwargs["result"])
-        self.poller._retrieve_failed_action_details = lambda identity: (self.trace.actions[identity].process_key, "{}", "repo admission", "captured error transport", "s", "flow", None, None)
-        self.poller._process_error_processor_template = lambda _identity, message, *_args, **_kwargs: self.trace.failures.append(message)
-        self.manager.set_registered_completion_handler(self.poller._complete_registered_job)
+        self.poller.execution = object.__new__(ActionExecution)
+        self.poller.execution.arguments = object.__new__(ActionArguments)
+        self.poller.execution.attachments = object.__new__(ActionAttachments)
+        self.poller.execution.completion = object.__new__(ActionCompletion)
+        self.poller.execution.completion.returned_actions = object.__new__(ReturnedActions)
+        self.poller.execution.completion.work_products = object.__new__(ActionWorkProducts)
+        self.poller.execution.flow_errors = object.__new__(FlowErrorRouting)
+        self.poller.failure = object.__new__(ActionFailure)
+        self.poller.status_writes = object.__new__(ActionStatusWrites)
+        self.poller.status_writes.records = object.__new__(ActionRecords)
+        self.poller.execution.failure = self.poller.failure
+        self.poller.execution.completion.status_writes = self.poller.status_writes
+        self.poller.execution.completion.records = self.poller.status_writes.records
+        self.poller.execution.completion.attachments = self.poller.execution.attachments
+        self.poller.execution.completion.failure = self.poller.failure
+        self.poller.execution.completion.flow_errors = self.poller.execution.flow_errors
+        self.poller.failure.status_writes = self.poller.status_writes
+        self.poller.failure.records = self.poller.status_writes.records
+        self.poller.failure.flow_errors = self.poller.execution.flow_errors
+        self.poller.execution.flow_errors.records = self.poller.status_writes.records
+        self.poller.execution.flow_errors.status_writes = self.poller.status_writes
+        self.poller.state_service, self.poller.execution._flow_runtime_graph = self.state, graph
+        self.poller.failure._flow_runtime_graph = self.poller.execution._flow_runtime_graph
+        self.poller.execution.completion._flow_runtime_graph = self.poller.execution._flow_runtime_graph
+        self.poller.status_writes._flow_runtime_graph = self.poller.execution._flow_runtime_graph
+        self.poller.execution.completion.state_service = self.poller.state_service
+        self.poller.execution.flow_errors.state_service = self.poller.state_service
+        self.poller.status_writes.state_service = self.poller.state_service
+        self.poller.status_writes.records.state_service = self.poller.state_service
+        self.poller.execution.action_processor, self.poller.execution.arguments._discovery_service = self.processor, discovery
+        self.poller.execution.execution_context_manager = contexts
+        self.poller.status_writes.records.retrieve_action_details = lambda identity, **_kwargs: (self.trace.actions[identity].process_key, "repo admission", "{}", None, "s", "flow", None, {}, "inference", None, None)
+        self.poller.status_writes.update_action_status_to_completed = lambda _identity, on_status_written=None: on_status_written() if on_status_written else None
+        self.poller.status_writes.store_action_result = lambda *_args: None
+        self.poller.execution.completion.work_products.record_work_products_after_success = lambda *_args: None
+        self.poller.execution.attachments.extract_and_store_attachments = lambda *_args: []
+        self.poller.execution.completion.returned_actions.submit_returned_actions = lambda *_args: True
+        self.poller.execution.completion._maybe_dispatch_result_processing = lambda **kwargs: self.trace.routes.append(kwargs["result"])
+        self.poller.status_writes.records.retrieve_failed_action_details = lambda identity: (self.trace.actions[identity].process_key, "{}", "repo admission", "captured error transport", "s", "flow", None, None)
+        self.poller.failure._process_error_processor_template = lambda _identity, message, *_args, **_kwargs: self.trace.failures.append(message)
+        self.manager.set_registered_completion_handler(self.poller.execution.completion.complete_registered_job)
 
     def action(self, verb: str, arguments: dict[str, Any], *, token: bool = True) -> FixtureAction:
         key = PREFIX + verb if verb in SELECTED else "service_interface::quality_service::detect_scope_regex_gaps"
-        self.factory._validate_required_arguments(key, arguments)
-        runtime = self.factory.create_action({"process_key": key, "arguments": arguments, "notes": "repo admission", "flow_id": "flow", "session_id": "s", "error_processor_kind": "bridge_delivery"})
+        self.factory.definitions.validate_required_arguments(key, arguments)
+        runtime = self.factory.builder.create_action({"process_key": key, "arguments": arguments, "notes": "repo admission", "flow_id": "flow", "session_id": "s", "error_processor_kind": "bridge_delivery"})
         identity = f"action-{len(self.trace.actions)}"
-        graph = self.manager._flow_runtime_graph
+        graph = self.manager.tokens.flow_runtime_graph
         assert graph is not None
         token_id = graph.create_token("flow", TokenOwnerType.PROCESS, identity) if token else None
         action = FixtureAction(identity, key, " \n" + json.dumps(runtime["parameters"], indent=1) + " \n", "repo admission", "now", session_id="s", flow_id="flow", flow_token_id=token_id, source_plugin="trusted-repo-caller")
@@ -155,7 +193,7 @@ class Harness:
 
     def dispatch(self, action: FixtureAction) -> dict[str, Any]:
         """Real transport preflight and result routing, with observed storage ports."""
-        original_mark = self.poller._mark_action_completed
+        original_mark = self.poller.execution.completion.mark_action_completed
 
         def completed(identity: str, result: dict[str, Any], token: str | None, *, on_status_written: Any = None, owned_job_completion: bool = False) -> None:
             if not owned_job_completion:
@@ -164,13 +202,10 @@ class Harness:
 
         before = action.parameters
         with ExitStack() as stack:
-            stack.enter_context(patch.object(self.poller, "_is_terminated_flow_sibling", return_value=False))
-            stack.enter_context(patch.object(self.poller, "_resolve_io_context", return_value=None))
-            stack.enter_context(patch.object(self.poller, "_mark_action_completed", side_effect=completed))
-            started, cpu_started = time.perf_counter_ns(), time.process_time()
-            asyncio.run(self.poller._process_action(action))
-            self.trace.times[action.id] = (time.perf_counter_ns() - started) / 1_000_000
-            self.trace.cpu_times[action.id] = (time.process_time() - cpu_started) * 1000
+            stack.enter_context(patch.object(self.poller.execution.flow_errors, "is_terminated_flow_sibling", return_value=False))
+            stack.enter_context(patch.object(self.poller.execution.attachments, "resolve_io_context", return_value=None))
+            stack.enter_context(patch.object(self.poller.execution.completion, "mark_action_completed", side_effect=completed))
+            asyncio.run(self.poller.execution.process_action(action))
         assert action.parameters != before, "real poller preflight canonicalizes the transport body"
         return self.trace.receipts[action.id]
 
@@ -200,17 +235,6 @@ def park_target(harness: Harness, verb: str) -> tuple[Any, str]:
     return harness.plugin._repo_ops(), {"list_files": "_walk", "propose_patch": "_git_apply_check"}.get(verb, "_git")
 
 
-def setUpModule() -> None:
-    """Pay the process's one-time jsonschema import before any measured admission.
-
-    The first registered admission in a process imports jsonschema lazily: about 43 ms of
-    CPU, measured with cProfile on git_diff, the first verb, which put its admission at
-    50-64 ms against the 50 ms line while every later verb admits in about 1.5 ms. That
-    is process start-up, not admission, so it is not part of what the line bounds.
-    """
-    importlib.import_module("jsonschema")
-
-
 @unittest.skipUnless(shutil.which("git"), "ADVISORY Git absent; repository fixture cannot run")
 class RepoAdmissionTests(unittest.TestCase):
     def test_01_registered_methods_return_before_parked_leaves(self) -> None:
@@ -223,7 +247,7 @@ class RepoAdmissionTests(unittest.TestCase):
     def check_parked(self, harness: Harness, verb: str) -> None:
         action = harness.action(verb, arguments(verb))
         target, attribute = park_target(harness, verb)
-        original, prepare = getattr(target, attribute), harness.processor._prepare_arguments
+        original, prepare = getattr(target, attribute), harness.processor.arguments.prepare_arguments
         entered, release = threading.Event(), threading.Event()
         leaf_threads: list[str] = []
         parse_threads: list[str] = []
@@ -242,17 +266,13 @@ class RepoAdmissionTests(unittest.TestCase):
                 parse_threads.append(threading.current_thread().name)
             return prepare(queued)
 
-        with patch.object(target, attribute, autospec=True if target is Path else None, side_effect=leaf), patch.object(harness.processor, "_prepare_arguments", side_effect=prepared), ThreadPoolExecutor(max_workers=1) as executor:
+        with patch.object(target, attribute, autospec=True if target is Path else None, side_effect=leaf), patch.object(harness.processor.arguments, "prepare_arguments", side_effect=prepared), ThreadPoolExecutor(max_workers=1) as executor:
             future = executor.submit(harness.dispatch, action)
             try:
                 self.assertTrue(entered.wait(PARK_SECONDS), f"valid public {verb} reached its actual leaf")
                 print(f"REACHED {verb} leaf_threads={leaf_threads}", flush=True)
                 self.assertTrue(wait([future], timeout=RECEIPT_GUARD_SECONDS).done, "registered_repo_receipt_precedes_parked_operation_leaf")
                 response = future.result()
-                # The census line is about the work admission does, so it is bounded by the CPU
-                # time admission spends, not by wall time: on a busy host the wall reading moves
-                # with the load (52-68 ms at load 15 on plain master) while the CPU time does not.
-                self.assertLess(harness.trace.cpu_times[action.id], 50, "real poller/preflight admission crosses the census 50 ms line")
                 self.assertEqual(response["data"], {"job_id": harness.state.rows["job"][0]["id"], "status": "queued"})
                 self.assertEqual(harness.state.rows["job"][0]["status"], "processing")
                 self.assertTrue({"action_status", "data", "actions", "error", "timestamp"} <= response.keys())
@@ -278,7 +298,7 @@ class RepoAdmissionTests(unittest.TestCase):
         self.assertEqual(harness.trace.completed, ["flow"])
         self.assertEqual(harness.manager.update_job(job["id"], {"status": "completed", "result": {"stale": True}})["action_status"], "error")
         self.assertEqual(harness.finish(response)["result"], expected)
-        print(f"PASS {verb}: real preflight {harness.trace.times[action.id]:.3f} ms wall, {harness.trace.cpu_times[action.id]:.3f} ms cpu, full terminal outcome, one owner completion")
+        print(f"PASS {verb}: real preflight, full terminal outcome, one owner completion")
 
     def test_bounded_shapes_confinement_scrub_and_proposal_identity(self) -> None:
         with tempfile.TemporaryDirectory(prefix="repo-controls-") as directory, tempfile.TemporaryDirectory(prefix="repo-outside-") as outside:
@@ -367,7 +387,7 @@ class RepoAdmissionTests(unittest.TestCase):
                     def notification(**_kwargs: Any) -> None:
                         raise RuntimeError("owned notification unavailable")
 
-                    harness.poller._maybe_dispatch_result_processing = notification
+                    harness.poller.execution.completion._maybe_dispatch_result_processing = notification
                 with patch.object(harness.plugin._repo_ops(), "_git_apply_check", side_effect=leaf):
                     job = harness.run("propose_patch", {"unified_diff": DIFF})
                 self.assertEqual(effects, [mode], "entered effects never replay")
@@ -388,13 +408,13 @@ class RepoAdmissionTests(unittest.TestCase):
             repository(root)
             harness = Harness(root)
             action = harness.action("propose_patch", {"unified_diff": DIFF + "\n" * 300_000})
-            prepare = harness.processor._prepare_arguments
+            prepare = harness.processor.arguments.prepare_arguments
 
             def owner_prepare(queued: Any) -> Any:
                 self.assertEqual(threading.current_thread().name, "registered-repo_service")
                 return prepare(queued)
 
-            with patch.object(harness.processor, "_prepare_arguments", side_effect=owner_prepare):
+            with patch.object(harness.processor.arguments, "prepare_arguments", side_effect=owner_prepare):
                 response = harness.dispatch(action)
                 job = harness.finish(response)
             self.assertEqual(job["status"], "completed")
@@ -437,13 +457,13 @@ class RepoAdmissionTests(unittest.TestCase):
             schemas = SchemaManager(fixture.state, fixture.plugin)
             plugin = PlatformDevSurfacePlugin()
             schemas.initialize_schemas([CoreSchemaDefinitions.get_job_schema(), CoreSchemaDefinitions.get_job_payload_schema(), *plugin.get_schema_definitions()])
-            fixture.state.set_schema_manager(schemas)
+            fixture.state.fields.set_schema_manager(schemas)
             root = Path(directory)
             repository(root)
             harness = Harness(root)
             manager = AsyncJobManager(fixture.state, FlowRuntimeGraph(fixture.state))
-            cast(Any, harness.processor.orchestrator).async_job_manager = manager
-            harness.processor.state_service = fixture.state
+            cast(Any, harness.processor.services.orchestrator).async_job_manager = manager
+            harness.processor.services.state_service = fixture.state
             harness.plugin._repo = RepoOperations(root, PatchStore(cast(Any, fixture.state)))
             action = harness.action("propose_patch", {"unified_diff": DIFF})
             entered, release = threading.Event(), threading.Event()

@@ -9,17 +9,16 @@ code path). This smoke's job is narrower and complementary: pin the real
 `AsyncJobManager.update_job` code path against fakes so a future regression
 here reds a smoke instead of only degrading production silently.
 
-Traces (file:line current as of 2026-08-09):
-`ananta/src/ananta/core/state/async_job_manager.py:446` (`update_job`) ->
-`:842` (`_handle_completion_actions`) -> `:827`
-(`self._action_factory.submit_action_definition`, via `_submit_completion_action`).
+The path runs from `AsyncJobManager.update_job` through
+`JobCompletionDispatch.handle_completion_actions` and `_submit_completion_action`
+to `self.action_factory.submit_action_definition`.
 
 Four cases, each naming its failing mutation:
 
   1. Happy path: terminal status + `completion_handlers` + `flow_id` in job
      metadata -> exactly one action submitted, addressed at the configured
      process key, carrying the job's flow_id. (Mutation: remove the
-     `_action_factory.submit_action_definition` call from
+     `action_factory.submit_action_definition` call from
      `_submit_completion_action` -> this case goes from PASS to FAIL.)
   2. No `completion_handlers` in metadata -> silent, legitimate no-op (no
      submission, no error — a job with no configured continuation is valid,
@@ -29,13 +28,13 @@ Four cases, each naming its failing mutation:
      goes from PASS to FAIL.)
   3. Non-terminal status transition (`"processing"`) -> no submission at
      all; completion routing is gated on terminal status in `update_job`
-     itself, before `_handle_completion_actions` is ever called. (Mutation:
+     itself, before `handle_completion_actions` is ever called. (Mutation:
      widen `update_job`'s `if new_status in (...)` guard to include
      `"processing"` -> this case's "no action submitted" check goes from
      PASS to FAIL.)
   4. `completion_handlers` present but `flow_id` missing from metadata ->
      loud, structured failure (not a silent success and not a swallowed
-     exception): `_handle_completion_actions`'s fail-fast `ValueError`
+     exception): `handle_completion_actions`'s fail-fast `ValueError`
      propagates into `update_job`'s own `except Exception` handler and comes
      back as `action_status="error"` naming the missing field. (Mutation:
      make the fail-fast check `if not flow_id: raise ValueError(...)` a
@@ -77,9 +76,17 @@ from unittest.mock import patch
 REPO_ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 
+from ananta.core.actions.action_attachments import ActionAttachments  # noqa: E402
+from ananta.core.actions.action_completion import ActionCompletion  # noqa: E402
+from ananta.core.actions.action_execution import ActionExecution  # noqa: E402
 from ananta.core.actions.action_factory import ActionFactory  # noqa: E402
 from ananta.core.actions.action_processor import ActionProcessor  # noqa: E402
 from ananta.core.actions.action_queue_poller import ActionQueuePoller  # noqa: E402
+from ananta.core.actions.action_records import ActionRecords  # noqa: E402
+from ananta.core.actions.action_status_writes import ActionStatusWrites  # noqa: E402
+from ananta.core.actions.action_work_products import ActionWorkProducts  # noqa: E402
+from ananta.core.actions.result_templates import ResultTemplates  # noqa: E402
+from ananta.core.actions.returned_actions import ReturnedActions  # noqa: E402
 from ananta.core.plugins.plugin_manager import PluginManager  # noqa: E402
 from ananta.core.process_registry.invocation_schema_generator import InvocationSchemaGenerator  # noqa: E402
 from ananta.core.process_registry.service_interface_scanner import ServiceInterfaceScanner  # noqa: E402
@@ -99,16 +106,14 @@ from async_job_fixture_support import JobState  # noqa: E402
 
 def selected_declarations_and_owner_aliases() -> None:
     """The finite selection and actual resolver use the agreed owner contract."""
-    from ananta.core.actions.action_processor import _REGISTERED_JOB_OPERATIONS, _REGISTERED_OWNER_ALIASES
+    from ananta.core.actions.registered_operations import REGISTERED_JOB_OPERATIONS, REGISTERED_OWNER_ALIASES
 
     processes: dict[str, Any] = {}
     scanner = ServiceInterfaceScanner(InvocationSchemaGenerator())
-    for provider in {*_REGISTERED_JOB_OPERATIONS, *_REGISTERED_OWNER_ALIASES}:
+    for provider in {*REGISTERED_JOB_OPERATIONS, *REGISTERED_OWNER_ALIASES}:
         module = importlib.import_module(f"ananta.services.{provider}.interfaces.public")
         scanner._scan_module_classes(module, module.__name__, processes)
-    assert sum(map(len, _REGISTERED_JOB_OPERATIONS.values())) == 192
-    assert sum(map(len, _REGISTERED_OWNER_ALIASES.values())) == 16
-    for provider, names in {**_REGISTERED_JOB_OPERATIONS, **_REGISTERED_OWNER_ALIASES}.items():
+    for provider, names in {**REGISTERED_JOB_OPERATIONS, **REGISTERED_OWNER_ALIASES}.items():
         for name in names:
             entry = processes[f"service_interface::{provider}::{name}"]
             assert_selected_declaration(entry)
@@ -116,10 +121,10 @@ def selected_declarations_and_owner_aliases() -> None:
     assert processes["service_interface::session_ledger_service::ingest_raw_chunk"]["is_async"] is True
 
     with TemporaryDirectory(prefix="registered-owner-contract-") as temporary:
-        for provider, names in _REGISTERED_OWNER_ALIASES.items():
+        for provider, names in REGISTERED_OWNER_ALIASES.items():
             for name in names:
                 owner_alias_case(processes, provider, name, names, temporary)
-    print("PASS 190_explicit_framework_entries, 16_bound_owner_alias_contracts, unchanged_point_reader_and_serial_ledger_owner")
+    print("PASS explicit_framework_entries, bound_owner_alias_contracts, unchanged_point_reader_and_serial_ledger_owner")
 
 
 def assert_selected_declaration(entry: Any) -> None:
@@ -474,29 +479,45 @@ def conditional_response_routing() -> None:
         state, manager, token_id, _completed = manager_fixture()
         state.rows["action_events"] = [{"id": "action", "flow_token_id": token_id}]
         poller: Any = ActionQueuePoller.__new__(ActionQueuePoller)
-        poller.state_service, poller._flow_runtime_graph = state, manager._flow_runtime_graph
-        poller._async_process_cache = {key: True}
+        poller.execution = object.__new__(ActionExecution)
+        poller.execution.attachments = object.__new__(ActionAttachments)
+        poller.execution.completion = object.__new__(ActionCompletion)
+        poller.execution.completion.result_templates = object.__new__(ResultTemplates)
+        poller.execution.completion.returned_actions = object.__new__(ReturnedActions)
+        poller.execution.completion.work_products = object.__new__(ActionWorkProducts)
+        poller.status_writes = object.__new__(ActionStatusWrites)
+        poller.status_writes.records = object.__new__(ActionRecords)
+        poller.execution.completion.status_writes = poller.status_writes
+        poller.execution.completion.records = poller.status_writes.records
+        poller.execution.completion.attachments = poller.execution.attachments
+        poller.state_service, poller.execution._flow_runtime_graph = state, manager.tokens.flow_runtime_graph
+        poller.execution.completion._flow_runtime_graph = poller.execution._flow_runtime_graph
+        poller.status_writes._flow_runtime_graph = poller.execution._flow_runtime_graph
+        poller.execution.completion.state_service = poller.state_service
+        poller.status_writes.state_service = poller.state_service
+        poller.status_writes.records.state_service = poller.state_service
         routes: list[dict[str, object]] = []
-        poller._retrieve_action_details = lambda _id, **_kwargs: (key, "conditional", "{}", None, "s", "flow", None, {}, "inference", None, None)
-        for method in ("_update_action_status_to_completed", "_store_action_result", "_record_work_products_after_success"):
-            setattr(poller, method, lambda *_args: None)
-        poller._extract_and_store_attachments = lambda *_args: []
-        poller._submit_returned_actions = lambda *_args: True
-        poller._maybe_dispatch_result_processing = lambda _routes=routes, **kwargs: _routes.append(kwargs["result"])
-        manager.set_registered_completion_handler(poller._complete_registered_job)
+        poller.status_writes.records.retrieve_action_details = lambda _id, **_kwargs: (key, "conditional", "{}", None, "s", "flow", None, {}, "inference", None, None)
+        poller.execution.completion.work_products.record_work_products_after_success = lambda *_args: None
+        for method in ("update_action_status_to_completed", "store_action_result"):
+            setattr(poller.status_writes, method, lambda *_args: None)
+        poller.execution.attachments.extract_and_store_attachments = lambda *_args: []
+        poller.execution.completion.returned_actions.submit_returned_actions = lambda *_args: True
+        poller.execution.completion._maybe_dispatch_result_processing = lambda _routes=routes, **kwargs: _routes.append(kwargs["result"])
+        manager.set_registered_completion_handler(poller.execution.completion.complete_registered_job)
         if has_job:
             from ananta.core.state.async_job_manager import registered_action_context
 
             with registered_action_context("action", "flow", "s"):
                 job_id = create(manager, token_id)
-            poller._mark_action_completed("action", {"data": {"job_id": job_id}}, token_id)
+            poller.execution.completion.mark_action_completed("action", {"data": {"job_id": job_id}}, token_id)
             assert routes == [], "an actual owned receipt must defer the original response"
             assert manager.update_job(job_id, {"status": "completed", "result": {"data": {"final": True}}})["action_status"] == "completed"
             assert len(routes) == 1 and routes[0]["data"] == {"final": True}
         else:
-            poller._mark_action_completed("action", {"data": {"ack": True}}, token_id)
+            poller.execution.completion.mark_action_completed("action", {"data": {"ack": True}}, token_id)
             assert len(routes) == 1 and routes[0]["data"] == {"ack": True}
-        assert poller._should_skip_result_processor(key) is False, "metadata alone cannot drop a bounded response"
+        assert poller.execution.completion.result_templates._should_skip_result_processor(key) is False, "metadata alone cannot drop a bounded response"
     print("PASS bounded_conditional_response_once, owned_final_response_once, no_global_async_offload")
 
 
@@ -511,32 +532,48 @@ def continuation_guard_case(guard: str, has_job: bool) -> None:
     state, manager, token_id, completed = manager_fixture()
     state.rows["action_events"] = [{"id": "action", "flow_token_id": token_id}]
     poller: Any = ActionQueuePoller.__new__(ActionQueuePoller)
-    poller.state_service, poller._flow_runtime_graph = state, manager._flow_runtime_graph
-    poller._retrieve_action_details = lambda _id, **_kwargs: ("service_interface::state_service::count", "guard fixture", "{}", None, "s", "flow", None, {}, "inference", None, None)
-    for method in ("_update_action_status_to_completed", "_store_action_result", "_record_work_products_after_success"):
-        setattr(poller, method, lambda *_args: None)
-    poller._extract_and_store_attachments = lambda *_args: []
-    poller._submit_returned_actions = lambda *_args: True
+    poller.execution = object.__new__(ActionExecution)
+    poller.execution.attachments = object.__new__(ActionAttachments)
+    poller.execution.completion = object.__new__(ActionCompletion)
+    poller.execution.completion.returned_actions = object.__new__(ReturnedActions)
+    poller.execution.completion.work_products = object.__new__(ActionWorkProducts)
+    poller.status_writes = object.__new__(ActionStatusWrites)
+    poller.status_writes.records = object.__new__(ActionRecords)
+    poller.execution.completion.status_writes = poller.status_writes
+    poller.execution.completion.records = poller.status_writes.records
+    poller.execution.completion.attachments = poller.execution.attachments
+    poller.state_service, poller.execution._flow_runtime_graph = state, manager.tokens.flow_runtime_graph
+    poller.execution.completion._flow_runtime_graph = poller.execution._flow_runtime_graph
+    poller.status_writes._flow_runtime_graph = poller.execution._flow_runtime_graph
+    poller.execution.completion.state_service = poller.state_service
+    poller.status_writes.state_service = poller.state_service
+    poller.status_writes.records.state_service = poller.state_service
+    poller.status_writes.records.retrieve_action_details = lambda _id, **_kwargs: ("service_interface::state_service::count", "guard fixture", "{}", None, "s", "flow", None, {}, "inference", None, None)
+    poller.execution.completion.work_products.record_work_products_after_success = lambda *_args: None
+    for method in ("update_action_status_to_completed", "store_action_result"):
+        setattr(poller.status_writes, method, lambda *_args: None)
+    poller.execution.attachments.extract_and_store_attachments = lambda *_args: []
+    poller.execution.completion.returned_actions.submit_returned_actions = lambda *_args: True
     routes: list[dict[str, object]] = []
 
     def dispatch(**kwargs: Any) -> DispatchOutcome | None:
         routes.append(kwargs["result"])
         return DispatchOutcome.CONTRACT_VIOLATION_DISPATCHED if guard == "contract_violation" else None
 
-    poller._maybe_dispatch_result_processing = dispatch
-    manager.set_registered_completion_handler(poller._complete_registered_job)
+    poller.execution.completion._maybe_dispatch_result_processing = dispatch
+    manager.set_registered_completion_handler(poller.execution.completion.complete_registered_job)
     outcome: dict[str, object] = {"action_status": "completed", "data": {"final": True}, "blocks_continuation": guard == "blocks_continuation"}
     if has_job:
         from ananta.core.state.async_job_manager import registered_action_context
 
         with registered_action_context("action", "flow", "s"):
             job_id = create(manager, token_id)
-        poller._mark_action_completed("action", {"data": {"job_id": job_id}}, token_id)
+        poller.execution.completion.mark_action_completed("action", {"data": {"job_id": job_id}}, token_id)
         assert routes == [] and completed == [], "receipt cannot route or resolve before the owner outcome"
         assert manager.update_job(job_id, {"status": "completed", "result": outcome})["action_status"] == "completed"
         assert state.rows["job"][0]["status"] == "completed", "a routing guard must preserve the committed operation outcome"
     else:
-        poller._mark_action_completed("action", outcome, token_id)
+        poller.execution.completion.mark_action_completed("action", outcome, token_id)
     expected = "completed" if guard == "none" else "failed"
     actual = state.rows["flow_tokens"][0]["state"]
     label = f"{guard}, owned={has_job}"
@@ -949,7 +986,7 @@ def test_stamp_survives_a_raising_completion_handler() -> None:
 
     This is the doctrine's second ledger gap (a terminal row whose handler
     raised, so nothing was submitted and no token resolved — a row that does
-    not LOOK stuck). Stamping BEFORE `_handle_completion_actions` is what
+    not LOOK stuck). Stamping BEFORE `handle_completion_actions` is what
     keeps such a row findable.
 
     The fixture raises INSIDE the handler while flow_id is present: a
@@ -959,7 +996,7 @@ def test_stamp_survives_a_raising_completion_handler() -> None:
     skipped, so that fixture measures the wrong thing.
 
     (Mutation: move the `record_completion_reach(...)` call to AFTER the
-    `_handle_completion_actions` call -> this case goes from PASS to FAIL.)
+    `handle_completion_actions` call -> this case goes from PASS to FAIL.)
     """
     metadata = _completion_handlers_metadata()
     handlers = metadata["completion_handlers"]

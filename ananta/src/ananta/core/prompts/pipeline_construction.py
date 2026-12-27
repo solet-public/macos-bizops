@@ -73,24 +73,19 @@ def build_pipeline_dependencies(
     prompts_dir = Path(app_home) / "config" / "prompts"
     if not prompts_dir.exists():
         raise FrameworkError(f"prompts_dir not found: {prompts_dir}")
-    guidance_dir = (
-        Path(app_home).parent / "knowledge_bases"
-        / _GUIDANCE_KB_NAME / _GUIDANCE_EXAMPLES_SUBDIR
-    )
+    guidance_dir = Path(app_home).parent / "knowledge_bases" / _GUIDANCE_KB_NAME / _GUIDANCE_EXAMPLES_SUBDIR
 
     # FormatStage
     format_stage = FormatStage(prompts_dir)
 
     # ContextStage
     content_storage = ctx_mgmt.content_storage if ctx_mgmt else None
-    playbook_reader = _build_playbook_reader(orchestrator)
     context_stage = ContextStage(
         PromptContextBuilder(memory_svc),
         context_management_service=ctx_mgmt,
         content_storage=content_storage,
         context_config=context_config,
         memory_service=memory_svc,
-        playbook_section_reader=playbook_reader,
     )
 
     # Catalog adapter
@@ -137,36 +132,6 @@ def _resolve_context_management(
     return svc if isinstance(svc, ContextManagementService) else None
 
 
-def _build_playbook_reader(
-    orchestrator: object,
-) -> Any:
-    """Build playbook section reader from plan lifecycle service."""
-    from ananta.core.orchestration.service_bindings import ServiceName
-
-    get_svc = getattr(orchestrator, "get_service", None)
-    if not callable(get_svc):
-        return None
-    svc = get_svc(ServiceName.PLAN_LIFECYCLE_SERVICE)
-    if not svc:
-        return None
-    get_section = getattr(svc, "get_playbook_section", None)
-    if not callable(get_section):
-        return None
-
-    def reader(playbook_id: str, section_id: str) -> str:
-        result = get_section(playbook_id, section_id)
-        if not isinstance(result, dict):
-            msg = f"get_playbook_section returned non-dict: {type(result)}"
-            raise ValueError(msg)
-        content = result.get("content", "")
-        if not isinstance(content, str) or not content:
-            msg = f"Playbook section empty: {playbook_id}/{section_id}"
-            raise ValueError(msg)
-        return content
-
-    return reader
-
-
 class _CatalogAdapter:
     """CatalogDataSource using discovery service directly."""
 
@@ -183,11 +148,13 @@ class _CatalogAdapter:
         for key, data in all_procs.items():
             parts = key.split("::")
             if len(parts) >= 3 and parts[0] == "plugin" and parts[2] == "post_message":
-                io.append({
-                    "process_key": key,
-                    "description": data.get("description", ""),
-                    "invocation_schema": data.get("invocation_schema", {}),
-                })
+                io.append(
+                    {
+                        "process_key": key,
+                        "description": data.get("description", ""),
+                        "invocation_schema": data.get("invocation_schema", {}),
+                    }
+                )
         io.sort(key=lambda p: str(p.get("process_key", "")))
         return io
 
@@ -216,7 +183,8 @@ class _ProcessArgAdapter:
         self._discovery = discovery
 
     def get_arg_properties(
-        self, process_key: str,
+        self,
+        process_key: str,
     ) -> dict[str, dict[str, object]]:
         from ananta.core.prompts.decode.action_schema import (
             extract_invocation_arg_properties,
@@ -266,7 +234,9 @@ class _PlanAdvancerAdapter:
         self._svc = plan_svc
 
     def advance_current_plan_step(
-        self, *, session_id: str,
+        self,
+        *,
+        session_id: str,
     ) -> dict[str, Any] | None:
         if self._svc is None:
             raise RuntimeError("Plan lifecycle service unavailable")

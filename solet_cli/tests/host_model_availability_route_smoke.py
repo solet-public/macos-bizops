@@ -7,8 +7,8 @@ measurement replaced by a fixed reading:
   and not Apple Foundation Models, exactly as a Mac below macOS 27 is, and the
   withheld option says it is the model, not the macOS version;
 * T2: an available model keeps the Apple route;
-* T3: an unmeasurable model withholds neither Apple option: every inference
-  option is offered, none is preselected, one advisory says so, and nothing
+* T3: an unmeasurable model withholds neither Apple option: both routes are
+  offered, none is preselected, one advisory says so, and nothing
   refuses (rul_becb4bed); a recorded llama.cpp answer is accepted;
 * T4 and T5: the reader turns each answer of the bounded Swift probe into that
   fact, a probe that cannot run gives unknown, and it is read only where the
@@ -153,7 +153,8 @@ class HostModelAvailabilityRouteSmoke(unittest.TestCase):
         with self.assertLogs(_LOGGER, level="WARNING") as logged:
             bound = _bound(self.bundle, HostPlatform("27.0", "arm64"))
         offered = _supported(_decision_options(bound, _INFERENCE))
-        self.assertTrue({"apple_foundation_models", "llama_cpp", "lm_studio"} <= offered, offered)
+        self.assertTrue({"apple_foundation_models", "llama_cpp"} <= offered, offered)
+        self.assertNotIn("lm_studio", offered)
         recommended = cast(list[str], bound.decisions[_INFERENCE]["recommended_option_refs"])
         self.assertIn("apple_foundation_models", recommended)
         self.assertIn("llama_cpp", recommended)
@@ -161,7 +162,7 @@ class HostModelAvailabilityRouteSmoke(unittest.TestCase):
         advisory = logged.output[0]
         for fragment in ("unknown", "apple_fm", "all offered", "no option is preselected"):
             self.assertIn(fragment, advisory)
-        for option_id in ("apple_foundation_models", "llama_cpp", "lm_studio"):
+        for option_id in ("apple_foundation_models", "llama_cpp"):
             host_option_binding.require_host_available(bound, {_INFERENCE: option_id})
         plan = _unknown_plan(self.bundle, HostPlatform("27.0", "arm64"))
         decisions = cast(dict[str, JsonValue], plan.answers["decisions"])

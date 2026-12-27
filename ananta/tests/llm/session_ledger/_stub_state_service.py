@@ -20,8 +20,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
+from _stub_key_values import StubKeyValues
+from _stub_planted_answers import PlantedAnswers, RecordedCall
 from ananta.llm.session_ledger.schema import TABLE_SESSION
-from ananta.services.key_value_operations.value_codec import decode_value, encode_value
 
 # Naive baseline used when a smoke drives ``append_event`` without planting a
 # ``__session`` row: the migrated ``_touch_session_counters`` reads the row's
@@ -30,12 +31,6 @@ from ananta.services.key_value_operations.value_codec import decode_value, encod
 # ``max(epoch, event_at) == event_at`` so blind-append smokes keep working
 # without planting a session row, exactly as the pre-migration blind UPDATE did.
 _STUB_SESSION_EPOCH = datetime(1970, 1, 1)  # noqa: DTZ001 — naive UTC (F1 seam)
-
-
-@dataclass(slots=True)
-class RecordedCall:
-    sql: str
-    params: list[object]
 
 
 class StubTransaction:
@@ -267,7 +262,7 @@ class QueryStateCall:
 
 
 @dataclass(slots=True)
-class StubStateService:
+class StubStateService(PlantedAnswers, StubKeyValues):
     """Records calls; returns canned responses on SELECTs.
 
     Usage:
@@ -275,16 +270,7 @@ class StubStateService:
         stub.add_select_response("FROM session_ledger__source", [{"id": "src_1", ...}])
     """
 
-    calls: list[RecordedCall] = field(default_factory=list)
-    select_responses: list[tuple[str, list[dict[str, object]]]] = field(default_factory=list)
-    # Filter-aware planted responses for the typed ``query_state`` /
-    # ``query_ordered`` shims: ``(table, when, rows)`` where ``when`` is an
-    # optional ``filters -> bool`` predicate (first match wins). Lets a smoke
-    # distinguish two queries against the SAME table by their filters — e.g. the
-    # session-upsert keystone's existing-row read (source_id/external_session_id)
-    # vs its canonical resolve (canonical_external_session_id IS NULL).
-    query_responses: list[tuple[str, Any, list[dict[str, object]]]] = field(default_factory=list)
-    fetch_one_responses: list[tuple[Any, dict[str, object] | None]] = field(default_factory=list)
+    fields: StubStateService = field(init=False)
     allocated_sequence: int = 0
     upserts: list[UpsertCall] = field(default_factory=list)
     # Typed-primitive call logs (SQL-lockdown Slice 5). Both the autocommit
@@ -298,93 +284,11 @@ class StubStateService:
     acquire_leases: list[AcquireLeaseRecord] = field(default_factory=list)
     query_ordered_calls: list[QueryOrderedCall] = field(default_factory=list)
     query_state_calls: list[QueryStateCall] = field(default_factory=list)
-    # In-memory key-value store backing set_key_value/get_key_value, keyed by
-    # (namespace, key, scope). Holds the value_codec text the real store keeps, so
-    # a read returns the value as written. Backs the LED-01 Lane-1 drain cursor.
-    key_values: dict[tuple[str, str, str], object] = field(default_factory=dict)
-    _update_rows_affected: int = 1
-    _delete_rows_affected: int = 1
-    _acquire_lease_result: bool = True
-    _upsert_inserted_result: bool = True
-    # Controllable scalar for the ``max_value`` aggregate stub (append_event's
-    # ``_next_sequence`` MAX(sequence) read). None = empty set → first sequence 1.
-    _max_value_result: object | None = None
-    # Controllable scalar for the ``count`` aggregate stub (the reset verbs'
-    # null-external_id precondition guard + count_rows_per_table). Default 0 =
-    # no null-external_id events, so the reset guard passes.
-    _count_result: int = 0
-    # Matcher-keyed FAILURE injection for ``upsert_state`` (2026-08-06,
-    # session-ledger duplicate-external_id fix): distinct from
-    # ``_upsert_inserted_result``, which only models the CLEAN "conflict fired,
-    # DO NOTHING" outcome (still ``action_status: completed``). This models a
-    # genuine provider-level failure envelope (``action_status: failed``) for
-    # ONE matched record — e.g. a unique-constraint violation on a DIFFERENT,
-    # untargeted index the caller's ``ON CONFLICT`` clause doesn't cover — so a
-    # smoke can prove the repository's specific-error handling without a real
-    # Postgres connection. ``(table, when, error_message)``; first match wins.
-    upsert_failures: list[tuple[str, Any, str]] = field(default_factory=list)
+    key_values: StubStateService = field(init=False)
 
-    def add_upsert_failure(
-        self,
-        table: str,
-        when: Any,
-        error_message: str,
-    ) -> None:
-        """Queue a FAILED ``upsert_state`` envelope for the first record
-        matching ``when(record) -> bool`` on ``table``. Never fires for a
-        non-matching record — those still hit the normal
-        ``_upsert_inserted_result`` path."""
-        self.upsert_failures.append((table, when, error_message))
-
-    def _match_upsert_failure(
-        self,
-        table_name: str,
-        record: dict[str, object],
-    ) -> dict[str, Any] | None:
-        """Split out of ``upsert_state`` to keep it under the radon-cc
-        threshold — the first queued ``upsert_failures`` entry matching
-        ``table_name`` + ``when(record)``, rendered as a FAILED envelope, or
-        ``None`` if nothing matches."""
-        for fail_table, when, error_message in self.upsert_failures:
-            if fail_table != table_name:
-                continue
-            if when is None or when(record):
-                return {
-                    "action_status": "failed",
-                    "data": {},
-                    "actions": [],
-                    "error": error_message,
-                    "timestamp": "",
-                }
-        return None
-
-    def add_select_response(self, sql_fragment: str, rows: list[dict[str, object]]) -> None:
-        """Queue a canned SELECT response keyed by a substring of the SQL."""
-        self.select_responses.append((sql_fragment, list(rows)))
-
-    def add_query_response(
-        self,
-        table: str,
-        rows: list[dict[str, object]],
-        *,
-        when: Any = None,
-    ) -> None:
-        """Queue a filter-aware ``query_state`` / ``query_ordered`` response.
-
-        ``table`` is the bare table name (e.g. ``"session"``); ``when`` is an
-        optional ``filters -> bool`` predicate so a smoke can target one of two
-        queries against the same table by inspecting its filters (first match
-        wins). Checked before the substring ``select_responses``.
-        """
-        self.query_responses.append((table, when, list(rows)))
-
-    def add_fetch_one_response(
-        self,
-        matcher: Any,
-        response: dict[str, object] | None,
-    ) -> None:
-        """Queue a canned fetch_one response keyed by a (sql, params)->bool matcher."""
-        self.fetch_one_responses.append((matcher, response))
+    def __post_init__(self) -> None:
+        self.key_values = self
+        self.fields = self
 
     def execute_sql(
         self,
@@ -506,10 +410,6 @@ class StubStateService:
             "timestamp": "",
         }
 
-    def set_update_rows_affected(self, rows_affected: int) -> None:
-        """Override the rows-affected reported by ``update_state`` (CAS-miss tests)."""
-        self._update_rows_affected = rows_affected
-
     def delete_records(
         self,
         namespace: str,
@@ -542,10 +442,6 @@ class StubStateService:
             "timestamp": "",
         }
 
-    def set_delete_rows_affected(self, rows_affected: int) -> None:
-        """Override the rows-affected reported by ``delete_records``."""
-        self._delete_rows_affected = rows_affected
-
     def acquire_lease(
         self,
         namespace: str,
@@ -576,22 +472,6 @@ class StubStateService:
             "timestamp": "",
         }
 
-    def set_acquire_lease_result(self, acquired: bool) -> None:
-        """Override the verdict reported by ``acquire_lease`` (not-acquired tests)."""
-        self._acquire_lease_result = acquired
-
-    def set_upsert_inserted_result(self, inserted: bool) -> None:
-        """Override the ``inserted`` verdict reported by ``upsert_state`` DO-NOTHING.
-
-        ``False`` models the partial-unique conflict firing (Phase 1 loser),
-        so the session-upsert keystone falls through to its Phase-2 demotion.
-        """
-        self._upsert_inserted_result = inserted
-
-    def set_max_value_result(self, value: object | None) -> None:
-        """Override the scalar returned by the ``max_value`` aggregate stub."""
-        self._max_value_result = value
-
     def max_value(self, namespace: str, data: dict[str, Any]) -> dict[str, Any]:
         """Autocommit ``max_value`` aggregate stub (append_event ``_next_sequence``).
 
@@ -607,10 +487,6 @@ class StubStateService:
             "error": None,
             "timestamp": "",
         }
-
-    def set_count_result(self, value: int) -> None:
-        """Override the scalar returned by the ``count`` aggregate stub."""
-        self._count_result = value
 
     def count(self, namespace: str, data: dict[str, Any]) -> dict[str, Any]:
         """Autocommit ``count`` aggregate stub (reset verbs' null-external_id guard).
@@ -687,102 +563,10 @@ class StubStateService:
             filters if isinstance(filters, dict) else None,
         )
 
-    def set_key_value(
-        self,
-        namespace: str,
-        key: str,
-        value: object,
-        scope: str = "GLOBAL",
-        ttl: int | None = None,
-    ) -> dict[str, Any]:
-        """In-memory KV write; mirrors the state-interface envelope shape."""
-        del ttl
-        try:
-            encoded = encode_value(value)
-        except (TypeError, ValueError) as error:
-            return {
-                "action_status": "failed",
-                "data": {},
-                "actions": [],
-                "error": {"code": "kv.set_failed", "message": str(error)},
-                "timestamp": "",
-            }
-        self.key_values[(namespace, key, scope)] = encoded
-        return {
-            "action_status": "completed",
-            "data": {},
-            "actions": [],
-            "error": None,
-            "timestamp": "",
-        }
-
-    def get_key_value(
-        self,
-        namespace: str,
-        key: str,
-        scope: str = "GLOBAL",
-    ) -> dict[str, Any]:
-        """In-memory KV read; absent key → ``value`` None and ``found`` False, as the real store answers."""
-        stored = self.key_values.get((namespace, key, scope))
-        # A smoke may plant a row straight into ``key_values``; text is decoded as the
-        # real store decodes it, anything else is returned as planted.
-        value = decode_value(stored) if isinstance(stored, str) else stored
-        return {
-            "action_status": "completed",
-            "data": {"namespace": namespace, "key": key, "scope": scope, "value": value, "found": stored is not None},
-            "actions": [],
-            "error": None,
-            "timestamp": "",
-        }
-
-    def delete_key_value(self, namespace: str, key: str, scope: str = "GLOBAL") -> dict[str, Any]:
-        """Retire derived checkpoint state using the existing KV contract."""
-        self.key_values.pop((namespace, key, scope), None)
-        return {"action_status": "completed", "data": {}, "actions": [], "error": None, "timestamp": ""}
-
-    def _planted_records(
-        self,
-        namespace: str,
-        table: object,
-        filters: dict[str, object] | None = None,
-    ) -> dict[str, Any]:
-        return {
-            "action_status": "completed",
-            "data": {"records": self._planted_rows(namespace, table, filters)},
-            "actions": [],
-            "error": None,
-            "timestamp": "",
-        }
-
-    def _planted_rows(
-        self,
-        namespace: str,
-        table: object,
-        filters: dict[str, object] | None = None,
-    ) -> list[dict[str, object]]:
-        """Return planted rows for ``namespace__table`` (the raw list, no envelope).
-
-        Shared by the autocommit ``query_state`` / ``query_ordered`` envelope
-        shims AND the typed ``StubTransaction.query_state`` (which returns the
-        list directly). Records the access so call-count assertions still work.
-        Filter-aware ``query_responses`` (matched on bare table + an optional
-        ``filters`` predicate) take precedence over the substring
-        ``select_responses``.
-        """
-        needle = f"{namespace}__{table}"
-        self.calls.append(RecordedCall(sql=f"query {needle}", params=[]))
-        for resp_table, when, rows in self.query_responses:
-            if resp_table == table and (when is None or when(filters or {})):
-                return list(rows)
-        for fragment, rows in self.select_responses:
-            if needle in fragment:
-                return list(rows)
-        return []
-
     def prepare_record(self, namespace: str, table_name: str, record: dict[str, object]) -> dict[str, object]:
         """Copy ``record`` and populate standard fields as ``StateService`` does.
 
-        Mirrors ``StateService.prepare_record`` (namespace default, ``name`` from
+        Mirrors ``RecordFields.prepare_record`` (namespace default, ``name`` from
         ``id``, ``created_by``/``updated_by`` only when the key is absent). The
         stub holds no schema registry, so it cannot generate an id: a missing or
         ``None`` id raises, and every transactional caller supplies one.

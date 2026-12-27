@@ -2,7 +2,7 @@
 """Smoke test: the session-ledger lookups have a declared index they can use.
 
 Static query-shape check (no database, no statement counts). It reads the
-DECLARED schema and asserts that the two hot lookups are backed by an index
+DECLARED schema and asserts that hot lookups are backed by an index
 whose leading columns match the lookup's equality filters:
 
 * T1 — cursor lookup. ``read_cursor`` (polling_driver.py, filters on
@@ -16,6 +16,8 @@ whose leading columns match the lookup's equality filters:
   with exactly the columns (source_id, status, finished_at) must exist.
 * T2 — guard. The two partial unique cursor indexes stay declared unchanged,
   so the one-cursor-per-scope integrity guard is not weakened.
+* Session identity lookups use a plain external-ID/vendor index and a
+  non-null vendor-label index.
 
 Run:
     .venv/bin/python3 ananta/tests/llm/session_ledger/ledger_lookup_index_shape_smoke.py
@@ -31,6 +33,7 @@ sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 
 from ananta.llm.session_ledger.schema import (  # noqa: E402
     TABLE_IMPORT_BATCH,
+    TABLE_SESSION,
     TABLE_SOURCE_CURSOR,
     get_session_ledger_schema,
 )
@@ -96,11 +99,26 @@ def test_partial_unique_cursor_indexes_unchanged() -> None:
     )
 
 
+def test_session_identity_lookup_indexes() -> None:
+    indexes = get_session_ledger_schema().tables[TABLE_SESSION].indexes
+    external = _index_named(indexes, "idx_session_external_id_vendor")
+    label = _index_named(indexes, "idx_session_vendor_session_label")
+    _check(
+        external is not None and list(external.columns) == ["external_session_id", "vendor"] and external.where is None and not external.unique,
+        "session has a plain index on exactly (external_session_id, vendor)",
+    )
+    _check(
+        label is not None and list(label.columns) == ["vendor_session_label"] and label.where == "vendor_session_label IS NOT NULL" and not label.unique,
+        "session has a non-null index on exactly (vendor_session_label)",
+    )
+
+
 def main() -> int:
     print("=== session_ledger ledger_lookup_index_shape_smoke ===")
     test_cursor_lookup_has_non_partial_index()
     test_last_poll_read_has_exact_index()
     test_partial_unique_cursor_indexes_unchanged()
+    test_session_identity_lookup_indexes()
     print(f"\n{_passed} passed, {len(_failed)} failed")
     if _failed:
         for label in _failed:

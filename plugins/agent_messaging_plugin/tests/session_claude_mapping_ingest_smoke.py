@@ -12,7 +12,7 @@ safely re-ingested next drain WITHOUT duplicating the row (idempotent
 upsert on the filename's own conflict triple); and — the "wired consumer"
 proof this plugin's own convention requires (mirrors
 host_adapter_liveness_smoke.py's ``test_a_real_consumer_is_wired_to_the_interface``)
-— the REAL ``AgentMessagingPlugin._run_session_lifecycle_sweep`` genuinely
+— the REAL ``plugin_startup._run_session_lifecycle_sweep`` genuinely
 reaches this drain, not just that the function exists unwired.
 
 Also asserts the sweep riders no longer run a hook-absence check: a hookless
@@ -45,9 +45,11 @@ if TYPE_CHECKING:
 
 from _real_state_fake import RealShapeState  # noqa: E402
 
-from agent_messaging_plugin import plugin as plugin_module  # noqa: E402
-from agent_messaging_plugin import session_claude_mapping_ingest  # noqa: E402
-from agent_messaging_plugin.plugin import AgentMessagingPlugin  # noqa: E402
+from agent_messaging_plugin import (  # noqa: E402
+    plugin_startup,
+    session_claude_mapping_ingest,
+    session_spawn_params,
+)
 from agent_messaging_plugin.schema import (  # noqa: E402
     LIFECYCLE_LIVE,
     LIFECYCLE_SPAWNING,
@@ -424,7 +426,7 @@ def test_sweep_riders_do_not_check_hook_absence() -> None:
     )
     records, original = _capture_warnings()
     try:
-        plugin_module._run_session_claude_mapping_riders(state)  # noqa: SLF001
+        session_spawn_params._run_session_claude_mapping_riders(state)  # noqa: SLF001
     finally:
         session_claude_mapping_ingest.logger.warning = original
     _check(records == [], "the riders log no hook-absence warning")
@@ -611,7 +613,7 @@ def test_full_drain_pipeline_fires_the_cross_check() -> None:
 
 def test_sweep_tick_wiring_reaches_the_real_drain() -> None:
     """The 'wired consumer' proof: drives the REAL
-    ``AgentMessagingPlugin._run_session_lifecycle_sweep`` against a
+    ``plugin_startup._run_session_lifecycle_sweep`` against a
     duck-typed self (peer_registry/bridge_manager both None, mirroring an
     early-boot tick) and confirms a spool file placed under the declared
     env var is genuinely ingested and deleted BY THE SWEEP TICK ITSELF --
@@ -630,10 +632,10 @@ def test_sweep_tick_wiring_reaches_the_real_drain() -> None:
             _get_state_service=lambda: state,
             _peer_registry=None,
             _bridge_manager=None,
-            _session_role_claim_pruner=None,
+            _servers=SimpleNamespace(session_role_claim_pruner=None),
         )
         try:
-            AgentMessagingPlugin._run_session_lifecycle_sweep(cast("Any", fake_self))  # noqa: SLF001
+            plugin_startup._run_session_lifecycle_sweep(fake_self._get_state_service, lambda: (fake_self._peer_registry, fake_self._bridge_manager), cast("Any", getattr(fake_self, "_servers", None)), session_spawn_params._run_session_claude_mapping_riders)
         finally:
             os.environ.pop(_SPOOL_ENV, None)
         _check(

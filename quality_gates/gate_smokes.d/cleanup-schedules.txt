@@ -1,0 +1,2 @@
+# A solet asks for its clean-up schedules at its start, whatever its start file holds; offline.
+ananta/tests/core/actions/cleanup_schedules_start_smoke.py

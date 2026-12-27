@@ -60,14 +60,24 @@ def _is_faint_suggestion_row(raw_line: str, signature: str) -> bool:
     return bool(text_faint) and all(text_faint)
 
 
+def composer_row_index(lines: Sequence[str], signature: str) -> int | None:
+    """The index of the composer row of a captured pane, or ``None`` when no row starts with ``signature``.
+
+    The composer is the LAST row whose SGR-stripped text starts with ``signature``: it sits below the
+    transcript echoes of earlier prompts, so an earlier glyph row never decides."""
+    for index in range(len(lines) - 1, -1, -1):
+        if _SGR_RE.sub("", lines[index].replace("\x00", "")).strip().startswith(signature):
+            return index
+    return None
+
+
 def faint_suggestion_row(lines: Sequence[str], signature: str) -> str | None:
     """The composer row of a captured pane when it shows a prompt suggestion, else ``None``.
 
-    The composer is the LAST row whose SGR-stripped text starts with ``signature``: it sits below the
-    transcript echoes of earlier prompts, so an earlier glyph row never decides. It is a suggestion only
-    when every non-blank character after the glyph is faint; a normal-colour, mixed or unknown shape is
-    not, and the caller leaves that composer occupied."""
-    glyph_rows = [line for line in lines if _SGR_RE.sub("", line.replace("\x00", "")).strip().startswith(signature)]
-    if glyph_rows and _is_faint_suggestion_row(glyph_rows[-1], signature):
-        return glyph_rows[-1]
+    Only the composer row (:func:`composer_row_index`) is read. It is a suggestion only when every
+    non-blank character after the glyph is faint; a normal-colour, mixed or unknown shape is not, and
+    the caller leaves that composer occupied."""
+    index = composer_row_index(lines, signature)
+    if index is not None and _is_faint_suggestion_row(lines[index], signature):
+        return lines[index]
     return None

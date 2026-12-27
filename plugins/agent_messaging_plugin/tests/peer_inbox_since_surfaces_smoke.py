@@ -105,10 +105,10 @@ def test_cov_surfaces() -> None:
         return cast("dict[str, Any]", client.get(path.replace("agc-stdio", bridge_id)).json())
 
     try:
-        with patch.object(forwarder, "_get", route_get):
+        with patch.object(forwarder._transport, "get", route_get):
             stdio = asyncio.run(stdio_bridge._tool_peer_inbox(forwarder, args))  # noqa: SLF001
     finally:
-        asyncio.run(forwarder._client.aclose())  # noqa: SLF001
+        asyncio.run(forwarder._transport.client.aclose())  # noqa: SLF001
     stdio_page = stdio
     for page in (process, route, stream, stdio_page):
         _cov_page(page)
@@ -136,7 +136,7 @@ def test_cov_roles() -> None:
     normal = _call(plugin, limit=50)["data"]
     _cov_page(normal)
     _check(normal["read_coverage"]["role"]["role_floor_applied"] is True, "cov: normal role floor explicit")
-    with patch.object(plugin._service, "_enumerate_held_roles", side_effect=ValueError("cov-role-fault")):  # noqa: SLF001
+    with patch.object(plugin._service.role_rows, "enumerate_held_roles", side_effect=ValueError("cov-role-fault")):  # noqa: SLF001
         failed = _call(plugin, observer=True)["data"]
     role = failed["read_coverage"]["role"]
     _check(role["status"] == "error" and role["count"] is None and role["exhausted"] is None, "cov: role fault unknown not empty")
@@ -145,6 +145,7 @@ def test_cov_roles() -> None:
 def _route_client(state: RealShapeState) -> tuple[TestClient, str]:
     plugin = _plugin(state)
     registry = plugin._peer_registry  # noqa: SLF001
+    assert registry is not None
     manager = BridgeSessionManager(
         session_id_factory=lambda _n: "ags-since",
         idle_timeout_s=3600,
@@ -224,7 +225,7 @@ def _streamable_call(state: RealShapeState, arguments: dict[str, Any]) -> Any:
     )
     context = DispatchContext(
         bridge_manager=cast(Any, object()),
-        peer_registry=plugin._peer_registry,  # noqa: SLF001
+        peer_registry=cast(Any, plugin._peer_registry),  # noqa: SLF001
         platform_surface=cast(Any, object()),
         agent_messaging_service=cast(Any, plugin._service),  # noqa: SLF001
         state_service=cast(StateManagementInterface, state),
@@ -330,7 +331,7 @@ def test_invalid_since_cursor_is_rejected_on_every_surface() -> None:
             _check(False, f"streamable: {label} is rejected")
 
         try:
-            plugin._service.peer_inbox(  # noqa: SLF001
+            cast(Any, plugin._service).peer_inbox(  # noqa: SLF001
                 PeerInboxRequest(
                     recipient_agent_id=_AGENT_ID,
                     recipient_agent_instance_id=_INSTANCE_ID,
@@ -386,7 +387,8 @@ class _CapturingForwarder(Forwarder):
             parent_pid=123,
             provides_inference=False,
         )
-        self._bridge_id = "agc-stdio"
+        self._transport.bridge_id = "agc-stdio"
+        self._transport.get = self._get  # type: ignore[method-assign]
         self.requested_path = ""
 
     async def _get(self, path: str) -> dict[str, Any]:
@@ -399,7 +401,7 @@ def test_stdio_bridge_forwards_since() -> None:
     try:
         asyncio.run(stdio_bridge._tool_peer_inbox(forwarder, {"since": _at(2), "limit": 5}))  # noqa: SLF001
     finally:
-        asyncio.run(forwarder._client.aclose())  # noqa: SLF001
+        asyncio.run(forwarder._transport.client.aclose())  # noqa: SLF001
     _check(
         "since=" in forwarder.requested_path and "after=" not in forwarder.requested_path,
         "stdio bridge: the since argument reaches the /peer/inbox query",
@@ -413,7 +415,7 @@ def test_stdio_bridge_forwards_since() -> None:
             ),
         )
     finally:
-        asyncio.run(forwarder._client.aclose())  # noqa: SLF001
+        asyncio.run(forwarder._transport.client.aclose())  # noqa: SLF001
     _check(
         "since_cursor=opaque-token" in forwarder.requested_path,
         "stdio bridge: the opaque continuation reaches the /peer/inbox query",

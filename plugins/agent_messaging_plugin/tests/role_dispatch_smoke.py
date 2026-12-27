@@ -84,7 +84,7 @@ def _check(condition: object, label: str) -> None:
 class _FakeService:
     def __init__(self) -> None:
         self.persisted: list[dict[str, Any]] = []
-        self.delivered: list[str] = []
+        self.role_delivery = self
 
     def persist_role_message(self, **kwargs: Any) -> RoleMessagePersisted:
         self.persisted.append(kwargs)
@@ -92,9 +92,6 @@ class _FakeService:
             message_id=str(kwargs["message_id"]),
             created_at=_ROW_CREATED_AT,
         )
-
-    def mark_delivered(self, *, external_id: str) -> None:
-        self.delivered.append(external_id)
 
 
 def _binding(*, stale: bool = False) -> BridgeBinding:
@@ -171,7 +168,6 @@ class _StaleBridge:
 
 
 class _FakeBridgeManager:
-
     # WS-2a W3: the dispatch liveness gate reads this off its bridge_manager
     # collaborator. A fake that omits it is not standing in for the real
     # manager — and a defensive getattr in the production path would hide
@@ -179,6 +175,7 @@ class _FakeBridgeManager:
     @property
     def binding_liveness_window_s(self) -> int:
         return DEFAULT_BINDING_LIVENESS_WINDOW_S
+
     def __init__(self) -> None:
         self.events: list[tuple[str, str, str, dict[str, object]]] = []
 
@@ -186,7 +183,11 @@ class _FakeBridgeManager:
         return _StaleBridge() if bridge_id == "agc-stale" else _LiveBridge()
 
     def append_event(
-        self, bridge_id: str, event: str, prose: str, meta: dict[str, object],
+        self,
+        bridge_id: str,
+        event: str,
+        prose: str,
+        meta: dict[str, object],
     ) -> None:
         self.events.append((bridge_id, event, prose, meta))
 
@@ -265,7 +266,10 @@ def test_stale_binding_degrades_to_replay() -> None:
     binding_is_live generalization would instead report a false-positive
     queued_notification/queued_wake against a queue nobody will ever drain."""
     outcome, service, manager = _dispatch(
-        text="IMPORTANT: ping", online=True, adapter=None, stale=True,
+        text="IMPORTANT: ping",
+        online=True,
+        adapter=None,
+        stale=True,
     )
     _check(
         outcome.delivery == DELIVERY_QUEUED_FOR_REPLAY,
@@ -276,14 +280,16 @@ def test_stale_binding_degrades_to_replay() -> None:
         "persist-first: envelope persisted BEFORE the liveness check",
     )
     _check(
-        not service.delivered and not manager.events,
-        "stale → delivered NOT flipped, nothing emitted to the dead bridge",
+        not manager.events,
+        "stale → nothing emitted to the dead bridge",
     )
 
 
 def test_important_offline_queues() -> None:
     outcome, service, manager = _dispatch(
-        text="IMPORTANT: ping", online=False, adapter=None,
+        text="IMPORTANT: ping",
+        online=False,
+        adapter=None,
     )
     _check(
         outcome.delivery == DELIVERY_QUEUED_FOR_REPLAY,
@@ -294,8 +300,8 @@ def test_important_offline_queues() -> None:
         "persist-first: envelope persisted (important=True) BEFORE resolve",
     )
     _check(
-        not service.delivered and not manager.events,
-        "offline → delivered NOT flipped, nothing emitted",
+        not manager.events,
+        "offline → nothing emitted",
     )
 
 
@@ -328,8 +334,10 @@ def test_role_send_reaches_watcher_via_stable_session_fallback() -> None:
 
 
 def test_important_live_channel_event() -> None:
-    outcome, service, manager = _dispatch(
-        text="IMPORTANT: ping", online=True, adapter=None,
+    outcome, _, manager = _dispatch(
+        text="IMPORTANT: ping",
+        online=True,
+        adapter=None,
     )
     _check(
         outcome.delivery == DELIVERY_QUEUED_NOTIFICATION,
@@ -340,18 +348,12 @@ def test_important_live_channel_event() -> None:
     # the holder's forwarder confirms emission via POST /peer/delivered. So a
     # reconnect before the forwarder drains /events leaves delivered=false and
     # the repair drain re-delivers (no queued_notification-path strand).
-    _check(
-        service.delivered == [],
-        "queued_notification does NOT flip delivered at send (forwarder is sole authority)",
-    )
     # The queued channel event MUST carry the Control #5 role-delivery meta keys
     # so the holder's forwarder can recognise the role delivery and POST the
     # /peer/delivered confirmation with the right external_id.
     _, _, _, meta = manager.events[0]
     _check(
-        meta.get("recipient_kind") == "role"
-        and meta.get("recipient_key") == "Architect"
-        and meta.get("delivery_external_id") == "role:Architect:arm-test",
+        meta.get("recipient_kind") == "role" and meta.get("recipient_key") == "Architect" and meta.get("delivery_external_id") == "role:Architect:arm-test",
         "queued_notification event carries recipient_kind/recipient_key/delivery_external_id",
     )
     # (A) server half: the PERSISTED ROW's created_at rides the wire, so the
@@ -367,8 +369,10 @@ def test_important_live_channel_event() -> None:
 
 def test_important_native_wake() -> None:
     adapter = _WakeAdapter()
-    outcome, service, manager = _dispatch(
-        text="IMPORTANT: ping", online=True, adapter=adapter,
+    outcome, _, manager = _dispatch(
+        text="IMPORTANT: ping",
+        online=True,
+        adapter=adapter,
     )
     _check(
         outcome.delivery == DELIVERY_QUEUED_WAKE,
@@ -379,16 +383,14 @@ def test_important_native_wake() -> None:
     # same append_event bridge queue — so it does NOT flip at send either; the
     # holder's forwarder /peer/delivered is the SOLE authority for both paths.
     _check(
-        not service.delivered and not manager.events,
-        "native wake does NOT flip at send (forwarder is sole authority); no channel event",
+        not manager.events,
+        "native wake emits no channel event",
     )
     # The wake MUST carry the Control #5 role keys (delivery_meta) so the
     # holder's forwarder recognises the role delivery on /events and confirms it.
     wake_meta = adapter.calls[0].get("delivery_meta") or {}
     _check(
-        wake_meta.get("recipient_kind") == "role"
-        and wake_meta.get("recipient_key") == "Architect"
-        and wake_meta.get("delivery_external_id") == "role:Architect:arm-test",
+        wake_meta.get("recipient_kind") == "role" and wake_meta.get("recipient_key") == "Architect" and wake_meta.get("delivery_external_id") == "role:Architect:arm-test",
         "native wake carries the role keys (delivery_meta) for forwarder confirmation",
     )
     # (A) server half, BOTH transports. The native wake is the same bridge

@@ -49,7 +49,10 @@ _PICKUP_INDEXES = (
     ("idx_delivery_pickup_session_pending", ("recipient_session", "pending"), "agent_messaging_plugin__delivery_pickup__idx_delivery__2396ac4e"),
     ("idx_delivery_pickup_role_pending", ("role_name", "pending"), "agent_messaging_plugin__delivery_pickup__idx_delivery__4e91f767"),
 )
-_SESSION_INDEXES = (("idx_managed_session_agent_session", ("agent_session_id",), "agent_messaging_plugin__managed_session__idx_managed_s_4f8ab677"),)
+_SESSION_INDEXES = (
+    ("idx_managed_session_agent_session", ("agent_session_id",), "agent_messaging_plugin__managed_session__idx_managed_s_4f8ab677"),
+    ("idx_managed_session_label_created", ("label", "created_at", "id"), "agent_messaging_plugin__managed_session__idx_managed_s_03250ea5"),
+)
 _RENDERED_INDEX = re.compile(r'^CREATE INDEX IF NOT EXISTS "([^"]+)" ON "public"\."([^"]+)" \((.+)\)$')
 
 _QUERY_SHAPES = (
@@ -60,6 +63,7 @@ _QUERY_SHAPES = (
     ("session pickup", TABLE_DELIVERY_PICKUP, ("recipient_session", "pending"), "created_at"),
     ("role pickup", TABLE_DELIVERY_PICKUP, ("role_name", "pending"), "created_at"),
     ("schedule target status", TABLE_MANAGED_SESSION, ("agent_session_id", "is_deleted"), "created_at"),
+    ("managed session by label", TABLE_MANAGED_SESSION, ("label", "is_deleted"), "created_at"),
     ("session transition", TABLE_SESSION_TRANSITION, ("agent_instance_id",), "occurred_at"),
     ("session context history", TABLE_SESSION_CONTEXT_STATUS_HISTORY, ("agent_instance_id",), "recorded_at"),
 )

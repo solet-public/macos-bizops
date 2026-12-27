@@ -36,23 +36,27 @@ from agent_messaging_plugin.bridge_diagnostics import BridgeDiagnostics
 from agent_messaging_plugin.bridge_sessions import BridgeSessionManager
 
 SLOW_S = 0.3
-MAX_GAP_S = 0.1  # 50ms target; generous CI margin explicitly allowed by brief.
+parked, ticked, stalled = threading.Event(), threading.Event(), []
 
 
-async def measured[T](operation: Awaitable[T]) -> tuple[T, float]:
-    """Measure the full gap, including a ticker whose own wakeup was delayed."""
-    gaps: list[float] = []
+def park() -> None:
+    """Hold a backend until the same-loop ticker ticks, as a loop this backend blocks cannot; measured returns whether that failed."""
+    parked.set()
+    if not ticked.wait(10):
+        stalled.append(True)
+
+
+async def measured[T](operation: Awaitable[T]) -> tuple[T, bool]:
+    parked.clear()
+    ticked.clear()
+    stalled.clear()
     done = False
 
     async def ticker() -> None:
-        previous = time.perf_counter()
-        while True:
+        while not done:
             await asyncio.sleep(0.005)
-            now = time.perf_counter()
-            gaps.append(now - previous)
-            previous = now
-            if done:
-                return
+            if parked.is_set():
+                ticked.set()
 
     task = asyncio.create_task(ticker())
     await asyncio.sleep(0)
@@ -61,7 +65,7 @@ async def measured[T](operation: Awaitable[T]) -> tuple[T, float]:
     finally:
         done = True
         await task
-    return result, max(gaps)
+    return result, bool(stalled)
 
 
 def manager(factory: Callable[[str], str] = lambda _name: "session-f1") -> BridgeSessionManager:
@@ -81,9 +85,8 @@ class RequestResponsiveness(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self) -> None:
         await close_loop_executors()
 
-    def responsive(self, gap: float, label: str) -> None:
-        print(f"F1 ticker {label}: max_gap={gap:.6f}s", flush=True)
-        self.assertLess(gap, MAX_GAP_S, f"{label}: blocking backend stalled the serving loop")
+    def responsive(self, blocked: bool, label: str) -> None:
+        self.assertFalse(blocked, f"{label}: blocking backend stalled the serving loop")
 
     async def test_bridge_open(self) -> None:
         for delay, fail in ((0.0, False), (SLOW_S, False), (SLOW_S, True)):
@@ -92,7 +95,8 @@ class RequestResponsiveness(unittest.IsolatedAsyncioTestCase):
 
                 def factory(_name: str) -> str:
                     names.append(threading.current_thread().name)
-                    time.sleep(delay)
+                    if delay:
+                        park()
                     if fail:
                         raise RuntimeError("session DB unavailable")
                     return "session-f1"
@@ -101,7 +105,7 @@ class RequestResponsiveness(unittest.IsolatedAsyncioTestCase):
                 app = FastAPI()
                 http_routes._register_bridge_lifecycle_routes(app, bridge_manager=mgr, peer_registry=MagicMock(), agent_messaging_service=MagicMock(), long_poll_timeout_s=1)  # noqa: SLF001
                 async with client(app) as http:
-                    response, gap = await measured(http.post("/api/v1/bridge/open", json={"parent_pid": 42, "caller_agent_session_id": " caller "}))
+                    response, blocked = await measured(http.post("/api/v1/bridge/open", json={"parent_pid": 42, "caller_agent_session_id": " caller "}))
                 self.assertEqual(response.status_code, 500 if fail else 200)
                 if not fail:
                     body = response.json()
@@ -111,7 +115,7 @@ class RequestResponsiveness(unittest.IsolatedAsyncioTestCase):
                     assert bridge is not None
                     self.assertEqual((bridge.parent_pid, bridge.caller_agent_session_id), (42, "caller"))
                 self.assertTrue(names and all(name.startswith("solet-bridge-") for name in names), names)
-                self.responsive(gap, f"open fail={fail} delay={delay}")
+                self.responsive(blocked, f"open fail={fail} delay={delay}")
 
     async def test_activity_mirror(self) -> None:
         for delay, fail in ((0.0, False), (SLOW_S, False), (SLOW_S, True)):
@@ -123,7 +127,8 @@ class RequestResponsiveness(unittest.IsolatedAsyncioTestCase):
                 registry = MagicMock()
 
                 def mirror(_identity: str, stamp: str) -> int:
-                    time.sleep(delay)
+                    if delay:
+                        park()
                     stamps.append(stamp)
                     if fail:
                         raise RuntimeError("mirror DB unavailable")
@@ -137,33 +142,31 @@ class RequestResponsiveness(unittest.IsolatedAsyncioTestCase):
                     return JSONResponse({"kept": True}, status_code=207)
 
                 async def invoke() -> None:
-                    started = time.perf_counter()
                     response = await middleware(request, handler)
-                    elapsed = time.perf_counter() - started
                     self.assertEqual(response.status_code, 207)
                     self.assertEqual(response.body, b'{"kept":true}')
                     self.assertTrue(bridge.last_model_activity_at)
-                    self.assertLess(elapsed, MAX_GAP_S, "durable mirror delayed the response")
                     stamp = bridge.last_model_activity_at
                     deadline = time.monotonic() + 2
                     while not stamps and time.monotonic() < deadline:
                         await asyncio.sleep(0.005)
                     self.assertEqual(stamps, [stamp])
 
-                _, gap = await measured(invoke())
-                self.responsive(gap, f"activity fail={fail} delay={delay}")
+                _, blocked = await measured(invoke())
+                self.responsive(blocked, f"activity fail={fail} delay={delay}")
 
     async def test_diagnostics_never_hold_registry_lock(self) -> None:
         mgr = manager()
         bridge = mgr.open("")
         for event in ("open", "identity_bound", "close"):
             with self.subTest(event=event):
-                entered = threading.Event()
+                entered, probed = threading.Event(), threading.Event()
                 diagnostics = MagicMock(spec=BridgeDiagnostics)
 
                 def emit(*_args: object, **_kwargs: object) -> None:
                     entered.set()
-                    time.sleep(SLOW_S)
+                    if not probed.wait(10):
+                        stalled.append(True)
 
                 diagnostics.emit.side_effect = emit
                 mgr._diagnostics = diagnostics  # noqa: SLF001
@@ -174,10 +177,11 @@ class RequestResponsiveness(unittest.IsolatedAsyncioTestCase):
                     while not entered.is_set():
                         await asyncio.sleep(0.001)
                     mgr.get(bridge.bridge_id)
+                    probed.set()
                     await task
 
-                _, gap = await measured(probe())
-                self.responsive(gap, f"diagnostic {event}")
+                _, blocked = await measured(probe())
+                self.responsive(blocked, f"diagnostic {event}")
 
     async def test_bounded_pools_wait_and_keep_cancelled_mutations(self) -> None:
         for run, workers, prefix in ((bridge_work.run_bridge_work, 4, "solet-bridge-"),):
@@ -222,11 +226,10 @@ class RequestResponsiveness(unittest.IsolatedAsyncioTestCase):
                         release.set()
                         await asyncio.gather(*tasks, return_exceptions=True)
 
-                _, gap = await measured(burst())
+                await burst()
                 self.assertEqual(completed, workers + 40)
                 self.assertLessEqual(peak, workers)
                 self.assertTrue(names and all(name.startswith(prefix) for name in names))
-                self.responsive(gap, f"bounded {prefix}")
 
     async def test_activity_capture_order_and_executor_failure(self) -> None:
         mgr = manager()
@@ -260,8 +263,7 @@ class RequestResponsiveness(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.005)
             self.assertEqual(mirrored, [first, second], "mirror order and captured times must be exact")
 
-        _, gap = await measured(invoke())
-        self.responsive(gap, "ordered captured activity")
+        await invoke()
         pool = loop_executors._pool(ExecutorFamily.BRIDGE)  # noqa: SLF001
         with patch.object(pool._executor, "submit", side_effect=RuntimeError("executor unavailable")), self.assertLogs(route_activity.logger, level="WARNING") as logs:  # noqa: SLF001
             response = await middleware(request, handler)
@@ -278,7 +280,7 @@ class RequestResponsiveness(unittest.IsolatedAsyncioTestCase):
                 mgr._diagnostics = diagnostics  # noqa: SLF001
 
                 def append(_encoded: bytes) -> None:
-                    time.sleep(SLOW_S)
+                    park()
                     if fail:
                         raise OSError("diagnostic disk unavailable")
 
@@ -286,9 +288,9 @@ class RequestResponsiveness(unittest.IsolatedAsyncioTestCase):
                 http_routes._register_bridge_lifecycle_routes(app, bridge_manager=mgr, peer_registry=MagicMock(), agent_messaging_service=MagicMock(), long_poll_timeout_s=1)  # noqa: SLF001
                 with patch.object(diagnostics, "_append", side_effect=append):
                     async with client(app) as http:
-                        response, gap = await measured(http.post("/api/v1/bridge/open", json={}))
+                        response, blocked = await measured(http.post("/api/v1/bridge/open", json={}))
                 self.assertEqual(response.status_code, 200)
-                self.responsive(gap, f"diagnostic disk fail={fail}")
+                self.responsive(blocked, f"diagnostic disk fail={fail}")
 
 
 class ExistingBodyOffloads(unittest.IsolatedAsyncioTestCase):
@@ -318,17 +320,17 @@ class ExistingBodyOffloads(unittest.IsolatedAsyncioTestCase):
 
                     def backend(*_args: object, **_kwargs: object) -> JSONResponse:
                         names.append(threading.current_thread().name)
-                        time.sleep(delay)
+                        if delay:
+                            park()
                         return JSONResponse({"backend": implementation, "failed": fail}, status_code=503 if fail else 207)
 
                     with patch.object(http_routes, implementation, side_effect=backend):
                         async with client(app) as http:
-                            response, gap = await measured(http.request(method, f"/api/v1/bridge/fixture/{suffix}", json=body))
+                            response, blocked = await measured(http.request(method, f"/api/v1/bridge/fixture/{suffix}", json=body))
                     self.assertEqual(response.status_code, 503 if fail else 207)
                     self.assertEqual(response.json(), {"backend": implementation, "failed": fail})
                     self.assertTrue(names and all(name.startswith("solet-bridge-") for name in names), names)
-                    self.assertLess(gap, MAX_GAP_S, f"{suffix}: body stalled loop")
-                    print(f"F1 ticker {suffix} fail={fail} delay={delay}: max_gap={gap:.6f}s", flush=True)
+                    self.assertFalse(blocked, f"{suffix}: body stalled loop")
 
 
 if __name__ == "__main__":

@@ -94,15 +94,17 @@ def _env(runtime: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
         "SOLET_NAME": _SOLET,
         "AGENT_SESSION_ID": _SESSION_ID,
         "AGENT_SESSION_LABEL": _ROLE,
+        # The session's peer kind: watch refuses a session that states none (chg_cc341da9).
+        "AGENT_IDENTITY": "claude_code",
     }
     env.update(extra or {})
     return env
 
 
-def _spawn(runtime: Path, args: list[str] | None = None) -> subprocess.Popen[str]:
+def _spawn(runtime: Path, args: list[str] | None = None, env: dict[str, str] | None = None) -> subprocess.Popen[str]:
     return subprocess.Popen(
         [sys.executable, "-c", _LAUNCH, "watch", *(args or [])],
-        env=_env(runtime),
+        env=_env(runtime) if env is None else env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -168,6 +170,22 @@ def case_singleton_refuses_second_arm(runtime: Path) -> None:
         first.wait(timeout=30)
 
 
+def case_no_peer_kind_is_refused_by_name(runtime: Path) -> None:
+    """A watch with neither --agent-id nor AGENT_IDENTITY is refused by name before it takes the lock."""
+    env = {key: value for key, value in _env(runtime).items() if key != "AGENT_IDENTITY"}
+    proc = _spawn(runtime, env=env)
+    try:
+        _, stderr = proc.communicate(timeout=60)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        _check(False, "a watch with no peer kind exits promptly", "it kept running instead of refusing")
+        return
+    _check(proc.returncode != 0, "a watch with no peer kind exits non-zero", f"rc={proc.returncode}")
+    _check("agent_identity_missing" in stderr, "the refusal names agent_identity_missing", f"got {stderr[-200:]!r}")
+    lock = _lock_path(runtime)
+    _check(not (lock.is_file() and lock.read_text().strip()), "the refused watch never took the lock")
+
+
 def case_lock_releases_on_exit(runtime: Path) -> None:
     """Negative control: a SEQUENTIAL re-arm after a clean exit must succeed.
 
@@ -210,8 +228,7 @@ def case_sigterm_unwinds(runtime: Path) -> None:
         _check(
             proc.returncode == _SIGTERM_HANDLED_EXIT,
             f"SIGTERM unwinds via the handler (exit {_SIGTERM_HANDLED_EXIT})",
-            f"got {proc.returncode} "
-            f"({'DEFAULT disposition — handler missing' if proc.returncode == _SIGTERM_DEFAULT_RC else 'unexpected'})",
+            f"got {proc.returncode} ({'DEFAULT disposition — handler missing' if proc.returncode == _SIGTERM_DEFAULT_RC else 'unexpected'})",
         )
     finally:
         if proc.poll() is None:
@@ -261,6 +278,7 @@ def main() -> int:
     print("=" * 72)
     case_parent_probe_semantics()
     for case in (
+        case_no_peer_kind_is_refused_by_name,
         case_singleton_refuses_second_arm,
         case_lock_releases_on_exit,
         case_sigterm_unwinds,

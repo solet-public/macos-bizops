@@ -193,6 +193,17 @@ def test_health() -> None:
     assert "healthy" in result.output
 
 
+def test_health_router_unavailable() -> None:
+    def unavailable(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, text="no_active_color\r\n")
+
+    result = _invoke(["health"], unavailable)
+    assert result.exit_code == int(ExitCodes.EXTERNAL_ERROR), result.output
+    assert result.output.startswith(f"{cli_mod.cli.name}: "), result.output
+    assert len(result.output.splitlines()) == 1, result.output
+    assert "no_active_color" in result.output and "Traceback" not in result.output
+
+
 def test_search() -> None:
     handler, _ = _make_handler(["completed"])
     result = _invoke(["search", "q"], handler)
@@ -732,10 +743,13 @@ _WATCH_ENV = {
     # promises. `_no_ledger_id_env` strips this key back out for the
     # no-ledger-id fixtures, which must keep exercising the derived-id branch.
     "AGENT_INSTANCE_ID": "agi-0123456789abcdef0123456789abcdef",
+    # The session's peer kind: watch refuses a session that states none (chg_cc341da9).
+    "AGENT_IDENTITY": "claude_code",
 }
 _NO_WATCH_ENV = {
     "AGENT_SESSION_LABEL": "",
     "AGENT_SESSION_ID": "",
+    "AGENT_IDENTITY": "claude_code",
 }
 
 
@@ -863,6 +877,11 @@ def _watch_handler(
 
 
 def test_watch_requires_env_identity() -> None:
+    # No peer kind (neither --agent-id nor AGENT_IDENTITY) -> refused by name before
+    # any identity is resolved; it is never read as Claude.
+    result = CliRunner().invoke(cli_mod.cli, ["watch"], env={**_WATCH_ENV, "AGENT_IDENTITY": None}, obj={})
+    assert result.exit_code == int(ExitCodes.UNKNOWN_ERROR), result.output
+    assert "agent_identity_missing" in result.output, result.output
     # No exported role/session-id and no --role -> loud refusal, not a
     # degraded anonymous registration.
     result = CliRunner().invoke(cli_mod.cli, ["watch"], env=dict(_NO_WATCH_ENV), obj={})
@@ -877,6 +896,12 @@ def test_watch_requires_env_identity() -> None:
     assert "session id" in result.output
 
 
+def _open_bridge(handler: Handler) -> client_mod.BridgeClient:
+    client = client_mod.BridgeClient("http://test", transport=httpx.MockTransport(handler))
+    client.open()
+    return client
+
+
 def test_watch_arms_then_streams_then_detects_drop() -> None:
     # Full arm sequence over one bridge lifetime: register (stable identity),
     # claim (REL-07 shape), drain inbox, stream from cursor -1, drop -> raise.
@@ -885,29 +910,14 @@ def test_watch_arms_then_streams_then_detects_drop() -> None:
         "next_cursor": 1,
     }
     handler, seen, _counts = _watch_handler([batch, "drop"])
-    client = client_mod.BridgeClient(
-        "http://test",
-        transport=httpx.MockTransport(handler),
-    )
-    client.open()
+    client = _open_bridge(handler)
     identity = cli_mod.WatchIdentity(
         role="Git-Controller",
         agent_id="claude_code",
         agent_session_id=_WATCH_ENV["AGENT_SESSION_ID"],
         agent_instance_id="agi-watch-deadbeefdeadbeefdeadbeef",
     )
-    captured: list[str] = []
-    try:
-        with patch.object(
-            cli_mod.click,
-            "echo",
-            lambda s, **_kw: captured.append(str(s)),
-        ):
-            cli_mod._arm_and_stream(client, identity, None, _tmp_marks())
-    except client_mod.BridgeCallError:
-        pass  # a 404 is how a rotated/reaped bridge surfaces to the streamer
-    finally:
-        client.close()
+    captured = _stream_until_drop(client, identity, _tmp_marks())
     _assert_watch_arm_requests(seen, identity)
     _assert_watch_stream_output(captured)
 
@@ -957,11 +967,7 @@ def _drain(
 ) -> tuple[list[str], dict[str, object]]:
     """Run ONE arm-time drain against ``inbox``; return (emitted lines, seen)."""
     handler, seen, _counts = _watch_handler(["drop"], inbox)
-    client = client_mod.BridgeClient(
-        "http://test",
-        transport=httpx.MockTransport(handler),
-    )
-    client.open()
+    client = _open_bridge(handler)
     captured: list[str] = []
     try:
         with patch.object(
@@ -1137,27 +1143,9 @@ def test_watch_heartbeat_reregisters_during_stream() -> None:
     # interval. Interval patched to 0 -> expect a re-register per poll.
     batch = {"events": [], "next_cursor": 0}
     handler, _seen, counts = _watch_handler([batch, batch, batch, "drop"])
-    client = client_mod.BridgeClient(
-        "http://test",
-        transport=httpx.MockTransport(handler),
-    )
-    client.open()
-    identity = cli_mod.WatchIdentity(
-        role="Git-Controller",
-        agent_id="claude_code",
-        agent_session_id="ases-x",
-        agent_instance_id="agi-watch-x",
-    )
-    try:
-        with (
-            patch.object(cli_mod, "WATCH_REREGISTER_INTERVAL_S", 0.0),
-            patch.object(cli_mod.click, "echo", lambda s, **_kw: None),
-        ):
-            cli_mod._arm_and_stream(client, identity, None, _tmp_marks())
-    except client_mod.BridgeCallError:
-        pass  # the eventual 404 drop ends the stream, as in the arm test
-    finally:
-        client.close()
+    client = _open_bridge(handler)
+    with patch.object(cli_mod, "WATCH_REREGISTER_INTERVAL_S", 0.0):
+        _stream_until_drop(client, _CLAIM_IDENTITY, _tmp_marks())
     assert counts["register"] >= 3, counts  # 1 at arm + 1 heartbeat per poll
 
 
@@ -1225,11 +1213,12 @@ def test_watch_falls_back_to_derived_id_with_no_ledger_row() -> None:
     assert identity.agent_instance_id.startswith(spool_mod.WATCH_AGENT_INSTANCE_PREFIX)
 
 
-def _claim_refusal_client(
+def _refusal_client(
+    route: str,
     status: int,
     body: Mapping[str, object],
 ) -> client_mod.BridgeClient:
-    """A bridge whose claim route refuses with a given status + code body."""
+    """Refuse registration or the subsequent claim on the same bridge fixture."""
 
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -1237,18 +1226,13 @@ def _claim_refusal_client(
             return httpx.Response(200, json={"bridge_id": "agc-w", "session_id": "s"})
         if path.endswith("/close"):
             return httpx.Response(200, json={"status": "closed"})
+        if path.endswith(route):
+            return httpx.Response(status, json=body)
         if path.endswith("/peer/register"):
             return httpx.Response(200, json={"status": "registered"})
-        if path.endswith("/peer/claim_role"):
-            return httpx.Response(status, json=body)
         return httpx.Response(404, json={"detail": f"unmapped {path}"})
 
-    client = client_mod.BridgeClient(
-        "http://test",
-        transport=httpx.MockTransport(handler),
-    )
-    client.open()
-    return client
+    return _open_bridge(handler)
 
 
 _CLAIM_IDENTITY = cli_mod.WatchIdentity(
@@ -1265,7 +1249,8 @@ def test_watch_permanent_claim_refusal_dies_loud() -> None:
     `role_held_live` means a live holder refused displacement; looping the
     reconnect path against that would retry forever against a gate that said no.
     """
-    client = _claim_refusal_client(
+    client = _refusal_client(
+        "/peer/claim_role",
         409,
         {"code": "role_held_live", "message": "held by a live session"},
     )
@@ -1290,17 +1275,19 @@ def test_watch_transient_claim_failure_retries_instead_of_dying() -> None:
     `state_service_unavailable` is a real emitted code, not a hypothetical, and
     is exactly the mid-startup/mid-swap case.
     """
-    client = _claim_refusal_client(
-        503,
-        {"code": "state_service_unavailable", "message": "state service down"},
-    )
+    error = _transient_error("/peer/claim_role", 503, {"code": "state_service_unavailable", "message": "state service down"})
+    assert "state_service_unavailable" in str(error), str(error)
+
+
+def _transient_error(route: str, status: int, body: Mapping[str, object]) -> client_mod.BridgeCallError:
+    client = _refusal_client(route, status, body)
     try:
         cli_mod._register_and_claim(client, _CLAIM_IDENTITY)
-        raise AssertionError("transient failure did not raise")
-    except SystemExit:  # noqa: TRY203 — the whole point is that this must NOT happen
-        raise AssertionError("transient claim failure killed the watcher (D2)") from None
+        raise AssertionError(f"{route} failure did not raise: {body}")
+    except SystemExit:
+        raise AssertionError(f"{route} failure killed the watcher: {body}") from None
     except client_mod.BridgeCallError as exc:
-        assert "state_service_unavailable" in str(exc), str(exc)
+        return exc
     finally:
         client.close()
 
@@ -1318,16 +1305,7 @@ def test_watch_unknown_claim_code_is_presumed_transient() -> None:
         (400, {"code": "some_future_code", "message": "unknown to this client"}),
         (500, {"unexpected": "shape"}),
     ):
-        client = _claim_refusal_client(status, body)
-        try:
-            cli_mod._register_and_claim(client, _CLAIM_IDENTITY)
-            raise AssertionError("unknown-code failure did not raise")
-        except SystemExit:  # noqa: TRY203
-            raise AssertionError(f"unknown code {body} was treated as permanent") from None
-        except client_mod.BridgeCallError:
-            pass
-        finally:
-            client.close()
+        _transient_error("/peer/claim_role", status, body)
 
 
 def test_permanent_claim_failures_excludes_peer_identity_unregistered() -> None:
@@ -1357,27 +1335,6 @@ def test_permanent_claim_failures_excludes_peer_identity_unregistered() -> None:
     )
 
 
-def _register_refusal_client(status: int, body: dict[str, str]) -> client_mod.BridgeClient:
-    """A bridge whose peer/register refuses with a code body (§4.3.3a)."""
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        path = request.url.path
-        if path == "/api/v1/bridge/open":
-            return httpx.Response(200, json={"bridge_id": "agc-w", "session_id": "s"})
-        if path.endswith("/close"):
-            return httpx.Response(200, json={"status": "closed"})
-        if path.endswith("/peer/register"):
-            return httpx.Response(status, json=body)
-        return httpx.Response(404, json={"detail": f"unmapped {path}"})
-
-    client = client_mod.BridgeClient(
-        "http://test",
-        transport=httpx.MockTransport(handler),
-    )
-    client.open()
-    return client
-
-
 def test_r7a_live_session_id_refusal_dies_loud() -> None:
     """R7a — a watcher armed under a LIVE foreign session id must die loud.
 
@@ -1390,7 +1347,8 @@ def test_r7a_live_session_id_refusal_dies_loud() -> None:
     The refusal must be PERMANENT: retrying under the same inherited id against
     the same live incumbent can never succeed.
     """
-    client = _register_refusal_client(
+    client = _refusal_client(
+        "/peer/register",
         409,
         {
             "code": "session_id_bound_to_live_session",
@@ -1413,22 +1371,8 @@ def test_r7b_transient_register_failure_still_retries() -> None:
     on the permanent list has to reach the reconnect loop, exactly as a
     transient claim failure does; dying here would re-create D2 one layer up.
     """
-    client = _register_refusal_client(
-        503,
-        {
-            "code": "state_service_unavailable",
-            "message": "state service down",
-        },
-    )
-    try:
-        cli_mod._register_and_claim(client, _CLAIM_IDENTITY)
-        raise AssertionError("transient register failure did not raise")
-    except SystemExit:  # noqa: TRY203 — dying here is the regression
-        raise AssertionError("transient REGISTER failure killed the watcher") from None
-    except client_mod.BridgeCallError as exc:
-        assert "state_service_unavailable" in str(exc), str(exc)
-    finally:
-        client.close()
+    error = _transient_error("/peer/register", 503, {"code": "state_service_unavailable", "message": "state service down"})
+    assert "state_service_unavailable" in str(error), str(error)
 
 
 def test_legacy_env_tripwire_fires_without_neutral() -> None:
@@ -1483,7 +1427,10 @@ def test_watch_dies_loud_on_legacy_only_env() -> None:
         },
         clear=True,
     ):
-        result = CliRunner().invoke(cli_mod.cli, ["watch"], obj={})
+        no_kind = CliRunner().invoke(cli_mod.cli, ["watch"], obj={})
+        result = CliRunner().invoke(cli_mod.cli, ["watch"], env={"AGENT_IDENTITY": "claude_code"}, obj={})
+    # A legacy-only environment states no peer kind either: refused by that name first.
+    assert no_kind.exit_code == int(ExitCodes.UNKNOWN_ERROR) and "agent_identity_missing" in no_kind.output, no_kind.output
     assert result.exit_code == int(ExitCodes.UNKNOWN_ERROR), result.output
     assert "un-migrated" in result.output
 
@@ -1580,17 +1527,17 @@ def _arm_once(
 ) -> list[str]:
     """One whole bridge lifetime: arm -> drain -> stream -> drop."""
     handler, _seen, _counts = _watch_handler(events_batches, inbox)
-    client = client_mod.BridgeClient(
-        "http://test",
-        transport=httpx.MockTransport(handler),
-    )
-    client.open()
+    client = _open_bridge(handler)
     identity = cli_mod.WatchIdentity(
         role=_A_ROLE,
         agent_id="claude_code",
         agent_session_id="ases-a",
         agent_instance_id="agi-watch-aaaaaaaaaaaaaaaaaaaa",
     )
+    return _stream_until_drop(client, identity, marks)
+
+
+def _stream_until_drop(client: client_mod.BridgeClient, identity: cli_mod.WatchIdentity, marks: Path) -> list[str]:
     captured: list[str] = []
     try:
         with patch.object(
@@ -1611,13 +1558,7 @@ def _spooled_role_ids(captured: list[str], candidates: tuple[str, ...]) -> list[
     return [c for line in captured if '"watch": "inbox"' in line for c in candidates if f'"id": "{c}"' in line]
 
 
-def test_live_role_delivery_is_not_replayed_on_the_next_arm() -> None:
-    """(A)'s defect leg. Goes RED against pre-(A) code.
-
-    Red mutation: delete the ``_commit_live_role_mark(...)`` call in
-    ``_stream_events`` (equivalently, stop passing ``marks`` to it) — the
-    pre-(A) shape exactly. r2 is then re-spooled on the second arm.
-    """
+def _deliver_live_role() -> tuple[Path, dict[str, object]]:
     marks = _tmp_marks()
     r1 = _entry("r1", "2026-07-30T10:00:00")
     live = _role_event(
@@ -1631,6 +1572,17 @@ def test_live_role_delivery_is_not_replayed_on_the_next_arm() -> None:
         marks,
         [{"events": [live], "next_cursor": 1}, "drop"],
     )
+    return marks, r1
+
+
+def test_live_role_delivery_is_not_replayed_on_the_next_arm() -> None:
+    """(A)'s defect leg. Goes RED against pre-(A) code.
+
+    Red mutation: delete the ``_commit_live_role_mark(...)`` call in
+    ``_stream_events`` (equivalently, stop passing ``marks`` to it) — the
+    pre-(A) shape exactly. r2 is then re-spooled on the second arm.
+    """
+    marks, r1 = _deliver_live_role()
     # Re-arm. The inbox now also holds the durable row for the live-delivered
     # r2 — pull never consumes, so it is still there to be re-served.
     r2 = _entry("r2", "2026-07-30T11:00:00")
@@ -1650,19 +1602,7 @@ def test_gap_role_mail_still_emits_in_full_after_a_live_delivery() -> None:
     the newest DELIVERED row — r3 is then marked as seen without ever being
     emitted, converting a duplicate into a silent loss.
     """
-    marks = _tmp_marks()
-    r1 = _entry("r1", "2026-07-30T10:00:00")
-    live = _role_event(
-        1,
-        "r2",
-        row_created_at="2026-07-30T11:00:00",
-        event_created_at="2026-07-30T11:00:05",
-    )
-    _arm_once(
-        _role_inbox([r1]),
-        marks,
-        [{"events": [live], "next_cursor": 1}, "drop"],
-    )
+    marks, r1 = _deliver_live_role()
     r2 = _entry("r2", "2026-07-30T11:00:00")
     r3 = _entry("r3", "2026-07-30T12:00:00")  # arrived while STOPPED
     second = _arm_once(_role_inbox([r3, r2, r1]), marks, ["drop"])

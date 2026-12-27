@@ -80,7 +80,7 @@ _FULL_GENESIS_OPERATION_REF = "genesis::solet.run"
 _AUTOSTART_INSTALL_OPERATION_REF = "genesis::autostart.install"
 _STALE_VAULT_PRECHECK_ARGUMENT = "--check-vault-stale-state"
 _COREAI_ASSET_PENDING_STATUS = "deferred_coreai_asset_pending"
-_LLAMA_CPP_CONFIG_PENDING_STATUS = "deferred_llama_cpp_config_pending"
+_EMBEDDINGS_ENTRY_PENDING_STATUS = "deferred_embeddings_entry_pending"
 
 
 #: No implementation decisions: genesis installs the template's roster as written.
@@ -242,6 +242,7 @@ def run_genesis(
             credential_provisioner()
         else:
             seed_db_password(
+                clone_root=clone_root,
                 keychain=keychain,
                 alter_role_password=alter_role_password,
                 role_authenticates=role_authenticates,
@@ -414,15 +415,15 @@ def _coreai_deferral(clone_root: Path) -> str | None:
 def _autostart_hold(clone_root: Path, embeddings_implementation: str | None) -> tuple[str, str, str] | None:
     """Return (reason, detail, status) when the first boot must wait, else None.
 
-    Core AI keeps its asset gate. On the llama.cpp path the solet waits for
-    the embeddings address-book entry the models stage writes (iss_aec1ef16).
+    Core AI keeps its asset gate. On the llama.cpp and LM Studio paths the solet
+    waits for the embeddings address-book entry the models stage writes (iss_aec1ef16).
     """
     deferral = _coreai_deferral(clone_root)
     if deferral is not None:
         return "coreai_asset_pending", deferral, _COREAI_ASSET_PENDING_STATUS
     pending = autostart_deferral(clone_root, embeddings_implementation)
     if pending is not None:
-        return "llama_cpp_config_pending", pending, _LLAMA_CPP_CONFIG_PENDING_STATUS
+        return "embeddings_entry_pending", pending, _EMBEDDINGS_ENTRY_PENDING_STATUS
     return None
 
 

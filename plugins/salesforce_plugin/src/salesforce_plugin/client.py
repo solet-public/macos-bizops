@@ -54,6 +54,7 @@ from .constants import (
     ERROR_AUTH_FAILED,
     ERROR_NOT_CONFIGURED,
     ERROR_PROVISION_CONSENT_REQUIRED,
+    SF_CLI_EXIT_COMMAND_NOT_FOUND,
     SF_CLI_TIMEOUT_SECONDS,
     SF_SHOW_SECRETS_ENV,
 )
@@ -568,6 +569,7 @@ def parse_envelope(completed: subprocess.CompletedProcess[str], target_org: str,
         if isinstance(payload, dict) and "result" in payload:
             return payload["result"]
         raise SalesforceCliCallError("", "sf CLI returned an unexpected --json envelope shape")
+    _refuse_stale_cli(completed.returncode, payload)
     if not isinstance(payload, dict):
         raise SalesforceServiceError(
             ERROR_AUTH_FAILED,
@@ -578,6 +580,17 @@ def parse_envelope(completed: subprocess.CompletedProcess[str], target_org: str,
     code, message = _error_fields_from_envelope(payload)
     actions = payload.get("actions")
     raise SalesforceCliCallError(code, message, tuple(action for action in actions if isinstance(action, str)) if isinstance(actions, list) else ())
+
+
+def _refuse_stale_cli(returncode: int, payload: Any) -> None:
+    """Name an installed CLI that does not take the command or an option passed to it."""
+    if returncode == SF_CLI_EXIT_COMMAND_NOT_FOUND:
+        raise SalesforceServiceError(ERROR_API_ERROR, "The installed sf CLI does not have the command this plugin runs.")
+    if not isinstance(payload, dict):
+        return
+    _, message = _error_fields_from_envelope(payload)
+    if message.startswith("Nonexistent flag"):
+        raise SalesforceServiceError(ERROR_API_ERROR, f"The installed sf CLI does not accept an option this plugin passes ({message.splitlines()[0]}).")
 
 
 def _included_body(lines: list[str]) -> tuple[dict[str, str], str, bool]:

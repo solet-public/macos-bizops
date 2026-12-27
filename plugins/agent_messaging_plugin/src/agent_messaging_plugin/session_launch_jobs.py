@@ -7,7 +7,7 @@ operations this process is still running. A supplier operation id
 so before any claim naming it can commit. It leaves exactly once, after its
 exit's cleanup. Absence from the record is therefore positive proof that a
 supplier launch owned by this process can no longer run (``self_idle``). Other
-operation ids (``launch-``, ``restart:``) are never entered, so their absence
+operation ids (such as ``launch-``) are never entered, so their absence
 proves nothing.
 """
 
@@ -34,16 +34,24 @@ from .session_launch_store import (
     release_launch,
     reserve_launch,
 )
-from .session_lifecycle_verbs import VerbError
+from .tmux_launch_fault import fault_site, fault_text
 
 logger = logging.getLogger(__name__)
 LaunchOperation = Callable[[], dict[str, object]]
-RestartOperation = Callable[[dict[str, object]], dict[str, object]]
 TERMINAL_JOB_STATUSES = frozenset({"completed", "error", "cancelled"})
 SUPPLY_OPERATION_PREFIX: Final = "session-supply-"
 _SUPPLY_OPERATION = re.compile(r"session-supply-[0-9a-f]{32}")
 _ACTIVE_SUPPLY_OPERATIONS: set[str] = set()
 _ACTIVITY = threading.Lock()
+
+
+class LaunchRefusal(RuntimeError):  # noqa: N818 -- a refusal in this module's own words
+    """A launch fault worded by this plugin from fixed words; its text may be stored and replied."""
+
+
+def launch_fault_text(exc: BaseException) -> str:
+    """A launch fault's stored or replied text: this plugin's own sentence, else class and number."""
+    return str(exc) if isinstance(exc, LaunchRefusal) else fault_text(exc)
 
 
 def begin_supply_operation() -> str:
@@ -86,7 +94,7 @@ def _self_idle(owner: dict[str, object]) -> bool:
 def _require_success(result: dict[str, object]) -> dict[str, object]:
     data = result.get("data")
     if result.get("action_status") != "completed" or not isinstance(data, dict):
-        raise RuntimeError(f"Launch job persistence failed: {result!r}")
+        raise LaunchRefusal(f"Launch job persistence failed: action_status={result.get('action_status')!r}")
     return data
 
 
@@ -110,10 +118,10 @@ def finish_launch(
     updated = manager.update_job(job_id, updates)
     data = updated.get("data")
     if not isinstance(data, dict) or data.get("outcome_committed") is not True:
-        raise RuntimeError(f"Launch {operation_id} retained: terminal outcome not committed: {updated!r}")
+        raise LaunchRefusal(f"Launch {operation_id} retained: terminal outcome not committed: action_status={updated.get('action_status')!r}")
     release_launch(state, operation_id, os.getpid())
     if updated.get("action_status") != "completed":
-        logger.error("Launch %s terminal outcome persisted; completion delivery failed: %r", operation_id, updated)
+        logger.error("Launch %s terminal outcome persisted; completion delivery failed: action_status=%r", operation_id, updated.get("action_status"))
 
 
 def owner_is_gone(manager: AsyncJobManager, owner: dict[str, object], alive: bool | None) -> str:
@@ -170,66 +178,6 @@ def reserve_reconciling(
     reserve_launch(state, operation_id, job_id)
 
 
-def _reserve_restart(
-    manager: AsyncJobManager,
-    state: StateServiceProtocol,
-    operation_id: str,
-    job_id: str,
-) -> bool:
-    try:
-        reserve_reconciling(manager, state, operation_id, job_id)
-    except LaunchBusyError as exc:
-        # A rejected selector owns no outcome: another color may admit this
-        # job as soon as the observed owner releases the slot.
-        logger.debug("Restart %s admission deferred; observed owner=%r", job_id, exc.owner)
-        return False
-    job = _require_success(manager.get_job(job_id)).get("job")
-    if not isinstance(job, dict):
-        raise RuntimeError("Restart job is unreadable; reservation retained")
-    if job.get("status") in TERMINAL_JOB_STATUSES:
-        # A second color may have selected queued work before its owner finished.
-        release_launch(state, operation_id, os.getpid())
-        return False
-    return True
-
-
-def _restart_request(manager: AsyncJobManager, job_id: str) -> dict[str, object]:
-    payload = manager.get_job_payload(job_id, "request")
-    if payload.get("action_status") != "completed":
-        raise VerbError("request_payload_missing", "could not read the job's own request payload")
-    data = payload.get("data")
-    request = data.get("payload") if isinstance(data, dict) else None
-    if not isinstance(request, dict):
-        raise VerbError("request_payload_invalid", "job request payload was not an object")
-    return request
-
-
-def run_reserved_restart(
-    manager: AsyncJobManager,
-    state: StateServiceProtocol,
-    job_id: str,
-    operation: RestartOperation,
-) -> None:
-    """Own request reads, effects, and outcomes under the existing job's reservation."""
-    if not job_id:
-        raise ValueError("Restart job id is required before reservation admission")
-    operation_id = f"restart:{job_id}"
-    if not _reserve_restart(manager, state, operation_id, job_id):
-        return
-    try:
-        try:
-            _require_success(manager.update_job(job_id, {"status": "processing"}))
-            updates: dict[str, object] = {"status": "completed", "result": operation(_restart_request(manager, job_id))}
-        except VerbError as exc:
-            updates = {"status": "error", "error": {"code": exc.code, "message": exc.message}}
-        except Exception as exc:
-            updates = {"status": "error", "error": {"code": "internal_error", "message": str(exc)}}
-        finish_launch(manager, state, operation_id, job_id, updates)
-    except Exception:
-        # Do not overwrite an unpersisted success with an error or admit replay.
-        logger.exception("Restart %s needs reconciliation; reservation retained", job_id)
-
-
 @dataclass(frozen=True, slots=True)
 class ReservedLaunch:
     """What a decision made under the reservation admitted.
@@ -247,7 +195,7 @@ class ReservedLaunch:
 
 
 def _operation_failed(exc: Exception) -> dict[str, object]:
-    return {"status": "error", "error": {"code": "launch_operation_failed", "message": str(exc)}}
+    return {"status": "error", "error": {"code": "launch_operation_failed", "message": launch_fault_text(exc)}}
 
 
 def _execute(manager: AsyncJobManager, job_id: str, operation: LaunchOperation) -> tuple[dict[str, object], bool]:
@@ -277,15 +225,15 @@ def _settle_not_run(
     """
     try:
         launch.not_run()
-    except Exception:
-        logger.exception("Launch %s not-run cleanup failed; reservation retained until self-idle proof frees it", operation_id)
+    except Exception as exc:
+        logger.error("Launch %s not-run cleanup failed; reservation retained until self-idle proof frees it: %s at %s", operation_id, fault_text(exc), fault_site(exc))
         return
     try:
         if job_id:
             finish_launch(manager, state, operation_id, job_id, {"status": "error", "error": error})
         release_launch(state, operation_id, os.getpid())
-    except Exception:
-        logger.exception("Launch %s not run; its job outcome or slot release failed and the reservation is retained", operation_id)
+    except Exception as exc:
+        logger.error("Launch %s not run; its job outcome or slot release failed and the reservation is retained: %s at %s", operation_id, fault_text(exc), fault_site(exc))
 
 
 class SessionLaunchJobs:
@@ -377,7 +325,7 @@ class SessionLaunchJobs:
     def _admit(self, operation_id: str) -> None:
         with self._control:
             if self._stopped.is_set():
-                raise RuntimeError("Session launch admission is stopped")
+                raise LaunchRefusal("Session launch admission is stopped")
             if not self._admission.acquire(blocking=False):
                 raise LaunchBusyError(dict(self._active_owner))
             self._active_owner = {"operation_id": operation_id, "job_id": ""}
@@ -416,7 +364,7 @@ class SessionLaunchJobs:
             data = _require_success(receipt)
             value = data.get("job_id")
             if not isinstance(value, str) or not value:
-                raise RuntimeError("Launch job creation returned no canonical job id")
+                raise LaunchRefusal("Launch job creation returned no canonical job id")
             job_id = value
             bind_launch_job(state, operation_id, job_id)
             if launch is not None:
@@ -424,11 +372,11 @@ class SessionLaunchJobs:
             with self._control:
                 self._active_owner["job_id"] = job_id
                 if self._stopped.is_set():
-                    raise RuntimeError("Session launch admission stopped before worker submission")
+                    raise LaunchRefusal("Session launch admission stopped before worker submission")
                 self.future = self._executor.submit(self._run, manager, state, operation_id, job_id, operation, launch)
             return receipt
         except Exception as exc:
-            error = {"code": "launch_admission_failed", "message": str(exc)}
+            error = {"code": "launch_admission_failed", "message": launch_fault_text(exc)}
             try:
                 if launch is not None:
                     _settle_not_run(manager, state, operation_id, job_id, launch, error)
@@ -455,9 +403,9 @@ class SessionLaunchJobs:
                 _settle_not_run(manager, state, operation_id, job_id, launch, updates["error"])
             else:
                 finish_launch(manager, state, operation_id, job_id, updates)
-        except Exception:
+        except Exception as exc:
             # The durable reservation survives this process and blocks replay.
-            logger.exception("Launch %s needs reconciliation; reservation retained", operation_id)
+            logger.error("Launch %s needs reconciliation; reservation retained: %s at %s", operation_id, fault_text(exc), fault_site(exc))
         finally:
             self._release_local(operation_id)
 

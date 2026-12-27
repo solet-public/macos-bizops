@@ -98,6 +98,14 @@ Outside those four: proceed, and report what you are doing as you go.
   solet, so it is impossible before installation. It begins to apply once the
   service is up.
 
+## Claude Code's project notes and the solet's memory
+
+Claude Code keeps its own project notes under `~/.claude/projects/`; before
+installation, the solet does not read those notes. Once the hooks are installed,
+sessions are asked to copy them into the solet's memory. Once the solet runs,
+save a fact about the solet in the solet's own memory, where sessions can search
+it; ask the solet how to save one. Before it runs, tell the human what you learned.
+
 ## After installation
 
 Verify with `<name> health`, then tell the human that the solet is running as a

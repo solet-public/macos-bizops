@@ -8,8 +8,7 @@ increment contains:
   context measurements;
 - `inbox_consumer.py` (CDX-06, 2026-08-24), a SYNCHRONOUS `Stop` hook that
   checks the session's peer inbox for anything already queued and, if so,
-  forces the turn to continue with a fixed nudge; plus its own honesty
-  attestation, `report_inbox_consumption`;
+  forces the turn to continue with a fixed nudge;
 - `recovery_codex.py` (git-safety Change 4), working-tree recovery: before a
   shell command that discards working-tree state, and at the end of every turn,
   it saves every file git can see into a local store outside your repository,
@@ -48,10 +47,10 @@ release-owned `solet-bridge`. `inbox_consumer.py` uses the supplied session and
 instance identity and runs `"$AGENT_WAKE_CLI" wake --max-wait 0` as an argument
 array without a shell to observe the already-armed sidecar spool. The
 synchronous eight-second Stop registration covers
-the two-second wake and report children plus startup margin. A pending result
-continues the model turn; empty is reported as an empty observation; timeout,
-exception, malformed output, and non-contract exits are unknown and do not
-refresh the observation. Future delivery belongs to native qualified driving
+the two-second wake child plus startup margin. A pending result
+continues the model turn; timeout,
+exception, malformed output, and non-contract exits are unknown.
+Future delivery belongs to native qualified driving
 and bounded reconciliation, not a parked Stop hook. The model reads actual
 message content only in its continued turn.
 
@@ -62,15 +61,6 @@ specifically because nothing consumed it then — that premise no longer
 holds.) A `spawn_session`-managed worker also still gets
 `drive_on_delivery`'s driver-channel notice, independent of this plugin's
 hooks entirely, for turn initiation while idle.
-
-`report_inbox_consumption` is called after each known pending or empty
-observation — never for unknown — so its `checked_at` remains an honest
-successful-check timestamp. `session_inbox_consumption_status` reads it back with the same
-`resolved=False`-never-defaulted-true contract `session_context_status`
-established: a session whose consumer has never run is loudly distinguishable
-from one that ran and found nothing, which is distinguishable from one that
-ran and found something — so a `queued_watcher` delivery can never again be
-mistaken for a delivery that was actually consumed.
 
 An operator-launched (non-fleet) Codex session or a `host=operator` seat still
 gets no per-turn peer-delivery notice from this hook (it is armed only when
@@ -96,11 +86,11 @@ not rewrite Codex's private trust state behind that review boundary.
 | `SessionStart` (`startup`, `resume`, `clear`, `compact`) | `step_zero_reminder.js` | fixed project-orientation reminder |
 | `SessionStart` (`startup`, `resume`, `clear`, `compact`) | `session_start_context.py` | the solet's own principle statement, measured inbox counts and current roles |
 | `Stop` (background) | `context_status_reporter.py` | report the latest positive native context reading after the last compaction boundary |
-| `Stop` (synchronous) | `inbox_consumer.py` | observe the already-queued wake spool; block/continue on pending; report known pending/empty observations only |
+| `Stop` (synchronous) | `inbox_consumer.py` | observe the already-queued wake spool; block/continue on pending |
 | `SessionStart` (`startup`, `resume`, `clear`), timeout 15 s | `recovery_codex.py` | say once if recovery is inactive or the store is over its cap; otherwise print nothing |
 | `PreToolUse` (`^Bash$`), timeout 15 s | `recovery_codex.py` | save the working tree before a discarding shell command; tell you only when it saved work this session did not make |
 | `PostToolUse` (`^(Bash\|apply_patch)$`), timeout 15 s | `recovery_codex.py` | journal this session's own edits (each file's absolute path and a SHA-256 digest, never its content, and the id of any stash the session created) so they are not reported as someone else's; prints nothing |
-| `Stop` (background, `"async": true`), timeout 120 s | `recovery_codex.py` | save the working tree at the end of every turn and prune on an hourly clock; prints nothing, ever |
+| `Stop` (background, `"async": true`), timeout 120 s | `recovery_codex.py` | save the working tree at the end of every turn and run one prune slice on an hourly clock; prints nothing, ever |
 | `SessionEnd`, timeout 3 s | `recovery_codex.py` | a bonus save within Codex's short session-end budget; prints nothing |
 
 The knowledge-base reminder remains always armed. The live-context hook also
@@ -155,9 +145,12 @@ readable only by you. The default is `~/Library/Application Support/Solet/Recove
 on macOS and `$XDG_DATA_HOME/Solet/Recovery/v1` elsewhere; `SOLET_RECOVERY_ROOT`
 overrides it (an empty value counts as unset), and a root inside a git repository, `~/Documents`, `~/Desktop`,
 `~/Downloads`, `~/.codex`, `~/.claude` or an iCloud folder is ignored in favour
-of the default. Content is stored once. A save is kept while its work is
+of the default. Content is stored once, and the file list of a save is a gzip file
+(`manifest.json.gz`); an older version keeps such a save but calls it corrupt, and
+`gunzip` in the folder of the save makes it readable there. A save is kept while its work is
 undelivered and for a grace period after (30 days by default); a pruning pass
-runs at most hourly at the end of a turn and can be run by hand. The default
+runs one slice at most hourly at the end of a turn and can be run by hand; an
+intermediate version that never reached git is kept. The default
 caps are 512 MiB, 50,000 files and 64 MiB per file per save and 5 GiB for the
 store, with a 10 GiB free-disk floor below which only index and tracked files are
 saved. The size, file-count, store, disk-floor, grace and trash limits and three of

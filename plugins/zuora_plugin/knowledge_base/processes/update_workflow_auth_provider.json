@@ -1,17 +1,17 @@
 {
   "process_key": "plugin::zuora_plugin::update_workflow_auth_provider",
   "display_name": "Zuora: Update Workflow Auth Provider",
-  "description": "Correct a workflow authentication provider (PUT /auth_providers/{provider_id}): name, description (empty clears), active to deactivate or reactivate, or rotated credentials. Returns job_id/status queued at once; dispatch is not completion.",
-  "embedding_description": "Update a Zuora Workflow callout authentication provider: rename it, set or clear its description, deactivate or reactivate it, or rotate its credentials. Service name and auth type are fixed at creation.",
+  "description": "Update a Zuora Workflow callout authentication provider. To replace credentials, provide credentials_entry, the address book entry name supplying the credential fields. Completion returns HTTP status and any returned provider id, name, service_name, auth_type, active, description and success.",
+  "embedding_description": "Update a Zuora Workflow callout authentication provider. To replace credentials, provide credentials_entry, the address book entry name supplying the credential fields. Completion returns HTTP status and any returned provider id, name, service_name, auth_type, active, description and success. The action replies immediately with the queued job id.",
   "result_processor_customizations": {
     "action_label": "Zuora workflow auth provider updated",
     "result_type": "zuora_update_workflow_auth_provider_result",
-    "result_description": "Queued job envelope. Completion carries Zuora's {status} answer in data.",
+    "result_description": "Completion returns HTTP status and any returned provider id, name, service_name, auth_type, active, description and success.",
     "presentation_guidance": "Queued is not completion. On completion relay HTTP status, ids and states exactly as Zuora returned them; a write or delete may have changed vendor state, so do not replay it automatically."
   },
   "error_processor_customizations": {
     "action_context": "Correct a workflow authentication provider (PUT /auth_providers/{provider_id}): name, description (empty clears), active to deactivate or reactivate, or rotated credentials.",
-    "error_interpretation": "zuora.invalid_params is input that does not match Zuora's documented shape or an output/input path outside saved locations (zuora.export_path_refused). zuora.permission_denied is the vendor's 403 for the registered OAuth client's role, with Zuora's reason. zuora.object_not_found, zuora.validation_failed (vendor 4xx), zuora.query_failed (Data Query 4xx), zuora.rate_limited and zuora.api_error map Zuora's answer; zuora.auth_failed is a 401 credential failure.",
+    "error_interpretation": "Credential resolution or a vendor request failed. Vendor failures report HTTP status and a fixed message.",
     "recovery_guidance": "Correct the parameters, or ask the Zuora administrator to grant the OAuth client's role the needed Workflow, Data Query or Files permission. Read current vendor state with the matching get or list verb before retrying a write. Back off on rate limits."
   }
 }

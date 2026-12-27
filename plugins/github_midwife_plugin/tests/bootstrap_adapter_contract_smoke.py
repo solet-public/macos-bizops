@@ -24,6 +24,7 @@ from bootstrap_adapter_lm_studio_contract_support import check_lm_studio_routes
 from bootstrap_adapter_operation_contract_support import (
     check_absolute_homebrew_fallback,
     check_homebrew_install_route,
+    check_postgres_keg_resolution,
     check_python_install_route,
 )
 from bootstrap_adapter_physical_memory_contract_support import (
@@ -35,7 +36,7 @@ from bootstrap_adapter_plan_contract_support import check_homebrew_operation_pla
 _ROOT = Path(__file__).resolve().parents[3]
 _BOOTSTRAP = _ROOT / "bootstrap.py"
 _SCHEMA = json.loads((_ROOT / "plugins/github_midwife_plugin/knowledge_base/setup_adapter_envelope.schema.json").read_text())
-_CHECKS = 0
+_checks = 0
 _REVISION = "a" * 40
 _FINGERPRINT = "sha256:" + "b" * 64
 _NOW = datetime(2026, 8, 21, 9, 0, tzinfo=UTC)
@@ -46,8 +47,8 @@ class SmokeFailureError(AssertionError):
 
 
 def _check(condition: object, label: str) -> None:
-    global _CHECKS
-    _CHECKS += 1
+    global _checks
+    _checks += 1
     if not condition:
         raise SmokeFailureError(label)
 
@@ -357,8 +358,16 @@ def _postgres_runner(prefix: Path, *, role: bool = False, database: bool = False
             return _completed(stdout="postgresql@17\npgvector\n")
         if command[1:] == ["--version"] and Path(command[0]).name == "psql":
             return _completed(stdout="psql (PostgreSQL) 17.2\n")
+        if Path(command[0]).name == "nc":
+            return _completed(stdout="\n")
+        if Path(command[0]).name == "lsof":
+            return _completed(stdout="p321\n")
+        if Path(command[0]).name == "launchctl":
+            return _completed(stdout="pid = 321\n")
         if Path(command[0]).name == "pg_isready":
             return _completed()
+        if Path(command[0]).name == "security":
+            return _completed(1)
         if "pg_available_extensions" in joined:
             return _completed(stdout="1\n")
         if "pg_roles" in joined:
@@ -370,9 +379,69 @@ def _postgres_runner(prefix: Path, *, role: bool = False, database: bool = False
     return run
 
 
+def _check_another_postgres(module: ModuleType, root: Path) -> None:
+    """Another PostgreSQL blocks setup only while a server holds the port, and the refusal names the steps."""
+
+    def plan(*, client: bool, server: bool) -> dict[str, Any]:
+        def run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            binary = Path(command[0]).name
+            if binary == "security":
+                return subprocess.CompletedProcess(command, 1, "", "")
+            if binary in {"nc", "pg_isready"}:
+                return subprocess.CompletedProcess(command, 0 if server else 1, "", "")
+            if command[1:] == ["deps", "--include-build", "pgvector"]:
+                return subprocess.CompletedProcess(command, 0, "postgresql@19", "")
+            return subprocess.CompletedProcess(command, 0, "psql (PostgreSQL) 16.4\n" if binary == "psql" else "", "")
+
+        found = {"brew", "psql", "pg_isready", "postgres"} if client else {"brew"}
+        request = _request(root, operation_id="install_postgresql", operation_ref="bootstrap::postgres.install")
+        return _execute(module, request, run, lambda name: f"/other/{name}" if name in found else None)
+
+    for client in (True, False):
+        blocked = plan(client=client, server=True)
+        _check(blocked["error_kind"] == ("postgres_choice_required" if client else "postgres_port_in_use") and not blocked["planned_actions"], f"a foreign server on the port stops setup (client on PATH: {client})")
+        named = ("bootstrap_adapter.postgres_choice", "Terminal", "setup") if client else ("5432", "psql", "setup")
+        _check("stop" not in blocked["repair"].lower() and "unload" not in blocked["repair"], "preserve the listener")
+        _check(all(step in blocked["repair"] for step in named), str(blocked["repair"]))
+        free = plan(client=client, server=False)
+        planned = [item["id"] for item in free["planned_actions"]]
+        _check(not planned if client else "postgres.install_homebrew_formula" in planned, "preserve an installed server")
+
+    for owners in ("p654", "", "p321\np654", "p321", "p322", "free"):
+        _check_listener(module, root, owners)
+
+
+def _check_listener(module: ModuleType, root: Path, owners: str) -> None:
+    calls: list[list[str]] = []
+
+    def managed_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(command)
+        binary = Path(command[0]).name
+        if owners == "p322" and binary == "launchctl" and not command[-1].startswith(f"user/{os.getuid()}/"):
+            return _completed(1)
+        if binary == "lsof":
+            return _completed(stdout=owners)
+        if binary == "ps":
+            return _completed(stdout="321" if command[-1] == "322" else "1")
+        if owners == "free" and binary in {"nc", "pg_isready"}:
+            return _completed(1)
+        return _postgres_runner(root)(command, **kwargs)
+
+    request = _request(root, operation_id="install_postgresql", operation_ref="bootstrap::postgres.install")
+    result = _execute(module, request, managed_run, lambda name: f"/fixture/{name}")
+    queried = any(Path(call[0]).name == "psql" and call[1:] != ["--version"] for call in calls)
+    if owners == "free":
+        _check(bool(result["planned_actions"]) and not queried, "free port allows service start")
+    elif owners in {"p321", "p322"}:
+        _check(queried and not result["error_kind"], "selected service or its child owns the port")
+    else:
+        _check(result["error_kind"] == "postgres_choice_required" and "bootstrap_adapter.postgres_choice" in result["repair"] and queried, f"unidentified server {owners!r} is probed and blocks installation")
+
+
 def _check_postgres_plans(module: ModuleType, root: Path) -> None:
     def missing_runner(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
-        return _completed(stdout="" if "list" in command else "")
+        listed = "postgresql@18\npostgresql@19" if command[1:] == ["deps", "--include-build", "pgvector"] else ""
+        return subprocess.CompletedProcess(command, 1 if Path(command[0]).name in {"nc", "security"} else 0, listed, "")
 
     missing = _execute(
         module,
@@ -447,184 +516,6 @@ def _check_postgres_plans(module: ModuleType, root: Path) -> None:
         lambda name: f"/fixture/{name}",
     )
     _check(unsafe["error_kind"] == "postgres_hba_unsafe_file", "unsafe pg_hba mode fails closed")
-
-
-def _check_postgres_keg_resolution(module: ModuleType, root: Path) -> None:
-    """Keg-only PostgreSQL 17 must work without an interactive PATH mutation."""
-
-    from bootstrap_adapter.models import AdapterRuntime, RolePolicyObservation
-    from bootstrap_adapter.postgres import apply_postgres_configuration
-
-    request = _request(
-        root,
-        operation_id="install_postgresql",
-        operation_ref="bootstrap::postgres.install",
-    )
-    prefix = root / "postgresql-17-keg"
-    keg_bin = prefix / "bin"
-    keg_binaries = {str(keg_bin / name) for name in ("psql", "pg_isready", "createuser", "createdb")}
-    keg_calls: list[list[str]] = []
-
-    def keg_runner(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
-        keg_calls.append(list(command))
-        joined = " ".join(command)
-        if Path(command[0]).name == "brew" and command[1:] == ["list", "--formula"]:
-            return _completed(stdout="postgresql@17\npgvector\n")
-        if Path(command[0]).name == "brew" and command[1:] == ["--prefix", "postgresql@17"]:
-            return _completed(stdout=f"{prefix}\n")
-        if command == [str(keg_bin / "psql"), "--version"]:
-            return _completed(stdout="psql (PostgreSQL) 17.10\n")
-        if command[:1] == [str(keg_bin / "pg_isready")]:
-            return _completed()
-        if "pg_available_extensions" in joined:
-            return _completed(stdout="1\n")
-        return _completed()
-
-    def keg_which(name: str) -> str | None:
-        if name == "brew":
-            return "/fixture/brew"
-        return name if name in keg_binaries else None
-
-    keg_only = _execute(module, request, keg_runner, keg_which)
-    _check(
-        keg_only["checkpoint_status"] == "verified",
-        "keg-only PostgreSQL 17 verifies through its brew prefix",
-    )
-    _check(
-        ["/fixture/brew", "--prefix", "postgresql@17"] in keg_calls,
-        "keg-only PostgreSQL resolves the supported formula prefix",
-    )
-
-    runtime = AdapterRuntime(
-        run=keg_runner,
-        which=keg_which,
-        now=lambda: _NOW,
-        name="adaptertest",
-        target=root,
-    )
-    policy = RolePolicyObservation(
-        role_exists=False,
-        database_exists=False,
-        role_safe=None,
-        database_owner_matches=None,
-        schema_exists=False,
-        schema_owner_matches=None,
-        public_connect_revoked=False,
-        vector_installed=False,
-        hba_path=None,
-        hba_safe=True,
-        hba_layout_recognized=True,
-        scram_present=True,
-    )
-    apply_postgres_configuration(
-        runtime,
-        policy,
-        [
-            {"id": "postgres.create_role"},
-            {"id": "postgres.create_schema"},
-            {"id": "postgres.activate_pgvector"},
-            {"id": "postgres.revoke_public_connect"},
-            {"id": "postgres.reload_configuration"},
-        ],
-    )
-    apply_commands = keg_calls[-6:]
-    _check(
-        {command[0] for command in apply_commands} <= keg_binaries,
-        "all PostgreSQL apply commands use resolved absolute keg paths",
-    )
-
-    linked_calls: list[list[str]] = []
-
-    def linked_runner(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
-        linked_calls.append(list(command))
-        joined = " ".join(command)
-        if Path(command[0]).name == "brew" and command[1:] == ["list", "--formula"]:
-            return _completed(stdout="postgresql\npgvector\n")
-        if command[1:] == ["--version"] and Path(command[0]).name == "psql":
-            return _completed(stdout="psql (PostgreSQL) 17.10\n")
-        if Path(command[0]).name == "pg_isready":
-            return _completed()
-        if "pg_available_extensions" in joined:
-            return _completed(stdout="1\n")
-        return _completed()
-
-    linked = _execute(
-        module,
-        request,
-        linked_runner,
-        lambda name: f"/fixture/{name}" if name in {"brew", "psql", "pg_isready"} else None,
-    )
-    _check(
-        linked["checkpoint_status"] == "verified",
-        "linked PostgreSQL remains usable without a matching versioned keg",
-    )
-    _check(
-        ["/fixture/brew", "--prefix", "postgresql"] in linked_calls,
-        "linked PostgreSQL considers its installed unversioned formula",
-    )
-    _check(
-        ["/fixture/psql", "--version"] in linked_calls,
-        "linked PostgreSQL falls back to its working PATH binary",
-    )
-
-    absent = _execute(
-        module,
-        _request(
-            root,
-            operation_id="postgres_binary_version_valid",
-            operation_ref="bootstrap::postgres.probe_version",
-        ),
-        lambda command, **_kwargs: _completed(stdout=""),
-        lambda name: "/fixture/brew" if name == "brew" else None,
-    )
-    _check(absent["checkpoint_status"] == "blocked", "absent PostgreSQL remains unavailable")
-
-    newer_prefix = root / "postgresql-18-keg"
-    newer_bin = newer_prefix / "bin"
-    newer_binaries = {str(newer_bin / name) for name in ("psql", "pg_isready", "createuser", "createdb")}
-
-    def newer_runner(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
-        joined = " ".join(command)
-        if Path(command[0]).name == "brew" and command[1:] == ["list", "--formula"]:
-            return _completed(stdout="postgresql@18\npgvector\n")
-        if Path(command[0]).name == "brew" and command[1:] == ["--prefix", "postgresql@18"]:
-            return _completed(stdout=f"{newer_prefix}\n")
-        if command == [str(newer_bin / "psql"), "--version"]:
-            return _completed(stdout="psql (PostgreSQL) 18.1\n")
-        if command[:1] == [str(newer_bin / "pg_isready")]:
-            return _completed()
-        if "pg_available_extensions" in joined:
-            return _completed(stdout="1\n")
-        return _completed()
-
-    newer = _execute(
-        module,
-        request,
-        newer_runner,
-        lambda name: "/fixture/brew" if name == "brew" else name if name in newer_binaries else None,
-    )
-    _check(
-        newer["error_kind"] == "postgres_wrong_major",
-        "keg-only PostgreSQL 18 reports its real incompatible major",
-    )
-
-    both_calls: list[list[str]] = []
-
-    def both_runner(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-        both_calls.append(list(command))
-        if Path(command[0]).name == "brew" and command[1:] == ["list", "--formula"]:
-            return _completed(stdout="postgresql@17\npostgresql@18\npgvector\n")
-        return keg_runner(command, **kwargs)
-
-    both = _execute(module, request, both_runner, keg_which)
-    _check(
-        both["checkpoint_status"] == "verified",
-        "the supported PostgreSQL 17 keg wins when 17 and 18 are both installed",
-    )
-    _check(
-        ["/fixture/brew", "--prefix", "postgresql@17"] in both_calls and ["/fixture/brew", "--prefix", "postgresql@18"] not in both_calls,
-        "multiple installed PostgreSQL kegs select the supported major first",
-    )
 
 
 def _check_pgvector_failure_kinds(module: ModuleType, root: Path) -> None:
@@ -779,16 +670,17 @@ def main() -> int:
             )
             check_homebrew_operation_plan(root=root, check=_check)
             _check_postgres_plans(module, root)
+            _check_another_postgres(module, root)
             _check_postgres_configuration_failure_output(module, root)
             _check_postgres_configuration_timeout_output(module, root)
             check_pg_hba_scram_oracle(root, check=_check, now=_NOW)
-            _check_postgres_keg_resolution(module, root)
+            check_postgres_keg_resolution(module, root, _request, _execute, _completed, _check, _NOW)
             _check_pgvector_failure_kinds(module, root)
             _check_protocol_and_stdout(module, root)
     except (SmokeFailureError, jsonschema.ValidationError) as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
         return 1
-    print(f"bootstrap_adapter_contract_smoke OK: {_CHECKS} checks passed")
+    print(f"bootstrap_adapter_contract_smoke OK: {_checks} checks passed")
     return 0
 
 

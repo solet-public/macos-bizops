@@ -18,8 +18,10 @@ import inspect
 import json
 import logging
 import os
+import sys
 import threading
 import time
+import traceback
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -28,6 +30,7 @@ from typing import Any, Protocol, cast
 from zoneinfo import ZoneInfo
 
 from ananta.constants import STATE_MANAGEMENT_PLUGINS
+from ananta.core.runtime import start_limit
 
 logger = logging.getLogger(__name__)
 
@@ -106,6 +109,38 @@ class StartupError(Exception):
     def __init__(self, message: str, *, step_name: str = "") -> None:
         super().__init__(message)
         self.step_name = step_name
+        self.written = False
+
+
+def _cause_chain(error: BaseException) -> list[BaseException]:
+    """``error`` and what it was raised from, down to the first cause."""
+    chain = [error]
+    while True:
+        earlier = chain[-1].__cause__
+        if earlier is None and not chain[-1].__suppress_context__:
+            earlier = chain[-1].__context__
+        if earlier is None:
+            return chain
+        chain.append(earlier)
+
+
+def write_failed_start(log: logging.Logger, header: str, error: BaseException) -> None:
+    """Write a failed start to the log and standard error, once for each failure.
+
+    The header holds what each layer added; the one traceback is that of the first
+    cause alone. A failure that was written already is not written again.
+    """
+    chain = _cause_chain(error)
+    startup_errors = [link for link in chain if isinstance(link, StartupError)]
+    if any(link.written for link in startup_errors):
+        return
+    print(header, file=sys.stderr, flush=True)
+    log.critical(header)
+    trace = "".join(traceback.format_exception(chain[-1], chain=False))
+    print(trace, file=sys.stderr, flush=True)
+    log.critical("FATAL traceback:\n%s", trace)
+    for link in startup_errors:
+        link.written = True
 
 
 @dataclass
@@ -139,9 +174,9 @@ class StartupSequenceRunner:
             missing = [d for d in step.dependencies if d not in self.completed]
             if missing:
                 error_msg = f"{step.name}: missing dependencies {missing}"
-                logger.error(f"❌ {error_msg}")
                 raise StartupError(error_msg, step_name=step.name)
 
+            start_limit.step(step.name)
             try:
                 # Handle both sync and async functions
                 if inspect.iscoroutinefunction(step.function):
@@ -152,14 +187,13 @@ class StartupSequenceRunner:
                 self.completed.add(step.name)
 
             except Exception as e:
-                logger.error(f"❌ {step.name}: {e}", exc_info=True)
                 if step.critical:
                     raise StartupError(
                         f"{step.name} failed: {e}",
                         step_name=step.name,
                     ) from e
                 else:
-                    logger.debug(f"Non-critical step {step.name} failed, continuing...")
+                    logger.error(f"❌ {step.name} failed; the start goes on: {e}", exc_info=True)
 
 
 # ==============================================================================
@@ -221,28 +255,23 @@ def _report_plugin_discovery_completeness(plugin_manager: Any, allowed_plugins: 
     )
 
 
+def _check_start_before_database(orch: Any) -> None:
+    """Let a plugin end or replace this start before anything touches the database.
+
+    Calls ``check_start_before_database()`` on every plugin that has it.
+    """
+    for plugin in orch.plugin_manager.plugins.values():
+        if hasattr(plugin, "check_start_before_database"):
+            plugin.check_start_before_database()
+
+
 def _initialize_plugin_configs(orch: Any) -> None:
     """Run ``plugin.initialize(plugin_config)`` for every discovered plugin.
 
     Binds ``config_provider`` (and any other state plugins set up at
-    initialize-time) on the orchestrator's plugin instances. Without this
-    step, plugins that follow the ``def initialize(self, config)`` contract
-    end up with ``config_provider = None`` on the orchestrator's instance —
-    even though ``ServiceTransitionCoordinator.execute_full_transition_sync``
-    runs the same call on its bootstrap plugin_manager. The bootstrap
-    instances and the orchestrator's instances are SEPARATE objects per
-    the current two-plugin_manager architecture; initializing one set
-    doesn't bind state on the other.
-
-    Symptom this fixes (2026-05-31 incident, downstream of the
-    ServiceTransitionCoordinator gating fix): the ledger periodic poll
-    fires ~5 min after boot, calls into ``codex_filesystem_session_source
-    _plugin.discover_sessions`` on the orchestrator's plugin instance,
-    that path calls ``_require_root_dir`` → ``config_provider`` is None
-    on this instance → ``FrameworkError`` cascades through error
-    processing. The deeper fix is collapsing the two plugin_managers into
-    one, but adding the symmetric initialize call here closes the gap
-    without changing the broader architecture.
+    initialize-time) on the plugin instances. Without this step, plugins that
+    follow the ``def initialize(self, config)`` contract end up with
+    ``config_provider = None``.
     """
     orch.plugin_manager.initialize_all_plugins(orch.config_manager)
 
@@ -684,7 +713,7 @@ def _initialize_schemas(orch: Any) -> None:
         schema_manager.initialize_schemas(all_schemas)
 
         # Wire up SchemaManager to StateService for id_prefix lookups
-        orch.state_service.set_schema_manager(schema_manager)
+        orch.state_service.fields.set_schema_manager(schema_manager)
 
         logger.debug(f"✅ Initialized {len(all_schemas)} schemas (core + plugins + discovery)")
     else:
@@ -1047,36 +1076,27 @@ def _init_service_manager(orch: Any) -> None:
     Uses service bindings to resolve plugin names.
     See: ananta_build/2025-12-06_service_binding_architecture.md
     """
-    from ananta.core.orchestration.service_bindings import ServiceName
     from ananta.core.orchestration.service_manager import ServiceManager
 
-    # Get plugin_config from orchestrator
-    plugin_config = getattr(orch, "plugin_operational_config", None)
-    default_inference_provider = getattr(orch, "default_inference_provider", None)
     session_timeout_hours = getattr(orch, "_session_timeout_hours", 1)
 
-    # Get state plugin name from service bindings
-    state_plugin_name = orch.service_bindings.get_plugin_name(ServiceName.STATE_SERVICE)
-
-    orch.service_manager = ServiceManager(
-        plugin_config=plugin_config,
-        default_inference_provider=default_inference_provider,
-        session_timeout_hours=session_timeout_hours,
-        state_plugin_name=state_plugin_name,
-    )
+    orch.service_manager = ServiceManager(session_timeout_hours=session_timeout_hours)
 
     # Initialize all services
-    orch.service_manager.initialize_all_services(orch, orch.event_bus)
+    orch.service_manager.initialize_all_services(orch)
 
     # Delegate service attributes for compatibility
-    orch.state_service = orch.service_manager.state_service
-    orch.state_manager = orch.service_manager.state_manager
-    orch.async_job_manager = orch.service_manager.async_job_manager
-    orch.blob_storage_service = orch.service_manager.blob_storage_service
-    orch.session_manager = orch.service_manager.session_manager
-    orch.flow_manager = orch.service_manager.flow_manager
-    orch.action_recorder = orch.service_manager.action_recorder
-    orch.unified_metadata_registry = orch.service_manager.unified_metadata_registry
+    foundation = orch.service_manager.foundation
+    correlation = orch.service_manager.correlation
+    orch.state_service = foundation.state_service
+    orch.state_manager = foundation.state_manager
+    orch.async_job_manager = foundation.async_job_manager
+    orch.blob_storage_service = foundation.blob_storage_service
+    orch.session_manager = correlation.session_manager
+    orch.flow_manager = correlation.flow_manager
+    orch.action_recorder = correlation.action_recorder
+    platform_manager = orch.service_manager.platform_services_manager
+    orch.unified_metadata_registry = platform_manager.unified_metadata_registry if platform_manager is not None and platform_manager.is_initialized() else None
 
     # Wire memory service to context management (required)
     context_management_service = getattr(orch.service_manager, "context_management_service", None)
@@ -1149,21 +1169,18 @@ def _init_actions(orch: Any) -> None:
         "plugin_manager": orch.plugin_manager,
         "state_service": orch.state_service,
         "state_manager": orch.state_manager,
-        "async_job_manager": orch.async_job_manager,
         "event_bus": orch.event_bus,
         "event_handler_registry": orch.event_handler_registry,
         "unified_metadata_registry": orch.unified_metadata_registry,
         "action_recorder": orch.action_recorder,
         "session_manager": orch.session_manager,
         "flow_manager": orch.flow_manager,
-        "flow_runtime_graph": orch.service_manager.flow_runtime_graph,
+        "flow_runtime_graph": orch.service_manager.correlation.flow_runtime_graph,
         "blob_storage_service": orch.blob_storage_service,
         "inference_service": orch.service_manager.inference_service,
         "embedding_service": orch.service_manager.embedding_service,
-        "vector_service": orch.service_manager.vector_service,
         "discovery_service": orch.discovery_service,
         "memory_service": orch.memory_service,
-        "knowledge_service": orch.knowledge_service,
         "io_interface_service": orch.io_interface_service,
     }
 
@@ -1172,7 +1189,7 @@ def _init_actions(orch: Any) -> None:
 
     # Delegate action attributes for compatibility
     orch.action_factory = orch.action_coordinator.action_factory
-    orch.action_manager = orch.action_coordinator.action_manager
+    orch.template_engine = orch.action_coordinator.template_engine
     orch.action_queue_poller = orch.action_coordinator.action_queue_poller
     orch.event_processor = orch.action_coordinator.event_processor
 
@@ -1207,7 +1224,7 @@ def _verify_action_factory_injected_into_scheduling_plugin(orch: Any) -> None:
         raise StartupError(
             "default_scheduling_plugin._action_executor is None after init_actions. "
             "Cron callbacks would silently fail (SCHEDULER-CALLBACK-ERROR for every fire). "
-            "The action_factory injection chain in ActionCoordinator._inject_plugin_services "
+            "The action_factory injection chain in plugin_service_injection.inject_plugin_services "
             "did not reach the scheduling plugin. See workbench/"
             "2026-06-13_scheduler_callback_actionfactory_not_injected_p0.md."
         )
@@ -1754,6 +1771,7 @@ def _init_session_ledger_service(orch: Any) -> None:
     register_source call. Filesystem-rooted sources advertise no
     ``default_pulling_root_uri`` and stay operator-bridge-driven.
     """
+    from ananta.services.flow_service.action_history_archive_run import archive_root
     from ananta.services.session_ledger_service import SessionLedgerService
     from ananta.services.session_ledger_service.periodic_flow_token_close import run_at_boot
 
@@ -1786,6 +1804,7 @@ def _init_session_ledger_service(orch: Any) -> None:
         scheduling_service=scheduling_service,
         inference_service=inference_service,
         ledger_allowed_roots=ledger_allowed_roots,
+        history_archive=archive_root(orch.APP_HOME),
     )
     orch.session_ledger_service = service
 
@@ -1796,7 +1815,7 @@ def _init_session_ledger_service(orch: Any) -> None:
 
 
 def _init_io_interface_service(orch: Any) -> None:
-    """Initialize IO Interface Service for session-based message routing.
+    """Initialize IO Interface Service.
 
     Uses IOInterface protocol for detection.
     """
@@ -1816,8 +1835,6 @@ def _init_io_interface_service(orch: Any) -> None:
 
     orch.io_interface_service = IOInterfaceService(
         registry=registry,
-        state_service=orch.state_service,
-        app_home=orch.APP_HOME,
         async_job_manager=getattr(orch, "async_job_manager", None),
     )
 
@@ -1832,7 +1849,12 @@ STARTUP_SEQUENCE = [
     StartupStep("load_config", _load_config, []),
     StartupStep("create_event_system", _create_event_system, ["load_config"]),
     StartupStep("init_plugin_manager", _init_plugin_manager, ["create_event_system"]),
-    StartupStep("load_service_bindings", _load_service_bindings, ["init_plugin_manager"]),
+    StartupStep("check_start_before_database", _check_start_before_database, ["init_plugin_manager"]),
+    StartupStep(
+        "load_service_bindings",
+        _load_service_bindings,
+        ["init_plugin_manager", "check_start_before_database"],
+    ),
     # Inject the state plugin's vault proxy BEFORE its foundational pool-open
     # (operator mandate: interface-only credential access). Must precede
     # start_state_plugin, whose prepare_for_readiness opens the first pool

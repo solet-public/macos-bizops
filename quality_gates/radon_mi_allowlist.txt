@@ -30,17 +30,6 @@
 # Files currently rank-C under the reformed MI check
 # ------------------------------------------------------------
 
-# §9.E god-class also fails MI rank C.
-ananta/src/ananta/core/actions/action_queue_poller.py  # owner: task-74-mi-remediation reason: see comment above, §9.E overlaps a god-class flag expires: 2027-03-20
-
-# §9.D-adjacent: ActionProcessor is god-class flagged; same file MI rank C.
-ananta/src/ananta/core/actions/action_processor.py  # owner: task-74-mi-remediation reason: see comment above, §9.D-adjacent overlaps a god-class flag expires: 2027-03-20
-
-# §9.I god-class flag (TemplateFunctionRegistry) overlaps with MI rank C.
-ananta/src/ananta/core/templates/template_functions.py  # owner: task-74-mi-remediation reason: see comment above, §9.I overlaps a god-class flag expires: 2027-03-20
-
-# §9.H follow-on: ACTRMemoryBackend is god-class flagged; MI also rank C.
-plugins/actr_memory_plugin/src/actr_memory_plugin/backend.py  # owner: task-74-mi-remediation reason: see comment above, §9.H overlaps a god-class flag expires: 2027-03-20
 
 # §9.K standalone: pure DSP module, no @platform_process methods to
 # strip; split by function family (pitch / envelope / spectral).
@@ -54,15 +43,11 @@ plugins/audio_processing_plugin/src/audio_processing_plugin/audio_analysis.py  #
 # ------------------------------------------------------------
 
 
-plugins/default_inference_plugin/src/default_inference_plugin/plugin.py  # owner: git-controller-gate-report-legacy reason: rank-C in Git-Controller's earlier gate report, preserved as deferred debt expires: 2027-03-20
-plugins/default_thinking_plugin/src/default_thinking_plugin/plugin.py  # owner: git-controller-gate-report-legacy reason: rank-C in Git-Controller's earlier gate report, preserved as deferred debt expires: 2027-03-20
-plugins/macos_vault_plugin/src/macos_vault_plugin/plugin.py  # owner: git-controller-gate-report-legacy reason: rank-C in Git-Controller's earlier gate report, preserved as deferred debt expires: 2027-03-20
 
 # agent_messaging_plugin is god-class-allowlisted; the GAP-5 STUB-2
 # list_threads interface delegation (FORCED by the new ABC abstractmethod
 # that obligates this nominal subclass) tipped MI B(9.11)->C(8.95).
 # Operator-approved 2026-06-22 (Decision 1).
-plugins/agent_messaging_plugin/src/agent_messaging_plugin/plugin.py  # owner: operator-decision-2026-06-22 reason: see comment above, GAP-5 STUB-2 forced ABC delegation tipped MI B->C expires: 2027-03-20
 
 # Added 2026-08-28 (Git-Controller-ratified pre-existing debt).
 # Skeptical review: Git-Controller measured this file at HEAD as C(6.60);
@@ -86,4 +71,7 @@ solet_cli/src/solet_manager/plan_builder.py  # owner: lane-cdx-fix-review-r1-r1-
 # radon_mi_check.py over every tracked .claude/hooks/*.py file.
 
 # Tracked debt for the wake-own-notice change: the base file is already 0.13 above the C line on this gate.
-plugins/agent_messaging_plugin/src/agent_messaging_plugin/tmux_adapter.py  # owner: wake-own-notice (unt_5a36f27c) reason: base MI 9.13 on radon_mi_check.py, 0.13 above the C line; the split is filed as iss_b9da88bf-18b5-4d77-a998-b633aec70e64 (Problem under prb_92b9cfc5 family); no edit of the file can pass the gate until it is split expires: 2027-03-20
+
+# Stand-in AWS services for the midwife smokes: rank C (8.84) on base d1137d69e,
+# gated only when the file is edited. Remedy: split the fakes by service.
+plugins/aws_midwife_plugin/tests/_fakes.py  # owner: prb_4d0ee549b0b04d31ad354cd24effa91d reason: rank C already on base d1137d69e, see comment above expires: 2027-03-20

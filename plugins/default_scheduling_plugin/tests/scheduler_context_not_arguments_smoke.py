@@ -24,10 +24,9 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 sys.path.insert(0, str(REPO_ROOT / "plugins" / "default_scheduling_plugin" / "src"))
 
-from ananta.core.actions.action_factory import (  # noqa: E402
-    UNKNOWN_ARGUMENTS_ERROR_CODE,
-    ActionFactory,
-)
+from ananta.core.actions.action_factory import ActionFactory  # noqa: E402
+from ananta.core.actions.process_arguments import UNKNOWN_ARGUMENTS_ERROR_CODE  # noqa: E402
+from ananta.core.domain.types import ActionResult  # noqa: E402
 from ananta.error_handling import FrameworkError  # noqa: E402
 from default_scheduling_plugin.execution.action_executor import ActionExecutor  # noqa: E402
 from default_scheduling_plugin.models import ActionData, ScheduleData  # noqa: E402
@@ -39,14 +38,14 @@ _KEYS = (
     "service_interface::session_ledger_service::summarize_quiescent_sessions",
     "service_interface::session_ledger_service::drain_event_embeddings",
 )
-_PASSED = 0
+_passed = 0
 _FAILED: list[str] = []
 
 
 def _check(condition: object, label: str) -> None:
-    global _PASSED
+    global _passed
     if condition:
-        _PASSED += 1
+        _passed += 1
         print(f"  PASS  {label}")
     else:
         _FAILED.append(label)
@@ -54,14 +53,15 @@ def _check(condition: object, label: str) -> None:
 
 
 class _TemplateEngine:
-    def resolve_templates(
-        self, action_definition: dict[str, object], _context: dict[str, object]
-    ) -> dict[str, object]:
-        return action_definition
+    def resolve_templates(self, action_def: dict[str, object], context: dict[str, object]) -> dict[str, object]:
+        return action_def
 
 
 class _StateService:
-    def generate_unique_string(self, length: int, encoding: str) -> dict[str, object]:
+    def __init__(self) -> None:
+        self.fields = self
+
+    def generate_unique_string(self, length: int, encoding: str) -> ActionResult:
         return {"action_status": "completed", "data": {"random_string": "smoke"[:length]}}
 
 
@@ -106,9 +106,13 @@ def _schedule(process_key: str) -> ScheduleData:
     return ScheduleData(
         id=f"sch-{process_key.rsplit('::', maxsplit=1)[-1]}",
         label="ledger scheduler context smoke",
+        action_name="",
+        run_at=None,
+        status="scheduled",
+        error_message=None,
         tags=["smoke"],
         type="recurring",
-        actions=[ActionData(name=process_key, parameters={})],
+        actions=[ActionData(name=process_key, parameters={}, result_processor=None, result_processor_kind=None)],
         cron_expression="*/10 * * * *",
         session_id=_SESSION_ID,
         flow_id=_FLOW_ID,
@@ -167,7 +171,7 @@ test_real_scheduler_ticks_submit_without_context_arguments()
 test_old_scheduler_arguments_are_refused_by_real_validator()
 
 print()
-print(f"Passed: {_PASSED}")
+print(f"Passed: {_passed}")
 print(f"Failed: {len(_FAILED)}")
 if _FAILED:
     for failure in _FAILED:

@@ -17,13 +17,14 @@ import json
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 
 from ananta.core.actions.action_processor import ActionProcessor  # noqa: E402
-from ananta.core.actions.action_queue_poller import QueuedAction  # noqa: E402
+from ananta.core.actions.action_queue_types import QueuedAction  # noqa: E402
 from ananta.platform.new_template_engine import NewTemplateEngine  # noqa: E402
 
 _FAILURES: list[str] = []
@@ -49,6 +50,7 @@ class _GetStateService:
 
     def __init__(self, value: object) -> None:
         self.value = value
+        self.key_values = self
 
     def get_key_value(self, *, namespace: str, key: str, scope: str) -> dict[str, object]:
         return {"action_status": "completed", "data": {"value": self.value}}
@@ -59,6 +61,7 @@ class _ListStateService:
 
     def __init__(self, value: object) -> None:
         self.value = value
+        self.key_values = self
 
     def list_key_values(self, *, namespace: str) -> dict[str, object]:
         return {"action_status": "completed", "data": {"values": [{"key": "V", "value": self.value}]}}
@@ -94,13 +97,13 @@ def test_engine_reader() -> None:
 
 def test_processor_reader() -> None:
     for value, expected in _CASES:
-        processor = ActionProcessor.__new__(ActionProcessor)
-        processor.state_service = cast(Any, _ListStateService(value))
-        actual = processor._apply_global_variables("<<<V>>>", _action())
+        processor = ActionProcessor(cast(Any, SimpleNamespace()))
+        processor.services.state_service = cast(Any, _ListStateService(value))
+        actual = processor.arguments.apply_global_variables("<<<V>>>", _action())
         _check(actual == expected, f"processor renders <<<V>>> for stored {value!r} as {expected!r} (got {actual!r})")
-    processor = ActionProcessor.__new__(ActionProcessor)
-    processor.state_service = cast(Any, _ListStateService(None))
-    actual = processor._apply_global_variables("[<<<V>>>]", _action())
+    processor = ActionProcessor(cast(Any, SimpleNamespace()))
+    processor.services.state_service = cast(Any, _ListStateService(None))
+    actual = processor.arguments.apply_global_variables("[<<<V>>>]", _action())
     _check(actual == "[]", f"processor renders a stored None as empty text (got {actual!r})")
 
 

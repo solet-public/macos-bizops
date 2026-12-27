@@ -1,9 +1,10 @@
 """Content-addressed custody packets, shared by lanes and working-tree recovery.
 
 This canonical module is materialized verbatim into consumers. It has no local
-imports and runs on Python 3.11. Packets contain exactly a canonical manifest
-and a directory of SHA-256 payloads; publication never replaces an existing
-packet. Recovery may share payload inodes through a pool. Retention decisions
+imports and runs on Python 3.11. Packets contain exactly a canonical manifest,
+plain or as a gzip file, and a directory of SHA-256 payloads; the packet id is
+the digest of the plain manifest either way. Publication never replaces an
+existing packet. Recovery may share payload inodes through a pool. Retention decisions
 and their append-only audit history belong to the caller, not this byte store.
 """
 
@@ -17,6 +18,7 @@ import os
 import re
 import stat
 import uuid
+import zlib
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
@@ -24,8 +26,11 @@ from functools import partial
 from pathlib import Path
 
 MANIFEST_NAME = "manifest.json"
+COMPRESSED_NAME = "manifest.json.gz"
 PAYLOAD_DIRECTORY = "payload"
 STAGING_PREFIX = ".staging-"
+_COMPRESSING = ".staging-manifest.gz"
+_GZIP = 31
 REGULAR_MODE = 0o100644
 EXECUTABLE_MODE = 0o100755
 SYMLINK_MODE = 0o120000
@@ -151,12 +156,68 @@ def _listing(root: Path, parts: Sequence[str]) -> set[str]:
 
 
 def read_verified(root: Path, parts: Sequence[str], *, packet_id: str, object_format: str) -> bytes:
-    """Read the exact manifest, enforcing its packet digest and two-entry layout."""
+    """Read the exact manifest, enforcing its packet digest and layout.
+
+    Both forms side by side mean that a compression was cut off: the plain one is read.
+    """
     if not _SHA256.fullmatch(packet_id):
         raise CustodyStoreError("custody_packet_id_invalid", f"{packet_id!r} is not a packet digest")
-    if _listing(root, parts) != {MANIFEST_NAME, PAYLOAD_DIRECTORY}:
+    names = _listing(root, parts)
+    manifests = names - {PAYLOAD_DIRECTORY}
+    if PAYLOAD_DIRECTORY not in names or not manifests or not manifests <= {MANIFEST_NAME, COMPRESSED_NAME}:
         raise CustodyStoreError("custody_packet_corrupt", f"packet {packet_id} does not hold exactly its manifest and payload")
-    return read_payload(root, "/".join((*parts, MANIFEST_NAME)), object_format, (packet_id, None))
+    if MANIFEST_NAME in manifests:
+        try:
+            return read_payload(root, "/".join((*parts, MANIFEST_NAME)), object_format, (packet_id, None))
+        except CustodyStoreError:
+            # A reader holds no lock: a compression may have removed the plain list since the listing.
+            if MANIFEST_NAME in _listing(root, parts):
+                raise
+    return _read_compressed(root, parts, packet_id, object_format)
+
+
+def _read_compressed(root: Path, parts: Sequence[str], packet_id: str, object_format: str) -> bytes:
+    chunks: list[bytes] = []
+    entry = read_entry(root, "/".join((*parts, COMPRESSED_NAME)), object_format=object_format, digest=True, sink=chunks.append)
+    try:
+        raw = zlib.decompress(b"".join(chunks), wbits=_GZIP) if entry.mode == REGULAR_MODE else b""
+    except zlib.error as exc:
+        raise CustodyStoreError("custody_packet_corrupt", f"the compressed manifest of packet {packet_id} is damaged: {exc}") from exc
+    if hashlib.sha256(raw).hexdigest() != packet_id:
+        raise CustodyStoreError("custody_packet_corrupt", f"the compressed manifest of packet {packet_id} is not the one it names")
+    return raw
+
+
+def compress_manifest(root: Path, parts: Sequence[str], *, object_format: str = "sha1", writer: PacketWriter = DEFAULT_WRITER) -> bool:
+    """Replace a packet's plain manifest by its gzip file; False when there is no plain one.
+
+    The plain file goes only after the compressed one was read back and has the
+    packet's digest. A cut at any point leaves a packet that reads as before, and
+    the next call finishes it. The file is written outside the packet, always
+    under one name, so a cut leaves at most one of them.
+    """
+    packet_id = parts[-1]
+    with ExitStack() as stack:
+        store = open_store_directory(root, (), stack)
+        with _locked(store):
+            packet = open_store_directory(root, parts, stack)
+            if MANIFEST_NAME not in os.listdir(packet):
+                return False
+            raw = read_verified(root, parts, packet_id=packet_id, object_format=object_format)
+            with suppress(FileNotFoundError):
+                os.unlink(_COMPRESSING, dir_fd=store)
+            try:
+                _write_file(store, _COMPRESSING, writer, partial(_held, zlib.compress(raw, wbits=_GZIP), "", ""), 0o400)
+                writer.rename(_COMPRESSING, COMPRESSED_NAME, src_dir_fd=store, dst_dir_fd=packet)
+            except OSError:
+                with suppress(FileNotFoundError):
+                    os.unlink(_COMPRESSING, dir_fd=store)
+                raise
+            writer.fsync(packet)
+            _read_compressed(root, parts, packet_id, object_format)
+            os.unlink(MANIFEST_NAME, dir_fd=packet)
+            writer.fsync(packet)
+    return True
 
 
 def read_payload(root: Path, relative: str, object_format: str, expected: tuple[str, str | None]) -> bytes:
@@ -237,6 +298,7 @@ def publish_packet(
     pool: Sequence[str] | None = None,
     validate: Callable[[str], None] | None = None,
     retain_failed_staging: bool = False,
+    compress: bool = False,
 ) -> Publication:
     """Stage, verify and atomically publish; default failures roll back and clean.
 
@@ -248,15 +310,16 @@ def publish_packet(
     with ExitStack() as stack:
         root_fd = open_store_directory(root, (), stack)
         with _locked(root_fd) if pool is not None else nullcontext():
-            publication = _Publication(root, tuple(parts), manifest_bytes, payloads, writer, dir_mode, file_mode, pool)
+            publication = _Publication(root, tuple(parts), manifest_bytes, payloads, writer, dir_mode, file_mode, pool, compress)
             return publication.run(stack, validate, retain_failed_staging)
 
 
 class _Publication:
     """One publication's owned temporary names; rollback touches only their inodes."""
 
-    def __init__(self, root: Path, parts: tuple[str, ...], raw: bytes, payloads: Mapping[str, Payload], writer: PacketWriter, dir_mode: int, file_mode: int, pool: Sequence[str] | None) -> None:
+    def __init__(self, root: Path, parts: tuple[str, ...], raw: bytes, payloads: Mapping[str, Payload], writer: PacketWriter, dir_mode: int, file_mode: int, pool: Sequence[str] | None, compress: bool) -> None:
         self.root, self.parts, self.raw, self.payloads = root, parts, raw, payloads
+        self.compress = compress
         self.writer, self.dir_mode, self.file_mode, self.pool = writer, dir_mode, file_mode, pool
         self.packet_id = hashlib.sha256(raw).hexdigest()
         self.staging = f"{STAGING_PREFIX}{self.packet_id[:16]}-{uuid.uuid4().hex}"
@@ -296,7 +359,8 @@ class _Publication:
             else:
                 self._pooled_copy(pool_fd, payload_directory, payload)
         self.writer.fsync(payload_directory)
-        _write_file(directory, MANIFEST_NAME, self.writer, partial(_held, self.raw, "", ""), self.file_mode)
+        name, data = (COMPRESSED_NAME, zlib.compress(self.raw, wbits=_GZIP)) if self.compress else (MANIFEST_NAME, self.raw)
+        _write_file(directory, name, self.writer, partial(_held, data, "", ""), self.file_mode)
         self.writer.fsync(directory)
         self._verify(self.staging)
 

@@ -5,7 +5,8 @@ lifecycle design (both dev-checkout workbench records — not part of the
 shipped tree).
 
 Idempotent: re-running on an already-installed system is a no-op success.
-Fast-fail: any subprocess error surfaces verbatim — no fallbacks, no retries.
+Fast-fail: subprocess errors surface verbatim. A refused kickstart is reported,
+and launchd decides success only if it runs our service from the exact installed plist.
 
 Usage:
     .venv/bin/python3 plugins/macos_self_deployment_plugin/src/macos_self_deployment_plugin/blue_green_router/install_router.py <solet_name> \\
@@ -287,7 +288,27 @@ def _install_launchd(args: argparse.Namespace) -> None:
     # Poll launchctl print until the label is gone before re-bootstrapping.
     _wait_for_label_gone(service_target)
     _run_launchctl(["bootstrap", domain_target, str(plist_path)], allow_exit_codes={0})
-    _run_launchctl(["kickstart", "-k", service_target], allow_exit_codes={0})
+    try:
+        _run_launchctl(["kickstart", "-k", service_target], allow_exit_codes={0})
+    except InstallError as exc:
+        # A fresh install has seen kickstart refused (EPERM) while launchd already ran this very
+        # service. Its state decides, not the exit code; main() still asks the router's own socket.
+        if not _wait_for_own_service_running(service_target, plist_path):
+            raise
+        print(f"install_router: launchd runs {service_target} although kickstart failed: {exc}", file=sys.stderr)
+
+
+def _wait_for_own_service_running(service_target: str, plist_path: Path) -> bool:
+    """Whether launchd runs this label from exactly the plist this install wrote."""
+    deadline = time.monotonic() + VERIFY_DEADLINE_SECONDS
+    while True:
+        result = subprocess.run(["launchctl", "print", service_target], capture_output=True, text=True, check=False)
+        facts = {line.strip() for line in result.stdout.splitlines()} if result.returncode == 0 else set()
+        if {f"path = {plist_path}", "state = running"} <= facts:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(VERIFY_POLL_INTERVAL_SECONDS)
 
 
 def _wait_for_label_gone(service_target: str) -> None:

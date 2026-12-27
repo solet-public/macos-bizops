@@ -88,32 +88,9 @@ solet_cli/homebrew/tests/release_payload_smoke.py
 # timing-sensitive: pooled failure gr_00908dd4/gr_103b79f3; candidate for capacity admission, not an exclusive resource.
 plugins/macos_coding_agent_session_plugin/tests/coding_agent_session_smoke.py
 
-# These crash-sweep and cold-host slices repeatedly build real-style fixtures,
-# run update transitions, and inspect their results. In the sole-host default
-# parallel battery on 2026-09-22, all eight write slices plus router-failure
-# slice 4 and cold-host slice 3 hit the unchanged 120s runner limit. Isolated
-# controls passed: write slices 1/2 in 87.10/88.59s on the candidate and
-# 95.35/96.41s on clean master, write slice 8 in 69.5s, router-failure slice
-# 4 in 80.9s, and cold-host slice 3 in 54.2s. This is measured CPU/I/O timing
-# sensitivity during concurrent fixture builds, not an exclusive resource.
-# Other slices passed in the same battery and remain pooled.
-# timing-sensitive: pooled 120s timeout (2026-09-22); candidate for capacity admission, not an exclusive resource.
-solet_cli/tests/existing_install_router_failure_sweep_4_smoke.py
-# timing-sensitive: pooled 120s timeout (2026-09-22); candidate for capacity admission, not an exclusive resource.
-solet_cli/tests/cold_host_matrix_3_smoke.py
-# timing-sensitive: pooled 120s timeout (2026-09-22); candidate for capacity admission, not an exclusive resource.
-solet_cli/tests/real_style_sweep_writes_1_smoke.py
-# timing-sensitive: pooled 120s timeout (2026-09-22); candidate for capacity admission, not an exclusive resource.
-solet_cli/tests/real_style_sweep_writes_2_smoke.py
-# timing-sensitive: pooled 120s timeout (2026-09-22); candidate for capacity admission, not an exclusive resource.
-solet_cli/tests/real_style_sweep_writes_3_smoke.py
-# timing-sensitive: pooled 120s timeout (2026-09-22); candidate for capacity admission, not an exclusive resource.
-solet_cli/tests/real_style_sweep_writes_4_smoke.py
-# timing-sensitive: pooled 120s timeout (2026-09-22); candidate for capacity admission, not an exclusive resource.
-solet_cli/tests/real_style_sweep_writes_5_smoke.py
-# timing-sensitive: pooled 120s timeout (2026-09-22); candidate for capacity admission, not an exclusive resource.
-solet_cli/tests/real_style_sweep_writes_6_smoke.py
-# timing-sensitive: pooled 120s timeout (2026-09-22); candidate for capacity admission, not an exclusive resource.
-solet_cli/tests/real_style_sweep_writes_7_smoke.py
-# timing-sensitive: pooled 120s timeout (2026-09-22); candidate for capacity admission, not an exclusive resource.
-solet_cli/tests/real_style_sweep_writes_8_smoke.py
+# Ten crash-sweep and cold-host slices (existing_install_router_failure_sweep_4,
+# cold_host_matrix_3, real_style_sweep_writes_1 .. real_style_sweep_writes_8)
+# were serialised here for the 120 s pooled timeout of 2026-09-22. The runner has
+# had no per-smoke deadline since 2026-10-21 (chg_61fb25cd), so they are no
+# longer serial-only: they now run in their _EXCLUSIVE_GROUPS chains in the heavy
+# pool.

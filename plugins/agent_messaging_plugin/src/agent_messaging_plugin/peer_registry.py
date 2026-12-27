@@ -106,13 +106,13 @@ class PeerAmbiguousError(LookupError):
         rendered = ", ".join(
             f"{inst} (label={label!r})"
             for inst, label in zip(
-                candidate_instance_ids, candidate_session_labels, strict=True,
+                candidate_instance_ids,
+                candidate_session_labels,
+                strict=True,
             )
         )
         super().__init__(
-            f"peer_ambiguous: multiple {peer_agent_id!r} instances "
-            f"registered; pass peer_agent_instance_id to disambiguate. "
-            f"Candidates: {rendered}",
+            f"peer_ambiguous: multiple {peer_agent_id!r} instances registered; pass peer_agent_instance_id to disambiguate. Candidates: {rendered}",
         )
 
 
@@ -139,9 +139,7 @@ class PeerSessionAmbiguousError(PeerUnreachableError):
         self.agent_session_id = agent_session_id
         self.candidate_instance_ids = candidate_instance_ids
         super().__init__(
-            f"peer_session_ambiguous: {len(candidate_instance_ids)} live bindings "
-            f"share agent_session_id {agent_session_id!r}: "
-            f"{', '.join(candidate_instance_ids)}",
+            f"peer_session_ambiguous: {len(candidate_instance_ids)} live bindings share agent_session_id {agent_session_id!r}: {', '.join(candidate_instance_ids)}",
         )
 
     def response_data(self) -> dict[str, object]:
@@ -171,8 +169,7 @@ class PeerRegistry:
         if bindings_store is None:
             if state_service is None:
                 raise ValueError(
-                    "PeerRegistry requires either bindings_store (tests) or "
-                    "state_service (production) to open its persistent backend",
+                    "PeerRegistry requires either bindings_store (tests) or state_service (production) to open its persistent backend",
                 )
             # Load-order dependency: the ``"postgres"`` factory is registered
             # by whichever vault plugin imports its ``postgres_backend``
@@ -231,7 +228,7 @@ class PeerRegistry:
         ``binding.agent_session_id`` is empty and a stored row for this
         ``agent_instance_id`` already carries a non-empty value, the
         stored value flows into the new row. The auto-reconnect path's
-        ``_register_identity`` may send the subprocess's stale empty
+        ``BridgeIdentity.register_identity`` may send the subprocess's stale empty
         cache; the operator's last ``/rename`` and the bridge's known
         logical-session id are the authority. A non-empty incoming value
         overwrites (explicit beats implicit; matches address_book
@@ -257,7 +254,8 @@ class PeerRegistry:
             existing=existing,
         )
         self._bindings.delete(
-            {"bridge_id": binding.bridge_id}, soft_delete=False,
+            {"bridge_id": binding.bridge_id},
+            soft_delete=False,
         )
         self._bindings.delete(
             {"agent_instance_id": binding.agent_instance_id},
@@ -317,12 +315,14 @@ class PeerRegistry:
     def unregister(self, bridge_id: str) -> int:
         """Remove every binding owned by ``bridge_id``; return count removed."""
         removed = self._bindings.delete(
-            {"bridge_id": bridge_id}, soft_delete=False,
+            {"bridge_id": bridge_id},
+            soft_delete=False,
         )
         if removed:
             logger.info(
                 "peer unregistered: bridge %s gone (%d binding(s))",
-                bridge_id, removed,
+                bridge_id,
+                removed,
             )
         return removed
 
@@ -401,9 +401,7 @@ class PeerRegistry:
         """
         if peer_id.startswith("agi-"):
             raise PeerUnreachableError(
-                f"peer_wrong_kind: {peer_id!r} is an agent instance ID, not "
-                f"an agent kind; pass the agent kind as peer_id and this ID "
-                f"as peer_agent_instance_id",
+                f"peer_wrong_kind: {peer_id!r} is an agent instance ID, not an agent kind; pass the agent kind as peer_id and this ID as peer_agent_instance_id",
             )
         if peer_agent_instance_id is not None:
             return self._resolve_instance(peer_id, peer_agent_instance_id)
@@ -427,8 +425,7 @@ class PeerRegistry:
         )
         if row is None:
             raise PeerUnreachableError(
-                f"peer_unreachable: no binding for "
-                f"{peer_id!r}/{peer_agent_instance_id!r}",
+                f"peer_unreachable: no binding for {peer_id!r}/{peer_agent_instance_id!r}",
             )
         return _binding_from_row(row)
 
@@ -438,14 +435,9 @@ class PeerRegistry:
         available_text = ", ".join(repr(agent_id) for agent_id in bounded_agent_ids)
         if len(available_agent_ids) > len(bounded_agent_ids):
             available_text += ", …"
-        available_guidance = (
-            f" Available registered agent kinds: {available_text}."
-            if available_text
-            else " No agent kinds are currently registered."
-        )
+        available_guidance = f" Available registered agent kinds: {available_text}." if available_text else " No agent kinds are currently registered."
         raise PeerUnreachableError(
-            f"peer agent_id {peer_id!r} is not currently "
-            f"registered (no live bindings).{available_guidance}",
+            f"peer agent_id {peer_id!r} is not currently registered (no live bindings).{available_guidance}",
         )
 
     def _ambiguous_error(
@@ -463,7 +455,6 @@ class PeerRegistry:
             candidate_session_labels=[c.session_label for c in candidates],
         )
 
-
     def _sweep_label_row(
         self,
         effective_label: str,
@@ -475,18 +466,12 @@ class PeerRegistry:
         rows = self._bindings.read({"session_label": effective_label})
         for row in rows:
             existing = _binding_from_row(row)
-            same_session = bool(
-                claimant_agent_session_id
-                and existing.agent_session_id == claimant_agent_session_id
-            )
+            same_session = bool(claimant_agent_session_id and existing.agent_session_id == claimant_agent_session_id)
             # A row with no session id cannot be proven live and cannot be a
             # different SESSION in any meaningful sense — sweep it as before so
             # pre-S1 clients keep today's replace semantics.
             unattributed = not existing.agent_session_id
-            if (
-                not (same_session or unattributed)
-                and (is_live is None or is_live(existing))
-            ):
+            if not (same_session or unattributed) and (is_live is None or is_live(existing)):
                 continue  # LIVE (or unprovable) different session -> SPARE
             self._bindings.delete(
                 {"agent_instance_id": existing.agent_instance_id},
@@ -494,7 +479,8 @@ class PeerRegistry:
             )
 
     def resolve_by_agent_instance_id(
-        self, agent_instance_id: str,
+        self,
+        agent_instance_id: str,
     ) -> BridgeBinding | None:
         """Reverse-lookup the live binding for a durable ``agent_instance_id``
         alone, with no ``agent_id`` required up front.
@@ -515,7 +501,8 @@ class PeerRegistry:
         return _binding_from_row(row) if row is not None else None
 
     def resolve_by_agent_session_id(
-        self, agent_session_id: str,
+        self,
+        agent_session_id: str,
     ) -> BridgeBinding | None:
         """Reverse-lookup the live binding for a stable ``agent_session_id``.
 
@@ -559,7 +546,9 @@ class PeerRegistry:
     # ------------------------------------------------------------------
 
     def register_native_wake_adapter(
-        self, agent_id: str, adapter: NativeWakeAdapter,
+        self,
+        agent_id: str,
+        adapter: NativeWakeAdapter,
     ) -> None:
         """Store ``adapter`` keyed by ``agent_id``; re-register replaces silently.
 
@@ -570,7 +559,8 @@ class PeerRegistry:
         with self._wake_adapters_lock:
             self._wake_adapters[agent_id] = adapter
         logger.info(
-            "native wake adapter registered for agent_id=%r", agent_id,
+            "native wake adapter registered for agent_id=%r",
+            agent_id,
         )
 
     def wake_adapter_for(self, agent_id: str) -> NativeWakeAdapter | None:
@@ -582,12 +572,9 @@ class PeerRegistry:
 def _binding_from_row(row: dict[str, object]) -> BridgeBinding:
     """Build a typed :class:`BridgeBinding` view over one store row."""
     from .models import BridgeBinding  # noqa: PLC0415 — break import cycle
+
     parent_pid_raw = row.get("parent_pid")
-    parent_pid = (
-        int(parent_pid_raw)
-        if isinstance(parent_pid_raw, int)
-        else None
-    )
+    parent_pid = int(parent_pid_raw) if isinstance(parent_pid_raw, int) else None
     return BridgeBinding(
         bridge_id=str(row["bridge_id"]),
         agent_id=str(row["agent_id"]),

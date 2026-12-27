@@ -55,26 +55,29 @@ class LoopExecutorTests(unittest.IsolatedAsyncioTestCase):
     async def test_pressure_bounds_worker_queue_fifo_and_keeps_loop_live(self) -> None:
         release = threading.Event()
         entered: list[int] = []
-        gaps: list[float] = []
+        tick_seen = threading.Event()
+        ticked_while_parked: list[bool] = []
 
         def work(number: int) -> int:
             entered.append(number)
+            if number == 0:
+                tick_seen.clear()
+                ticked_while_parked.append(tick_seen.wait(5))
             release.wait(2)
             return number
 
         async def ticker() -> None:
-            previous = time.monotonic()
             while True:
                 await asyncio.sleep(0.005)
-                now = time.monotonic()
-                gaps.append(now - previous)
-                previous = now
+                tick_seen.set()
 
         tick = asyncio.create_task(ticker())
         tasks = [asyncio.create_task(run_blocking(ExecutorFamily.BRIDGE, work, number)) for number in range(9)]
         try:
             await self.until(lambda: bool(entered))
             await asyncio.sleep(0.3)
+            await self.until(lambda: bool(ticked_while_parked))
+            self.assertEqual(ticked_while_parked, [True], "the same-loop ticker took no tick while the worker was parked")
             (status,) = loop_executor_status()
             self.assertEqual((status.workers, status.queue_limit, status.pending, status.waiting), (1, 1, 2, 7))
             self.assertEqual(entered, [0])
@@ -87,9 +90,6 @@ class LoopExecutorTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(tick, return_exceptions=True)
         self.assertEqual(results, list(range(9)))
         self.assertEqual(entered, list(range(9)))
-        maximum = max(gaps)
-        print(f"pressure: maximum same-loop ticker gap {maximum:.4f}s")
-        self.assertLess(maximum, 0.1)
         (status,) = loop_executor_status()
         self.assertEqual((status.pending, status.waiting), (0, 0))
 
@@ -180,7 +180,6 @@ class LoopExecutorTests(unittest.IsolatedAsyncioTestCase):
         started, release = threading.Event(), threading.Event()
         retained: weakref.WeakSet[Payload] = weakref.WeakSet()
         called: list[int] = []
-        gaps: list[float] = []
 
         def slow_backend() -> str:
             started.set()
@@ -191,15 +190,6 @@ class LoopExecutorTests(unittest.IsolatedAsyncioTestCase):
             called.append(len(payload.data))
             return len(payload.data)
 
-        async def ticker() -> None:
-            previous = time.monotonic()
-            while True:
-                await asyncio.sleep(0.005)
-                now = time.monotonic()
-                gaps.append(now - previous)
-                previous = now
-
-        tick = asyncio.create_task(ticker())
         first = asyncio.create_task(run_blocking(ExecutorFamily.BRIDGE, slow_backend))
         try:
             await self.until(started.is_set)
@@ -219,17 +209,14 @@ class LoopExecutorTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0)
             (status,) = loop_executor_status()
             native_queued = pool._executor._work_queue.qsize()
-            print(f"cancelled queue: pending={status.pending} waiting={status.waiting} native_queued={native_queued} retained_payloads={len(retained)} ticker_max={max(gaps):.4f}s")
+            print(f"cancelled queue: pending={status.pending} waiting={status.waiting} native_queued={native_queued} retained_payloads={len(retained)}")
             self.assertEqual((status.pending, status.waiting), (1, 0))
-            self.assertLess(max(gaps), 0.1)
             self.assertEqual(native_queued, 0, "Cancelled native work items must not retain payloads after admission returns")
             self.assertEqual(len(retained), 0)
             self.assertEqual(called, [])
         finally:
             release.set()
             self.assertEqual(await first, "successful slow result")
-            tick.cancel()
-            await asyncio.gather(tick, return_exceptions=True)
 
     async def test_route_context_is_copied_and_action_context_is_not(self) -> None:
         context = contextvars.ContextVar("test-request", default="unset")

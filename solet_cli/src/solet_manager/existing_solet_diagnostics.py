@@ -2,7 +2,6 @@
 
 Security and authority invariants:
 
-* target-local Python is parsed as data and is never imported or executed;
 * every filesystem component is opened descriptor-relatively without following
   symbolic links, and remains pinned until its stability check completes;
 * static reads consume no more than one MiB plus one oversize sentinel byte;
@@ -10,8 +9,6 @@ Security and authority invariants:
 * process inputs are compared with release-supplied property definitions rather
   than inferred from names or descriptions;
 * binding prose cannot establish a machine contract;
-* every direct dependency row must parse completely as PEP 508 before any
-  normalized distribution name can satisfy the declaration check;
 * ``not_applicable`` may satisfy a proven prerequisite but never increments the
   count whose public name is ``verified_count``.
 
@@ -21,13 +18,11 @@ rollback, public CLI registration, package installation, or lifecycle mutation.
 
 from __future__ import annotations
 
-import ast
 import json
 import math
 import os
 import re
 import stat
-import tomllib
 from collections.abc import Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -35,12 +30,9 @@ from enum import StrEnum
 from pathlib import Path
 from typing import cast
 
-from packaging.requirements import InvalidRequirement, Requirement
-
 from .models import ExitCode, JsonValue
 
 _MAX_STATIC_ARTIFACT_BYTES = 1_048_576
-_REQUIREMENT_NAME = re.compile(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
 
 # The diagnostic boundary is deliberately narrower than the Manager's eventual
 # public doctor surface. Expected input definitions arrive from a selected
@@ -113,15 +105,6 @@ class _PinnedEntry:
     metadata: os.stat_result
 
 
-@dataclass(frozen=True)
-class _ParsedRequirement:
-    normalized_name: str
-    specifier: str
-    marker: str | None
-    extras: tuple[str, ...]
-    url: str | None
-
-
 def inspect_process_input_projection(
     schema_path: Path | Mapping[str, object],
     *,
@@ -158,40 +141,15 @@ def inspect_apply_manifest_binding_contract(
     return inspect(schema_path)
 
 
-def inspect_declared_python_dependency(
-    pyproject_path: Path,
-    source_path: Path,
-    *,
-    dependency: str,
-    target_available: bool | None = None,
-    availability_evidence: JsonValue = None,
-) -> DiagnosticCheck:
-    """Compatibility surface for static and target-venv dependency evidence."""
-    from .diagnostic_contract_checks import inspect_declared_python_dependency as inspect
-
-    return inspect(
-        pyproject_path,
-        source_path,
-        dependency=dependency,
-        target_available=target_available,
-        availability_evidence=availability_evidence,
-    )
-
-
 def roll_up_active_checks(
     checks: tuple[DiagnosticCheck, ...],
 ) -> DiagnosticDoctorRollup:
     """Roll up checks that may include bounded execution of target-local probes."""
     _validate_rollup_checks(checks)
     status, exit_code = _doctor_rollup(checks)
-    verified_count = sum(
-        check.status is DiagnosticStatus.VERIFIED for check in checks
-    )
+    verified_count = sum(check.status is DiagnosticStatus.VERIFIED for check in checks)
     satisfied_count = sum(_check_is_satisfied(check) for check in checks)
-    summary = {
-        status.value: sum(check.status is status for check in checks)
-        for status in DiagnosticStatus
-    }
+    summary = {status.value: sum(check.status is status for check in checks) for status in DiagnosticStatus}
     return DiagnosticDoctorRollup(
         status=status,
         exit_code=exit_code,
@@ -211,11 +169,7 @@ def _validate_rollup_checks(checks: tuple[DiagnosticCheck, ...]) -> None:
         raise ValueError("diagnostic doctor check ids must be unique")
     if any(not _status_code_shape_is_valid(check) for check in checks):
         raise ValueError("diagnostic check has an invalid status/code shape")
-    if any(
-        check.status is DiagnosticStatus.NOT_APPLICABLE
-        and not _not_applicable_prerequisite_is_valid(check)
-        for check in checks
-    ):
+    if any(check.status is DiagnosticStatus.NOT_APPLICABLE and not _not_applicable_prerequisite_is_valid(check) for check in checks):
         raise ValueError("not_applicable check lacks its closed verified prerequisite")
 
 
@@ -270,11 +224,7 @@ def _projection_evidence(
     declared = sorted(properties)
     required = _required_names(arguments.get("required"))
     missing = sorted(set(expected_names) - set(declared))
-    mismatched = sorted(
-        name
-        for name, definition in expected_inputs.items()
-        if properties.get(name) != definition
-    )
+    mismatched = sorted(name for name, definition in expected_inputs.items() if properties.get(name) != definition)
     observed: dict[str, JsonValue] = {
         "arguments_type": cast(JsonValue, arguments.get("type")),
         "declared_inputs": _json_names(declared),
@@ -346,19 +296,13 @@ def _binding_nested_properties_error(
         "items": {"type": "string"},
     }:
         return "Process schema has a malformed nested plugins definition."
-    if (
-        "profile_name" in nested_properties
-        and nested_properties["profile_name"] != {"type": "string"}
-    ):
+    if "profile_name" in nested_properties and nested_properties["profile_name"] != {"type": "string"}:
         return "Process schema has a malformed nested profile_name definition."
     service_bindings = nested_properties.get("service_bindings")
     if not isinstance(service_bindings, dict):
         return "Process schema lacks the nested service_bindings object."
     typed_bindings = cast(dict[str, object], service_bindings)
-    if (
-        typed_bindings.get("type") != "object"
-        or typed_bindings.get("additionalProperties") != {"type": "string"}
-    ):
+    if typed_bindings.get("type") != "object" or typed_bindings.get("additionalProperties") != {"type": "string"}:
         return "Process schema has a malformed nested service_bindings definition."
     return None
 
@@ -399,33 +343,29 @@ def _status_code_shape_is_valid(check: DiagnosticCheck) -> bool:
         DiagnosticStatus.NOT_APPLICABLE,
     }:
         return check.reason_code is None and check.repair_code is None
-    return (
-        isinstance(check.reason_code, str)
-        and bool(check.reason_code)
-        and isinstance(check.repair_code, str)
-        and bool(check.repair_code)
-    )
+    return isinstance(check.reason_code, str) and bool(check.reason_code) and isinstance(check.repair_code, str) and bool(check.repair_code)
 
 
 def _not_applicable_prerequisite_is_valid(check: DiagnosticCheck) -> bool:
-    if check.check_id != "doctor::seat_rotation_dependency_closure_v1":
+    if check.check_id != "inspect::declared_artifacts_v1":
         return False
-    if check.source != "static_python_source" or check.reason_code is not None:
+    if check.source != "declared_artifact_table" or check.reason_code is not None:
         return False
     if check.repair_code is not None or not isinstance(check.observed, dict):
         return False
-    if not isinstance(check.expected, str):
+    if check.expected != {"missing_artifacts": []}:
         return False
-    try:
-        normalized_dependency = _normalize_package_name(check.expected)
-    except ValueError:
+    if set(check.observed) != {"missing_artifacts"}:
         return False
-    if normalized_dependency != check.expected:
+    return _is_distinct_path_list(check.observed["missing_artifacts"])
+
+
+def _is_distinct_path_list(value: JsonValue) -> bool:
+    if not isinstance(value, list) or not value:
         return False
-    return check.observed == {
-        "imported": False,
-        "dependency": normalized_dependency,
-    }
+    if not all(isinstance(path, str) and path for path in value):
+        return False
+    return len(set(cast(list[str], value))) == len(value)
 
 
 def _load_json_object(path: Path) -> dict[str, object] | _StaticRead:
@@ -748,105 +688,6 @@ def _verified_check(
     )
 
 
-def _normalize_package_name(value: str) -> str:
-    match = _REQUIREMENT_NAME.fullmatch(value)
-    if match is None:
-        raise ValueError(f"invalid dependency name: {value!r}")
-    return re.sub(r"[-_.]+", "-", match.group(1)).lower()
-
-
-def _parse_imported_names(
-    text: str,
-    filename: str,
-) -> tuple[set[str], set[str]] | str:
-    try:
-        tree = ast.parse(text, filename=filename)
-    except SyntaxError as exc:
-        return f"Python source is not statically parseable: {exc.msg}."
-    return _imported_top_level_names(tree), _unguarded_module_import_names(tree)
-
-
-def _parse_project_dependencies(text: str) -> tuple[_ParsedRequirement, ...] | str:
-    try:
-        value: object = tomllib.loads(text)
-    except tomllib.TOMLDecodeError:
-        return "Package metadata is not valid TOML."
-    return _project_dependencies(value)
-
-
-def _imported_top_level_names(tree: ast.AST) -> set[str]:
-    imported: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                top_level = alias.name.partition(".")[0]
-                if top_level != "__future__":
-                    imported.add(_normalize_package_name(top_level))
-        elif isinstance(node, ast.ImportFrom) and node.module is not None:
-            top_level = node.module.partition(".")[0]
-            if top_level != "__future__":
-                imported.add(_normalize_package_name(top_level))
-    return imported
-
-
-def _unguarded_module_import_names(tree: ast.AST) -> set[str]:
-    """Return imports directly in a module body, excluding any guarded control flow."""
-    if not isinstance(tree, ast.Module):
-        raise AssertionError("Python parser did not return a module tree")
-    imported: set[str] = set()
-    for node in tree.body:
-        if isinstance(node, ast.Import):
-            imported.update(_normalized_alias_names(node.names))
-        elif isinstance(node, ast.ImportFrom) and node.module is not None:
-            if node.module.partition(".")[0] != "__future__":
-                imported.add(_normalized_module_name(node.module))
-    return imported
-
-
-def _normalized_alias_names(aliases: list[ast.alias]) -> set[str]:
-    return {
-        _normalized_module_name(alias.name)
-        for alias in aliases
-        if alias.name.partition(".")[0] != "__future__"
-    }
-
-
-def _normalized_module_name(module: str) -> str:
-    return _normalize_package_name(module.partition(".")[0])
-
-
-def _project_dependencies(value: object) -> tuple[_ParsedRequirement, ...] | str:
-    if not isinstance(value, dict):
-        return "Package metadata root must be a TOML table."
-    project = cast(dict[str, object], value).get("project")
-    if not isinstance(project, dict):
-        return "Package metadata lacks a project table."
-    dependencies = cast(dict[str, object], project).get("dependencies")
-    if not isinstance(dependencies, list):
-        return "Package metadata project.dependencies must be an array."
-    parsed: list[_ParsedRequirement] = []
-    for dependency in dependencies:
-        # Parse every direct row before considering name membership. Keeping the
-        # parsed specifier, marker, extras, and URL prevents prefix-only evidence
-        # from silently discarding the controls attached to a valid requirement.
-        if not isinstance(dependency, str):
-            return "Package dependency entries must be strings."
-        try:
-            requirement = Requirement(dependency)
-        except InvalidRequirement:
-            return "Package dependency entry is not valid PEP 508."
-        parsed.append(
-            _ParsedRequirement(
-                normalized_name=_normalize_package_name(requirement.name),
-                specifier=str(requirement.specifier),
-                marker=str(requirement.marker) if requirement.marker is not None else None,
-                extras=tuple(sorted(requirement.extras)),
-                url=requirement.url,
-            )
-        )
-    return tuple(parsed)
-
-
 # Internal cross-module seams used by diagnostic_contract_checks. Public aliases
 # keep strict unused-function analysis honest without widening the CLI surface.
 validated_public_input_contract = _validated_public_input_contract
@@ -856,5 +697,3 @@ load_json_object = _load_json_object
 artifact_check = _artifact_check
 failed_check = _failed_check
 verified_check = _verified_check
-parse_imported_names = _parse_imported_names
-parse_project_dependencies = _parse_project_dependencies

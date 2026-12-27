@@ -62,7 +62,6 @@ plugins:
   - claude_code_cloud_session_source_plugin
   - claude_code_pushed_session_source_plugin
   - claude_ai_export_session_source_plugin
-  - session_bridge_plugin
   - session_shipper_bootstrap_plugin
 
   # Dev tooling

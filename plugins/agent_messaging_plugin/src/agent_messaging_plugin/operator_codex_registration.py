@@ -13,7 +13,7 @@ import shutil
 import subprocess
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from ananta.core.config.environment_config import EnvironmentConfig
 from ananta.llm.agent_messaging.role_binding import AGENT_ROLE_BINDING_NAMESPACE
@@ -40,8 +40,13 @@ class OperatorHostQualificationError(RuntimeError):
 
 
 @dataclass(frozen=True, slots=True)
-class OperatorCodexRegistration:
-    """Identity declared by the native watcher on its own bridge."""
+class OperatorRegistration:
+    """Identity declared by the native watcher on its own bridge.
+
+    One subclass per runtime whose hand-launched panes can be qualified; its
+    operator driver names it, and everything that differs between runtimes is
+    declared or implemented on it.
+    """
 
     host_ref: str
     agent_id: str
@@ -50,19 +55,90 @@ class OperatorCodexRegistration:
     session_label: str
     parent_pid: int | None
     watcher_declared: bool
+
+    runtime: ClassVar[str]
+    """The ``agent_runtime`` the session row is bound to."""
+    display_name: ClassVar[str]
+    """The runtime as a log line names it."""
+    executable: ClassVar[str]
+    """The process the pane must have exec'd."""
+    response_key: ClassVar[str]
+    """Where ``peer/register`` answers this qualification."""
+    identity_keys: ClassVar[tuple[str, ...]] = ()
+    """Pane environment names probed beyond the identity every runtime exports."""
+    metadata_keys: ClassVar[tuple[str, ...]] = ()
+    """Pane environment names that declare the model, effort and workspace."""
+    discovers_host: ClassVar[bool] = False
+    """Whether a registration that declares no host is looked up by its label."""
+
+    def verify_declaration(self) -> None:
+        raise NotImplementedError
+
+    @classmethod
+    def discover_host_ref(cls, session_label: str) -> str:
+        """The tmux host a launcher named after the session, or ``""``."""
+        del session_label
+        return ""
+
+    def host_metadata(self, probe: OperatorHostProbe, pane_cwd: str) -> dict[str, str]:
+        raise NotImplementedError
+
+    def register(self, state: StateManagementInterface | None, *, prepared: OperatorHostProbe | None) -> dict[str, str]:
+        raise NotImplementedError
 
 
 @dataclass(frozen=True, slots=True)
-class OperatorClaudeRegistration:
+class OperatorCodexRegistration(OperatorRegistration):
+    """Identity declared by the native watcher on its own bridge."""
+
+    runtime: ClassVar[str] = "codex"
+    display_name: ClassVar[str] = "Codex"
+    executable: ClassVar[str] = "codex"
+    response_key: ClassVar[str] = "operator_codex_host"
+    identity_keys: ClassVar[tuple[str, ...]] = ("AGENT_INSTANCE_ID",)
+    metadata_keys: ClassVar[tuple[str, ...]] = ("OPERATOR_CODEX_MODEL", "OPERATOR_CODEX_EFFORT", "OPERATOR_CODEX_CWD")
+
+    def verify_declaration(self) -> None:
+        _verify_declaration(self)
+
+    def host_metadata(self, probe: OperatorHostProbe, pane_cwd: str) -> dict[str, str]:
+        values = {key: value.read() for key, value in probe.metadata}
+        metadata = {
+            "model": values["OPERATOR_CODEX_MODEL"],
+            "effort": values["OPERATOR_CODEX_EFFORT"],
+            "workspace": values["OPERATOR_CODEX_CWD"],
+        }
+        if not all(metadata.values()) or Path(metadata["workspace"]).resolve() != Path(pane_cwd).resolve():
+            raise OperatorHostQualificationError("operator host model, effort or cwd could not be verified")
+        return metadata
+
+    def register(self, state: StateManagementInterface | None, *, prepared: OperatorHostProbe | None) -> dict[str, str]:
+        return register_operator_codex_host(state, self, prepared=prepared)
+
+
+@dataclass(frozen=True, slots=True)
+class OperatorClaudeRegistration(OperatorRegistration):
     """Identity declared by a launcher-started Claude watcher."""
 
-    host_ref: str
-    agent_id: str
-    agent_instance_id: str
-    agent_session_id: str
-    session_label: str
-    parent_pid: int | None
-    watcher_declared: bool
+    runtime: ClassVar[str] = "claude_code"
+    display_name: ClassVar[str] = "Claude"
+    executable: ClassVar[str] = "claude"
+    response_key: ClassVar[str] = "operator_claude_host"
+    discovers_host: ClassVar[bool] = True
+
+    def verify_declaration(self) -> None:
+        _verify_claude_declaration(self)
+
+    @classmethod
+    def discover_host_ref(cls, session_label: str) -> str:
+        return claude_operator_tmux_host_ref(session_label)
+
+    def host_metadata(self, probe: OperatorHostProbe, pane_cwd: str) -> dict[str, str]:
+        del probe
+        return {"model": "", "effort": "", "workspace": pane_cwd}
+
+    def register(self, state: StateManagementInterface | None, *, prepared: OperatorHostProbe | None) -> dict[str, str]:
+        return register_operator_claude_host(state, self, prepared=prepared)
 
 
 def _output(argv: list[str]) -> str:
@@ -120,7 +196,9 @@ def _verify_watcher_ancestry(
 
 
 def _verify_declaration(request: OperatorCodexRegistration) -> None:
-    valid = request.agent_id == "codex" and request.watcher_declared and request.parent_pid is not None and request.parent_pid > 1 and _HOST_PATTERN.fullmatch(request.host_ref) and re.fullmatch(r"agi-[a-f0-9]{32}", request.agent_instance_id) and request.agent_session_id.startswith("ases-") and request.session_label
+    valid = (
+        request.agent_id == request.runtime and request.watcher_declared and request.parent_pid is not None and request.parent_pid > 1 and _HOST_PATTERN.fullmatch(request.host_ref) and re.fullmatch(r"agi-[a-f0-9]{32}", request.agent_instance_id) and request.agent_session_id.startswith("ases-") and request.session_label
+    )
     if not valid:
         raise OperatorHostQualificationError("incomplete operator Codex watcher declaration")
 
@@ -149,13 +227,13 @@ class OperatorHostProbe:
     locked write, just as it could between the original sequential probes.
     """
 
-    request: OperatorCodexRegistration | OperatorClaudeRegistration
+    request: OperatorRegistration
     pane: HostProbeValue
     identity: tuple[tuple[str, HostProbeValue], ...] = ()
     metadata: tuple[tuple[str, HostProbeValue], ...] = ()
 
 
-def _probe_pane(request: OperatorCodexRegistration | OperatorClaudeRegistration) -> tuple[str, str]:
+def _probe_pane(request: OperatorRegistration) -> tuple[str, str]:
     tmux = shutil.which("tmux")
     if tmux is None:
         raise OperatorHostQualificationError("tmux is unavailable to the service")
@@ -175,8 +253,7 @@ def _probe_pane(request: OperatorCodexRegistration | OperatorClaudeRegistration)
     pane = panes[0].split("\t", maxsplit=2)
     if len(pane) != 3 or pane[1] != "0":
         raise OperatorHostQualificationError("operator host pane is dead or malformed")
-    executable = "codex" if isinstance(request, OperatorCodexRegistration) else "claude"
-    _verify_watcher_ancestry(int(request.parent_pid or 0), int(pane[0]), executable)
+    _verify_watcher_ancestry(int(request.parent_pid or 0), int(pane[0]), request.executable)
     return tmux, pane[2]
 
 
@@ -193,43 +270,26 @@ def _capture_environment(tmux: str, target: str, keys: tuple[str, ...]) -> tuple
     return tuple(observations)
 
 
-def _verify_host_declaration(request: OperatorCodexRegistration | OperatorClaudeRegistration) -> None:
-    if isinstance(request, OperatorCodexRegistration):
-        _verify_declaration(request)
-    else:
-        _verify_claude_declaration(request)
-
-
-def prepare_operator_host_probe(request: OperatorCodexRegistration | OperatorClaudeRegistration) -> OperatorHostProbe:
+def prepare_operator_host_probe(request: OperatorRegistration) -> OperatorHostProbe:
     """Collect only OS facts before registry serialization, deferring errors.
 
     The incoming session is not authoritative. Declaration and identity checks
     are repeated against the effective session computed inside the lock.
     """
     try:
-        _verify_host_declaration(replace(request, agent_session_id="ases-probe"))
+        replace(request, agent_session_id="ases-probe").verify_declaration()
         tmux, cwd = _probe_pane(request)
     except (OperatorHostQualificationError, ValueError) as exc:
         return OperatorHostProbe(request, HostProbeValue(error=str(exc), value_error=isinstance(exc, ValueError)))
-    keys = ("AGENT_SESSION_ID", "AGENT_SESSION_LABEL", "FLEET_TRANSPORT", "SOLET_NAME")
+    keys = ("AGENT_SESSION_ID", "AGENT_SESSION_LABEL", "FLEET_TRANSPORT", "SOLET_NAME", *request.identity_keys)
     metadata: tuple[tuple[str, HostProbeValue], ...] = ()
-    if isinstance(request, OperatorCodexRegistration):
-        keys += ("AGENT_INSTANCE_ID",)
     identity = _capture_environment(tmux, "=" + request.host_ref, keys)
-    if isinstance(request, OperatorCodexRegistration) and not any(value.error for _, value in identity):
-        metadata = _capture_environment(
-            tmux,
-            "=" + request.host_ref,
-            (
-                "OPERATOR_CODEX_MODEL",
-                "OPERATOR_CODEX_EFFORT",
-                "OPERATOR_CODEX_CWD",
-            ),
-        )
+    if request.metadata_keys and not any(value.error for _, value in identity):
+        metadata = _capture_environment(tmux, "=" + request.host_ref, request.metadata_keys)
     return OperatorHostProbe(request, HostProbeValue(value=cwd), identity, metadata)
 
 
-def _validate_probe_identity(request: OperatorCodexRegistration | OperatorClaudeRegistration, probe: OperatorHostProbe) -> None:
+def _validate_probe_identity(request: OperatorRegistration, probe: OperatorHostProbe) -> None:
     expected = {
         "AGENT_SESSION_ID": request.agent_session_id,
         "AGENT_SESSION_LABEL": request.session_label,
@@ -242,24 +302,14 @@ def _validate_probe_identity(request: OperatorCodexRegistration | OperatorClaude
             raise OperatorHostQualificationError(f"operator host identity mismatch: {key}")
 
 
-def _qualify_prepared_host(request: OperatorCodexRegistration | OperatorClaudeRegistration, probe: OperatorHostProbe) -> dict[str, str]:
-    _verify_host_declaration(request)
+def _qualify_prepared_host(request: OperatorRegistration, probe: OperatorHostProbe) -> dict[str, str]:
+    request.verify_declaration()
     # Only the registry-derived session may differ from the captured request.
     if replace(probe.request, agent_session_id=request.agent_session_id) != request:
         raise RuntimeError("operator host probe belongs to a different request")
     cwd = probe.pane.read()
     _validate_probe_identity(request, probe)
-    if isinstance(request, OperatorClaudeRegistration):
-        return {"model": "", "effort": "", "workspace": cwd}
-    values = {key: value.read() for key, value in probe.metadata}
-    metadata = {
-        "model": values["OPERATOR_CODEX_MODEL"],
-        "effort": values["OPERATOR_CODEX_EFFORT"],
-        "workspace": values["OPERATOR_CODEX_CWD"],
-    }
-    if not all(metadata.values()) or Path(metadata["workspace"]).resolve() != Path(cwd).resolve():
-        raise OperatorHostQualificationError("operator host model, effort or cwd could not be verified")
-    return metadata
+    return request.host_metadata(probe, cwd)
 
 
 def _qualify_operator_codex_direct(request: OperatorCodexRegistration) -> dict[str, str]:
@@ -273,7 +323,7 @@ def _qualify_operator_codex_direct(request: OperatorCodexRegistration) -> dict[s
 def _verify_tmux_identity(
     tmux: str,
     target: str,
-    request: OperatorCodexRegistration | OperatorClaudeRegistration,
+    request: OperatorRegistration,
     *,
     verify_instance_id: bool,
 ) -> None:
@@ -321,7 +371,7 @@ def qualify_operator_codex_host(request: OperatorCodexRegistration, *, prepared:
 
 def _operator_row(
     state: StateManagementInterface,
-    request: OperatorCodexRegistration | OperatorClaudeRegistration,
+    request: OperatorRegistration,
     metadata: dict[str, str],
     *,
     agent_runtime: str,
@@ -364,7 +414,7 @@ def _operator_row(
 
 def _register_operator_host(
     state: StateManagementInterface | None,
-    request: OperatorCodexRegistration | OperatorClaudeRegistration,
+    request: OperatorRegistration,
     *,
     agent_runtime: str,
     metadata: dict[str, str],
@@ -417,14 +467,14 @@ def register_operator_codex_host(
     return _register_operator_host(
         state,
         request,
-        agent_runtime="codex",
+        agent_runtime=request.runtime,
         metadata=(qualify_operator_codex_host(request) if prepared is None else qualify_operator_codex_host(request, prepared=prepared)),
     )
 
 
 def _verify_claude_declaration(request: OperatorClaudeRegistration) -> None:
     valid = (
-        request.agent_id == "claude_code"
+        request.agent_id == request.runtime
         and request.parent_pid is not None
         and request.parent_pid > 1
         and request.host_ref == request.session_label
@@ -482,6 +532,6 @@ def register_operator_claude_host(
     return _register_operator_host(
         state,
         request,
-        agent_runtime="claude_code",
+        agent_runtime=request.runtime,
         metadata=(qualify_operator_claude_host(request) if prepared is None else qualify_operator_claude_host(request, prepared=prepared)),
     )

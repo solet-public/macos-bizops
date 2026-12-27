@@ -1,8 +1,8 @@
 {
   "process_key": "plugin::g_suite_plugin::gmail_get_attachment",
   "display_name": "Gmail: Get Attachment",
-  "description": "Download one attachment's bytes (users.messages.attachments.get). With path (absolute; parent must exist; overwrite=true to replace) the bytes are written there; otherwise they are stored in blob storage and attachment_blob_key is returned. attachment_id comes from gmail_get_message's attachments list. Runs as a background job: returns a job_id at once and the result arrives as a follow-up message. Optional account (email or alias) picks the connected Google account; the result names the account used. Parameters: account, message_id, attachment_id, path, overwrite, filename, mime_type.",
-  "embedding_description": "Save an email attachment from Gmail, such as a PDF, spreadsheet or image, either to a chosen file path on this machine or into blob storage for later processing. Use the attachment id listed by gmail_get_message.",
+  "description": "Download one attachment's bytes (users.messages.attachments.get). The bytes are saved in the folder the user saved for file_kind gmail_attachment, or at path (absolute, inside an allowed folder; overwrite=true to replace), and the reply names path and saved_by; as_blob=true returns attachment_blob_key instead, as does a folder that cannot be written. attachment_id comes from gmail_get_message's attachments list. Runs as a background job: returns a job_id at once and the result arrives as a follow-up message. Optional account (email or alias) picks the connected Google account; the result names the account used. Parameters: account, message_id, attachment_id, path, overwrite, project, file_kind, as_blob, filename, mime_type.",
+  "embedding_description": "Save an email attachment from Gmail, such as a PDF, spreadsheet or image, to the user's folder or a chosen file path on this machine, or on request into blob storage for later processing. Use the attachment id listed by gmail_get_message.",
   "result_processor_customizations": {
     "action_label": "Gmail: Get Attachment queued",
     "result_type": "g_suite_gmail_get_attachment_result",

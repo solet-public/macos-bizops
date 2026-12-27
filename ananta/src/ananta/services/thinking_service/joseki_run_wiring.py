@@ -56,11 +56,15 @@ class FlowCreatorLike(Protocol):
 
 class StateReaderLike(Protocol):
     def read_state(
-        self, namespace: str, query: dict[str, object],
+        self,
+        namespace: str,
+        query: dict[str, object],
     ) -> dict[str, Any]: ...
 
     def query_ordered(
-        self, namespace: str, data: dict[str, object],
+        self,
+        namespace: str,
+        data: dict[str, object],
     ) -> dict[str, Any]: ...
 
 
@@ -87,9 +91,7 @@ def build_joseki_run_engine(*, gateway: Any, orchestrator: Any) -> Any:
     )
 
     if orchestrator is None:
-        raise RuntimeError(
-            "joseki run driver requires the orchestrator collaborator"
-        )
+        raise RuntimeError("joseki run driver requires the orchestrator collaborator")
     return JosekiRunEngine(
         plugin=gateway,
         sessions=SessionManagerRunSessions(
@@ -144,7 +146,11 @@ class FocusBufferPlanInstaller:
         return self.plans.has_focused_plan(session_id=session_id)
 
     def install_focused_plan(
-        self, *, session_id: str, wbs_id: str, plan_content: str,
+        self,
+        *,
+        session_id: str,
+        wbs_id: str,
+        plan_content: str,
     ) -> None:
         header = f"ACTIVE_WBS: {wbs_id}\n\n"
         self.plans.upsert_plan(header + plan_content, session_id=session_id)
@@ -161,20 +167,18 @@ class CoreFlowInspector:
 
     def latest_contract_violation(self, *, flow_id: str) -> dict[str, Any] | None:
         return self._first(
-            _VIOLATIONS_TABLE, {_FLOW_COLUMN: flow_id},
+            _VIOLATIONS_TABLE,
+            {_FLOW_COLUMN: flow_id},
         )
 
     def latest_failed_action(self, *, flow_id: str) -> dict[str, Any] | None:
         return self._first(
-            _ACTIONS_TABLE, {_FLOW_COLUMN: flow_id, "status": "failed"},
+            _ACTIONS_TABLE,
+            {_FLOW_COLUMN: flow_id, "status": "failed"},
         )
 
     def has_inflight_action(self, *, flow_id: str) -> bool:
-        return any(
-            self._first(_ACTIONS_TABLE, {_FLOW_COLUMN: flow_id, "status": status})
-            is not None
-            for status in _INFLIGHT_STATUSES
-        )
+        return any(self._first(_ACTIONS_TABLE, {_FLOW_COLUMN: flow_id, "status": status}) is not None for status in _INFLIGHT_STATUSES)
 
     def completed_action_count(self, *, flow_id: str) -> int:
         """Completed actions on the run flow (bounded read; runs are small)."""
@@ -190,10 +194,12 @@ class CoreFlowInspector:
         return len(records)
 
     def _first(
-        self, table: str, filters: dict[str, object],
+        self,
+        table: str,
+        filters: dict[str, object],
     ) -> dict[str, Any] | None:
         # query_ordered, NOT read_state: the plain select composes no ORDER BY
-        # (provider.build_select_sql — live-verified during the Track-A e2e
+        # (provider.statements.build_select_sql — live-verified during the Track-A e2e
         # proof), so "latest" over read_state would return an arbitrary row.
         # The tie-safe composite is the ordered-query contract's minimum.
         result = self.state_reader.query_ordered(

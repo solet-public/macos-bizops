@@ -4,7 +4,7 @@
 Pins the three migrated single-table sites against a REAL ``PostgresProvider``:
 
 * ``work_product_store.save_register`` — raw ``UPDATE`` → ``update_state``.
-* ``action_processor._get_template_variables`` — raw ``SELECT key,value … WHERE
+* ``argument_preparation.get_template_variables`` — raw ``SELECT key,value … WHERE
   namespace`` (f-string-interpolated, all scopes) → ``list_key_values`` (kills the
   injection; preserves all-scopes semantics) + the ``data.values`` dict parse.
 * ``job_service._query_latest_job`` — raw dynamic ``WHERE`` (incl. ``provider_name
@@ -43,7 +43,8 @@ from typing import Any, LiteralString, cast
 REPO_ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 sys.path.insert(
-    0, str(REPO_ROOT / "plugins" / "postgres_state_management_plugin" / "src"),
+    0,
+    str(REPO_ROOT / "plugins" / "postgres_state_management_plugin" / "src"),
 )
 
 from ananta.core.actions.action_processor import ActionProcessor  # noqa: E402
@@ -70,10 +71,7 @@ def _check(condition: object, label: str) -> None:
         print(f"  FAIL  {label}")
 
 
-_PROFILE_PG_CONFIG = (
-    REPO_ROOT / "profile" / "config" / "plugins"
-    / "postgres_state_management_plugin.json"
-)
+_PROFILE_PG_CONFIG = REPO_ROOT / "profile" / "config" / "plugins" / "postgres_state_management_plugin.json"
 
 
 def _load_pg_config(schema_name: str) -> PostgresConfig:
@@ -97,6 +95,7 @@ class _LiveStateAdapter:
 
     def __init__(self, provider: PostgresProvider) -> None:
         self._provider = provider
+        self.key_values = self
 
     def read_state(self, namespace: str, query: dict[str, Any]) -> dict[str, Any]:
         filters = query.get("filters") or {}
@@ -111,9 +110,7 @@ class _LiveStateAdapter:
     def query_state(self, namespace: str, filters: dict[str, Any]) -> dict[str, Any]:
         return self.read_state(namespace, filters)
 
-    def update_state(
-        self, namespace: str, query: dict[str, Any], updates: dict[str, Any]
-    ) -> dict[str, Any]:
+    def update_state(self, namespace: str, query: dict[str, Any], updates: dict[str, Any]) -> dict[str, Any]:
         affected = self._provider.update(
             namespace=namespace,
             table=str(query["table"]),
@@ -122,9 +119,7 @@ class _LiveStateAdapter:
         )
         return _ok({"namespace": namespace, "result": {"updated": affected}})
 
-    def list_key_values(
-        self, namespace: str | None = None, scope: str | None = None, pattern: str | None = None
-    ) -> dict[str, Any]:
+    def list_key_values(self, namespace: str | None = None, scope: str | None = None, pattern: str | None = None) -> dict[str, Any]:
         _ = pattern
         conditions: dict[str, Any] = {}
         if namespace:
@@ -132,7 +127,8 @@ class _LiveStateAdapter:
         if scope:
             conditions["scope"] = scope
         rows = self._provider.select(
-            namespace="core", table="key_value_store",
+            namespace="core",
+            table="key_value_store",
             conditions=conditions if conditions else None,
         )
         return _ok({"namespace": namespace, "scope": scope, "values": rows, "count": len(rows)})
@@ -143,22 +139,15 @@ class _LiveStateAdapter:
 _DDL: tuple[tuple[str, str], ...] = (
     (
         "default_thinking_plugin__thinking_wbs",
-        "id text PRIMARY KEY, work_products_data text, "
-        "is_deleted integer NOT NULL DEFAULT 0, "
-        "created_at timestamp NOT NULL, updated_at timestamp NOT NULL",
+        "id text PRIMARY KEY, work_products_data text, is_deleted integer NOT NULL DEFAULT 0, created_at timestamp NOT NULL, updated_at timestamp NOT NULL",
     ),
     (
         "core__key_value_store",
-        "id text PRIMARY KEY, namespace text NOT NULL, key text NOT NULL, "
-        "value text, scope text NOT NULL DEFAULT 'GLOBAL', "
-        "is_deleted integer NOT NULL DEFAULT 0, "
-        "created_at timestamp NOT NULL, updated_at timestamp NOT NULL",
+        "id text PRIMARY KEY, namespace text NOT NULL, key text NOT NULL, value text, scope text NOT NULL DEFAULT 'GLOBAL', is_deleted integer NOT NULL DEFAULT 0, created_at timestamp NOT NULL, updated_at timestamp NOT NULL",
     ),
     (
         "core__job",
-        "id text PRIMARY KEY, provider_name text NOT NULL, status text NOT NULL, "
-        "is_deleted integer NOT NULL DEFAULT 0, "
-        "created_at timestamp NOT NULL, updated_at timestamp NOT NULL",
+        "id text PRIMARY KEY, provider_name text NOT NULL, status text NOT NULL, is_deleted integer NOT NULL DEFAULT 0, created_at timestamp NOT NULL, updated_at timestamp NOT NULL",
     ),
     # Required since JobService attaches stored payloads to every job it
     # returns (2026-08-14): the ledger row has no result/error column, so
@@ -168,10 +157,7 @@ _DDL: tuple[tuple[str, str], ...] = (
     # anything they mean to assert.
     (
         "core__job_payload",
-        "id text PRIMARY KEY, job_id text NOT NULL, payload_type text NOT NULL, "
-        "payload_data text, sequence integer, "
-        "is_deleted integer NOT NULL DEFAULT 0, "
-        "created_at timestamp NOT NULL, updated_at timestamp NOT NULL",
+        "id text PRIMARY KEY, job_id text NOT NULL, payload_type text NOT NULL, payload_data text, sequence integer, is_deleted integer NOT NULL DEFAULT 0, created_at timestamp NOT NULL, updated_at timestamp NOT NULL",
     ),
 )
 
@@ -180,24 +166,24 @@ _SEED_AT = "2026-06-01T00:00:00"
 
 def _create_trigger_function(provider: PostgresProvider, schema: str) -> None:
     with provider.get_transactional_connection() as conn, conn.cursor() as cur:
-        cur.execute(cast(
-            LiteralString,
-            f'CREATE OR REPLACE FUNCTION "{schema}".update_updated_at_column() '
-            "RETURNS TRIGGER AS $$ BEGIN "
-            "NEW.updated_at = (NOW() AT TIME ZONE 'UTC'); RETURN NEW; "
-            "END; $$ LANGUAGE plpgsql;",
-        ))
+        cur.execute(
+            cast(
+                LiteralString,
+                f"CREATE OR REPLACE FUNCTION \"{schema}\".update_updated_at_column() RETURNS TRIGGER AS $$ BEGIN NEW.updated_at = (NOW() AT TIME ZONE 'UTC'); RETURN NEW; END; $$ LANGUAGE plpgsql;",
+            )
+        )
 
 
 def _create_tables(provider: PostgresProvider, schema: str) -> None:
     with provider.get_transactional_connection() as conn, conn.cursor() as cur:
         for table, body in _DDL:
             cur.execute(cast(LiteralString, f'CREATE TABLE "{schema}"."{table}" ({body})'))
-            cur.execute(cast(
-                LiteralString,
-                f'CREATE TRIGGER "{table}_upd" BEFORE UPDATE ON "{schema}"."{table}" '
-                f'FOR EACH ROW EXECUTE FUNCTION "{schema}".update_updated_at_column();',
-            ))
+            cur.execute(
+                cast(
+                    LiteralString,
+                    f'CREATE TRIGGER "{table}_upd" BEFORE UPDATE ON "{schema}"."{table}" FOR EACH ROW EXECUTE FUNCTION "{schema}".update_updated_at_column();',
+                )
+            )
 
 
 def _insert(provider: PostgresProvider, schema: str, table: str, row: dict[str, object]) -> None:
@@ -221,56 +207,81 @@ def _scalar(provider: PostgresProvider, schema: str, table: str, col: str, row_i
 
 def test_work_product_save_register(provider: PostgresProvider, schema: str) -> None:
     """save_register (update_state) round-trips work_products_data + bumps updated_at."""
-    _insert(provider, schema, "default_thinking_plugin__thinking_wbs", {
-        "id": "wbs-abc", "work_products_data": None, "is_deleted": 0,
-        "created_at": _SEED_AT, "updated_at": _SEED_AT,
-    })
+    _insert(
+        provider,
+        schema,
+        "default_thinking_plugin__thinking_wbs",
+        {
+            "id": "wbs-abc",
+            "work_products_data": None,
+            "is_deleted": 0,
+            "created_at": _SEED_AT,
+            "updated_at": _SEED_AT,
+        },
+    )
     adapter = _LiveStateAdapter(provider)
     store = WorkProductStoreAdapter(state_service=cast("Any", adapter))
     _check(store.load_register("wbs-abc") is None, "load_register before save → None (no register yet)")
     store.save_register("wbs-abc", '{"frag": 1}')
-    _check(_scalar(provider, schema, "default_thinking_plugin__thinking_wbs", "work_products_data", "wbs-abc") == '{"frag": 1}',
-           "save_register wrote work_products_data via update_state")
+    _check(_scalar(provider, schema, "default_thinking_plugin__thinking_wbs", "work_products_data", "wbs-abc") == '{"frag": 1}', "save_register wrote work_products_data via update_state")
     _check(store.load_register("wbs-abc") == '{"frag": 1}', "load_register reads back the saved register")
-    _check(str(_scalar(provider, schema, "default_thinking_plugin__thinking_wbs", "updated_at", "wbs-abc")) > _SEED_AT,
-           "updated_at advanced via trigger on the update_state write")
+    _check(str(_scalar(provider, schema, "default_thinking_plugin__thinking_wbs", "updated_at", "wbs-abc")) > _SEED_AT, "updated_at advanced via trigger on the update_state write")
 
 
 def test_template_variables_all_scopes(provider: PostgresProvider, schema: str) -> None:
-    """_get_template_variables (list_key_values) returns all keys across ALL scopes."""
+    """get_template_variables (list_key_values) returns all keys across ALL scopes."""
     ns = "myplugin.actions"
     rows = [
         ("kv-1", ns, "alpha", "A", "GLOBAL"),
-        ("kv-2", ns, "beta", "B", "SESSION"),   # different scope — must still appear
-        ("kv-3", ns, "gamma", "C", "FLOW"),      # different scope — must still appear
+        ("kv-2", ns, "beta", "B", "SESSION"),  # different scope — must still appear
+        ("kv-3", ns, "gamma", "C", "FLOW"),  # different scope — must still appear
         ("kv-4", "other.ns", "delta", "D", "GLOBAL"),  # different namespace — must NOT appear
     ]
     for rid, rns, key, val, scope in rows:
-        _insert(provider, schema, "core__key_value_store", {
-            "id": rid, "namespace": rns, "key": key, "value": val, "scope": scope,
-            "is_deleted": 0, "created_at": _SEED_AT, "updated_at": _SEED_AT,
-        })
-    proc = ActionProcessor.__new__(ActionProcessor)
-    proc.state_service = cast("Any", _LiveStateAdapter(provider))
-    variables = proc._get_template_variables(ns)  # noqa: SLF001 — exercising the real migrated method
-    _check(variables == {"alpha": "A", "beta": "B", "gamma": "C"},
-           f"all scopes (GLOBAL/SESSION/FLOW) returned, other namespace excluded; got {variables}")
-    _check(proc._get_template_variables("absent.ns") == {}, "unknown namespace → {{}}")  # noqa: SLF001
+        _insert(
+            provider,
+            schema,
+            "core__key_value_store",
+            {
+                "id": rid,
+                "namespace": rns,
+                "key": key,
+                "value": val,
+                "scope": scope,
+                "is_deleted": 0,
+                "created_at": _SEED_AT,
+                "updated_at": _SEED_AT,
+            },
+        )
+    proc = ActionProcessor(cast("Any", object()))
+    proc.services.state_service = cast("Any", _LiveStateAdapter(provider))
+    variables = proc.arguments.get_template_variables(ns)  # noqa: SLF001 — exercising the real migrated method
+    _check(variables == {"alpha": "A", "beta": "B", "gamma": "C"}, f"all scopes (GLOBAL/SESSION/FLOW) returned, other namespace excluded; got {variables}")
+    _check(proc.arguments.get_template_variables("absent.ns") == {}, "unknown namespace → {{}}")  # noqa: SLF001
 
 
 def test_job_query_read_then_route(provider: PostgresProvider, schema: str) -> None:
     """_query_latest_job: exact match, LIKE-prefix, status filter, created_at-DESC, tie-break."""
     jobs = [
         ("job-1", "plugA.do", "completed", "2026-06-02T00:00:01"),
-        ("job-2", "plugA.do", "running", "2026-06-02T00:00:05"),   # newer plugA.do
+        ("job-2", "plugA.do", "running", "2026-06-02T00:00:05"),  # newer plugA.do
         ("job-3", "plugA.other", "completed", "2026-06-02T00:00:09"),  # plugA. prefix, not plugA.do
         ("job-4", "plugB.do", "completed", "2026-06-02T00:00:20"),  # different plugin
     ]
     for rid, pname, status, created in jobs:
-        _insert(provider, schema, "core__job", {
-            "id": rid, "provider_name": pname, "status": status,
-            "is_deleted": 0, "created_at": created, "updated_at": _SEED_AT,
-        })
+        _insert(
+            provider,
+            schema,
+            "core__job",
+            {
+                "id": rid,
+                "provider_name": pname,
+                "status": status,
+                "is_deleted": 0,
+                "created_at": created,
+                "updated_at": _SEED_AT,
+            },
+        )
     svc = JobService(state_service=cast("Any", _LiveStateAdapter(provider)))
 
     exact = svc._query_latest_job("plugA", "do", None)  # noqa: SLF001
@@ -291,22 +302,38 @@ def test_job_query_read_then_route(provider: PostgresProvider, schema: str) -> N
 def test_job_created_at_tie_break(provider: PostgresProvider, schema: str) -> None:
     """Equal created_at jobs tie-break deterministically on id (raw query had no secondary sort)."""
     for rid in ("job-tieA", "job-tieB"):
-        _insert(provider, schema, "core__job", {
-            "id": rid, "provider_name": "tie.do", "status": "completed",
-            "is_deleted": 0, "created_at": "2026-06-03T00:00:00", "updated_at": _SEED_AT,
-        })
+        _insert(
+            provider,
+            schema,
+            "core__job",
+            {
+                "id": rid,
+                "provider_name": "tie.do",
+                "status": "completed",
+                "is_deleted": 0,
+                "created_at": "2026-06-03T00:00:00",
+                "updated_at": _SEED_AT,
+            },
+        )
     svc = JobService(state_service=cast("Any", _LiveStateAdapter(provider)))
     got = svc._query_latest_job("tie", "do", None)  # noqa: SLF001
-    _check(got is not None and str(got["id"]) == "job-tieB",
-           f"equal created_at → highest id wins deterministically (job-tieB); got {got and got.get('id')}")
+    _check(got is not None and str(got["id"]) == "job-tieB", f"equal created_at → highest id wins deterministically (job-tieB); got {got and got.get('id')}")
     # Divergent cursor-spelling robustness: a tz-aware seed compares by VALUE.
-    _insert(provider, schema, "core__job", {
-        "id": "job-tieC", "provider_name": "tie.do", "status": "completed",
-        "is_deleted": 0, "created_at": "2026-06-03T00:00:00.000000", "updated_at": _SEED_AT,
-    })
+    _insert(
+        provider,
+        schema,
+        "core__job",
+        {
+            "id": "job-tieC",
+            "provider_name": "tie.do",
+            "status": "completed",
+            "is_deleted": 0,
+            "created_at": "2026-06-03T00:00:00.000000",
+            "updated_at": _SEED_AT,
+        },
+    )
     got2 = svc._query_latest_job("tie", "do", None)  # noqa: SLF001
-    _check(got2 is not None and str(got2["id"]) == "job-tieC",
-           f"equal-instant '...00' vs '...00.000000' compared by value, id tie-break → job-tieC; got {got2 and got2.get('id')}")
+    _check(got2 is not None and str(got2["id"]) == "job-tieC", f"equal-instant '...00' vs '...00.000000' compared by value, id tie-break → job-tieC; got {got2 and got2.get('id')}")
 
 
 class _ErrorStateAdapter:
@@ -316,13 +343,14 @@ class _ErrorStateAdapter:
     must surface as an error, never silently degrade to "no rows" / "no vars".
     """
 
+    def __init__(self) -> None:
+        self.key_values = self
+
     def query_state(self, namespace: str, filters: dict[str, Any]) -> dict[str, Any]:
         _ = namespace, filters
         return {"action_status": "error", "data": None, "actions": [], "error": "simulated DB failure"}
 
-    def list_key_values(
-        self, namespace: str | None = None, scope: str | None = None, pattern: str | None = None
-    ) -> dict[str, Any]:
+    def list_key_values(self, namespace: str | None = None, scope: str | None = None, pattern: str | None = None) -> dict[str, Any]:
         _ = namespace, scope, pattern
         return {"action_status": "error", "data": None, "actions": [], "error": "simulated DB failure"}
 
@@ -355,37 +383,32 @@ def test_fail_fast_job_db_error() -> None:
     svc = JobService(state_service=cast("Any", _ErrorStateAdapter()))
     result = svc.get_latest_job("plugA", "do", None)
     job = result.get("data", {}).get("result", {}).get("job") if isinstance(result.get("data"), dict) else "?"
-    _check(result.get("action_status") == "error" and job is None,
-           f"job DB-error envelope → STATUS_ERROR + job=None (not completed/no-job); got status={result.get('action_status')}")
+    _check(result.get("action_status") == "error" and job is None, f"job DB-error envelope → STATUS_ERROR + job=None (not completed/no-job); got status={result.get('action_status')}")
 
 
 def test_fail_fast_job_malformed_row() -> None:
     """A completed job row missing provider_name → STATUS_ERROR (raises, not silent drop)."""
     svc = JobService(state_service=cast("Any", _MalformedRowAdapter()))
     result = svc.get_latest_job("plugA", None, None)  # LIKE-prefix branch
-    _check(result.get("action_status") == "error",
-           f"malformed completed row (no provider_name) → STATUS_ERROR, not silent None; got {result.get('action_status')}")
+    _check(result.get("action_status") == "error", f"malformed completed row (no provider_name) → STATUS_ERROR, not silent None; got {result.get('action_status')}")
 
 
 def test_fail_fast_template_vars_db_error() -> None:
-    """A DB-error envelope → _get_template_variables RAISES, not silent {{}}."""
-    proc = ActionProcessor.__new__(ActionProcessor)
-    proc.state_service = cast("Any", _ErrorStateAdapter())
+    """A DB-error envelope → get_template_variables RAISES, not silent {{}}."""
+    proc = ActionProcessor(cast("Any", object()))
+    proc.services.state_service = cast("Any", _ErrorStateAdapter())
     raised = False
     try:
-        proc._get_template_variables("myplugin.actions")  # noqa: SLF001
+        proc.arguments.get_template_variables("myplugin.actions")  # noqa: SLF001
     except Exception:  # noqa: BLE001 — any surfaced error proves fail-fast
         raised = True
-    _check(raised, "template-var DB-error envelope → _get_template_variables RAISES (not silent {})")
+    _check(raised, "template-var DB-error envelope → get_template_variables RAISES (not silent {})")
 
 
 def main() -> int:
     if os.environ.get("CORE_SLICE2_LIVE_SMOKE") != "1":
         print("=== core_slice2_migration_live_smoke ===")
-        print(
-            "  SKIP  set CORE_SLICE2_LIVE_SMOKE=1 to run; needs the live "
-            "solet DB (own throwaway schema)."
-        )
+        print("  SKIP  set CORE_SLICE2_LIVE_SMOKE=1 to run; needs the live solet DB (own throwaway schema).")
         return 0
     print("=== core_slice2_migration_live_smoke ===")
     schema_name = f"example_test_slice2_{secrets.token_hex(3)}"

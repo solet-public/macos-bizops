@@ -16,9 +16,7 @@ smoke proves the rest of the class, including request-local host qualification:
   C. Forty concurrent HTTP ``peer/send`` requests whose drives all block:
      every send answers within ``SEND_BOUND_S`` and concurrent ``/events``
      long-polls on six bridges still answer promptly (iss_87aa81c4).
-  D. A ``peer/register`` whose autonomic handover notice has a 10 s drive
-     does not hold the registration lock across it: an unrelated
-     registration issued meanwhile completes promptly (iss_7009ad9a).
+  D. A slow provider registration leaves the event loop free to serve /health.
   E. The streamable ``peer_register`` relabel and the streamable session
      allocation serialize with the HTTP ``peer/register`` check-then-act on
      one lock (iss_59a7f833).
@@ -39,7 +37,7 @@ smoke proves the rest of the class, including request-local host qualification:
 Mutants (each killed by the named checks; see the lane's DESIGN.md):
   M1 drive back on the request path       -> A, C
   M2 default-shaped drive executor        -> B
-  M3 register lock held across the drive  -> D
+  M3 provider registration on the loop   -> D
   M5 relabel without the shared lock      -> E (relabel)
   M6 allocate without the shared lock     -> E (allocate)
   M7 /events DB half back on the loop     -> F (events)
@@ -66,7 +64,7 @@ import asyncio
 import sys
 import threading
 import time
-from collections.abc import Awaitable, Callable, Generator
+from collections.abc import Awaitable, Callable, Generator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -86,7 +84,8 @@ from _registration_qualification_cases import RegistrationHarness, run_concurren
 from ananta.llm.agent_messaging.models import TextPart  # noqa: E402
 from ananta.llm.agent_messaging.service import AgentMessagingError  # noqa: E402
 
-from agent_messaging_plugin import delivery_drive, http_routes, role_claim  # noqa: E402
+from agent_messaging_plugin import delivery_drive, http_routes  # noqa: E402
+from agent_messaging_plugin.bridge_failures import BridgeError  # noqa: E402
 from agent_messaging_plugin.bridge_sessions import BridgeSessionManager  # noqa: E402
 from agent_messaging_plugin.mcp_streamable import dispatch as streamable_dispatch  # noqa: E402
 from agent_messaging_plugin.mcp_streamable import oauth as streamable_oauth  # noqa: E402
@@ -95,7 +94,6 @@ from agent_messaging_plugin.mcp_streamable.auth import BearerAuthError, BearerCl
 from agent_messaging_plugin.mcp_streamable.session import StreamableSessionManager  # noqa: E402
 from agent_messaging_plugin.models import BridgeBinding  # noqa: E402
 from agent_messaging_plugin.peer_dispatch import dispatch_peer_send  # noqa: E402
-from agent_messaging_plugin.platform_surface import BridgeError  # noqa: E402
 from agent_messaging_plugin.schema import (  # noqa: E402
     LIFECYCLE_LIVE,
     LIFECYCLE_PARKED,
@@ -104,7 +102,7 @@ from agent_messaging_plugin.schema import (  # noqa: E402
 from agent_messaging_plugin.session_lifecycle_store import (  # noqa: E402
     transition_lifecycle_state,
 )
-from agent_messaging_plugin.tmux_adapter import _TmuxSendKeysDriverChannel  # noqa: E402
+from agent_messaging_plugin.tmux_driver_channel import _TmuxSendKeysDriverChannel  # noqa: E402
 
 BASE_URL = "http://bridge.test"
 DRIVE_S = 10.0
@@ -234,8 +232,7 @@ def case_a_send_returns_before_its_drive() -> None:
         payload = outcome.to_payload()
         _check(
             elapsed < SEND_BOUND_S,
-            f"A: a send with a {DRIVE_S:.0f}s drive returned in {elapsed:.3f}s "
-            f"(< {SEND_BOUND_S}s)",
+            f"A: a send with a {DRIVE_S:.0f}s drive returned in {elapsed:.3f}s (< {SEND_BOUND_S}s)",
         )
         _check(
             payload["drive_on_delivery"] == "driver_scheduled",
@@ -284,12 +281,10 @@ async def case_b_executor_is_bounded_and_named() -> None:
             peak, names = drives.peak, set(drives.thread_names)
         _check(
             peak == delivery_drive.DELIVERY_DRIVE_WORKERS,
-            f"B: {burst} blocked drives ran at most {peak} at once "
-            f"(bound {delivery_drive.DELIVERY_DRIVE_WORKERS})",
+            f"B: {burst} blocked drives ran at most {peak} at once (bound {delivery_drive.DELIVERY_DRIVE_WORKERS})",
         )
         _check(
-            bool(names)
-            and all(n.startswith(delivery_drive.DELIVERY_DRIVE_THREAD_PREFIX) for n in names),
+            bool(names) and all(n.startswith(delivery_drive.DELIVERY_DRIVE_THREAD_PREFIX) for n in names),
             f"B: drives ran only on named delivery-drive threads ({sorted(names)})",
         )
         _check(
@@ -297,9 +292,7 @@ async def case_b_executor_is_bounded_and_named() -> None:
             f"B: asyncio's default executor stayed free during the burst ({probe_s:.3f}s)",
         )
         drives.release.set()
-        finished = [
-            delivery_drive.finished_drive_outcome(o.message_id, timeout_s=10.0) for o in outcomes
-        ]
+        finished = [delivery_drive.finished_drive_outcome(o.message_id, timeout_s=10.0) for o in outcomes]
         _check(
             all(f is not None and f[0] == "driver_sent" for f in finished),
             f"B: all {burst} queued drives finished driver_sent once released",
@@ -370,6 +363,7 @@ class _Registry:
 class _SlowService:
     def __init__(self, slow_s: float) -> None:
         self.slow_s = slow_s
+        self.role_delivery = self
 
     def peer_inbox(self, request: Any) -> Any:  # noqa: ANN401, ARG002
         time.sleep(self.slow_s)
@@ -414,7 +408,7 @@ def _build_app(
     registry: _Registry,
     *,
     slow_s: float = 0.0,
-    autonomic_on_register: Callable[..., str] | None = None,
+    inference_provider_register: Callable[..., None] | None = None,
     state_service: Any | None = None,
 ) -> FastAPI:
     app = FastAPI()
@@ -425,7 +419,7 @@ def _build_app(
         platform_surface=_SlowSurface(slow_s),  # type: ignore[arg-type]
         agent_messaging_service=_SlowService(slow_s),
         config={"long_poll_timeout_seconds": 5},
-        autonomic_on_register=autonomic_on_register,
+        inference_provider_register=inference_provider_register,
         state_service=state_service,
     )
     return app
@@ -450,7 +444,9 @@ async def case_c_long_polls_not_starved_by_send_burst() -> None:
         with _patched(http_routes, "_peer_send_impl", _send_impl):
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(
-                transport=transport, base_url=BASE_URL, timeout=30.0,
+                transport=transport,
+                base_url=BASE_URL,
+                timeout=30.0,
             ) as client:
                 started = time.monotonic()
                 send_tasks = [
@@ -466,8 +462,7 @@ async def case_c_long_polls_not_starved_by_send_burst() -> None:
                 send_s = time.monotonic() - started
                 _check(
                     len(done) == sends,
-                    f"C: {len(done)}/{sends} concurrent sends with blocked drives answered "
-                    f"within {send_s:.2f}s",
+                    f"C: {len(done)}/{sends} concurrent sends with blocked drives answered within {send_s:.2f}s",
                 )
                 poll_tasks = [
                     asyncio.ensure_future(
@@ -479,7 +474,10 @@ async def case_c_long_polls_not_starved_by_send_burst() -> None:
                 appended = time.monotonic()
                 for bridge in pollers:
                     await asyncio.to_thread(
-                        bridge_manager.append_event, bridge.bridge_id, "post_message", "hi",
+                        bridge_manager.append_event,
+                        bridge.bridge_id,
+                        "post_message",
+                        "hi",
                     )
                 polls_done, _ = await asyncio.wait(poll_tasks, timeout=MAX_LAG_S)
                 lag = time.monotonic() - appended
@@ -488,12 +486,8 @@ async def case_c_long_polls_not_starved_by_send_burst() -> None:
                 # route's request-offload thread, so a default executor
                 # saturated by blocked drives starves exactly this path.
                 _check(
-                    len(polls_done) == len(pollers)
-                    and all(t.result().status_code == 200 for t in polls_done)
-                    and lag < MAX_LAG_S,
-                    f"C: {len(polls_done)}/{len(pollers)} /events long-polls answered "
-                    f"{lag:.3f}s (< {MAX_LAG_S}s) after their events, while {sends} "
-                    "drives were blocked",
+                    len(polls_done) == len(pollers) and all(t.result().status_code == 200 for t in polls_done) and lag < MAX_LAG_S,
+                    f"C: {len(polls_done)}/{len(pollers)} /events long-polls answered {lag:.3f}s (< {MAX_LAG_S}s) after their events, while {sends} drives were blocked",
                 )
                 drives.release.set()
                 await asyncio.wait(send_tasks + poll_tasks, timeout=DRIVE_S + 5)
@@ -501,72 +495,43 @@ async def case_c_long_polls_not_starved_by_send_burst() -> None:
         drives.close()
 
 
-async def case_d_register_lock_not_held_across_handover_drive() -> None:
-    drives = _BlockingDrives()
+async def case_d_slow_provider_registration_keeps_loop_free() -> None:
     bridge_manager = _bridge_manager()
-    registry = _Registry()
-    state = _managed_state()
+    bridge = bridge_manager.open(solet_name="")
+    provider_started = threading.Event()
+    provider_release = threading.Event()
+    calls: list[object] = []
 
-    def _autonomic(**kwargs: object) -> str:
-        if kwargs.get("agent_instance_id") != "agi-reg-a":
-            return "held"
-        role_claim.send_handover_notice(
-            bridge_manager=drive_smoke._FakeBridgeManager(),  # type: ignore[arg-type]  # noqa: SLF001
-            peer_registry=drive_smoke._FakePeerRegistry(),  # type: ignore[arg-type]  # noqa: SLF001
-            agent_messaging_service=_MessagingService(),
-            state_service=state,
-            peer_id="claude_code",
-            peer_agent_instance_id=drive_smoke._RECIPIENT_AGI,  # noqa: SLF001
-            prose="role handover",
-            kind="displaced",
+    def _slow_provider_register(**kwargs: object) -> None:
+        calls.append(kwargs["agent_instance_id"])
+        provider_started.set()
+        provider_release.wait(SLOW_S)
+
+    app = _build_app(bridge_manager, _Registry(), inference_provider_register=_slow_provider_register)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url=BASE_URL) as client:
+        registration = asyncio.ensure_future(
+            client.post(
+                f"/api/v1/bridge/{bridge.bridge_id}/peer/register",
+                json={"agent_id": "claude_code", "agent_instance_id": "agi-reg-a", "provides_inference": True},
+            ),
         )
-        return "vacancy_fill"
-
-    app = _build_app(bridge_manager, registry, autonomic_on_register=_autonomic)
-    bridge_a = bridge_manager.open(solet_name="")
-    bridge_b = bridge_manager.open(solet_name="")
-
-    def _body(agi: str) -> dict[str, object]:
-        return {"agent_id": "codex", "agent_instance_id": agi, "provides_inference": True}
-
-    try:
-        with (
-            _patched(http_routes, "_session_id_conflict", lambda **_k: None),
-            _patched(http_routes, "_orphan_session_id_downgrade", lambda **_k: False),
-        ):
-            transport = httpx.ASGITransport(app=app)
-            async with httpx.AsyncClient(
-                transport=transport, base_url=BASE_URL, timeout=30.0,
-            ) as client:
-                task_a = asyncio.ensure_future(
-                    client.post(
-                        f"/api/v1/bridge/{bridge_a.bridge_id}/peer/register",
-                        json=_body("agi-reg-a"),
-                    ),
-                )
-                await asyncio.to_thread(drives.wait_started, 1, 2.0)
-                started_b = time.monotonic()
-                task_b = asyncio.ensure_future(
-                    client.post(
-                        f"/api/v1/bridge/{bridge_b.bridge_id}/peer/register",
-                        json=_body("agi-reg-b"),
-                    ),
-                )
-                done, _ = await asyncio.wait([task_a, task_b], timeout=SEND_BOUND_S)
-                b_s = time.monotonic() - started_b
-                _check(
-                    task_b in done and task_b.result().status_code == 200,
-                    f"D: an unrelated registration completed {b_s:.3f}s after it was "
-                    "issued, while the first one's handover drive was still blocked",
-                )
-                _check(
-                    task_a in done and task_a.result().json().get("autonomic") == "vacancy_fill",
-                    "D: the registration whose handover scheduled a 10s drive also returned",
-                )
-                drives.release.set()
-                await asyncio.wait([task_a, task_b], timeout=DRIVE_S + 5)
-    finally:
-        drives.close()
+        try:
+            reached_provider = await asyncio.to_thread(provider_started.wait, SLOW_S)
+            started = time.monotonic()
+            health = await client.get("/api/v1/bridge/health")
+            lag = time.monotonic() - started
+            _check(
+                reached_provider and not registration.done() and health.status_code == 200 and lag < MAX_LAG_S,
+                f"D: /health answered in {lag:.3f}s while the provider callback held registration",
+            )
+        finally:
+            provider_release.set()
+            result = await registration
+        _check(
+            result.status_code == 200 and calls == ["agi-reg-a"],
+            "D: registration completed after invoking the provider callback once",
+        )
 
 
 async def _register_racing(
@@ -653,14 +618,12 @@ async def case_e_streamable_writes_share_the_register_lock() -> None:
     relabel = await _register_racing(_relabel_writer)
     _check(
         _ordered_after_http_register(relabel, "agi-relabel"),
-        "E: a streamable peer_register relabel waits for the HTTP register's "
-        f"check-then-act ({[(w, a) for w, a, _ in relabel]})",
+        f"E: a streamable peer_register relabel waits for the HTTP register's check-then-act ({[(w, a) for w, a, _ in relabel]})",
     )
     allocate = await _register_racing(_allocate_writer)
     _check(
         _ordered_after_http_register(allocate, "agi-allocate"),
-        "E: a streamable session allocation waits for the HTTP register's "
-        f"check-then-act ({[(w, a) for w, a, _ in allocate]})",
+        f"E: a streamable session allocation waits for the HTTP register's check-then-act ({[(w, a) for w, a, _ in allocate]})",
     )
 
 
@@ -701,8 +664,7 @@ async def case_f_bridge_routes_keep_the_loop_free() -> None:
             lag = await _health_lag_during(client, request, "/api/v1/bridge/health")
             _check(
                 lag < MAX_LAG_S,
-                f"F: {method} {suffix.split('?')[0]} — /health lag {lag:.3f}s "
-                f"during a {SLOW_S}s DB call",
+                f"F: {method} {suffix.split('?')[0]} — /health lag {lag:.3f}s during a {SLOW_S}s DB call",
             )
 
 
@@ -749,23 +711,31 @@ async def case_f_streamable_verify_keeps_the_loop_free() -> None:
         "allowed_origins": (),
         "resource_metadata_url": "http://bridge.test/.well-known/x",
     }
+    router_module: Any = streamable_router  # the handlers are driven with stand-ins
     handlers: dict[str, Callable[[], Awaitable[object]]] = {
-        "GET": lambda: streamable_router._handle_get(  # noqa: SLF001
-            request, session_manager=None, bridge_manager=None, **common,  # type: ignore[arg-type]
+        "GET": lambda: router_module._handle_get(  # noqa: SLF001
+            request,
+            session_manager=None,
+            bridge_manager=None,
+            **common,  # type: ignore[arg-type]
         ),
-        "POST": lambda: streamable_router._handle_post(  # noqa: SLF001
-            request, session_manager=None, dispatch_ctx=None, **common,  # type: ignore[arg-type]
+        "POST": lambda: router_module._handle_post(  # noqa: SLF001
+            request,
+            session_manager=None,
+            dispatch_ctx=None,
+            **common,  # type: ignore[arg-type]
         ),
-        "DELETE": lambda: streamable_router._handle_delete(  # noqa: SLF001
-            request, session_manager=None, **common,  # type: ignore[arg-type]
+        "DELETE": lambda: router_module._handle_delete(  # noqa: SLF001
+            request,
+            session_manager=None,
+            **common,  # type: ignore[arg-type]
         ),
     }
     for method, handler in handlers.items():
         lag = await _loop_lag_during(handler())
         _check(
             lag < MAX_LAG_S,
-            f"F: streamable {method} bearer verify — loop lag {lag:.3f}s "
-            f"during a {SLOW_S}s client-registry read",
+            f"F: streamable {method} bearer verify — loop lag {lag:.3f}s during a {SLOW_S}s client-registry read",
         )
 
 
@@ -848,36 +818,39 @@ async def case_g_paste_wait_ends_on_landed_composer_row() -> None:
         clock[0] += seconds
 
     channel = _TmuxSendKeysDriverChannel(
-        tmux_bin="tmux", session="fake-busy-pane", run_fn=_run,
-        sleep_fn=_sleep, now_fn=lambda: clock[0],
+        tmux_bin="tmux",
+        session="fake-busy-pane",
+        run_fn=_run,
+        sleep_fn=_sleep,
+        now_fn=lambda: clock[0],
     )
     channel.send(notice)
     _check(len(enter_at) == 1, f"G: exactly one Enter was sent ({len(enter_at)})")
     _check(
         bool(enter_at) and enter_at[0] < 2.0,
-        f"G: Enter came {enter_at[0] if enter_at else -1:.1f}s (virtual) after the "
-        "paste on a pane that never stabilizes (< 2.0s, timeout 10s)",
+        f"G: Enter came {enter_at[0] if enter_at else -1:.1f}s (virtual) after the paste on a pane that never stabilizes (< 2.0s, timeout 10s)",
     )
     _check(
         bool(matching_before_enter) and matching_before_enter[0] >= 2,
-        "G: Enter waited for >= 2 samples showing the landed composer row "
-        f"({matching_before_enter[0] if matching_before_enter else 0})",
+        f"G: Enter waited for >= 2 samples showing the landed composer row ({matching_before_enter[0] if matching_before_enter else 0})",
     )
 
 
 def _check_recheck_outcomes(
-    finished: list[tuple[str, str | None] | None], *, sends: int, workers: int, pane_sends: int,
+    finished: Sequence[tuple[str, str | None] | None],
+    *,
+    sends: int,
+    workers: int,
+    pane_sends: int,
 ) -> None:
     kinds = [f[0] if f is not None else "unfinished" for f in finished]
     _check(
         kinds.count("driver_sent") == workers and pane_sends == workers,
-        f"H: only the {workers} drives already in the pane reached it "
-        f"(driver_sent={kinds.count('driver_sent')}, pane sends={pane_sends})",
+        f"H: only the {workers} drives already in the pane reached it (driver_sent={kinds.count('driver_sent')}, pane sends={pane_sends})",
     )
     _check(
         kinds.count("ineligible_state") == sends - workers,
-        f"H: the {sends - workers} drives queued across the park recorded "
-        f"ineligible_state ({kinds.count('ineligible_state')}; {sorted(set(kinds))})",
+        f"H: the {sends - workers} drives queued across the park recorded ineligible_state ({kinds.count('ineligible_state')}; {sorted(set(kinds))})",
     )
     stale = [f for f in finished if f is not None and f[0] == "ineligible_state"]
     _check(
@@ -906,10 +879,7 @@ async def case_h_queued_drive_rechecks_lifecycle() -> None:
             directed_by="test:async-route-blocking",
         )
         drives.release.set()
-        finished = [
-            delivery_drive.finished_drive_outcome(o.message_id, timeout_s=10.0)
-            for o in outcomes
-        ]
+        finished = [delivery_drive.finished_drive_outcome(o.message_id, timeout_s=10.0) for o in outcomes]
         _check_recheck_outcomes(finished, sends=sends, workers=workers, pane_sends=drives.started)
     finally:
         drives.close()
@@ -919,15 +889,10 @@ def _check_queue_refusals(outcomes: list[Any], *, limit: int, extra: int) -> Non
     kinds = [o.to_payload()["drive_on_delivery"] for o in outcomes]
     _check(
         kinds.count("driver_scheduled") == limit and kinds.count("driver_queue_full") == extra,
-        f"I: {limit + extra} sends -> {kinds.count('driver_scheduled')} scheduled, "
-        f"{kinds.count('driver_queue_full')} driver_queue_full (cap {limit})",
+        f"I: {limit + extra} sends -> {kinds.count('driver_scheduled')} scheduled, {kinds.count('driver_queue_full')} driver_queue_full (cap {limit})",
     )
     refused = [o for o in outcomes if o.to_payload()["drive_on_delivery"] == "driver_queue_full"]
-    record = (
-        delivery_drive.finished_drive_outcome(refused[0].message_id, timeout_s=0.1)
-        if refused
-        else None
-    )
+    record = delivery_drive.finished_drive_outcome(refused[0].message_id, timeout_s=0.1) if refused else None
     _check(
         record is not None and record[0] == "driver_queue_full" and "limit" in (record[1] or ""),
         f"I: a refused drive is recorded with its typed outcome ({record!r})",
@@ -982,17 +947,10 @@ async def case_j_shut_down_executor_is_a_recorded_outcome() -> None:
                 outcome, raised = None, f"{type(exc).__name__}: {exc}"
         _check(not raised, f"J: a send after executor shutdown does not raise ({raised})")
         payload = outcome.to_payload() if outcome is not None else {}
-        record = (
-            delivery_drive.finished_drive_outcome(outcome.message_id, timeout_s=0.1)
-            if outcome is not None
-            else None
-        )
+        record = delivery_drive.finished_drive_outcome(outcome.message_id, timeout_s=0.1) if outcome is not None else None
         _check(
-            payload.get("drive_on_delivery") == "driver_unavailable"
-            and record is not None
-            and "shut down" in (record[1] or ""),
-            f"J: it reports and records driver_unavailable ({payload.get('drive_on_delivery')!r}, "
-            f"{record!r})",
+            payload.get("drive_on_delivery") == "driver_unavailable" and record is not None and "shut down" in (record[1] or ""),
+            f"J: it reports and records driver_unavailable ({payload.get('drive_on_delivery')!r}, {record!r})",
         )
         _check(
             delivery_drive.drive_queue_snapshot()["pending"] == 0,
@@ -1000,7 +958,6 @@ async def case_j_shut_down_executor_is_a_recorded_outcome() -> None:
         )
     finally:
         drive_smoke._remove_fake_host()  # noqa: SLF001
-
 
 
 def _registration_harness() -> RegistrationHarness:
@@ -1026,7 +983,7 @@ async def _main() -> None:
         ("A", _a),
         ("B", case_b_executor_is_bounded_and_named),
         ("C", case_c_long_polls_not_starved_by_send_burst),
-        ("D", case_d_register_lock_not_held_across_handover_drive),
+        ("D", case_d_slow_provider_registration_keeps_loop_free),
         ("E", case_e_streamable_writes_share_the_register_lock),
         ("F", case_f_bridge_routes_keep_the_loop_free),
         ("F", case_f_streamable_verify_keeps_the_loop_free),

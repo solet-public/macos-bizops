@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import getpass
-import ipaddress
 import os
-import re
+import pwd
 import stat
 import subprocess
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -20,13 +20,51 @@ from .models import (
     AdapterError,
     AdapterRuntime,
     PostgresObservation,
+    PostgresTarget,
     RolePolicyObservation,
+    require_setup_target,
 )
-from .protocol import evidence, planned_action, resolve_brew_executable, run_public
+from .postgres_choice import agent_text, no_vector_text, read_choice, recorded_port, too_old_text
+from .postgres_choice import client_env as client_env
+from .postgres_compatibility import (
+    Query,
+    app_version,
+    client_binary,
+    foreign_listener,
+    formula_binaries,
+    host_inventory,
+    listener_directory,
+    listener_tools,
+    lost_data_repair,
+    other_server_stopped,
+    path_postgres_binaries,
+    port_in_use_repair,
+    postgres_major,
+    refused_second,
+    running_repair,
+    setup_blocked,
+    stopped_selection,
+    version_repair,
+)
+from .postgres_compatibility import admin_connection_failed as admin_connection_failed
+from .postgres_compatibility import independent as independent
+from .postgres_compatibility import independent_vector as independent_vector
+from .postgres_compatibility import installed_postgres_formula as installed_postgres_formula
+from .postgres_compatibility import pgvector_package_available as pgvector_package_available
+from .postgres_compatibility import postgres_evidence as postgres_evidence
+from .postgres_compatibility import postgres_install_actions as postgres_install_actions
+from .postgres_compatibility import role_policy_evidence as role_policy_evidence
+from .postgres_compatibility import vector_root as vector_root
+from .postgres_hba import active_hba_records as _active_hba_records
+from .postgres_hba import effective_default_scram as _effective_default_scram
+from .postgres_hba import inspect_pg_hba as _inspect_pg_hba
+from .postgres_hba import safe_hba_content as _safe_hba_content
+from .postgres_server_port import beside_unrelated_listener, formula_major, fresh_formula, second_record, unrelated_listener
+from .protocol import planned_action, resolve_brew_executable, run_public
 
 _ADMIN_ROLE = getpass.getuser()
-_POSTGRES_BINARIES = ("psql", "pg_isready", "createuser", "createdb")
-_HOST_HBA_TYPES = frozenset(("host", "hostgssenc", "hostnogssenc", "hostnossl", "hostssl"))
+#: Prints ``t`` where the role that connected is a superuser; ``-w`` never asks for a password.
+ADMIN_PROBE_ARGUMENTS = ("-d", "postgres", "-w", "-tAc", "SELECT rolsuper FROM pg_roles WHERE rolname=current_user")
 _COMMAND_OUTPUT_LIMIT = 16_384
 
 
@@ -41,116 +79,310 @@ def _bounded_output(stream: str | bytes | None) -> str:
 
 _POSTGRES_READY_TIMEOUT_SECONDS = 10
 _POSTGRES_READY_POLL_SECONDS = 0.1
-type HbaRecord = tuple[str, str, str, str | None, str]
+
+
+def resolve_admin_role(login: str, connects: Callable[[str], bool]) -> str:
+    """The cluster's superuser role: the login name first, then the account name ``initdb`` uses.
+
+    A managed Mac can report ``name@domain`` as the login name while the role is the short name.
+    Where only one name exists to try, nothing is probed. Where none connects, the login name is
+    returned so that the failure names it.
+    """
+
+    account = pwd.getpwuid(os.geteuid()).pw_name
+    candidates = tuple(dict.fromkeys((login, account, login.partition("@")[0], account.partition("@")[0])))
+    if len(candidates) == 1:
+        return login
+    return next((role for role in candidates if connects(role)), login)
+
+
+def profile_probe(runtime: AdapterRuntime, target: PostgresTarget, operation: str) -> bool:
+    """Ask the configured server as the administrator. The login is looked up in its catalog."""
+    client = client_binary(runtime)
+    if not client:
+        return False
+    endpoint = ("-X", "-h", target.host, "-p", str(target.port))
+    # The saved administrator login goes only to the server it was saved for.
+    choice = read_choice(runtime.name)
+    own = (target.host, target.port) == ("localhost", int(choice["port"]) if choice else 5432)
+    admin = _admin_role(runtime, client, endpoint, saved=own)
+    login = target.user.replace("'", "''")
+    queries = {
+        "postgres_binary_version_valid": "SELECT current_setting('server_version_num')::int >= 170000",
+        "pgvector_ready": "SELECT EXISTS (SELECT FROM pg_extension WHERE extname='vector')",
+        "pgvector_package_available": "SELECT EXISTS (SELECT FROM pg_available_extensions WHERE name='vector')",
+    }
+    statement = queries.get(operation, f"SELECT EXISTS (SELECT FROM pg_roles WHERE rolname='{login}')")
+    command = [client, *endpoint, "-w", "-U", admin, "-d", target.database, "-tAc", statement]
+    completed = run_public(runtime, command, env=client_env(runtime.name if own else None))
+    return completed is not None and completed.returncode == 0 and completed.stdout.strip() == "t"
+
+
+def _admin_role(runtime: AdapterRuntime, psql: str | None, endpoint: Sequence[str] = (), *, saved: bool = True) -> str:
+    choice = read_choice(runtime.name) if saved else None
+    if choice and choice["kind"] == "existing":
+        return str(choice["admin"])
+
+    def connects(role: str) -> bool:
+        completed = run_public(runtime, [str(psql), *endpoint, "-U", role, *ADMIN_PROBE_ARGUMENTS], env=client_env(runtime.name if saved else None))
+        return completed is not None and completed.returncode == 0 and completed.stdout.strip() == "t"
+
+    return _ADMIN_ROLE if psql is None else resolve_admin_role(_ADMIN_ROLE, connects)
+
+
+def scram_repair(runtime: AdapterRuntime, observed: PostgresObservation) -> str:
+    """Use the same administrator and file as the configuration action."""
+    admin = _admin_role(runtime, formula_binaries(runtime, observed.formula)["psql"])
+    lines = "\n".join(scram_lines(admin))
+    return f"Add these lines in {observed.hba_path or _resolve_pg_hba(runtime)} above the first all all trust line:\n{lines}\nThen run psql -d postgres -c 'SELECT pg_reload_conf();'"
 
 
 def _default_scram_lines() -> tuple[str, ...]:
+    return scram_lines(_ADMIN_ROLE)
+
+
+def scram_lines(admin_role: str) -> tuple[str, ...]:
     return (
-        f"local   all     {_ADMIN_ROLE}                                 trust",
-        f"host    all     {_ADMIN_ROLE}         127.0.0.1/32            trust",
-        f"host    all     {_ADMIN_ROLE}         ::1/128                 trust",
+        f"local   all     {admin_role}                                 trust",
+        f"host    all     {admin_role}         127.0.0.1/32            trust",
+        f"host    all     {admin_role}         ::1/128                 trust",
         "local   all     all                                     scram-sha-256",
         "host    all     all             127.0.0.1/32            scram-sha-256",
         "host    all     all             ::1/128                 scram-sha-256",
     )
 
 
-def postgres_observation(runtime: AdapterRuntime) -> PostgresObservation:
-    brew = resolve_brew_executable(runtime)
-    brew_present = brew is not None
-    formulas: list[str] = []
-    if brew_present:
-        formulas = _homebrew_formulas(runtime, brew)
-    managed = any(name == "postgresql" or name.startswith("postgresql@") for name in formulas)
-    binaries = postgres_binaries(runtime, formulas)
-    psql = binaries["psql"]
-    psql_present = psql is not None
-    major = _postgres_major(runtime, psql)
-    ready = _postgres_ready(runtime, binaries["pg_isready"])
-    pgvector_available = _pgvector_available(runtime, psql) if ready else None
+def _server_value(runtime: AdapterRuntime, binaries: dict[str, str | None], sql: str) -> str:
+    """Read a single setting using the selected maintenance client.
+
+    Failed queries return no evidence. Version selection and path
+    selection each interpret that absence in their own context.
+    """
+    ok, value = psql_scalar(runtime, database="postgres", statement=sql, binaries=binaries)
+    return value if ok else ""
+
+
+def _serving_paths(runtime: AdapterRuntime, binaries: dict[str, str | None]) -> tuple[Path | None, Path | None]:
+    """Resolve paths in the server's namespace.
+
+    An administrator can place pg_hba.conf outside the data directory.
+    Use the conventional location only when the server identifies its
+    directory and supplies no absolute configuration path."""
+    location = _server_value(runtime, binaries, "SHOW data_directory")
+    config = _server_value(runtime, binaries, "SHOW hba_file")
+    data = Path(location) if Path(location).is_absolute() else None
+    hba = Path(config) if Path(config).is_absolute() else None
+    if hba is None and data:
+        hba = data / "pg_hba.conf"
+    return data, hba
+
+
+def _admin_query(runtime: AdapterRuntime, binaries: dict[str, str | None]) -> Query:
+    return lambda statement: psql_scalar(runtime, database="postgres", statement=statement, binaries=binaries)
+
+
+def _running_selection(
+    runtime: AdapterRuntime,
+    installed: list[str],
+    formula: str,
+    clusters: dict[Path, int],
+    previous: bool,
+) -> tuple[str, int | None, Path | None, str | None]:
+    """Use the server to identify the major and the active access file.
+
+    A client can query a different major over the PostgreSQL protocol.
+    Switch to the matching keg for subsequent work, including pg_config.
+    When login fails, the service version still identifies its package
+    while the administrative probe supplies the connection repair."""
+    binaries = formula_binaries(runtime, formula)
+    version = _server_value(runtime, binaries, "SHOW server_version_num")
+    major = int(version) // 10000 if version.isdecimal() else postgres_major(runtime, binaries["psql"])
+    if f"postgresql@{major}" in installed:
+        formula = f"postgresql@{major}"
+        binaries = formula_binaries(runtime, formula)
+    data, hba = _serving_paths(runtime, binaries)
+    repair = running_repair(_admin_query(runtime, binaries), runtime.name, formula, major, data, clusters, previous, installed, recorded_port(runtime.name))
+    return formula, major, hba, repair or _outdated_server(runtime, major, previous)
+
+
+def _managed_ready(runtime: AdapterRuntime, formula: str | None, foreign: bool, client: str | None) -> bool:
+    """Restrict launchd selection to the job that owns the port.
+
+    A stopped formula can coexist with a ready application server.
+    A successful probe in that situation belongs to the application
+    and cannot justify a Homebrew service action.
+    """
+    return bool(formula and not foreign and _postgres_ready(runtime, client))
+
+
+def _listener_version(runtime: AdapterRuntime, binaries: dict[str, str | None], directory: Path | None) -> tuple[int | None, str | None]:
+    client = binaries["psql"]
+    unconfirmed = False
+    if client and directory and "Postgres.app" in directory.parts:
+        version, unconfirmed = app_version(runtime, client, client_env(runtime.name))
+    else:
+        version = _server_value(runtime, binaries, "SHOW server_version_num")
+    major = int(version) // 10000 if version.isdecimal() else None
+    if major is None:
+        return None, version_repair(runtime, directory, unconfirmed)
+    return major, None
+
+
+def _vector_status(runtime: AdapterRuntime, binaries: dict[str, str | None], brew: str | None, major: int, available: bool | None, repair: str | None) -> tuple[bool | None, str | None]:
+    if repair:
+        return available, repair
+    if major < 17:
+        return available, too_old_text(runtime.target, runtime.name, major, refused_second(runtime))
+    if available is not False:
+        return available, None
+    if major == 17:
+        return False, _no_vector(runtime, major)
+    if _pgvector_available(runtime, binaries["psql"], runtime.name):
+        return True, None
+    carried, why = independent_vector(runtime, binaries, brew, major)
+    # An old pgvector of Homebrew's has its own repair; a major it is not built for has the second server.
+    return carried, why if not why or "brew upgrade" in why else _no_vector(runtime, major)
+
+
+def _no_vector(runtime: AdapterRuntime, major: int) -> str:
+    directory = listener_directory(runtime)
+    return no_vector_text(runtime.target, runtime.name, major, str(directory.parent) if directory else "", refused_second(runtime))
+
+
+def _independent_server(
+    runtime: AdapterRuntime,
+    binaries: dict[str, str | None],
+    brew: str | None,
+    previous: bool,
+) -> PostgresObservation:
+    """Describe a reachable listener without granting service ownership.
+
+    The server version is numeric even when the distribution appends
+    a build label to its human-readable version. The supported releases
+    reserve four decimal places for the minor version.
+
+    The formula field doubles as the display name. Keep the endpoint
+    there and the owner flag false: the package planner uses the latter
+    to distinguish a reusable service from a keg it can manage.
+
+    For an existing installation, require its own database here, so that
+    setup never makes an empty one beside the data. A custom access file
+    comes from the server.
+    """
+    # Readiness alone does not establish login. Keep the port occupied if
+    # the version query fails so setup cannot start another service there.
+    major, repair = _listener_version(runtime, binaries, listener_directory(runtime))
+    if major is None:
+        return PostgresObservation(bool(brew), brew, bool(binaries["psql"]), False, None, False, None, True, repair=repair)
+    _, hba = _serving_paths(runtime, binaries)
+    repair = lost_data_repair(_admin_query(runtime, binaries), runtime.name, previous, recorded_port(runtime.name))
+    available = _pgvector_available(runtime, binaries["psql"])
+    available, repair = _vector_status(runtime, binaries, brew, major, available, repair)
     return PostgresObservation(
-        brew_present,
+        bool(brew),
         brew,
-        psql_present,
-        managed,
+        bool(binaries["psql"]),
+        False,
         major,
-        ready,
-        pgvector_available,
+        True,
+        available,
+        False,
+        f"PostgreSQL on localhost:{recorded_port(runtime.name)}",
+        hba,
+        repair,
+        recorded_port(runtime.name),
     )
 
 
-def _homebrew_formulas(runtime: AdapterRuntime, brew: str) -> list[str]:
-    completed = run_public(runtime, [brew, "list", "--formula"])
-    if completed is None or completed.returncode != 0:
-        return []
-    return completed.stdout.splitlines()
+def _foreign_observation(runtime: AdapterRuntime, brew: str | None, installed: list[str], formula: str | None, clusters: dict[Path, int], previous: bool) -> PostgresObservation:
+    binaries = formula_binaries(runtime, formula)
+    if unrelated_listener(runtime, formula, clusters, previous, listener_tools(runtime, binaries)["pg_isready"]):
+        return beside_unrelated_listener(runtime, brew, installed)
+    return _external_observation(runtime, binaries, brew, previous)
+
+
+def _named_formula(runtime: AdapterRuntime, brew: str | None, installed: list[str], formula: str | None, second: dict[str, str | int] | None, previous: bool, repair: str | None) -> tuple[str, str | None]:
+    """The formula a plan names: the serving one, the recorded one, or the newest for a fresh Mac."""
+    named = formula or (str(second["formula"]) if second else None)
+    if not named and not repair and brew and not previous:
+        named, repair = fresh_formula(runtime, brew, installed)
+    # A solet set up before whose server is gone stays on the lowest major that works.
+    return named or f"postgresql@{SUPPORTED_POSTGRES_MAJOR}", repair
+
+
+def _chosen(second: dict[str, str | int] | None) -> bool:
+    return bool(second and second.get("chosen"))
+
+
+def _outdated_server(runtime: AdapterRuntime, major: int | None, previous: bool) -> str | None:
+    """An old server of a fresh solet has the second one as its way on; without that way the old stop stands."""
+    if previous or not major or major >= SUPPORTED_POSTGRES_MAJOR or refused_second(runtime) is not None:
+        return None
+    return too_old_text(runtime.target, runtime.name, major, None)
+
+
+def postgres_observation(runtime: AdapterRuntime) -> PostgresObservation:
+    """Select the launchd owner and reconcile its catalog with local data.
+
+    The observation describes both the intended target and the authority
+    for acting on it. A repair describes unresolved data ownership. Callers
+    can display the evidence but cannot derive an install or role change
+    from that observation. A missing extension and an inaccessible catalog
+    have different outcomes, so retain the three states of the vector probe.
+    """
+    brew, installed, formula, foreign, clusters, previous = host_inventory(runtime)
+    binaries = formula_binaries(runtime, formula)
+    if foreign:
+        return _foreign_observation(runtime, brew, installed, formula, clusters, previous)
+    ready = _managed_ready(runtime, formula, foreign, binaries["pg_isready"])
+    second = second_record(runtime.name)
+    if not ready and not second and other_server_stopped(runtime, foreign, clusters, previous, formula):
+        repair = "Start the existing PostgreSQL server for this solet and run setup again." if previous else agent_text(runtime.target, runtime.name, running=False, refusal=refused_second(runtime))
+        return PostgresObservation(bool(brew), brew, bool(binaries["psql"]), False, None, False, None, False, repair=repair)
+    if formula and ready:
+        formula, major, hba, repair = _running_selection(runtime, installed, formula, clusters, previous)
+    else:
+        formula, major, hba, repair = stopped_selection(lambda keg: postgres_major(runtime, formula_binaries(runtime, keg)["psql"]), installed, formula, clusters, previous)
+    binaries = formula_binaries(runtime, formula)
+    available = _pgvector_available(runtime, binaries["psql"]) if ready and not repair else None
+    named, repair = _named_formula(runtime, brew, installed, formula, second, previous, repair)
+    return PostgresObservation(
+        brew is not None,
+        brew,
+        binaries["psql"] is not None,
+        bool(formula),
+        major,
+        ready,
+        available,
+        foreign,
+        # A solet set up before whose server is gone stays on the lowest major that works.
+        named,
+        hba,
+        repair,
+        recorded_port(runtime.name),
+        _chosen(second),
+    )
 
 
 def postgres_binaries(
     runtime: AdapterRuntime,
     formulas: Sequence[str] | None = None,
+    *,
+    observed: PostgresObservation | None = None,
 ) -> dict[str, str | None]:
-    """Resolve one coherent PostgreSQL binary family through the runtime seam.
+    """Resolve tools for an explicit inventory or the selected local service.
 
-    An installed Homebrew formula may be keg-only, so its authoritative prefix
-    takes precedence.  Prefer the supported major; otherwise select the
-    highest installed versioned formula, then the unversioned formula.  When
-    no formula is installed (or its prefix cannot be resolved), PATH remains
-    the fallback.
-    """
-
-    known_formulas = _known_postgres_formulas(runtime, formulas)
-    bin_directory = _installed_postgres_keg_bin(runtime, known_formulas)
-    if bin_directory is None:
-        return _path_postgres_binaries(runtime)
-    return _keg_postgres_binaries(runtime, bin_directory)
+    Probes pass their own inventory to avoid re-entering discovery.
+    Configuration callers need the result of the full ownership check."""
+    if formulas is None:
+        return selected_tools(runtime, observed or postgres_observation(runtime))
+    return formula_binaries(runtime, installed_postgres_formula(formulas))
 
 
-def _known_postgres_formulas(
-    runtime: AdapterRuntime,
-    formulas: Sequence[str] | None,
-) -> Sequence[str]:
-    if formulas is not None:
-        return formulas
-    brew = resolve_brew_executable(runtime)
-    return _homebrew_formulas(runtime, brew) if brew is not None else []
-
-
-def _installed_postgres_formula(formulas: Sequence[str]) -> str | None:
-    supported = f"postgresql@{SUPPORTED_POSTGRES_MAJOR}"
-    if supported in formulas:
-        return supported
-    versioned = [(int(match.group(1)), formula) for formula in formulas if (match := re.fullmatch(r"postgresql@(\d+)", formula)) is not None]
-    if versioned:
-        return max(versioned)[1]
-    return "postgresql" if "postgresql" in formulas else None
-
-
-def _installed_postgres_keg_bin(runtime: AdapterRuntime, formulas: Sequence[str]) -> Path | None:
-    formula = _installed_postgres_formula(formulas)
-    if formula is None:
-        return None
-    brew = resolve_brew_executable(runtime)
-    if brew is None:
-        return None
-    completed = run_public(runtime, [brew, "--prefix", formula])
-    if completed is None or completed.returncode != 0:
-        return None
-    prefix = Path(completed.stdout.strip())
-    if not prefix.is_absolute():
-        return None
-    return prefix / "bin"
-
-
-def _path_postgres_binaries(runtime: AdapterRuntime) -> dict[str, str | None]:
-    return {name: runtime.which(name) for name in _POSTGRES_BINARIES}
-
-
-def _keg_postgres_binaries(
-    runtime: AdapterRuntime,
-    bin_directory: Path,
-) -> dict[str, str | None]:
-    return {name: str(bin_directory / name) if runtime.which(str(bin_directory / name)) is not None else runtime.which(name) for name in _POSTGRES_BINARIES}
+def selected_tools(runtime: AdapterRuntime, observed: PostgresObservation) -> dict[str, str | None]:
+    if independent(observed):
+        return listener_tools(runtime, path_postgres_binaries(runtime))
+    return formula_binaries(runtime, observed.formula)
 
 
 def _postgres_command(
@@ -164,29 +396,28 @@ def _postgres_command(
     return [resolved, *arguments]
 
 
-def _postgres_major(runtime: AdapterRuntime, psql: str | None) -> int | None:
-    if psql is None:
-        return None
-    completed = run_public(runtime, [psql, "--version"])
-    if completed is None or completed.returncode != 0:
-        return None
-    match = re.search(r"(\d+)(?:\.\d+)*", completed.stdout)
-    return int(match.group(1)) if match else None
-
-
 def _postgres_ready(runtime: AdapterRuntime, pg_isready: str | None) -> bool:
+    """Probe the setup endpoint without starting a service.
+
+    pg_isready can report success even when the administrative role
+    cannot authenticate. Callers that need catalog facts query them
+    separately with the selected psql.
+    """
     if pg_isready is None:
         return False
-    completed = run_public(runtime, [pg_isready, "-h", "localhost", "-p", "5432"])
+    completed = run_public(runtime, [pg_isready, "-h", "localhost", "-p", str(recorded_port(runtime.name))], env={**client_env(), "PGPORT": str(recorded_port(runtime.name))})
     return completed is not None and completed.returncode == 0
 
 
-def wait_for_postgres_ready(runtime: AdapterRuntime) -> bool:
+def wait_for_postgres_ready(runtime: AdapterRuntime, formula: str | None = None) -> bool:
     """Poll the existing readiness check for the bounded post-start window."""
 
-    pg_isready = postgres_binaries(runtime)["pg_isready"]
+    formula = formula or postgres_observation(runtime).formula
+    pg_isready = formula_binaries(runtime, formula)["pg_isready"]
     deadline = time.monotonic() + _POSTGRES_READY_TIMEOUT_SECONDS
     while True:
+        if foreign_listener(runtime, formula):
+            return False
         if _postgres_ready(runtime, pg_isready):
             return True
         if time.monotonic() >= deadline:
@@ -194,7 +425,14 @@ def wait_for_postgres_ready(runtime: AdapterRuntime) -> bool:
         time.sleep(_POSTGRES_READY_POLL_SECONDS)
 
 
-def _pgvector_available(runtime: AdapterRuntime, psql: str | None) -> bool | None:
+def _pgvector_available(runtime: AdapterRuntime, psql: str | None, database: str = "postgres") -> bool | None:
+    """Look for the extension control file visible to the running server.
+
+    The server can offer vector before the target database exists.
+    Query the maintenance database so this check works before setup
+    creates a database or runs CREATE EXTENSION. An unsuccessful
+    query leaves availability unknown.
+    """
     if psql is None:
         return None
     completed = run_public(
@@ -202,12 +440,13 @@ def _pgvector_available(runtime: AdapterRuntime, psql: str | None) -> bool | Non
         [
             psql,
             "-U",
-            _ADMIN_ROLE,
+            _admin_role(runtime, psql),
             "-d",
-            "postgres",
+            database,
             "-tAc",
             "SELECT 1 FROM pg_available_extensions WHERE name='vector'",
         ],
+        env=client_env(runtime.name),
     )
     if completed is None or completed.returncode != 0:
         return None
@@ -227,7 +466,8 @@ def psql_scalar(
         return False, ""
     completed = run_public(
         runtime,
-        [psql, "-U", _ADMIN_ROLE, "-d", database, "-tAc", statement],
+        [psql, "-U", _admin_role(runtime, psql), "-d", database, "-tAc", statement],
+        env=client_env(runtime.name),
     )
     if completed is None or completed.returncode != 0:
         return False, ""
@@ -244,103 +484,11 @@ def _resolve_pg_hba(runtime: AdapterRuntime) -> Path | None:
     prefix = completed.stdout.strip()
     if not prefix or not Path(prefix).is_absolute():
         return None
-    candidates = [directory / "pg_hba.conf" for directory in sorted((Path(prefix) / "var").glob("postgresql*")) if (directory / "pg_hba.conf").exists() or (directory / "pg_hba.conf").is_symlink()]
-    return candidates[0] if len(candidates) == 1 else None
-
-
-def _safe_hba_content(path: Path | None) -> str | None:
-    if path is None:
-        return None
-    try:
-        info = path.lstat()
-    except OSError:
-        return None
-    safe_mode = stat.S_IMODE(info.st_mode) & 0o133 == 0
-    if not stat.S_ISREG(info.st_mode) or path.is_symlink() or info.st_uid != os.getuid() or not safe_mode:
-        return None
-    try:
-        return path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError):
-        return None
-
-
-def _active_hba_records(content: str) -> tuple[HbaRecord, ...]:
-    """Parse active simple pg_hba records, excluding comments and blanks."""
-
-    records: list[HbaRecord] = []
-    for raw_line in content.splitlines():
-        parts = raw_line.split("#", 1)[0].split()
-        if not parts:
-            continue
-        connection_type = parts[0].lower()
-        if connection_type == "local" and len(parts) >= 4:
-            records.append((connection_type, parts[1], parts[2], None, parts[3].lower()))
-        elif connection_type in _HOST_HBA_TYPES and len(parts) >= 5:
-            records.append((connection_type, parts[1], parts[2], parts[3], parts[4].lower()))
-    return tuple(records)
-
-
-def _recognized_trust_layout(records: Sequence[HbaRecord]) -> bool:
-    blanket_auth = [record for record in records if record[1:3] == ("all", "all")]
-    return bool(blanket_auth) and all(record[4] == "trust" for record in blanket_auth)
-
-
-def _hba_address_matches(address: str | None, expected: str) -> bool:
-    if address in {"samehost", "samenet"}:
-        return True
-    if address is None:
-        return False
-    try:
-        return ipaddress.ip_address(expected) in ipaddress.ip_network(address, strict=False)
-    except ValueError:
-        # An unrecognized address syntax is not proof that it cannot preempt
-        # the required localhost rule, so fail closed.
-        return True
-
-
-def _first_matching_hba_method(
-    records: Sequence[HbaRecord],
-    *,
-    connection_type: str,
-    address: str | None,
-) -> str | None:
-    for record_type, database, user, record_address, method in records:
-        if database != "all" or user != "all":
-            continue
-        if connection_type == "local":
-            if record_type == "local":
-                return method
-            continue
-        if record_type in {"host", connection_type} and address is not None and _hba_address_matches(record_address, address):
-            return method
-    return None
-
-
-def _effective_default_scram(records: Sequence[HbaRecord]) -> bool:
-    required_connections = (
-        ("local", None),
-        ("hostssl", "127.0.0.1"),
-        ("hostnossl", "127.0.0.1"),
-        ("hostgssenc", "127.0.0.1"),
-        ("hostnogssenc", "127.0.0.1"),
-        ("hostssl", "::1"),
-        ("hostnossl", "::1"),
-        ("hostgssenc", "::1"),
-        ("hostnogssenc", "::1"),
-    )
-    return all(_first_matching_hba_method(records, connection_type=connection_type, address=address) == "scram-sha-256" for connection_type, address in required_connections)
-
-
-def _inspect_pg_hba(path: Path | None) -> tuple[bool, bool, bool]:
-    """Return safe-file, recognized-layout, and complete-SCRAM facts."""
-
-    content = _safe_hba_content(path)
-    if content is None:
-        return False, False, False
-    records = _active_hba_records(content)
-    if _effective_default_scram(records):
-        return True, True, True
-    return True, _recognized_trust_layout(records), False
+    selected = postgres_observation(runtime)
+    if selected.hba_path or selected.repair:
+        return selected.hba_path
+    path = Path(prefix) / "var" / selected.formula / "pg_hba.conf"
+    return path if path.exists() or path.is_symlink() else None
 
 
 def _base_policy(
@@ -370,10 +518,36 @@ def _base_policy(
     )
 
 
-def role_policy_observation(runtime: AdapterRuntime) -> RolePolicyObservation:
-    hba_path = _resolve_pg_hba(runtime)
+def role_lines(name: str) -> tuple[str, ...]:
+    return (
+        f"local all {name} scram-sha-256",
+        f"host all {name} 127.0.0.1/32 scram-sha-256",
+        f"host all {name} ::1/128 scram-sha-256",
+    )
+
+
+def reusable(observed: PostgresObservation) -> bool:
+    return independent(observed) and not observed.repair and (observed.major or 0) >= SUPPORTED_POSTGRES_MAJOR
+
+
+def role_policy_observation(runtime: AdapterRuntime, observed: PostgresObservation | None = None) -> RolePolicyObservation:
+    """Read the role and database before interpreting authentication.
+
+    An independent installation may keep its access file under a separate
+    operating-system account. In that case the administrator can still
+    create the database. Omit the edit and check the live login after
+    creation. An inaccessible file alone says nothing about authentication.
+
+    For a writable file only the leading records establish precedence over
+    existing trust entries. A matching line below a trust entry would
+    leave the role accessible without a password."""
+    observed = observed or postgres_observation(runtime)
+    hba_path = observed.hba_path if independent(observed) else _resolve_pg_hba(runtime)
     hba_facts = _inspect_pg_hba(hba_path)
-    binaries = postgres_binaries(runtime)
+    if independent(observed):
+        content = _safe_hba_content(hba_path)
+        hba_facts = (True, True, content is None or content.startswith("\n".join(role_lines(runtime.name)) + "\n"))
+    binaries = postgres_binaries(runtime, observed=observed)
     ok_role, role_raw = psql_scalar(
         runtime,
         database="postgres",
@@ -383,7 +557,7 @@ def role_policy_observation(runtime: AdapterRuntime) -> RolePolicyObservation:
     ok_db, db_raw = psql_scalar(
         runtime,
         database="postgres",
-        statement=f"SELECT 1 FROM pg_database WHERE datname='{runtime.name}'",
+        statement="SELECT 1 FROM pg_database WHERE datname='" + runtime.name.replace("'", "''") + "'",
         binaries=binaries,
     )
     if not ok_role or not ok_db:
@@ -414,7 +588,24 @@ def role_policy_observation(runtime: AdapterRuntime) -> RolePolicyObservation:
             hba_path=hba_path,
             hba_facts=hba_facts,
         )
-    return _existing_role_policy(runtime, hba_path, hba_facts, binaries)
+    policy = _existing_role_policy(runtime, hba_path, hba_facts, binaries)
+    return checked_password_policy(runtime, observed, policy, binaries)
+
+
+def checked_password_policy(runtime: AdapterRuntime, observed: PostgresObservation, policy: RolePolicyObservation, binaries: dict[str, str | None]) -> RolePolicyObservation:
+    """Check a previously configured role during readback.
+
+    When setup creates the role it can exercise the login after applying
+    the plan. An existing database can have an empty plan, so the probe
+    itself supplies that evidence. Catalog conflicts take precedence over
+    a login attempt against an unknown owner."""
+    hba_path = policy.hba_path
+    if independent(observed) and not unsafe_policy_error(policy) and policy.scram_present:
+        try:
+            verify_role_password(runtime, binaries, hba_path)
+        except AdapterError:
+            return replace(policy, error_kind="postgres_password_rejection_unverified")
+    return policy
 
 
 def _existing_role_policy(
@@ -485,67 +676,21 @@ def _existing_role_policy(
     )
 
 
-def postgres_install_actions(observed: PostgresObservation) -> list[dict[str, Any]]:
-    actions: list[dict[str, Any]] = []
-    if not observed.psql_present and not observed.homebrew_managed:
-        actions.append(
-            planned_action(
-                "postgres.install_homebrew_formula",
-                "Install PostgreSQL 17 with Homebrew",
-                "package_install",
-                "homebrew:postgresql@17",
-                "postgres_binary_absent",
-            ),
-        )
-    if not observed.ready:
-        actions.append(
-            planned_action(
-                "postgres.start_homebrew_service",
-                "Start the PostgreSQL 17 Homebrew service",
-                "service_start",
-                "homebrew:postgresql@17",
-                "postgres_service_not_running",
-            ),
-        )
-    # A stopped service leaves package discovery unknown.  The planned service
-    # start can make that absence observable mid-apply, so unknown must still
-    # schedule the package action before approval rather than expanding it
-    # after the service comes up.
-    if observed.pgvector_available is not True:
-        actions.append(
-            planned_action(
-                "postgres.install_pgvector_formula",
-                "Build pgvector from its pinned, checksummed source for PostgreSQL 17",
-                "package_install",
-                "pgvector-source-build:postgresql@17",
-                "pgvector_not_available",
-            ),
-        )
-    return actions
-
-
-def pgvector_package_available(observed: PostgresObservation) -> bool:
-    """Return only a positive package discovery result as available.
-
-    A stopped service leaves discovery unknown; it must never satisfy the
-    install operation's postcondition merely because no absence was observed.
-    """
-
-    return observed.pgvector_available is True
-
-
 def postgres_configure_actions(
     observed: PostgresObservation,
     policy: RolePolicyObservation | None,
     name: str,
 ) -> list[dict[str, Any]]:
+    if setup_blocked(observed):
+        return []
     if not observed.ready or policy is None:
+        major = observed.major or formula_major(observed.formula)
         return [
             planned_action(
                 "postgres.start_homebrew_service",
-                "Start the PostgreSQL 17 Homebrew service",
+                f"Start the PostgreSQL {major} Homebrew service",
                 "service_start",
-                "homebrew:postgresql@17",
+                f"homebrew:{observed.formula}",
                 "postgres_service_not_running",
             ),
         ]
@@ -603,88 +748,18 @@ def postgres_configure_actions(
                 ),
             ),
         )
+    if independent(observed):
+        describe_server(actions, observed, name)
     return actions
 
 
-def postgres_evidence(
-    runtime: AdapterRuntime,
-    observed: PostgresObservation,
-) -> list[dict[str, Any]]:
-    facts: tuple[tuple[str, bool | int | None, bool | int], ...] = (
-        ("homebrew_present", observed.brew_present, True),
-        ("homebrew_managed", observed.homebrew_managed, True),
-        ("postgres_major", observed.major, SUPPORTED_POSTGRES_MAJOR),
-        ("postgres_ready", observed.ready, True),
-        ("pgvector_available", observed.pgvector_available, True),
-    )
-    return [
-        evidence(
-            runtime,
-            evidence_id=f"postgres.{name}",
-            kind="postgres_probe",
-            status="verified" if value == expected else "pending",
-            summary=f"PostgreSQL host fact {name} was probed without mutation.",
-            observed=value,
-            expected=expected,
-            source="localhost-postgresql",
-        )
-        for name, value, expected in facts
-    ] + [
-        evidence(
-            runtime,
-            evidence_id="postgres.homebrew_executable",
-            kind="executable_resolution",
-            status="verified" if observed.brew_path is not None else "pending",
-            summary="Homebrew was resolved before PostgreSQL actions were planned.",
-            observed=observed.brew_path,
-            expected="absolute executable path",
-            source=observed.brew_path or "unresolved",
-        )
-    ]
-
-
-def role_policy_evidence(
-    runtime: AdapterRuntime,
-    policy: RolePolicyObservation,
-) -> list[dict[str, Any]]:
-    facts = (
-        ("role_exists", policy.role_exists),
-        ("database_exists", policy.database_exists),
-        ("role_safe", policy.role_safe),
-        ("database_owner_matches", policy.database_owner_matches),
-        ("schema_exists", policy.schema_exists),
-        ("schema_owner_matches", policy.schema_owner_matches),
-        ("public_connect_revoked", policy.public_connect_revoked),
-        ("vector_installed", policy.vector_installed),
-        ("hba_safe", policy.hba_safe),
-        ("hba_layout_recognized", policy.hba_layout_recognized),
-        ("scram_present", policy.scram_present),
-    )
-    return [
-        evidence(
-            runtime,
-            evidence_id=f"postgres_policy.{name}",
-            kind="postgres_policy",
-            status="verified" if value is True else "pending",
-            summary=f"Per-solet PostgreSQL policy fact {name} was checked.",
-            observed=value,
-            expected=True,
-            source="localhost-postgresql",
-        )
-        for name, value in facts
-    ]
-
-
-def postgres_incompatibility(observed: PostgresObservation) -> str | None:
-    if not observed.brew_present:
-        return "homebrew_missing"
-    if observed.psql_present and not observed.homebrew_managed:
-        return "postgres_non_homebrew_install"
-    if observed.major is not None and observed.major != SUPPORTED_POSTGRES_MAJOR:
-        return "postgres_wrong_major"
-    if observed.homebrew_managed and observed.major is None:
-        return "postgres_binary_unavailable"
-    return None
+def describe_server(actions: list[dict[str, Any]], observed: PostgresObservation, name: str) -> None:
+    for action in actions:
+        if action["id"] == "postgres.activate_pgvector" and observed.brew_path and (observed.major or 0) >= 18:
+            action["title"] += f" (Homebrew pgvector uses extension_control_path and dynamic_library_path only on {name} when needed)"
+        action["target"] = f"{observed.formula} {action['target']}"
+        if action["id"] == "postgres.edit_pg_hba_scram":
+            action["title"] = "Prepend " + ", ".join(role_lines(name)) + ". Put these lines above the other lines, then reload PostgreSQL. If postgres owns the file, use sudo to edit and reload it."
 
 
 def unsafe_policy_error(policy: RolePolicyObservation) -> str | None:
@@ -711,6 +786,7 @@ def run_required(
             capture_output=True,
             text=True,
             timeout=INSTALL_TIMEOUT_SECONDS,
+            env=client_env(runtime.name) if Path(command[0]).name in ("psql", "createdb", "createuser") else client_env(),
         )
     except subprocess.TimeoutExpired as exc:
         raise CommandExecutionError(
@@ -748,60 +824,136 @@ def run_required(
     return outcome
 
 
+def prepare_vector_paths(runtime: AdapterRuntime, binaries: dict[str, str | None], observed: PostgresObservation, admin: str) -> list[str]:
+    if not observed.brew_path or not observed.major:
+        raise AdapterError("Homebrew pgvector location is unknown.")
+    root = vector_root(observed.brew_path)
+    formula = f"postgresql@{observed.major}"
+    library = str(root / "lib" / formula / "vector").replace("'", "''")
+    advice = f"PostgreSQL {observed.major} cannot load pgvector. Install pgvector into it and run setup again, or leave it alone and install a second PostgreSQL: python3.13 -m bootstrap_adapter.postgres_choice {runtime.name} --second-server"
+    run_required(runtime, _postgres_command(binaries, "psql", ["-U", admin, "-d", "postgres", "-c", f"LOAD '{library}'"]), advice)
+    statements = []
+    for setting, folder in (("extension_control_path", "share"), ("dynamic_library_path", "lib")):
+        current = _server_value(runtime, binaries, f"SHOW {setting}")
+        if not current:
+            raise AdapterError(f"Could not read {setting}")
+        value = (current + ":" + str(root / folder / formula)).replace("'", "''")
+        statements.append(f"""ALTER DATABASE "{runtime.name}" SET {setting} = '{value}'""")
+    return statements
+
+
+def _vector_settings(runtime: AdapterRuntime, binaries: dict[str, str | None], observed: PostgresObservation, admin: str, action_ids: set[str]) -> list[str]:
+    settings: list[str] = []
+    if "postgres.activate_pgvector" in action_ids and independent(observed) and observed.brew_path and (observed.major or 0) >= 18:
+        if _pgvector_available(runtime, binaries["psql"]) is False:
+            settings = prepare_vector_paths(runtime, binaries, observed, admin)
+    return settings
+
+
 def apply_postgres_configuration(
     runtime: AdapterRuntime,
     policy: RolePolicyObservation,
     actions: Sequence[dict[str, Any]],
+    observed: PostgresObservation | None = None,
 ) -> None:
+    require_setup_target(runtime)
+    observed = observed or postgres_observation(runtime)
     name = runtime.name
     action_ids = {str(item["id"]) for item in actions}
-    binaries = postgres_binaries(runtime)
+    binaries = postgres_binaries(runtime, observed=observed)
+    admin = _admin_role(runtime, binaries["psql"])
+    settings = _vector_settings(runtime, binaries, observed, admin, action_ids)
     if "postgres.create_role" in action_ids:
         run_required(
             runtime,
-            _postgres_command(binaries, "createuser", ["-U", _ADMIN_ROLE, name]),
+            _postgres_command(binaries, "createuser", ["-U", admin, name]),
             "PostgreSQL role creation",
         )
         run_required(
             runtime,
-            _postgres_command(binaries, "createdb", ["-U", _ADMIN_ROLE, "-O", name, name]),
+            _postgres_command(binaries, "createdb", ["-U", admin, "-O", name, name]),
             "PostgreSQL database creation",
         )
     if "postgres.create_schema" in action_ids:
         run_required(
             runtime,
-            _postgres_command(binaries, "psql", ["-U", _ADMIN_ROLE, "-d", name, "-v", "ON_ERROR_STOP=1", "-c", f'CREATE SCHEMA IF NOT EXISTS "{name}" AUTHORIZATION "{name}";']),
+            _postgres_command(binaries, "psql", ["-U", admin, "-d", name, "-v", "ON_ERROR_STOP=1", "-c", f'CREATE SCHEMA IF NOT EXISTS "{name}" AUTHORIZATION "{name}";']),
             "PostgreSQL schema creation",
         )
+    for statement in settings:
+        run_required(runtime, _postgres_command(binaries, "psql", ["-U", admin, "-d", "postgres", "-c", statement]), "Database pgvector path")
     if "postgres.activate_pgvector" in action_ids:
         run_required(
             runtime,
-            _postgres_command(binaries, "psql", ["-U", _ADMIN_ROLE, "-d", name, "-v", "ON_ERROR_STOP=1", "-c", "CREATE EXTENSION IF NOT EXISTS vector;"]),
+            _postgres_command(binaries, "psql", ["-U", admin, "-d", name, "-v", "ON_ERROR_STOP=1", "-c", "CREATE EXTENSION IF NOT EXISTS vector;"]),
             "pgvector activation",
         )
     if "postgres.revoke_public_connect" in action_ids:
         run_required(
             runtime,
-            _postgres_command(binaries, "psql", ["-U", _ADMIN_ROLE, "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-c", f'REVOKE CONNECT, TEMP ON DATABASE "{name}" FROM PUBLIC;']),
+            _postgres_command(binaries, "psql", ["-U", admin, "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-c", f'REVOKE CONNECT, TEMP ON DATABASE "{name}" FROM PUBLIC;']),
             "PostgreSQL PUBLIC privilege revoke",
         )
+    apply_authentication(runtime, policy, observed, action_ids, binaries, admin)
+
+
+def apply_authentication(
+    runtime: AdapterRuntime,
+    policy: RolePolicyObservation,
+    observed: PostgresObservation,
+    action_ids: set[str],
+    binaries: dict[str, str | None],
+    admin: str,
+) -> None:
+    """Apply the approved access change after the role and database exist.
+
+    A service managed by setup has a known administrator exemption and
+    default policy. On an independent service preserve the administrator's
+    records byte for byte and put the solet's lines ahead of them. Reload
+    only after the write succeeds. The subsequent connection tests what
+    the daemon actually enforces, including when its file is inaccessible."""
+    name = runtime.name
     if "postgres.edit_pg_hba_scram" in action_ids:
         if policy.hba_path is None:
             raise AdapterError("pg_hba.conf path disappeared before apply")
-        atomic_write_scram_hba(policy.hba_path)
-        _safe, _recognized, scram_present = _inspect_pg_hba(policy.hba_path)
-        if not scram_present:
-            raise AdapterError("pg_hba.conf SCRAM policy verification failed after apply")
+        if independent(observed):
+            atomic_write_scram_hba(policy.hba_path, role=name)
+        else:
+            atomic_write_scram_hba(policy.hba_path, admin)
+            if not _inspect_pg_hba(policy.hba_path)[2]:
+                raise AdapterError("pg_hba.conf SCRAM policy verification failed after apply")
     if "postgres.reload_configuration" in action_ids:
         run_required(
             runtime,
-            _postgres_command(binaries, "psql", ["-U", _ADMIN_ROLE, "-d", "postgres", "-c", "SELECT pg_reload_conf();"]),
+            _postgres_command(binaries, "psql", ["-U", admin, "-d", "postgres", "-c", "SELECT pg_reload_conf();"]),
             "PostgreSQL configuration reload",
         )
+    if independent(observed):
+        verify_role_password(runtime, binaries, policy.hba_path)
 
 
-def _hba_with_default_scram(content: str) -> str:
-    lines_required = _default_scram_lines()
+def verify_role_password(runtime: AdapterRuntime, binaries: dict[str, str | None], path: Path | None) -> None:
+    """Test the login through the same TCP endpoint the solet uses.
+
+    A failed connection by itself is ambiguous. For example, the server
+    can be restarting or the database can be absent. Only an explicit
+    password rejection supplies the evidence needed here. Keep the probe
+    independent of a saved password and suppress interactive prompting.
+    The server can localize its diagnostics, so an unfamiliar response
+    needs inspection before claiming the login was challenged."""
+    args = ["-X", "-w", "-U", runtime.name, "-d", runtime.name, "-tAc", "SELECT 1"]
+    result = run_public(runtime, _postgres_command(binaries, "psql", args), env={**client_env(runtime.name), "PGPASSWORD": "deliberately-invalid", "LC_ALL": "C"})
+    if result is not None and result.returncode and "password authentication failed" in result.stderr:
+        return
+    raise AdapterError(password_repair(runtime.name, path))
+
+
+def password_repair(name: str, path: Path | None) -> str:
+    return f"Could not verify password rejection. Check {path or 'SHOW hba_file'} for " + ", ".join(role_lines(name)) + ". Put these lines above the other lines, then reload PostgreSQL. If postgres owns the file, use sudo to edit and reload it."
+
+
+def _hba_with_default_scram(content: str, admin_role: str | None = None) -> str:
+    lines_required = scram_lines(admin_role) if admin_role else _default_scram_lines()
     if _effective_default_scram(_active_hba_records(content)):
         return content
     block = "\n".join(lines_required) + "\n"
@@ -814,13 +966,17 @@ def _hba_with_default_scram(content: str) -> str:
     return block + content
 
 
-def atomic_write_scram_hba(path: Path) -> None:
-    safe, recognized, present = _inspect_pg_hba(path)
-    if not safe or not recognized:
+def atomic_write_scram_hba(path: Path, admin_role: str | None = None, *, role: str | None = None) -> None:
+    content = _safe_hba_content(path)
+    if content is None or (role is None and not _inspect_pg_hba(path)[1]):
         raise AdapterError("pg_hba.conf safety or layout changed before apply")
-    if present:
+    if role is None:
+        replacement = _hba_with_default_scram(content, admin_role)
+    else:
+        block = "\n".join(role_lines(role)) + "\n"
+        replacement = content if content.startswith(block) else block + content
+    if replacement == content:
         return
-    replacement = _hba_with_default_scram(path.read_text(encoding="utf-8"))
     temporary = path.with_name(f".{path.name}.solet-{os.getpid()}")
     if temporary.exists():
         raise AdapterError("pg_hba.conf atomic-write sibling already exists")
@@ -844,3 +1000,21 @@ def atomic_write_scram_hba(path: Path) -> None:
         if temporary.exists():
             temporary.unlink()
         raise
+
+
+def _external_observation(runtime: AdapterRuntime, binaries: dict[str, str | None], brew: str | None, previous: bool) -> PostgresObservation:
+    binaries = listener_tools(runtime, binaries)
+    if binaries["psql"] and (not binaries["pg_isready"] or _postgres_ready(runtime, binaries["pg_isready"])):
+        return _independent_server(runtime, binaries, brew, previous)
+    port = recorded_port(runtime.name)
+    repair = port_in_use_repair(port)
+    directory = listener_directory(runtime)
+    # Postgres.app can leave pg_isready unanswered while its window waits, so only a login tells.
+    if binaries["psql"] and directory and "Postgres.app" in directory.parts:
+        version, unconfirmed = app_version(runtime, binaries["psql"], client_env(runtime.name))
+        if version:
+            # A login that returns a version proves the server is ready, whatever pg_isready said.
+            return _independent_server(runtime, binaries, brew, previous)
+        if unconfirmed:
+            repair = version_repair(runtime, directory, True)
+    return PostgresObservation(bool(brew), brew, bool(binaries["psql"]), False, None, False, None, True, repair=repair, port=port)

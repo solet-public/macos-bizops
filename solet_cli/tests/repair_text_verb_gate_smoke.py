@@ -36,11 +36,9 @@ _ACTION_TO_VERBS: dict[str, frozenset[str]] = {
 _ACTION_EXEMPTIONS = {
     "resume": "Resume is a documented create re-invocation, not a standalone manager verb.",
 }
-# Dated bridge: landing 3 removes this after `solet abandon` is registered and
-# transaction.py carries an explicit dry-run command (iss_be0ae962, 2026-09-08).
-_SITE_ACTION_EXEMPTIONS = {
-    ("transaction.py", 633): "abandon",
-}
+_SITE_ACTION_EXEMPTIONS: dict[tuple[str, int], str] = {}
+
+
 @dataclass(frozen=True)
 class RepairSite:
     """One statically visible manager ``repair=`` carrier."""
@@ -57,11 +55,7 @@ class RepairSite:
 
 def _registered_verbs() -> frozenset[str]:
     parser = build_parser()
-    subparsers = next(
-        action
-        for action in parser._actions
-        if isinstance(action, argparse._SubParsersAction)
-    )
+    subparsers = next(action for action in parser._actions if isinstance(action, argparse._SubParsersAction))
     return frozenset(subparsers.choices)
 
 
@@ -140,12 +134,7 @@ def _forwarded_repair_names(tree: ast.Module) -> set[tuple[int, str]]:
 
         def visit_Call(self, node: ast.Call) -> None:
             for keyword in node.keywords:
-                if (
-                    keyword.arg == "repair"
-                    and isinstance(keyword.value, ast.Name)
-                    and self.parameter_scopes
-                    and keyword.value.id in self.parameter_scopes[-1]
-                ):
+                if keyword.arg == "repair" and isinstance(keyword.value, ast.Name) and self.parameter_scopes and keyword.value.id in self.parameter_scopes[-1]:
                     forwarded.add((node.lineno, keyword.value.id))
             self.generic_visit(node)
 
@@ -184,9 +173,7 @@ def _repair_sites(source_root: Path) -> list[RepairSite]:
                 continue
             for keyword in node.keywords:
                 if keyword.arg == "repair":
-                    expression, unresolved_name = _repair_expression(
-                        keyword.value, bindings, forwarded_names, tree, node.lineno
-                    )
+                    expression, unresolved_name = _repair_expression(keyword.value, bindings, forwarded_names, tree, node.lineno)
                     sites.append(
                         RepairSite(
                             relative_path=str(path.relative_to(source_root)),
@@ -210,32 +197,18 @@ def _check_repair_sites(
         raise AssertionError("\n".join(failures))
 
 
-def _stale_exemption_failures(
-    verbs: frozenset[str], site_action_exemptions: dict[tuple[str, int], str]
-) -> list[str]:
+def _stale_exemption_failures(verbs: frozenset[str], site_action_exemptions: dict[tuple[str, int], str]) -> list[str]:
     failures: list[str] = []
     for label, action in site_action_exemptions.items():
         if _ACTION_TO_VERBS[action].intersection(verbs):
-            failures.append(
-                f"{label[0]}:{label[1]}: stale exemption for registered action "
-                f"{action!r}; delete the exemption entry"
-            )
+            failures.append(f"{label[0]}:{label[1]}: stale exemption for registered action {action!r}; delete the exemption entry")
     return failures
 
 
-def _site_repair_failures(
-    site: RepairSite, verbs: frozenset[str], site_action_exemptions: dict[tuple[str, int], str]
-) -> list[str]:
+def _site_repair_failures(site: RepairSite, verbs: frozenset[str], site_action_exemptions: dict[tuple[str, int], str]) -> list[str]:
     if site.unresolved_name is not None:
-        return [
-            f"{site.label}: bare repair value {site.unresolved_name!r} is neither a module string "
-            "constant nor an enclosing function parameter; inline the prose or expose its source"
-        ]
-    failures = [
-            f"{site.label}: explicit invocation names unregistered verb {verb!r}"
-            for verb in _EXPLICIT_INVOCATION.findall(site.expression)
-            if verb not in verbs
-        ]
+        return [f"{site.label}: bare repair value {site.unresolved_name!r} is neither a module string constant nor an enclosing function parameter; inline the prose or expose its source"]
+    failures = [f"{site.label}: explicit invocation names unregistered verb {verb!r}" for verb in _EXPLICIT_INVOCATION.findall(site.expression) if verb not in verbs]
     if (site.relative_path, site.line) in site_action_exemptions:
         return failures
     for action in (match.group(1).lower() for match in _ACTION_WORD.finditer(site.expression)):
@@ -254,9 +227,7 @@ def _assert_rejected(
         _check_repair_sites(sites, verbs, site_action_exemptions)
     except AssertionError as error:
         if expected not in str(error):
-            raise AssertionError(
-                f"expected failure containing {expected!r}, got {error}"
-            ) from error
+            raise AssertionError(f"expected failure containing {expected!r}, got {error}") from error
     else:
         raise AssertionError(f"expected repair-text gate to reject {expected!r}")
 
@@ -268,7 +239,7 @@ def main() -> int:
     verbs = _registered_verbs()
     _assert_rejected(
         [RepairSite("fixture.py", 1, "'Explicitly abandon the transaction.'")],
-        verbs,
+        verbs - {"abandon"},
         {},
         "prose action 'abandon' has no registered verb",
     )
@@ -281,8 +252,7 @@ def main() -> int:
     with TemporaryDirectory() as temporary:
         fixture = Path(temporary) / "fixture.py"
         fixture.write_text(
-            "MESSAGE = 'Use solet unregistered-verb --dry-run.'\n"
-            "emit(repair=MESSAGE)\n",
+            "MESSAGE = 'Use solet unregistered-verb --dry-run.'\nemit(repair=MESSAGE)\n",
             encoding="utf-8",
         )
         _assert_rejected(
@@ -292,9 +262,7 @@ def main() -> int:
             "explicit invocation names unregistered verb 'unregistered-verb'",
         )
         fixture.write_text(
-            "def emit():\n"
-            "    MESSAGE = 'Use solet unregistered-verb --dry-run.'\n"
-            "    report(repair=MESSAGE)\n",
+            "def emit():\n    MESSAGE = 'Use solet unregistered-verb --dry-run.'\n    report(repair=MESSAGE)\n",
             encoding="utf-8",
         )
         _assert_rejected(
@@ -308,7 +276,7 @@ def main() -> int:
     _assert_rejected(
         [RepairSite("transaction.py", 633, "'Explicitly abandon the transaction.'")],
         future_verbs,
-        _SITE_ACTION_EXEMPTIONS,
+        {("transaction.py", 633): "abandon"},
         "transaction.py:633: stale exemption for registered action 'abandon'; delete the exemption entry",
     )
     print(f"repair_text_verb_gate_smoke: {len(sites)} repair sites passed")

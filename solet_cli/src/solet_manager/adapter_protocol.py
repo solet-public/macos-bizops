@@ -41,9 +41,20 @@ DEFAULT_PROBE_TIMEOUT_SECONDS = 30
 # the seeded model, its load, the plugin's own retry and grammar pre-warm; prb_3207f577, chg_bc21e865):
 # 390 = a 300 s wait + the 90 s margin the doctor keeps (_ROSTER_WAIT_MARGIN_SECONDS), so the last
 # poll's 60 s call ends 30 s inside this budget.  `solet-manager doctor` reads the same table.
+# A PostgreSQL step can wait 65 s for the person to approve a Postgres.app login
+# (APP_LOGIN_WAIT_SECONDS), on top of the time its Homebrew reads take, so each gets 120 s.
 PROBE_TIMEOUT_OVERRIDES: dict[str, int] = {
+    "bootstrap::postgres.probe_version": 120,
+    "bootstrap::postgres.probe_ready": 120,
+    "bootstrap::postgres.probe_pgvector_package": 120,
+    "bootstrap::postgres.probe_role_policy": 120,
+    "bootstrap::postgres.probe_pgvector": 120,
+    "bootstrap::postgres.install": 120,
+    "bootstrap::postgres.configure_solet": 120,
     "setup::llama_cpp.server_available": 90,
     "service_interface::lifecycle_management_service.list_plugins": 390,
+    # A first start: a 120 s wait (the released start budget) + the doctor's 90 s margin.
+    "service_interface::local_self_deployment_service.swap_status": 210,
 }
 CREATE_FLOW_ID = "macos.repository_setup"
 EXISTING_INSTALL_FLOW_ID = "existing-install"

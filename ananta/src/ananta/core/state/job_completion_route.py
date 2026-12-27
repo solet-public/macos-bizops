@@ -9,7 +9,7 @@ role's inbox instead of being left for the drain.
 open, so a job's ``session_id`` is one-shot and useless for durable delivery.
 A FLEET caller, though, exports ``AGENT_SESSION_ID``; the bridge rides it,
 the server resolves it against the peer registry, and
-``PlatformSurface._build_process_call_trigger_data`` stamps the resolved durable
+``ProcessSubmission.build_process_call_trigger_data`` stamps the resolved durable
 role onto the flow as :data:`COMPLETION_ROUTE_ROLE_KEY`. That stamp is this
 module's only input — recovered at completion time from the same flow row the
 reach stamp already reads.
@@ -49,7 +49,7 @@ COMPLETION_ROUTE_ROLE_KEY: Final[str] = "completion_route_role"
 """``trigger_data`` key naming the durable role to deliver this completion to.
 
 Restated here rather than imported: the WRITER is
-``agent_messaging_plugin.platform_surface`` (which owns the canonical
+``agent_messaging_plugin.process_submission`` (which owns the canonical
 definition), and core does not import from a plugin. Same split, and the same
 reason, as ``job_completion_reach.BRIDGE_PROCESS_CALL_TRIGGER``.
 """

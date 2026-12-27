@@ -52,7 +52,8 @@ from typing import TYPE_CHECKING, Any
 from ananta.constants import CONTEXT_KEY_FLOW_ID, CONTEXT_KEY_SESSION_ID
 from ananta.file_locations.containment import job_location_session, location_session
 
-from . import billing_actions, completion_templates, request_actions
+from . import billing_actions, completion_templates, request_actions, workflow_actions
+from .app_config import AppConfigLoader
 from .constants import ERROR_API_ERROR, PLUGIN_NAME
 from .http_client import ZuoraClient
 from .typed_verbs import TYPED_HANDLERS
@@ -151,6 +152,8 @@ def create_job(
     functions, which the worker calls — same division as
     salesforce_plugin's ``create_job``.
     """
+    if action_name in workflow_actions.AUTH_PROVIDER_WRITES and "credentials" in params:
+        raise ValueError("Use credentials_entry to name an address book entry.")
     session_id, flow_id = _validate_state_context(state)
     async_job_manager = _acquire_async_job_manager(plugin)
     ensure_worker_started(plugin)
@@ -202,6 +205,25 @@ def _process_job(plugin: ZuoraPlugin, async_job_manager: Any, job_id: str, actio
         _process_job_in_context(plugin, async_job_manager, job_id, action_name)
 
 
+def _run_payload(plugin: ZuoraPlugin, action_name: str, params: dict[str, Any]) -> dict[str, Any]:
+    if action_name in workflow_actions.AUTH_PROVIDER_WRITES:
+
+        def write_provider(client: ZuoraClient) -> dict[str, Any]:
+            return workflow_actions.execute_auth_provider(
+                action_name,
+                client,
+                params,
+                plugin._export_path_gate,  # noqa: SLF001
+                lambda name: AppConfigLoader(plugin._address_book_service).resolve_workflow_credentials(name),  # noqa: SLF001
+            )
+
+        return plugin._run(write_provider, action_name, params)
+    action_fn, needs_export_gate = ACTION_HANDLERS[action_name]
+    if needs_export_gate:
+        return plugin._run(lambda client: action_fn(client, params, plugin._export_path_gate), action_name, params)
+    return plugin._run(lambda client: action_fn(client, params), action_name, params)
+
+
 def _process_job_in_context(
     plugin: ZuoraPlugin,
     async_job_manager: Any,
@@ -217,16 +239,7 @@ def _process_job_in_context(
     if payload_result.get("action_status") != "completed":
         outcome = plugin._error(ERROR_API_ERROR, "could not load the job's request payload")
     else:
-        params = payload_result.get("data", {}).get("payload", {})
-        action_fn, needs_export_gate = ACTION_HANDLERS[action_name]
-        if needs_export_gate:
-            outcome = plugin._run(
-                lambda client: action_fn(client, params, plugin._export_path_gate),
-                action_name,
-                params,
-            )
-        else:
-            outcome = plugin._run(lambda client: action_fn(client, params), action_name, params)
+        outcome = _run_payload(plugin, action_name, payload_result.get("data", {}).get("payload", {}))
     if outcome.get("action_status") == "completed":
         async_job_manager.update_job(job_id, {"status": "completed", "result": outcome.get("data", {})})
     else:

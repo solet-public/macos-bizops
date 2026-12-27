@@ -63,6 +63,7 @@ _RENDER_TOKENS = {
     # Existing-install managed-artifact templates (design section 6.1).
     "{{SHELL_FILE_ZSH}}": "'/Users/example/Workspace/iris/client/iris.zsh'",
     "{{RUNTIME_DIR}}": "/Users/example/.ananta/runtime/iris",
+    "{{LOG_DIR}}": "/Users/example/.ananta/logs",
     "{{PATH_ENV}}": "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
 }
 
@@ -640,26 +641,53 @@ def _check_coordination_receipt_export() -> None:
     )
 
 
-_SHELL_CHAIN = re.compile(r'(?m)^SOLET_NAME="[^"\n]*" \\\n(?:[A-Za-z_]+=.*\\\n)*SHELL=/bin/bash \\\n(?:[A-Za-z_]+=.*\\\n)*exec claude')
+# The single-session launcher exports its values; the fleet file passes them as a prefix chain.
+_SHELL_EXPORT = re.compile(r"(?m)^export SHELL=/bin/bash\n(?:(?!exec claude).*\n)*exec claude")
 
 
 def _check_bash_shell_export() -> None:
     """The Bash tool snapshots the shell SHELL names, and lanes ignore a user-settings SHELL.
 
-    The line must sit inside the contiguous exec prefix chain, and must survive a
-    single-session render that deletes every GIT_CONTROLLER_NAME line.
+    The export must precede exec, and must survive a single-session render that
+    deletes every GIT_CONTROLLER_NAME line.
     """
     rendered = _render((_TEMPLATES_DIR / "claude_launcher.template").read_text(encoding="utf-8"))
     _check(
         "claude launcher exports SHELL=/bin/bash before exec",
-        _SHELL_CHAIN.search(rendered) is not None,
-        "SHELL=/bin/bash must be one continuation line of the SOLET_NAME .. exec claude prefix chain, never a comment-separated assignment",
+        _SHELL_EXPORT.search(rendered) is not None,
+        "export SHELL=/bin/bash must be a line of its own before exec claude",
     )
     single_session = "\n".join(line for line in rendered.splitlines() if "GIT_CONTROLLER_NAME=" not in line) + "\n"
     _check(
         "the SHELL line cannot be dropped with the GIT_CONTROLLER_NAME line",
-        _SHELL_CHAIN.search(single_session) is not None and not any("SHELL=" in line and "GIT_CONTROLLER_NAME=" in line for line in rendered.splitlines()),
+        _SHELL_EXPORT.search(single_session) is not None and not any("SHELL=" in line and "GIT_CONTROLLER_NAME=" in line for line in rendered.splitlines()),
         "the single-session render deletes the GIT_CONTROLLER_NAME line; SHELL must stay on a line of its own",
+    )
+
+
+_EXEC_CHAIN = re.compile(r'(?m)^ *SOLET_NAME="[^"\n]*" \\\n(?: *[A-Za-z_]+=.*\\\n)* *exec claude')
+
+
+def _check_claude_launchers_state_their_runtime() -> None:
+    """Both Claude launchers give the claude process its peer kind.
+
+    `<name> watch` and the MCP bridge refuse a session with no peer kind
+    (agent_identity_missing) rather than reading it as Claude, so the
+    single-session launcher exports AGENT_IDENTITY=claude_code before exec and
+    the fleet file sets it in every exec prefix chain.
+    """
+    rendered = _render((_TEMPLATES_DIR / "claude_launcher.template").read_text(encoding="utf-8"))
+    _check(
+        "claude_launcher.template: the claude process is started with AGENT_IDENTITY=claude_code",
+        re.search(r'(?m)^export AGENT_IDENTITY="claude_code"\n(?:(?!exec claude).*\n)*exec claude', rendered) is not None,
+        "no export of AGENT_IDENTITY before exec claude",
+    )
+    fleet = _render((_TEMPLATES_DIR / "fleet_functions.zsh.template").read_text(encoding="utf-8"))
+    chains = [match.group(0) for match in _EXEC_CHAIN.finditer(fleet)]
+    _check(
+        "fleet_functions.zsh.template: the claude process is started with AGENT_IDENTITY=claude_code",
+        bool(chains) and all('AGENT_IDENTITY="claude_code" \\\n' in chain for chain in chains),
+        f"exec claude prefix chains: {chains!r}",
     )
 
 
@@ -768,6 +796,7 @@ def main() -> int:
         _check_all_templates()
         _check_no_mcp_first_generated_guidance()
         _check_claude_md_states_per_project_memory()
+        _check_claude_launchers_state_their_runtime()
     except SmokeFailureError as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
         print(f"  ({len(_CHECKS_RUN)} checks attempted before failure)", file=sys.stderr)

@@ -1,41 +1,14 @@
 """D1 platform sweep (§3.4 / §6 rule 3 edge ownership) — an ``on_tick`` rider
 that piggybacks the existing :class:`BridgeLifecycleSweeper` cadence (same
 pattern as the INF-02 serve-timeout sweep / INF-06 forwarded-vertex re-drive /
-REL-05 deaf-wake escalation composed in ``plugin.py``'s ``_on_sweep_tick``),
+REL-05 deaf-wake escalation composed in ``plugin_startup.py``'s ``_on_sweep_tick``),
 rather than growing a new thread.
 
-One dependency responsibility, owned by "the platform sweep" per the
-design's own edge-ownership table. Nothing here checks on a session's own
+The sweep's helpers prune stale ``session_role_claim`` rows and read live
+lifecycle rows. Nothing here checks on a session's own
 report: no row is marked ``overdue`` by a clock and no steward is told about a
 session's silence (a worker declares itself with ``report_alive``, and a late
 report from an ``overdue`` row still recovers it).
-
-:func:`sweep_deadline_dependencies` — fire + deliver armed
-``session_dependency`` rows whose ``condition_kind == 'deadline'`` and
-``condition_ref`` (an ISO timestamp) has passed.
-
-Scope boundary (deliberate, not an oversight):
-
-* ``condition_kind == 'session_terminal'`` is NOT handled here.
-  ``terminate_session`` (``session_lifecycle_verbs.py``) fires + best-effort
-  delivers those edges (guarded by ``fired_at IS NULL``); ``retire_session``
-  composes ``terminate_session`` and no longer fires them itself. Two
-  writers racing to fire the SAME guarded condition is the
-  second-guard-makes-the-first-vacuous shape; owning it in exactly one place
-  keeps that unambiguous. FULLY RESOLVED 2026-08-04 (acceptance Test C +
-  fix-slice completion, coordinator-seat ruling) — this section used to carry TWO
-  successive debt claims, both now closed: (1) firing itself never worked
-  live — ``_fire_session_terminal_dependencies``' guard filters carried a
-  bare ``None`` for ``fired_at`` instead of ``{"op": "is_null"}``, which the
-  postgres provider compiles to an always-false ``col = NULL`` comparison,
-  matching zero rows, always; fixed (both the query and the predicated
-  update). (2) firing carried no delivery — fixed same slice:
-  ``_fire_session_terminal_dependencies`` now calls
-  :func:`session_lifecycle_verbs.drive_on_delivery` per fired edge,
-  best-effort, same containment contract as ``_deliver_dependency_wake``
-  above. Both debts closed; no ``session_terminal`` tracked debt remains.
-* A ``deadline`` edge with an empty ``waiter_instance_id`` is fired (state)
-  but its wake delivery is a logged no-op — there is no session to wake.
 """
 
 from __future__ import annotations
@@ -49,18 +22,13 @@ from ananta.llm.agent_messaging.role_binding import (
 )
 from ananta.llm.agent_messaging.state_results import (
     require_deleted,
-    require_records,
-    require_updated,
 )
 from ananta.services.state_service.bounded_read import iter_table_rows
 
-from .channel_support import channel_carries_message
-from .peer_registry import PeerAmbiguousError, PeerSessionAmbiguousError, PeerUnreachableError
+from .peer_registry import PeerSessionAmbiguousError
 from .schema import (
-    CONDITION_DEADLINE,
     LIFECYCLE_RETIRED,
     LIFECYCLE_TERMINATED,
-    TABLE_SESSION_DEPENDENCY,
     TABLE_SESSION_ROLE_CLAIM,
 )
 from .session_lifecycle_store import (
@@ -68,17 +36,13 @@ from .session_lifecycle_store import (
 )
 from .session_lifecycle_verbs import (
     REPORT_BY_SOURCE_EXPLICIT_SELF_REPORT,
-    drive_on_delivery,
 )
-from .steward_resolution import managed_session_agent_id
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from ananta.interfaces.state_management_interface import StateManagementInterface
 
-    from .bridge_sessions import BridgeSessionManager
-    from .models import BridgeBinding
     from .peer_registry import PeerRegistry
 
 logger = logging.getLogger(__name__)
@@ -90,17 +54,6 @@ logger = logging.getLogger(__name__)
 # this is "mid-bounce", not stale.
 DEFAULT_PRUNE_GRACE_WINDOW_S: float = 300.0
 
-# Channel event type the deadline wake rides — mirrors REL-05's
-# ``ESCALATION_EVENT_TYPE`` naming convention (a distinct type per concern,
-# never the generic peer_message type, so a receiver can tell wake classes apart).
-EVENT_SESSION_DEPENDENCY_WAKE = "session_dependency_wake"
-
-# The two gauge notice-type names are kept for ``gauge_notice_records`` and
-# ``gauge_canary``, which still read durable records by these types. No sweep
-# emits them any more; whether those readers stay is a16's check.
-EVENT_GAUGE_COVERAGE_NOTICE = "gauge_coverage_notice"
-EVENT_GAUGE_STALE_NOTICE = "gauge_stale_notice"
-
 # The startup grace that ``rotation_self_notice`` reuses as its
 # silent-registration grace (``GAUGE_SILENT_REGISTRATION_GRACE_S``).
 GAUGE_COVERAGE_GRACE_S: float = 600.0
@@ -109,7 +62,7 @@ GAUGE_COVERAGE_GRACE_S: float = 600.0
 def _parse_iso(value: object) -> datetime | None:
     """Parse a stored ISO-8601 timestamp cell to an aware (UTC) datetime.
 
-    Mirrors ``ananta.llm.agent_messaging.service._parse_iso`` exactly (state
+    Mirrors ``ananta.llm.agent_messaging.role_delivery.parse_iso`` exactly (state
     ``DATETIME`` columns read back offset-naive; live clocks are aware UTC —
     coerce once at this boundary so every comparison here is aware-vs-aware).
     """
@@ -152,190 +105,6 @@ def live_lifecycle_rows_by_instance(
         if agent_instance_id:
             rows[agent_instance_id] = row
     return rows
-
-
-def _resolve_dependency_waiter(
-    *,
-    state: StateManagementInterface,
-    peer_registry: PeerRegistry,
-    waiter_instance_id: str,
-) -> BridgeBinding | None:
-    """Resolve a dependency edge's waiter to a live binding.
-
-    Primary path: a direct ``resolve_by_agent_instance_id`` reverse lookup —
-    works for ANY registered waiter regardless of transport, including a
-    watch-registered session with no ``managed_session`` row of its own.
-    Falls back to the ``managed_session``-row detour (``agent_id`` lookup +
-    ``PeerRegistry.resolve``) only on a direct-lookup miss, mirroring
-    :func:`_resolve_steward_via_managed_session`'s identical fix for steward
-    resolution."""
-    binding = peer_registry.resolve_by_agent_instance_id(waiter_instance_id)
-    if binding is not None:
-        return binding
-    agent_id = managed_session_agent_id(state, waiter_instance_id)
-    if not agent_id:
-        return None
-    try:
-        return peer_registry.resolve(agent_id, waiter_instance_id)
-    except (PeerUnreachableError, PeerAmbiguousError):
-        return None
-
-
-def _deliver_dependency_wake(
-    *,
-    state: StateManagementInterface,
-    peer_registry: PeerRegistry,
-    bridge_manager: BridgeSessionManager,
-    edge: dict[str, Any],
-) -> None:
-    """Best-effort wake delivery for one already-fired edge.
-
-    Mirrors ``direct_wake_reconcile._notify_sender``'s exact
-    resolve-then-append pattern: the edge is already marked fired (state),
-    so a delivery fault here must never raise back into the sweep loop and
-    must never block firing/marking the OTHER armed edges in this tick.
-
-    Delivery must reach ANY resolvable peer binding, not just a managed
-    one (phase-2 scope ruling, the phase-1 unified finding): a
-    watch-transport or otherwise unmanaged waiter is a legal arm target
-    (``arm_session_dependency`` has no waiter-existence check) and must not
-    be silently dropped just because it has no ``managed_session`` row.
-    """
-    waiter_instance_id = str(edge.get("waiter_instance_id") or "")
-    if not waiter_instance_id:
-        logger.warning(
-            "session_dependency %s has no waiter_instance_id — the edge is fired but nobody was notified",
-            edge.get("id"),
-        )
-        return
-    binding = _resolve_dependency_waiter(
-        state=state,
-        peer_registry=peer_registry,
-        waiter_instance_id=waiter_instance_id,
-    )
-    if binding is None:
-        logger.warning(
-            "session_dependency %s: waiter %s not resolvable to a live binding (checked the peer registry directly and via its managed_session row) — condition fired, nobody woken",
-            edge.get("id"),
-            waiter_instance_id,
-        )
-        return
-    prose = f"session_dependency fired: condition_kind={edge.get('condition_kind')} condition_ref={edge.get('condition_ref')!r} is now satisfied."
-    meta: dict[str, object] = {"flow_id": f"session-dependency-{edge.get('id')}"}
-    appended = False
-    try:
-        bridge_manager.append_event(
-            binding.bridge_id,
-            EVENT_SESSION_DEPENDENCY_WAKE,
-            prose,
-            meta,
-        )
-        appended = True
-    except Exception:  # noqa: BLE001 — best-effort notify; the edge is already fired
-        logger.warning(
-            "session_dependency %s wake append failed",
-            edge.get("id"),
-            exc_info=True,
-        )
-    # Drive-on-delivery (2026-08-04, slice 2): ALONGSIDE the append_event
-    # above, never instead of it — a managed waiter's driver channel gets an
-    # extra best-effort nudge; drive_on_delivery no-ops silently for an
-    # unmanaged waiter (the SessionNotFoundError path), so this is safe to
-    # call unconditionally for every resolved binding. The nudge is skipped
-    # (prb_57c118ad) only when the append succeeded AND the waiter's live
-    # channel carries it, since the pane notice would then repeat the event.
-    drive_on_delivery(
-        state,
-        recipient_agent_instance_id=waiter_instance_id,
-        sender_label="session_dependency wake",
-        channel_delivered=appended
-        and channel_carries_message(
-            binding,
-            native_wake_adapter=peer_registry.wake_adapter_for(binding.agent_id) is not None,
-        ),
-    )
-
-
-def _fire_armed_dependencies(
-    state: StateManagementInterface,
-    *,
-    condition_kind: str,
-    is_due: Callable[[dict[str, Any]], bool],
-    peer_registry: PeerRegistry,
-    bridge_manager: BridgeSessionManager,
-    now: datetime,
-) -> int:
-    """Shared fire-then-deliver loop for one ``condition_kind`` — the common
-    machinery behind :func:`sweep_deadline_dependencies`: the due-ness
-    predicate is the only per-kind part.
-
-    ``fired_at`` is set via a predicated ``update_state`` (guarded on
-    ``fired_at IS NULL``) BEFORE delivery is attempted — Architect ratification
-    #1's no-fall-through discipline: a lost predicate here means another
-    tick/process already claimed this row, so the loop moves on rather than
-    delivering a second wake for a row it no longer owns.
-    """
-    result = state.query_state(
-        AGENT_ROLE_BINDING_NAMESPACE,
-        {
-            "table": TABLE_SESSION_DEPENDENCY,
-            # {"op": "is_null"} -- NEVER a bare None. A bare None filter
-            # value compiles to SQL `col = NULL`, which the postgres
-            # provider's own placeholder binding renders as a literal NULL
-            # comparison -- always UNKNOWN/false in SQL, so it matches ZERO
-            # rows, silently, forever (measured live 2026-08-04: an armed,
-            # past-due deadline edge never fired -- the query above found
-            # nothing because "fired_at": None matched no row, not because
-            # none were due).
-            "filters": {"condition_kind": condition_kind, "fired_at": {"op": "is_null"}},
-        },
-    )
-    fired = 0
-    for edge in require_records(result):
-        if not is_due(edge):
-            continue
-        update_result = state.update_state(
-            AGENT_ROLE_BINDING_NAMESPACE,
-            {
-                "table": TABLE_SESSION_DEPENDENCY,
-                "filters": {"id": edge["id"], "fired_at": {"op": "is_null"}},
-            },
-            {"fired_at": now.isoformat()},
-        )
-        if require_updated(update_result) == 0:
-            continue
-        fired += 1
-        _deliver_dependency_wake(
-            state=state,
-            peer_registry=peer_registry,
-            bridge_manager=bridge_manager,
-            edge=edge,
-        )
-    return fired
-
-
-def sweep_deadline_dependencies(
-    state: StateManagementInterface,
-    *,
-    peer_registry: PeerRegistry,
-    bridge_manager: BridgeSessionManager,
-    now: datetime | None = None,
-) -> int:
-    """Fire + deliver armed ``deadline`` dependency edges past their timestamp."""
-    clock = now or datetime.now(UTC)
-
-    def _is_due(edge: dict[str, Any]) -> bool:
-        deadline = _parse_iso(edge.get("condition_ref"))
-        return deadline is not None and deadline < clock
-
-    return _fire_armed_dependencies(
-        state,
-        condition_kind=CONDITION_DEADLINE,
-        is_due=_is_due,
-        peer_registry=peer_registry,
-        bridge_manager=bridge_manager,
-        now=clock,
-    )
 
 
 class SessionRoleClaimPruner:
@@ -490,9 +259,5 @@ def last_report_alive(row: dict[str, Any]) -> datetime | None:
 __all__ = [
     "DEFAULT_PRUNE_GRACE_WINDOW_S",
     "GAUGE_COVERAGE_GRACE_S",
-    "EVENT_GAUGE_COVERAGE_NOTICE",
-    "EVENT_GAUGE_STALE_NOTICE",
-    "EVENT_SESSION_DEPENDENCY_WAKE",
     "SessionRoleClaimPruner",
-    "sweep_deadline_dependencies",
 ]

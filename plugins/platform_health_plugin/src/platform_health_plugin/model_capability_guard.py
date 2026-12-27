@@ -80,6 +80,7 @@ from platform_health_plugin.guard_support import (
 
 if TYPE_CHECKING:
     from ananta.interfaces.state_management_interface import StateManagementInterface
+    from ananta.interfaces.state_service_protocol import StateServiceProtocol
 
 logger = logging.getLogger(__name__)
 
@@ -460,7 +461,7 @@ def build_transition_text(*, assessment: Assessment, outcome: RefreshOutcome, ac
 
 def _read_last_status(orchestrator: object) -> str:
     data = require_completed(
-        _typed_state(orchestrator).get_key_value(STATE_NAMESPACE, _LAST_STATUS_KEY),
+        cast("StateServiceProtocol", _typed_state(orchestrator)).key_values.get_key_value(STATE_NAMESPACE, _LAST_STATUS_KEY),
         "model_capability_guard get last status",
     )
     value = data.get("value") if data.get("found") else None
@@ -469,7 +470,7 @@ def _read_last_status(orchestrator: object) -> str:
 
 def _write_last_status(orchestrator: object, status: str) -> None:
     require_completed(
-        _typed_state(orchestrator).set_key_value(STATE_NAMESPACE, _LAST_STATUS_KEY, status),
+        cast("StateServiceProtocol", _typed_state(orchestrator)).key_values.set_key_value(STATE_NAMESPACE, _LAST_STATUS_KEY, status),
         "model_capability_guard set last status",
     )
 
@@ -500,7 +501,7 @@ def _send_daily_notice(
     with _NOTICE_LOCK:
         try:
             service = _typed_state(orchestrator)
-            marker = require_completed(service.get_key_value(STATE_NAMESPACE, _LAST_NOTICE_DAY_KEY), "read catalog notice day")
+            marker = require_completed(cast("StateServiceProtocol", service).key_values.get_key_value(STATE_NAMESPACE, _LAST_NOTICE_DAY_KEY), "read catalog notice day")
             last_day = marker.get("value") if marker.get("found") else None
             if isinstance(last_day, str) and last_day >= day:
                 return None
@@ -508,7 +509,7 @@ def _send_daily_notice(
             plugin = _resolve_agent_messaging_plugin(orchestrator)
             response = plugin.peer_send_by_name(params={"name": role, "content": content}, state=state)  # type: ignore[attr-defined]
             _unwrap_response(response, action="catalog notice peer_send_by_name")
-            require_completed(service.set_key_value(STATE_NAMESPACE, _LAST_NOTICE_DAY_KEY, day), "record catalog notice day")
+            require_completed(cast("StateServiceProtocol", service).key_values.set_key_value(STATE_NAMESPACE, _LAST_NOTICE_DAY_KEY, day), "record catalog notice day")
         except Exception as exc:  # noqa: BLE001 -- notification errors are advisory so the assessment stays visible
             advisory = f"model capability catalog notice for {day} UTC to the local Main role: {exc}"
             logger.warning("%s", advisory, exc_info=True)

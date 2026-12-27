@@ -1,0 +1,3 @@
+# The history has a verdict of its own: a stalled search index and unreadable sessions.
+ananta/tests/llm/session_ledger/history_health_smoke.py
+plugins/agent_messaging_plugin/tests/session_history_health_smoke.py

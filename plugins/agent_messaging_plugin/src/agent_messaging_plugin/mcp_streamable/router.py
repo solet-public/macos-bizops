@@ -46,7 +46,7 @@ from ananta.core.runtime.loop_executors import ExecutorFamily, run_blocking
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
-from ..platform_surface import log_mcp_failure, mcp_failure_scope
+from ..bridge_failures import log_mcp_failure, mcp_failure_scope
 from .auth import BearerAuthError, BearerVerifier
 from .dispatch import (
     INTERNAL_ERROR,

@@ -7,7 +7,7 @@ UTC — while ``_clock()`` (= ``datetime.now(UTC)``) and the bridge activity sta
 are offset-AWARE UTC. Code that compared the two directly raised
 ``TypeError: can't compare/subtract offset-naive and offset-aware datetimes``.
 
-The fix: ``_parse_iso`` coerces a naive stored cell → aware UTC (honoring its own
+The fix: ``parse_iso`` coerces a naive stored cell → aware UTC (honoring its own
 docstring), the single boundary, so every comparison in the module is
 aware-vs-aware UTC.
 
@@ -16,7 +16,7 @@ timestamps via ``datetime(..., tzinfo=UTC).isoformat()`` — AWARE strings — s
 their fake never reproduced the naive-on-read the real ``timestamp without time
 zone`` column produces. These tests seed timestamps as NAIVE strings exactly as
 the column returns them (no offset) and pass an AWARE ``now``. Revert the
-``_parse_iso`` coercion and each site test raises ``TypeError`` (verified by
+``parse_iso`` coercion and each site test raises ``TypeError`` (verified by
 hand).
 
 A4 (2026-08-04): pruned from three sites to the two that survive marker
@@ -24,7 +24,7 @@ retirement. ``_escalatable`` (the sweep-tick escalation site) and
 ``_stamp_consumed_rows``/``reconcile_role_consumption`` (the Guard-1
 consumption-reconcile site) retired with the apparatus they served — see
 ``workbench/2026-08-04_marker_retirement_architect_memo_architect.md``
-Amendment 4. ``_parse_iso`` itself and ``_within_reemit_window`` (shared by
+Amendment 4. ``parse_iso`` itself and ``within_reemit_window`` (shared by
 the surviving role-replay drain, ``list_undelivered_for_instance``) are
 untouched by that retirement and still need this exact naive-vs-aware
 coverage.
@@ -45,9 +45,9 @@ sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 sys.path.insert(0, str(REPO_ROOT / "plugins" / "agent_messaging_plugin" / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from ananta.llm.agent_messaging.service import (  # noqa: E402
-    _parse_iso,
-    _within_reemit_window,
+from ananta.llm.agent_messaging.role_delivery import (  # noqa: E402
+    parse_iso,
+    within_reemit_window,
 )
 
 # T0 as the store returns it: a NAIVE (offset-less) UTC wall-clock string — the
@@ -73,36 +73,34 @@ def _check(condition: object, label: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# The fix contract: _parse_iso coerces a naive stored cell to aware UTC
+# The fix contract: parse_iso coerces a naive stored cell to aware UTC
 # ---------------------------------------------------------------------------
 
 
 def test_parse_iso_coerces_naive_stored_cell_to_aware_utc() -> None:
-    space = _parse_iso(NAIVE_T0)
+    space = parse_iso(NAIVE_T0)
     _check(
-        space is not None and space.tzinfo is not None
-        and space.utcoffset() == timedelta(0),
-        "_parse_iso: naive space-separated stored cell → AWARE UTC",
+        space is not None and space.tzinfo is not None and space.utcoffset() == timedelta(0),
+        "parse_iso: naive space-separated stored cell → AWARE UTC",
     )
-    tee = _parse_iso(NAIVE_T0_T)
+    tee = parse_iso(NAIVE_T0_T)
     _check(
         tee is not None and tee.tzinfo is not None,
-        "_parse_iso: naive 'T'-separated stored cell → AWARE UTC",
+        "parse_iso: naive 'T'-separated stored cell → AWARE UTC",
     )
-    already = _parse_iso("2026-07-07T12:00:00+00:00")
+    already = parse_iso("2026-07-07T12:00:00+00:00")
     _check(
         already is not None and already.utcoffset() == timedelta(0),
-        "_parse_iso: an already-aware cell stays aware UTC (idempotent)",
+        "parse_iso: an already-aware cell stays aware UTC (idempotent)",
     )
     _check(
-        _parse_iso("") is None and _parse_iso(None) is None
-        and _parse_iso("not-a-date") is None,
-        "_parse_iso: empty / None / unparseable → None (unchanged)",
+        parse_iso("") is None and parse_iso(None) is None and parse_iso("not-a-date") is None,
+        "parse_iso: empty / None / unparseable → None (unchanged)",
     )
 
 
 # ---------------------------------------------------------------------------
-# Site — the DRAIN re-emit window: _within_reemit_window(now_aware - emitted_naive)
+# Site — the DRAIN re-emit window: within_reemit_window(now_aware - emitted_naive)
 # — in list_undelivered_for_instance (the surviving role-replay drain)
 # ---------------------------------------------------------------------------
 
@@ -111,19 +109,18 @@ def test_within_reemit_window_no_fault_on_naive_last_emitted() -> None:
     # emitted 59 min before now → 60s... actually 2026-07-07 12:59 vs 13:00 = 60s.
     recent_naive = "2026-07-07 12:59:00.000000"
     try:
-        within = _within_reemit_window(recent_naive, NOW_AWARE, 300.0)
+        within = within_reemit_window(recent_naive, NOW_AWARE, 300.0)
         raised = False
     except TypeError:
         within = None
         raised = True
     _check(
         not raised and within is True,
-        "DRAIN: _within_reemit_window handles a NAIVE last_emitted_at "
-        "(60s < 300s window → within) with no TypeError — the re-emit-window site",
+        "DRAIN: within_reemit_window handles a NAIVE last_emitted_at (60s < 300s window → within) with no TypeError — the re-emit-window site",
     )
     # A far-past naive emission is OUTSIDE the window (eligible to re-emit).
     _check(
-        _within_reemit_window(NAIVE_T0, NOW_AWARE, 300.0) is False,
+        within_reemit_window(NAIVE_T0, NOW_AWARE, 300.0) is False,
         "DRAIN: a far-past NAIVE last_emitted_at is outside the re-emit window",
     )
 

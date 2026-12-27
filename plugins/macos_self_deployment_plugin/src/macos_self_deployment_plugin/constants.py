@@ -259,7 +259,7 @@ DEFAULT_REGISTRATION_POLL_INTERVAL_SECONDS: Final[float] = 0.5
 # ``~/.ananta/runtime/<name>.bridge.port`` (router-owned, used by MCP
 # bridge subprocesses to discover the router). The Phase 1 bind-wait
 # polls the in-process LOCAL port via cross-plugin lookup
-# (``plugin.py::_lookup_bridge_port``); it does NOT read the file. The
+# (``platform_links.py::lookup_bridge_port``); it does NOT read the file. The
 # an earlier RCA conflated the two when reading this token name; the
 # rename surfaces the distinction so the next agent reading
 # ``FAILED_REGISTRATION_LOCAL_BRIDGE_PORT_NEVER_APPEARED`` cannot
@@ -270,7 +270,7 @@ FAILED_REGISTRATION_LOCAL_BRIDGE_PORT_NEVER_APPEARED: Final[str] = "FAILED_REGIS
 # Cross-plugin lookup target for the bridge HTTP port. The plugin owns
 # its own bound port; the deployment plugin reads it via
 # orchestrator_ref.plugin_manager.plugins[<name>].bridge_port — same
-# pattern as `_collect_set_active_targets` uses for set_active.
+# pattern as `collect_set_active_targets` uses for set_active.
 AGENT_MESSAGING_PLUGIN_NAME: Final[str] = "agent_messaging_plugin"
 BRIDGE_PORT_ATTRIBUTE: Final[str] = "bridge_port"
 # BLG-04: same cross-plugin lookup pattern, for the streamable HTTP

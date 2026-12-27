@@ -55,6 +55,7 @@ from agent_messaging_plugin.headless_adapter import (  # noqa: E402
     _warn_permission_denies_inert,
 )
 from agent_messaging_plugin.session_hosts import HostCannotSpawnError  # noqa: E402
+from agent_messaging_plugin.solet_cli import postgres_bin_directories  # noqa: E402
 
 _passed = 0
 _failed: list[str] = []
@@ -347,7 +348,7 @@ def test_spawn_refuses_when_a_worker_hook_resolves_at_neither_rung() -> None:
             permission_mode="bypassPermissions",
             mcp_config_path=mcp_config,
             cwd=tmp_dir,
-            popen_fn=cast(Any, lambda *args, **kwargs: _FakeProc(pid=4242)),
+            popen_fn=cast("Any", lambda *args, **kwargs: _FakeProc(pid=4242)),
         )
         raised = False
         try:
@@ -415,7 +416,7 @@ def test_managed_policy_hooks_plugin_only_refuses_spawn() -> None:
         )
         _check(len(remedies) == 1, f"exactly one remedy fires (got {remedies!r})")
         _check(
-            "strictPluginOnlyCustomization" in remedies[0] and str(policy) in remedies[0],
+            "strictPluginOnlyCustomization" in remedies[0] and policy.name in remedies[0] and str(policy) not in remedies[0],
             "the remedy names the offending key AND the file it read it from",
         )
         _check(
@@ -572,7 +573,7 @@ def test_spawn_watch_transport_succeeds_without_mcp_json_present() -> None:
             cwd=tmp_dir,
             solet_bin=str(solet_bin),
             python_executable=str(solet_bin.parent / "python3"),
-            popen_fn=cast(Any, lambda *a, **k: _FakeProc(pid=4242)),
+            popen_fn=cast("Any", lambda *a, **k: _FakeProc(pid=4242)),
         )
         host_ref = driver.spawn(
             {"agent_instance_id": "agi-watchspawn", "transport": "watch"},
@@ -645,7 +646,7 @@ def test_spawn_succeeds_via_per_spawn_permission_mode_with_no_env_floor() -> Non
             permission_mode="",
             mcp_config_path=tmp_dir / ".mcp.json",
             cwd=tmp_dir,
-            popen_fn=cast(Any, lambda *a, **k: _FakeProc(pid=2222)),
+            popen_fn=cast("Any", lambda *a, **k: _FakeProc(pid=2222)),
         )
         (tmp_dir / ".mcp.json").write_text("{}")
         host_ref = driver.spawn(
@@ -697,7 +698,7 @@ def test_spawn_workspace() -> None:
         try:
             driver.spawn({**spec, "workspace": str(missing)})
         except HostCannotSpawnError as exc:
-            _check(str(missing) in str(exc) and not calls, "missing workspace refused before launch")
+            _check("not an existing directory" in str(exc) and str(missing) not in str(exc) and not calls, "missing workspace refused before launch")
         else:
             _check(False, "missing workspace refused before launch")
 
@@ -720,7 +721,7 @@ def test_spawn_worker_and_watcher_share_bounded_path() -> None:
         bridge = release / "venv/bin/solet-bridge"
         runtime = release / "fake-claude"
         stable_bridge = str(root / "current/venv/bin/solet-bridge")
-        expected = os.pathsep.join((str(Path(stable_bridge).parent), str(runtime.parent), "/usr/bin", "/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/sbin", "/opt/homebrew/opt/postgresql@17/bin", "/usr/local/opt/postgresql@17/bin", "/usr/lib/postgresql/17/bin"))
+        expected = os.pathsep.join((str(Path(stable_bridge).parent), str(runtime.parent), "/usr/bin", "/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/sbin", *postgres_bin_directories()))
         forbidden = (str(root / "foreign-a"), str(root / "foreign-b"))
         overlay = {"ANTHROPIC_BASE_URL": "https://fixture.invalid", "PROVIDER_FIXTURE": "é"}
         instance_id = "agi-path-fixture"
@@ -976,7 +977,7 @@ def test_spawn_transport_constructor_floor_used_when_spec_omits_it() -> None:
             transport="mcp",
             mcp_config_path=mcp_config,
             cwd=Path(tmp),
-            popen_fn=cast(Any, _capture),
+            popen_fn=cast("Any", _capture),
         )
         driver.spawn({"agent_instance_id": "agi-floor-1"})
     env = calls[0]["env"]
@@ -1549,7 +1550,7 @@ def test_permissions_inert_policy_warns_and_never_refuses() -> None:
         _check(returned == policy, "the warn helper reports which file it fired on")
         _check(len(records) == 1, f"exactly one warning is emitted (got {len(records)})")
         text = records[0].getMessage() if records else ""
-        _check(str(policy) in text, "the warning names the policy file it read")
+        _check(policy.name in text and str(policy) not in text, "the warning names the policy file it read, without its folders")
         _check(
             _ALLOW_MANAGED_PERMISSION_RULES_ONLY_KEY in text,
             "and names the offending key, so the operator can find it",

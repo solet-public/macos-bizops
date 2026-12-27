@@ -46,12 +46,7 @@ class ProcessRegistryManager(IProcessRegistryManager):
             registry_processes = self._process_registry.get("processes")
             if isinstance(registry_processes, dict) and len(registry_processes) > 0:
                 logger.debug(f"ProcessRegistryManager: Populating discovery_service with {len(registry_processes)} existing processes")
-                for process_key, process_data in registry_processes.items():
-                    if isinstance(process_data, dict):
-                        try:
-                            discovery_service.store_process(process_key, process_data)
-                        except Exception as e:
-                            logger.error(f"ProcessRegistryManager: Failed to store process {process_key} in discovery: {e}")
+                discovery_service.load_processes(registry_processes)
 
     def set_schema_manager(self, schema_manager: SchemaManager) -> None:
         self.schema_manager = schema_manager
@@ -81,23 +76,7 @@ class ProcessRegistryManager(IProcessRegistryManager):
             logger.error("ProcessRegistryManager: No discovery service available - processes will not be searchable")
             return
 
-        # Clear existing process vectors before loading new ones
-        # This ensures embedding_description changes take effect on restart
-        # (vectors have unique constraint on external_id that prevents updates)
-        if hasattr(self.discovery_service, "clear_process_vectors"):
-            self.discovery_service.clear_process_vectors()
-
-        for process_key, process_data in registry_processes.items():
-            if not isinstance(process_data, dict):
-                logger.error(f"Skipping non-dict process data for {process_key}")
-                continue
-            try:
-                self.discovery_service.store_process(process_key, process_data)
-            except Exception as e:
-                logger.error(
-                    f"ProcessRegistryManager: Failed to store process {process_key}: {e}",
-                    exc_info=True,
-                )
+        self.discovery_service.load_processes(registry_processes)
 
     def build_and_populate_registry(self, *, populate_discovery: bool = True) -> None:
         logger.debug("ProcessRegistryManager.build_and_populate_registry() called")
@@ -111,6 +90,9 @@ class ProcessRegistryManager(IProcessRegistryManager):
             self._log_registry_stats(processes_obj)
             if populate_discovery:
                 self._populate_discovery_service(processes_obj)
+            elif self.discovery_service is not None:
+                # Lookups by key must be right before the deferred vector build.
+                self.discovery_service.publish_processes(processes_obj)
 
         except Exception as e:
             raise FrameworkError(
@@ -140,34 +122,6 @@ class ProcessRegistryManager(IProcessRegistryManager):
                 severity=ErrorSeverity.CRITICAL,
             ) from e
 
-    def register_dynamic_processes(self, processes: dict[str, object]) -> None:
-        """Add service processes to runtime registry"""
-        if self._process_registry is None:
-            return
-
-        # Type narrow to get the processes dict
-        registry_processes = self._process_registry.get("processes")
-        if not isinstance(registry_processes, dict):
-            logger.error("Registry processes is not a dict")
-            return
-
-        # Type narrow each process before adding
-        for key, value in processes.items():
-            if isinstance(value, dict):
-                registry_processes[key] = value
-            else:
-                logger.error(f"Skipping non-dict process data for {key}")
-
-        # Update discovery service if available
-        if self.discovery_service:
-            for process_key, process_data in processes.items():
-                if isinstance(process_data, dict):
-                    self.discovery_service.store_process(process_key, process_data)
-                else:
-                    logger.error(f"Skipping non-dict process data for {process_key}")
-
-        len(registry_processes)
-
     def unregister_dynamic_processes(self, process_keys: list[str]) -> None:
         """Remove service processes from runtime registry"""
         if self._process_registry is None:
@@ -193,40 +147,6 @@ class ProcessRegistryManager(IProcessRegistryManager):
                     remove_method(process_key)
 
         len(registry_processes)
-
-    def get_dynamic_process_count(self) -> int:
-        """Get count of dynamic processes in registry"""
-        if self._process_registry is None:
-            return 0
-
-        # Type narrow to get the processes dict
-        registry_processes = self._process_registry.get("processes")
-        if not isinstance(registry_processes, dict):
-            return 0
-
-        dynamic_count = 0
-        for process_data in registry_processes.values():
-            if isinstance(process_data, dict) and process_data.get("is_dynamic", False):
-                dynamic_count += 1
-
-        return dynamic_count
-
-    def list_dynamic_processes(self) -> dict[str, dict[str, object]]:
-        """List all dynamic processes currently registered"""
-        if self._process_registry is None:
-            return {}
-
-        # Type narrow to get the processes dict
-        registry_processes = self._process_registry.get("processes")
-        if not isinstance(registry_processes, dict):
-            return {}
-
-        dynamic_processes: dict[str, dict[str, object]] = {}
-        for process_key, process_data in registry_processes.items():
-            if isinstance(process_data, dict) and process_data.get("is_dynamic", False):
-                dynamic_processes[process_key] = process_data
-
-        return dynamic_processes
 
     def _determine_record_namespace(self, process_data: dict[str, object]) -> str:
         """Determine the appropriate namespace for a process record."""
@@ -395,19 +315,13 @@ class ProcessRegistryManager(IProcessRegistryManager):
             ) from e
 
     def _load_discovery_processes(self) -> None:
-        """Clear, rebuild and populate in the original order on the F2 worker."""
+        """Rebuild and populate in the original order on the F2 worker."""
         assert self.discovery_service is not None
-        if hasattr(self.discovery_service, "clear_process_vectors"):
-            self.discovery_service.clear_process_vectors()
         plugin_registry = build_process_registry(self.plugin_manager)
         plugin_processes_obj = plugin_registry.get("processes", {})
         if not isinstance(plugin_processes_obj, dict):
             raise TypeError("Registry must contain a 'processes' dict")
-        for process_key, process_data in plugin_processes_obj.items():
-            if not isinstance(process_data, dict):
-                logger.error(f"Skipping non-dict process data for {process_key}")
-                continue
-            self.discovery_service.store_process(process_key, process_data)
+        self.discovery_service.load_processes(plugin_processes_obj)
         self.discovery_service.get_process_count()
         self.discovery_service.rebuild_index()
 

@@ -63,11 +63,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import httpx  # noqa: E402
 from _real_state_fake import RealShapeState  # noqa: E402
+from ananta.core.actions.action_execution import ActionExecution  # noqa: E402
+from ananta.core.actions.action_failure import ActionFailure  # noqa: E402
 from ananta.core.actions.action_path_liveness import ACTION_PATH_LIVENESS  # noqa: E402
-from ananta.core.actions.action_queue_poller import (  # noqa: E402
-    ActionQueuePoller,
-    QueuedAction,
-)
+from ananta.core.actions.action_queue_poller import ActionQueuePoller  # noqa: E402
+from ananta.core.actions.action_queue_types import QueuedAction  # noqa: E402
+from ananta.core.actions.action_status_writes import ActionStatusWrites  # noqa: E402
+from ananta.core.actions.detached_deploys import DetachedDeploys  # noqa: E402
+from ananta.core.actions.queue_reader import QueueReader  # noqa: E402
 from ananta.interfaces.state_management_interface import (  # noqa: E402
     StateManagementInterface,
 )
@@ -452,7 +455,7 @@ def _seed_instance_mail(w: _World, *, instance: str, session: str, count: int) -
 
 def _seed_role_mail(w: _World, *, count: int) -> None:
     for index in range(1, count + 1):
-        w.service.persist_role_message(
+        w.service.role_delivery.persist_role_message(
             recipient_kind=RECIPIENT_KIND_ROLE,
             recipient_key=_ROLE,
             message_id=f"agm-direct-role{index}",
@@ -608,7 +611,7 @@ def _covered_world() -> _World:
     """An inbox world whose role has a covered mark on its middle row, so the default
     drain is floored and an ``include_covered`` read has something to read past."""
     w = _inbox_world()
-    w.service.mark_role_covered(
+    w.service.role_reading.mark_role_covered(
         recipient_key=_ROLE,
         message_id="agm-direct-role2",
         attested_by_agent_instance_id="agi-A",
@@ -832,6 +835,15 @@ def scenario_stall(r: _Results) -> None:
             finished["queued_holds_role"] = time.monotonic()
 
     poller = ActionQueuePoller.__new__(ActionQueuePoller)
+    poller.deploys = object.__new__(DetachedDeploys)
+    poller.execution = object.__new__(ActionExecution)
+    poller.failure = object.__new__(ActionFailure)
+    poller.queue_reader = object.__new__(QueueReader)
+    poller.status_writes = object.__new__(ActionStatusWrites)
+    poller.execution.failure = poller.failure
+    poller.failure.status_writes = poller.status_writes
+    poller.queue_reader.deploys = poller.deploys
+    poller.queue_reader.failure = poller.failure
     queue = [
         QueuedAction(id="ae-stall", process_key="held-test-action", parameters="{}", notes="", created_at=""),
         QueuedAction(id="ae-holds", process_key=PEER_HOLDS_ROLE_PROCESS_KEY, parameters="{}", notes="", created_at=""),
@@ -840,12 +852,12 @@ def scenario_stall(r: _Results) -> None:
     async def get_queued() -> list[QueuedAction]:
         return list(queue)
 
-    poller._get_queued_actions = get_queued  # type: ignore[method-assign]  # noqa: SLF001
-    poller._mark_action_processing = lambda _action_id: True  # type: ignore[method-assign]  # noqa: SLF001
-    poller._process_action = handler  # type: ignore[method-assign]  # noqa: SLF001
-    poller._mark_action_failed = lambda *_a, **_k: None  # type: ignore[method-assign]  # noqa: SLF001
+    poller.queue_reader.get_queued_actions = get_queued  # type: ignore[method-assign]  # noqa: SLF001
+    poller.status_writes.mark_action_processing = lambda _action_id: True  # type: ignore[method-assign]  # noqa: SLF001
+    poller.execution.process_action = handler  # type: ignore[method-assign]  # noqa: SLF001
+    poller.failure.mark_action_failed = lambda *_a, **_k: None  # type: ignore[method-assign]  # noqa: SLF001
     poller.total_actions_processed = 0
-    poller._last_observed_queue_depth = 2  # noqa: SLF001
+    poller.queue_reader.last_observed_queue_depth = 2  # noqa: SLF001
 
     started = time.monotonic()
     drain = threading.Thread(target=lambda: asyncio.run(poller._poll_once()), daemon=True)  # noqa: SLF001
@@ -1144,7 +1156,7 @@ def scenario_report_attribution_refusals(r: _Results) -> None:
 def main() -> int:
     # The service logs the forged-cursor exception it converts into role_section_status=error;
     # that is the behaviour under test, not noise worth a traceback in the gate output.
-    logging.getLogger("ananta.llm.agent_messaging.service").setLevel(logging.CRITICAL)
+    logging.getLogger("ananta.llm.agent_messaging.role_reading").setLevel(logging.CRITICAL)
     r = _Results()
     for title, scenario in (
         ("holds_role parity over both doors", scenario_holds_role_parity),

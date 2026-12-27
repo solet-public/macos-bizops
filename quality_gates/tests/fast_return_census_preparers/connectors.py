@@ -65,7 +65,32 @@ VERBS: dict[str, frozenset[str]] = {
     "aws_self_deployment_plugin": frozenset({"complete_deploy", "deploy_rollback", "deploy_self", "deploy_status", "restart_with_manifest", "stop_self"}),
     "fleet_maintenance_plugin": frozenset({"maintenance_duty_run", "maintenance_duty_status", "session_cron_observation"}),
     "jira_plugin": frozenset(
-        {"add_attachment", "download_attachment", "oauth", "sites", "add_comment", "agile_issues", "backlog", "boards", "create_issue", "delete_issue", "get_issue", "jql_search", "list_comments", "list_transitions", "projects", "sprints", "test_connection", "transition_issue", "update_issue", "versions", "worklogs"}
+        {
+            "add_attachment",
+            "download_attachment",
+            "oauth",
+            "sites",
+            "add_comment",
+            "agile_issues",
+            "backlog",
+            "boards",
+            "create_issue",
+            "delete_issue",
+            "get_issue",
+            "jql_search",
+            "list_comments",
+            "list_transitions",
+            "projects",
+            "sprints",
+            "test_connection",
+            "transition_issue",
+            "update_issue",
+            "versions",
+            "worklogs",
+            "issue_properties",
+            "user_search",
+            "issues",
+        }
     ),
     "aws_undertaker_plugin": frozenset({"delete_rds_subnet_group", "delete_snapshot", "teardown_solet"}),
     "schwab_market_data_plugin": frozenset({"get_options_chain", "start_interface", "start_oauth_bootstrap"}),
@@ -217,7 +242,7 @@ def _seed_s3_metadata(context: CensusContextView, seeded: dict[str, str]) -> Non
         return
     service = cast(Any, state)
     for verb in ("delete_blob", "get_blob", "get_blob_metadata", "update_blob_metadata"):
-        record = service.prepare_record("s3_blob_storage_plugin", "metadata", {"plugin_namespace": "census", "name": f"census-{verb}", "filename": f"census-{verb}.txt", "mime_type": "text/plain", "size": 25, "s3_key": f"census/census/{verb}"})
+        record = service.fields.prepare_record("s3_blob_storage_plugin", "metadata", {"plugin_namespace": "census", "name": f"census-{verb}", "filename": f"census-{verb}.txt", "mime_type": "text/plain", "size": 25, "s3_key": f"census/census/{verb}"})
         record["blob_id"] = record["id"]
         result = service.write_state("s3_blob_storage_plugin", {"table": "metadata", "record": record})
         if result.get("action_status") != "completed":

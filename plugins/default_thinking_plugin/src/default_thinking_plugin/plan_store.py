@@ -54,10 +54,15 @@ class KnowledgeServiceLike(Protocol):
     def read_file(self, *, name: str, path: str) -> dict[str, Any]: ...
 
 
+class IdGenerator(Protocol):
+    def generate_id(self, *, prefix: str) -> str: ...
+
+
 class StateServiceLike(Protocol):
     """Narrow protocol for the state service operations PlanStore needs."""
 
-    def generate_id(self, *, prefix: str) -> str: ...
+    @property
+    def fields(self) -> IdGenerator: ...
 
 
 # ── Pure helpers (no service dependencies) ─────────────────────────
@@ -102,7 +107,7 @@ def extract_kb_path(plan_item: dict[str, Any]) -> str | None:
     tags: list[str] = plan_item.get("tags", [])
     for tag in tags:
         if tag.startswith("kb_path:"):
-            return tag[len("kb_path:"):]
+            return tag[len("kb_path:") :]
     return None
 
 
@@ -118,7 +123,7 @@ def extract_plan_id(plan_item: dict[str, Any]) -> str:
     tags: list[str] = plan_item.get("tags", [])
     for tag in tags:
         if tag.startswith("plan:pln-"):
-            return tag[len("plan:"):]
+            return tag[len("plan:") :]
     return ""
 
 
@@ -162,7 +167,7 @@ def generate_plan_summary(plan_content: str, step_count: int) -> str:
     title = "Untitled Plan"
     for line in lines:
         if line.startswith("# Plan: "):
-            title = line[len("# Plan: "):].strip()
+            title = line[len("# Plan: ") :].strip()
             break
 
     steps: list[str] = []
@@ -175,27 +180,37 @@ def generate_plan_summary(plan_content: str, step_count: int) -> str:
         step_match = re.match(r"^## Step (\d+): (.+)", line)
         if step_match:
             flush_step_summary(
-                steps, current_num, current_desc, current_process, current_depends,
+                steps,
+                current_num,
+                current_desc,
+                current_process,
+                current_depends,
             )
             current_num = step_match.group(1)
             current_desc = step_match.group(2)
             current_process = ""
             current_depends = ""
         elif line.startswith("PROCESS: ") and current_num:
-            current_process = line[len("PROCESS: "):].strip()
+            current_process = line[len("PROCESS: ") :].strip()
         elif line.startswith("DEPENDS: ") and current_num:
-            current_depends = line[len("DEPENDS: "):].strip()
+            current_depends = line[len("DEPENDS: ") :].strip()
 
     flush_step_summary(
-        steps, current_num, current_desc, current_process, current_depends,
+        steps,
+        current_num,
+        current_desc,
+        current_process,
+        current_depends,
     )
 
-    return "\n".join([
-        f"ACTIVE_PLAN: {title}",
-        f"PROGRESS: 0/{step_count}",
-        "",
-        *steps,
-    ])
+    return "\n".join(
+        [
+            f"ACTIVE_PLAN: {title}",
+            f"PROGRESS: 0/{step_count}",
+            "",
+            *steps,
+        ]
+    )
 
 
 # ── PlanStore adapter class ───────────────────────────────────────
@@ -225,7 +240,9 @@ class PlanStore:
     # ── Knowledge base operations ──────────────────────────────────
 
     def write_plan_to_knowledge_base(
-        self, plan_id: str, plan_content: str,
+        self,
+        plan_id: str,
+        plan_content: str,
     ) -> str | None:
         """Write or update plan document in the thinking_plans knowledge base."""
         knowledge_service = self._get_knowledge_service()
@@ -239,7 +256,9 @@ class PlanStore:
 
         try:
             knowledge_service.create_file(
-                name=KB_THINKING_PLANS, path=path, content=formatted,
+                name=KB_THINKING_PLANS,
+                path=path,
+                content=formatted,
             )
             logger.info("Plan created in knowledge base: thinking_plans/%s", path)
             return path
@@ -261,7 +280,9 @@ class PlanStore:
         """Overwrite an existing plan file in the knowledge base."""
         try:
             knowledge_service.edit_file(
-                name=KB_THINKING_PLANS, path=path, content=plan_content,
+                name=KB_THINKING_PLANS,
+                path=path,
+                content=plan_content,
             )
             logger.info("Plan updated in knowledge base: thinking_plans/%s", path)
             return path
@@ -276,7 +297,8 @@ class PlanStore:
             return None
         try:
             result = knowledge_service.read_file(
-                name=KB_THINKING_PLANS, path=kb_path,
+                name=KB_THINKING_PLANS,
+                path=kb_path,
             )
             raw_content: str = result.get("content", "")
             return strip_kb_formatting(raw_content)
@@ -287,7 +309,8 @@ class PlanStore:
     # ── Focus buffer operations ────────────────────────────────────
 
     def find_focused_plan(
-        self, memory_service: Any,
+        self,
+        memory_service: Any,
     ) -> dict[str, Any] | None:
         """Find the current focused plan in the focus buffer."""
         focused_items: list[dict[str, Any]] = memory_service.get_focused()["memories"]
@@ -345,18 +368,20 @@ class PlanStore:
             current_step = existing_parsed.first_executable_step_number
 
         if current_step is not None:
-            submitted_step_numbers = {
-                s.number for s in parsed_submitted.steps
-            }
+            submitted_step_numbers = {s.number for s in parsed_submitted.steps}
             if current_step not in submitted_step_numbers:
                 return self.replace_plan(
-                    parsed_submitted, existing_plan, memory_service,
+                    parsed_submitted,
+                    existing_plan,
+                    memory_service,
                 )
 
         plan_text = preserve_existing_markers(existing_parsed, parsed_submitted)
 
         return self.upsert_existing_plan(
-            plan_text, existing_plan, memory_service,
+            plan_text,
+            existing_plan,
+            memory_service,
         )
 
     def replace_plan(
@@ -374,7 +399,9 @@ class PlanStore:
         return self.upsert_new_plan(plan_text, memory_service)
 
     def install_first_plan(
-        self, plan_text: str, memory_service: Any,
+        self,
+        plan_text: str,
+        memory_service: Any,
     ) -> dict[str, Any]:
         """Install the very first plan (no existing focused plan)."""
         parsed_submitted = parse(plan_text)
@@ -385,7 +412,8 @@ class PlanStore:
         if plan_id:
             # Per-session cursor guard (JOS-02): the view carries the session.
             self._cursor_holder.set_presented_plan_cursor(
-                memory_service.session_id, plan_cursor(plan_id, parse(plan_text)),
+                memory_service.session_id,
+                plan_cursor(plan_id, parse(plan_text)),
             )
         return result
 
@@ -402,12 +430,9 @@ class PlanStore:
 
         logger.info(
             "UPSERT_PLAN: plan_id=%s, text_len=%d, steps=%s",
-            plan_id, len(plan_text),
-            " ".join(
-                f"[{ln.strip()[1]}]{ln.strip().split('.')[0][3:].strip()}"
-                for ln in plan_text.split("\n")
-                if ln.strip().startswith("[")
-            )[:200],
+            plan_id,
+            len(plan_text),
+            " ".join(f"[{ln.strip()[1]}]{ln.strip().split('.')[0][3:].strip()}" for ln in plan_text.split("\n") if ln.strip().startswith("["))[:200],
         )
         kb_path: str | None = None
         if plan_id:
@@ -415,7 +440,9 @@ class PlanStore:
 
         if parse(plan_text).is_complete:
             return self.complete_plan(
-                plan_id, old_memory_id, memory_service,
+                plan_id,
+                old_memory_id,
+                memory_service,
             )
 
         plan_ref = plan_id if plan_id else None
@@ -430,7 +457,9 @@ class PlanStore:
             memory_service.forget(old_memory_id)
 
         remember_result: dict[str, Any] = memory_service.remember(
-            content=window_text, tags=tags, embed=False,
+            content=window_text,
+            tags=tags,
+            embed=False,
         )
         memory_id: str = remember_result.get("memory_id", "")
         focused = self.focus_plan(memory_id, memory_service)
@@ -466,7 +495,7 @@ class PlanStore:
         memory_service: Any,
     ) -> dict[str, Any]:
         """Create a new plan: write to KB, window into memory."""
-        plan_id = self._state_service.generate_id(prefix="pln-")
+        plan_id = self._state_service.fields.generate_id(prefix="pln-")
 
         kb_path = self.write_plan_to_knowledge_base(plan_id, plan_text)
         plan_ref = plan_id
@@ -478,7 +507,9 @@ class PlanStore:
             tags = set_kb_path_tag(tags, kb_path)
 
         remember_result: dict[str, Any] = memory_service.remember(
-            content=window_text, tags=tags, embed=False,
+            content=window_text,
+            tags=tags,
+            embed=False,
         )
         memory_id: str = remember_result.get("memory_id", "")
         focused = self.focus_plan(memory_id, memory_service)

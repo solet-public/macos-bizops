@@ -5,17 +5,16 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from ananta.llm.agent_messaging.role_binding import (
     AGENT_ROLE_BINDING_NAMESPACE,
 )
 from ananta.llm.agent_messaging.state_results import (
-    require_completed,
     require_records,
-    require_updated,
 )
 
 from .delivery_notice import delivery_notice
@@ -25,8 +24,6 @@ from .park_drive import (
     send_delivery_notice,
 )
 from .schema import (
-    CONDITION_DEADLINE,
-    CONDITION_SESSION_TERMINAL,
     LIFECYCLE_IDLE,
     LIFECYCLE_LIVE,
     LIFECYCLE_OVERDUE,
@@ -34,21 +31,28 @@ from .schema import (
     LIFECYCLE_RETIRED,
     LIFECYCLE_TERMINATED,
     TABLE_MANAGED_SESSION,
-    TABLE_SESSION_DEPENDENCY,
     TABLE_SESSION_TRANSITION,
 )
-from .session_end_reason import end_reason_of, stop_reason
+from .session_end_reason import FINISHED, end_reason_of, stop_reason
 from .session_hosts import (
-    DEFAULT_AGENT_RUNTIME,
+    PICKUP_FIRST_DOORBELL,
+    PICKUP_MODEL_CAPABILITY,
+    PICKUP_SCHEDULED,
+    AgentRuntimeMissingError,
     AgentRuntimeNotSupportedError,
     ClearVerifyingDriverChannel,
+    DrainNoticeChannel,
     DriverChannelSendError,
     DriveVerifyingDriverChannel,
     HostCannotSpawnError,
     HostMechanismMissingError,
     HostNotDeclaredError,
+    IdleOnlyDrainChannel,
     ParkInterruptingDriverChannel,
     resolve_host_driver,
+    row_agent_runtime,
+    runtime_capability,
+    supported_agent_runtimes,
 )
 from .session_lifecycle_store import (
     DEFAULT_REPORT_BY_SECONDS,
@@ -60,8 +64,8 @@ from .session_lifecycle_store import (
     transition_lifecycle_state,
 )
 from .session_runtime_files import end_session_runtime_files
-from .session_temp_folders import end_session_temp_folders
 from .tmux_adapter import stop_proven_tmux_session
+from .tmux_launch_fault import fault_text
 from .verb_errors import VerbError
 
 if TYPE_CHECKING:
@@ -69,7 +73,6 @@ if TYPE_CHECKING:
 
     from ananta.interfaces.state_management_interface import StateManagementInterface
 
-    from .composer_preservation import DrainReceipt
     from .models import BridgeBinding
     from .session_hosts import DriverChannel, HostDriver
 
@@ -82,6 +85,14 @@ CLAUDE_PICKUP_PENDING: Final[str] = "durable mail retained; waiting for existing
 _TERMINAL_STATES = frozenset({LIFECYCLE_TERMINATED, LIFECYCLE_RETIRED})
 
 
+def _runtime_or_refuse(row: Mapping[str, Any]) -> str:
+    """The row's runtime, or a refusal naming it as missing: a row with none is never driven as any runtime."""
+    try:
+        return row_agent_runtime(row)
+    except AgentRuntimeMissingError as exc:
+        raise VerbError("agent_runtime_missing", str(exc)) from exc
+
+
 def _probe_host_liveness(  # pyright: ignore[reportUnusedFunction]
     row: Mapping[str, Any],
 ) -> tuple[str, str]:
@@ -92,13 +103,10 @@ def _probe_host_liveness(  # pyright: ignore[reportUnusedFunction]
     if not host_ref:
         return "unknown", "host_ref unavailable"
     try:
-        driver, _resolved = resolve_host_driver(
-            str(row.get("host") or ""),
-            str(row.get("agent_runtime") or DEFAULT_AGENT_RUNTIME),
-        )
+        driver, _resolved = resolve_host_driver(str(row.get("host") or ""), row_agent_runtime(row))
         alive = driver.alive(host_ref)
     except Exception as exc:  # noqa: BLE001 — probe faults are durable unknown evidence
-        return "unknown", f"{type(exc).__name__}: {exc}"
+        return "unknown", fault_text(exc)
     if alive is True:
         return "alive", "driver.alive returned true"
     if alive is False:
@@ -335,7 +343,7 @@ def _resolve_driver_channel(row: dict[str, Any]) -> DriverChannel:
     if origin not in ("spawned", "registered", "synthetic"):
         raise VerbError("session_origin_unknown", "Driver commands require a known session origin.")
     host = str(row.get("host") or "")
-    agent_runtime = str(row.get("agent_runtime") or DEFAULT_AGENT_RUNTIME)
+    agent_runtime = _runtime_or_refuse(row)
     agent_instance_id = str(row.get("agent_instance_id") or "")
     try:
         driver, _resolved_host = resolve_host_driver(host, agent_runtime)
@@ -420,11 +428,9 @@ DRIVE_DRIVER_PENDING: Final[DriveOnDeliveryOutcome] = "driver_pending"
 DRIVE_DRIVER_TURN_OBSERVED: Final[DriveOnDeliveryOutcome] = "driver_turn_observed"
 
 
-@runtime_checkable
-class CodexDrainChannel(Protocol):
-    """Delivery capability that preserves the composer around a non-interrupting doorbell."""
-
-    def send_drain_notice(self, text: str) -> DrainReceipt: ...
+def _pickup_model(row: Mapping[str, Any]) -> object | None:
+    """How the row's runtime picks up a delivery, as its drivers declare it."""
+    return runtime_capability(str(row.get("agent_runtime") or ""), PICKUP_MODEL_CAPABILITY)
 
 
 def _resolve_delivery_managed_session(
@@ -492,7 +498,7 @@ def drive_on_delivery(
     """Best-effort waker for a managed recipient's driver channel (D2-window
     rider, drive-on-delivery lane, 2026-08-04). Called AFTER the durable
     persist and the existing notify from ``dispatch_peer_send`` /
-    ``dispatch_role_send`` / the sweep's dependency-wake delivery — this is an
+    ``dispatch_role_send`` — this is an
     extra nudge for a managed recipient, never the delivery itself (the
     durable thread copy / bridge event stays the single source of truth): it
     injects a short fixed notice, never the message body, and never touches
@@ -537,7 +543,7 @@ def drive_on_delivery(
             recipient_agent_instance_id=recipient_agent_instance_id,
             recipient_agent_session_id=recipient_agent_session_id,
         )
-        if managed is not None and managed.get("agent_runtime") == "claude_code" and _has_retained_claude_pickup(state, managed):
+        if managed is not None and _pickup_model(managed) == PICKUP_FIRST_DOORBELL and _has_retained_claude_pickup(state, managed):
             if detail_sink is not None:
                 detail_sink(CLAUDE_PICKUP_PENDING)
             return DRIVE_DRIVER_PENDING
@@ -675,12 +681,20 @@ def _drive_delivery_target(
     recipient_agent_instance_id: str,
     notice: str,
     detail_sink: Callable[[str], None] | None,
+    idle_only: bool = False,
 ) -> DriveOnDeliveryOutcome:
-    """Interrupt a parked pane if due, then send the notice; never raises."""
-    if target.row.get("agent_runtime") == "codex":
+    """Interrupt a parked pane if due, then send the notice; never raises.
+
+    A runtime's declared pickup model decides: one drained on a schedule gets the
+    non-interrupting doorbell. A runtime that declares none gets it when its
+    channel offers one; ``idle_only`` restricts that delivery to
+    a positively empty composer where the channel can.
+    """
+    pickup = _pickup_model(target.row)
+    if pickup == PICKUP_SCHEDULED or (pickup is None and isinstance(target.channel, DrainNoticeChannel)):
         if not notice.startswith("Solet delivery doorbell (message reference "):
             notice = "Solet delivery doorbell (managed delivery). Run solet-bridge inbox to drain both direct and role sections. Read task authority from the durable inbox."
-        return _send_codex_drain_notice(target.channel, notice, detail_sink)
+        return _send_drain_notice(target.channel, notice, detail_sink, idle_only=idle_only)
     park_detail: str | None = None
     if target.parked:
         try:
@@ -706,17 +720,21 @@ def _drive_delivery_target(
     )
 
 
-def _send_codex_drain_notice(
+def _send_drain_notice(
     channel: DriverChannel,
     notice: str,
     detail_sink: Callable[[str], None] | None,
+    *,
+    idle_only: bool = False,
 ) -> DriveOnDeliveryOutcome:
-    if not isinstance(channel, CodexDrainChannel):
+    if not isinstance(channel, DrainNoticeChannel):
         if detail_sink is not None:
-            detail_sink("pending: current Codex driver has no safe idle drain capability")
+            detail_sink("pending: current driver has no safe idle drain capability")
         return DRIVE_DRIVER_UNAVAILABLE
+    restriction = channel.idle_only_delivery() if idle_only and isinstance(channel, IdleOnlyDrainChannel) else nullcontext()
     try:
-        receipt = channel.send_drain_notice(notice)
+        with restriction:
+            receipt = channel.send_drain_notice(notice)
     except Exception as exc:  # noqa: BLE001 -- retain the caller's durable mail
         _record_driver_error_detail(detail_sink, channel, exc)
         return DRIVE_DRIVER_ERROR
@@ -753,6 +771,7 @@ class DeliveryDrive:
     recipient_role_name: str = ""
     pickup_message_id: str = ""
     initial_delivery: bool = True
+    idle_only_first_attempt: bool = False
 
     def run(
         self,
@@ -788,6 +807,7 @@ class DeliveryDrive:
             recipient_agent_instance_id=instance,
             notice=self.notice,
             detail_sink=detail_sink,
+            idle_only=self.idle_only_first_attempt,
         )
 
     def _claim_first_claude_doorbell(self) -> bool:
@@ -809,7 +829,7 @@ class DeliveryDrive:
 
 
 def _claude_drive_pending(drive: DeliveryDrive, row: Mapping[str, Any] | None) -> bool:
-    return bool(row is not None and row.get("agent_runtime") == "claude_code" and not drive._claim_first_claude_doorbell())  # noqa: SLF001 -- same module's drive boundary
+    return bool(row is not None and _pickup_model(row) == PICKUP_FIRST_DOORBELL and not drive._claim_first_claude_doorbell())  # noqa: SLF001 -- same module's drive boundary
 
 
 def _current_delivery_recipient(drive: DeliveryDrive) -> tuple[str, str] | None:
@@ -819,7 +839,7 @@ def _current_delivery_recipient(drive: DeliveryDrive) -> tuple[str, str] | None:
 
     try:
         role = resolve_role_binding(drive.state, drive.recipient_role_name)
-        if role.agent_id in {"codex", "claude_code"}:
+        if role.agent_id in supported_agent_runtimes():
             return role.agent_instance_id, role.agent_session_id
     except Exception:  # noqa: BLE001 -- wrong-recipient uncertainty never touches a pane
         logger.warning("Managed delivery role refresh failed", exc_info=True)
@@ -1311,7 +1331,7 @@ def _resolve_termination_driver(
     agent_instance_id: str,
 ) -> tuple[HostDriver, str]:
     host = str(row.get("host") or "")
-    agent_runtime = str(row.get("agent_runtime") or DEFAULT_AGENT_RUNTIME)
+    agent_runtime = _runtime_or_refuse(row)
     try:
         driver, _resolved_host = resolve_host_driver(host, agent_runtime)
     except (
@@ -1368,10 +1388,6 @@ def terminate_session(
     cannot attach evidence to another writer, and audit failure stays loud.
     Terminal repeats make no host invocation, read prior immutable evidence
     and observe liveness afresh. Unknown legacy history is advisory.
-
-    This function alone fires and best-effort delivers session_terminal
-    dependencies, both after a transition and on terminal repeats (for edges
-    armed later). Their fired_at-is-null CAS preserves exactly-once delivery.
     Registry observations belong to the transport wrapper; the pure result
     leaves registry_checked and teardown_complete false until that read.
     """
@@ -1381,18 +1397,28 @@ def terminate_session(
         raise VerbError("session_not_found", str(exc)) from exc
     current = str(row.get("lifecycle_state") or "")
     if current in _TERMINAL_STATES:
-        fired = _fire_session_terminal_dependencies(
-            state,
-            agent_instance_id=agent_instance_id,
-            fired_at=datetime.now(UTC).isoformat(),
-        )
+        end_session_runtime_files(agent_instance_id)
         return {
             "already_terminal": True,
             "lifecycle_state": current,
             "end_reason": end_reason_of(row),
-            "session_terminal_edges_fired": fired,
             **_host_result(state, row),
         }
+    return terminate_live_session(state, row, directed_by=directed_by, grace_seconds=grace_seconds, end_reason=stop_reason(row, asker))
+
+
+def terminate_live_session(
+    state: StateManagementInterface,
+    row: Mapping[str, Any],
+    *,
+    directed_by: str,
+    end_reason: str,
+    grace_seconds: int = DEFAULT_TERMINATE_GRACE_SECONDS,
+    human_reason: str = "terminate_session",
+) -> dict[str, Any]:
+    """Share the host stop and ledger transition with automatic completion."""
+    agent_instance_id = str(row["agent_instance_id"])
+    current = str(row.get("lifecycle_state") or "")
     driver, host = _resolve_termination_driver(row, agent_instance_id)
     host_remedy = _terminate_host(
         driver,
@@ -1402,6 +1428,8 @@ def terminate_session(
         host=host,
     )
     observation = _probe_host_liveness(row)
+    if end_reason == FINISHED and observation[0] != "dead":
+        raise VerbError("host_stop_unconfirmed", observation[1])
     action = (HOST_ACTION_NONE_AVAILABLE, HOST_ACTION_TERMINATED)[host_remedy is None]
     attempt = HostAttempt(
         agent_instance_id=agent_instance_id,
@@ -1413,7 +1441,6 @@ def terminate_session(
         observed_at=datetime.now(UTC).isoformat(),
         provenance="terminate_session",
     )
-    end_reason = stop_reason(row, asker)
     try:
         transition_lifecycle_state(
             state,
@@ -1421,7 +1448,7 @@ def terminate_session(
             from_state=current,
             to_state=LIFECYCLE_TERMINATED,
             directed_by=directed_by,
-            reason=attempt.reason("terminate_session"),
+            reason=attempt.reason(human_reason),
             end_reason=end_reason,
         )
     except IllegalLifecycleTransitionError as exc:
@@ -1430,111 +1457,21 @@ def terminate_session(
         latest = read_managed_session(state, agent_instance_id)
         latest_state = str(latest.get("lifecycle_state") or "")
         if latest_state in _TERMINAL_STATES:
-            fired = _fire_session_terminal_dependencies(
-                state,
-                agent_instance_id=agent_instance_id,
-                fired_at=datetime.now(UTC).isoformat(),
-            )
+            end_session_runtime_files(agent_instance_id)
             return {
                 "already_terminal": True,
                 "lifecycle_state": latest_state,
                 "end_reason": end_reason_of(latest),
-                "session_terminal_edges_fired": fired,
                 **_host_result(state, latest),
             }
         raise VerbError("stale_lifecycle_state", str(exc)) from exc
-    fired = _fire_session_terminal_dependencies(
-        state,
-        agent_instance_id=agent_instance_id,
-        fired_at=datetime.now(UTC).isoformat(),
-    )
+    end_session_runtime_files(agent_instance_id)
     return {
         "already_terminal": False,
         "lifecycle_state": LIFECYCLE_TERMINATED,
         "end_reason": end_reason,
-        "session_terminal_edges_fired": fired,
         **_host_result(state, row, action=action, remedy=host_remedy, observation=observation),
     }
-
-
-def _fire_session_terminal_dependencies(
-    state: StateManagementInterface,
-    *,
-    agent_instance_id: str,
-    fired_at: str,
-) -> int:
-    """Fire (once) every armed ``session_terminal`` dependency edge waiting
-    on ``agent_instance_id`` — guarded by ``fired_at IS NULL`` so re-running
-    the caller never double-fires. Best-effort ``drive_on_delivery`` per
-    fired edge (2026-08-04, acceptance Test C completion, coordinator-seat ruling):
-    firing WITHOUT delivery is the Phase B design's own named anti-pattern
-    ("armed-but-never-evaluated is worse than no mechanism") — an edge that
-    silently stamps ``fired_at`` leaves its waiter parked forever with no
-    signal. ``drive_on_delivery`` (defined earlier in this module) already
-    never raises by its own contract, so no extra try/except is needed
-    here for the containment promise ("a delivery fault must never fail
-    terminate/retire").
-
-    The predicated update is checked (``require_updated``): a 0-row result
-    means another caller already claimed this edge (a lost race, e.g. two
-    concurrent ``terminate_session`` calls) — skipped, never counted,
-    never double-delivered. Callers: :func:`terminate_session`, at
-    BOTH the state-transition success path and the already-terminal
-    catch-up path (an edge armed after the session already died), and
-    ``session_end.end_session_record`` for an end it records —
-    ``retire_session`` composes ``terminate_session`` and no longer fires
-    these itself (single call site, per the coordinator seat's ruling 2026-08-04).
-
-    The session's watch and wake files in the runtime folder end here too, once the
-    edges have fired: every terminal path passes this function, so none can end a
-    session and leave them behind. A family whose watcher still holds its lock is
-    kept for the solet's next start check. A fault there never fails the terminal event.
-    The session's Claude temp folders end here on the same terms (``session_temp_folders``).
-
-    ``{"op": "is_null"}``, NEVER a bare ``None`` filter value: a bare
-    ``None`` compiles to SQL ``col = NULL``, which the postgres provider's
-    own placeholder binding renders as a literal NULL comparison — always
-    UNKNOWN/false in SQL, matching ZERO rows, silently, forever. Measured
-    live 2026-08-04 (acceptance Test C): this function had never actually
-    fired a ``session_terminal`` edge in production before this fix — the
-    query below found nothing because ``"fired_at": None`` matched no row,
-    not because none were armed."""
-    result = state.query_state(
-        AGENT_ROLE_BINDING_NAMESPACE,
-        {
-            "table": TABLE_SESSION_DEPENDENCY,
-            "filters": {
-                "condition_kind": CONDITION_SESSION_TERMINAL,
-                "condition_ref": agent_instance_id,
-                "fired_at": {"op": "is_null"},
-            },
-        },
-    )
-    fired = 0
-    for edge in require_records(result):
-        update_result = state.update_state(
-            AGENT_ROLE_BINDING_NAMESPACE,
-            {
-                "table": TABLE_SESSION_DEPENDENCY,
-                "filters": {"id": edge["id"], "fired_at": {"op": "is_null"}},
-            },
-            {"fired_at": fired_at},
-        )
-        if require_updated(update_result) == 0:
-            continue
-        fired += 1
-        waiter_instance_id = str(edge.get("waiter_instance_id") or "")
-        if waiter_instance_id:
-            drive_on_delivery(
-                state,
-                recipient_agent_instance_id=waiter_instance_id,
-                sender_label="session_dependency wake",
-                # No event is appended here, so nothing reached a channel: the notice is the only wake.
-                channel_delivered=False,
-            )
-    end_session_runtime_files(agent_instance_id)
-    end_session_temp_folders(state, agent_instance_id)
-    return fired
 
 
 def _finish_ended_host(
@@ -1615,7 +1552,6 @@ def retire_session(
         finished = _finish_ended_host(state, initial_row, registered_parent_pid)
         return _retire_outcome(
             already_retired=True,
-            fired=0,
             terminate_result=finished[0] if finished is not None else _host_result(state, initial_row),
         )
     terminate_result = terminate_session(
@@ -1624,7 +1560,6 @@ def retire_session(
         directed_by=directed_by,
     )
     terminate_result, attempt = _finish_terminated_host(state, initial_row, terminate_result, registered_parent_pid)
-    fired = int(terminate_result.get("session_terminal_edges_fired") or 0)
     row = read_managed_session(state, agent_instance_id)
     # Best-effort — a role this session held is released through the normal
     # role-release path; this only prunes the cardinality row so it does not
@@ -1633,7 +1568,7 @@ def retire_session(
     terminated_row = read_managed_session(state, agent_instance_id)
     current = str(terminated_row.get("lifecycle_state") or "")
     if current == LIFECYCLE_RETIRED:
-        return _retire_outcome(already_retired=True, fired=fired, terminate_result=terminate_result)
+        return _retire_outcome(already_retired=True, terminate_result=terminate_result)
     try:
         transition_lifecycle_state(
             state,
@@ -1645,13 +1580,12 @@ def retire_session(
         )
     except StaleLifecycleStateError as exc:
         raise VerbError("stale_lifecycle_state", str(exc)) from exc
-    return _retire_outcome(already_retired=False, fired=fired, terminate_result=terminate_result)
+    return _retire_outcome(already_retired=False, terminate_result=terminate_result)
 
 
 def _retire_outcome(
     *,
     already_retired: bool,
-    fired: int,
     terminate_result: Mapping[str, Any],
 ) -> dict[str, Any]:
     """The retire result: the two original keys plus what happened to the host.
@@ -1660,9 +1594,8 @@ def _retire_outcome(
     no host, so it reports ``not_attempted`` rather than inheriting a claim.
     """
     outcome: dict[str, Any] = {
-        **{key: value for key, value in terminate_result.items() if key not in {"already_terminal", "lifecycle_state", "session_terminal_edges_fired"}},
+        **{key: value for key, value in terminate_result.items() if key not in {"already_terminal", "lifecycle_state"}},
         "already_retired": already_retired,
-        "dependencies_fired": fired,
         "host": str(terminate_result.get("host") or ""),
         "host_action": str(terminate_result.get("host_action") or HOST_ACTION_NOT_ATTEMPTED),
         "host_remedy": terminate_result.get("host_remedy"),
@@ -1705,104 +1638,6 @@ def report_teardown(
     result["peer_registration"] = {"bridge_id": registration.bridge_id, "parent_pid": registration.parent_pid} if registration is not None else None
     result["teardown_complete"] = result.get("host_liveness") == "dead" and registry_checked and registration is None
     result["not_done"] = describe_retire_gaps(result, registration, registry_checked=registry_checked)
-
-
-_VALID_CONDITION_KINDS = frozenset(
-    {CONDITION_SESSION_TERMINAL, CONDITION_DEADLINE},
-)
-
-
-@dataclass(frozen=True, slots=True)
-class ArmSessionDependencyRequest:
-    """No ``directed_by`` field — unlike ``managed_session``, the
-    ``session_dependency`` table carries no audit-provenance column (see its
-    schema, ``get_session_dependency_schema``), so there is nothing for one
-    to populate; adding it here would be dead weight the verb never reads."""
-
-    waiter_instance_id: str
-    condition_kind: str
-    condition_ref: str
-
-
-def _validate_condition_ref(condition_kind: str, condition_ref: str) -> None:
-    """Per-kind shape check (§3.4) — catches an obviously wrong
-    ``condition_ref`` at arm time rather than leaving a doomed-to-never-fire
-    edge sitting armed forever. Deliberately light: the sweep's own fire-time
-    resolution is the authority on whether the referenced session is
-    REAL, this only rejects a value that could not possibly be one."""
-    if condition_kind == CONDITION_SESSION_TERMINAL:
-        if not condition_ref.startswith("agi-"):
-            raise VerbError(
-                "invalid_condition_ref",
-                f"condition_kind='session_terminal' requires condition_ref to be an agent_instance_id (the 'agi-' prefix every instance id shares); got {condition_ref!r}.",
-            )
-    elif condition_kind == CONDITION_DEADLINE:
-        try:
-            datetime.fromisoformat(condition_ref)
-        except ValueError as exc:
-            raise VerbError(
-                "invalid_condition_ref",
-                f"condition_kind='deadline' requires condition_ref to be an ISO-8601 timestamp; {condition_ref!r} does not parse: {exc}",
-            ) from exc
-
-
-def arm_session_dependency(
-    state: StateManagementInterface,
-    req: ArmSessionDependencyRequest,
-) -> dict[str, Any]:
-    """Rider verb (drive-on-delivery lane, slice 2, 2026-08-04) — the FIRST
-    caller of the D1 ``session_dependency`` wake-edge machinery (schema +
-    sweep evaluation + delivery already existed; nothing armed a row until
-    now — ``session_sweep.py``'s own module docstring says so).
-
-    Session-scoped ONLY in v1 (``waiter_instance_id`` required): the sweep's
-    own delivery wakes a session, so an edge without one would create a wake
-    nobody could ever receive.
-
-    No waiter-EXISTENCE check: an unmanaged waiter (no ``managed_session``
-    row — an operator-launched session, e.g. the seat) is a legal arm
-    target. The sweep's own fire-time resolution already handles an
-    unresolvable waiter (logged, the edge still fires as state) — refusing
-    here would make this verb the one place in the platform that
-    pre-validates delivery liveness instead of firing-as-state and
-    resolving best-effort, the design every other edge already follows.
-
-    Errors: ``invalid_waiter`` (empty ``waiter_instance_id``),
-    ``unknown_condition_kind``, ``invalid_condition_ref`` (per-kind shape
-    check).
-    """
-    waiter_instance_id = req.waiter_instance_id.strip()
-    if not waiter_instance_id:
-        raise VerbError(
-            "invalid_waiter",
-            "arm_session_dependency requires a non-empty waiter_instance_id (session-scoped only in v1).",
-        )
-    if req.condition_kind not in _VALID_CONDITION_KINDS:
-        raise VerbError(
-            "unknown_condition_kind",
-            f"condition_kind {req.condition_kind!r} is not one of {sorted(_VALID_CONDITION_KINDS)}.",
-        )
-    condition_ref = req.condition_ref.strip()
-    _validate_condition_ref(req.condition_kind, condition_ref)
-    record: dict[str, Any] = {
-        "waiter_instance_id": waiter_instance_id,
-        "condition_kind": req.condition_kind,
-        "condition_ref": condition_ref,
-        "fired_at": None,
-    }
-    require_completed(
-        state.write_state(
-            AGENT_ROLE_BINDING_NAMESPACE,
-            {"table": TABLE_SESSION_DEPENDENCY, "record": record},
-        ),
-        "arm session_dependency",
-    )
-    return {
-        "waiter_instance_id": waiter_instance_id,
-        "condition_kind": req.condition_kind,
-        "condition_ref": condition_ref,
-        "armed": True,
-    }
 
 
 _REPORT_ALIVE_EDGE = {"working": LIFECYCLE_LIVE, "idle": LIFECYCLE_IDLE}

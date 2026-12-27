@@ -1,0 +1,2 @@
+# prb_970d92e7: every managed template a release shipped stays current or listed, so an update renews it.
+plugins/github_midwife_plugin/tests/published_template_digests_smoke.py

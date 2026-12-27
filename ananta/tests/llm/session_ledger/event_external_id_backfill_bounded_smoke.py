@@ -114,6 +114,10 @@ class _FakeLedgerState:
     kv_sets: int = 0
     raise_stamp_for: str | None = None
     fail_count_for: str | None = None
+    key_values: _FakeLedgerState = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.key_values = self
 
     def monotonic(self) -> float:
         return self.now

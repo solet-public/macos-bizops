@@ -1,6 +1,7 @@
 import json
 import logging
 import threading
+from datetime import UTC, datetime
 from typing import cast
 
 from ananta.error_handling import ActionNameCollisionError, FrameworkError
@@ -20,9 +21,7 @@ class FlowManager(IFlowManager):
         self._sequence_cache: dict[str, int] = {}
         self._sequence_lock = threading.Lock()
 
-    def create_flow(
-        self, session_id: str, trigger_type: str, trigger_data: dict[str, object], priority: int = 5
-    ) -> str:
+    def create_flow(self, session_id: str, trigger_type: str, trigger_data: dict[str, object], priority: int = 5) -> str:
         flow_data = {
             "core__sessions_id": session_id,
             "trigger_type": trigger_type,
@@ -32,45 +31,29 @@ class FlowManager(IFlowManager):
             "status": "active",
         }
 
-        result = self.state_service.write_state(
-            namespace="core", data={"table": "flows", "record": flow_data}
-        )
-
-        if result.get("action_status") != "completed":
-            raise FrameworkError(
-                message="Failed to create flow in StateService",
-                error_code="flow_manager.flow_creation_failed",
-                details={"result": result},
+        # Serialize real use with expiry cleanup, including the first flow
+        # after an idle period. A deleted session cannot acquire a child.
+        with self.state_service.transactional() as transaction:
+            touched = transaction.update_state(
+                "core",
+                {"table": "sessions", "filters": {"id": session_id}},
+                {"last_activity": datetime.now(UTC).isoformat()},
             )
+            if touched != 1:
+                raise FrameworkError(
+                    message="Cannot create a flow for a missing session",
+                    error_code="flow_manager.session_missing",
+                    details={"session_id": session_id},
+                )
+            record = self.state_service.fields.prepare_record("core", "flows", flow_data)
+            flow_id = transaction.write_state("core", {"table": "flows", "record": record})
+            if not flow_id:
+                raise FrameworkError(
+                    message="Flow insert returned no id",
+                    error_code="flow_manager.missing_generated_flow_id",
+                    details={"session_id": session_id},
+                )
 
-        # Type narrow: result is dict, get data field
-        data = result.get("data")
-        if not isinstance(data, dict):
-            raise FrameworkError(
-                message="StateService returned invalid data structure",
-                error_code="flow_manager.invalid_data_structure",
-                details={"result": result},
-            )
-
-        # Type narrow: data is dict, get result field
-        inner_result = data.get("result")
-        if not isinstance(inner_result, dict):
-            raise FrameworkError(
-                message="StateService returned invalid result structure",
-                error_code="flow_manager.invalid_result_structure",
-                details={"result": result},
-            )
-
-        # Type narrow: inner_result is dict, get generated_id
-        flow_id_value = inner_result.get("generated_id")
-        if not isinstance(flow_id_value, str):
-            raise FrameworkError(
-                message="StateService did not return generated_id for flow",
-                error_code="flow_manager.missing_generated_flow_id",
-                details={"result": result},
-            )
-
-        flow_id: str = flow_id_value
         self.current_flow_id = flow_id
         # Initialize sequence cache for new flow
         with self._sequence_lock:
@@ -78,9 +61,7 @@ class FlowManager(IFlowManager):
         return flow_id
 
     def get_flow_trigger_data(self, flow_id: str) -> dict[str, object]:
-        result = self.state_service.read_state(
-            namespace="core", query={"table": "flows", "filters": {"id": flow_id}}
-        )
+        result = self.state_service.read_state(namespace="core", query={"table": "flows", "filters": {"id": flow_id}})
 
         # ActionResult is a TypedDict which is compatible with dict[str, object]
         result_dict: dict[str, object] = cast(dict[str, object], result)
@@ -161,9 +142,7 @@ class FlowManager(IFlowManager):
         self.current_flow_id = flow_id
 
     def get_flow_status(self, flow_id: str) -> str | None:
-        result = self.state_service.read_state(
-            namespace="core", query={"table": "flows", "filters": {"id": flow_id}}
-        )
+        result = self.state_service.read_state(namespace="core", query={"table": "flows", "filters": {"id": flow_id}})
 
         # ActionResult is a TypedDict which is compatible with dict[str, object]
         result_dict: dict[str, object] = cast(dict[str, object], result)
@@ -186,9 +165,7 @@ class FlowManager(IFlowManager):
         property SUB-05's forwarded-vertex RESUBMIT relies on to re-enter the
         owning session's turn. Returns ``None`` if the flow is unknown.
         """
-        result = self.state_service.read_state(
-            namespace="core", query={"table": "flows", "filters": {"id": flow_id}}
-        )
+        result = self.state_service.read_state(namespace="core", query={"table": "flows", "filters": {"id": flow_id}})
         result_dict: dict[str, object] = cast(dict[str, object], result)
         flow_record = self._extract_flow_record(result_dict)
         if not flow_record:

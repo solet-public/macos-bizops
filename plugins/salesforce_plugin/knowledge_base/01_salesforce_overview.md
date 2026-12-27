@@ -307,8 +307,8 @@ itself, refusing them from callers with the reason.
 
 Creates are always submitted `--async` and resumes check once (`--wait 0`):
 a scratch org takes minutes and a sandbox can take hours, and the plugin's
-one job worker must not be held that long — the same reason Bulk ingest is
-submitted `--async`. A create returns `next`, the resume call to make.
+one job worker must not be held that long — the same reason a Bulk ingest job
+is not waited for. A create returns `next`, the resume call to make.
 
 A live smoke, `plugins/salesforce_plugin/tests/live_scratch_org_smoke.py`, creates and deletes a real
 scratch org through these verbs when `SALESFORCE_LIVE_DEV_HUB` names a Dev
@@ -341,7 +341,7 @@ result also carries `org` (the alias) and `org_id`. `logout` and
 | `create_record` | `sobject`, `fields` | `{id, success}` |
 | `update_record` | `sobject`, `id`, `fields` | `{success}` |
 | `delete_record` | `sobject`, `id` | `{success}` (permanent — see read/write posture) |
-| `bulk_ingest_submit` | `operation`, `sobject`, `csv_path`, `external_id_field?` | `{job_id, state, processed_records, failed_records, error_message}` — submits a Bulk v2 ingest job `--async`; `csv_path` is read-contained under a saved location |
+| `bulk_ingest_submit` | `operation`, `sobject`, `csv_path`, `external_id_field?` | `{job_id, state, processed_records, failed_records, error_message}` — submits a Bulk v2 ingest job without waiting for it; `csv_path` is read-contained under a saved location |
 | `bulk_job_status` | `job_id` | `{job_id, state, processed_records, failed_records, error_message}` — the poll target for a submitted job |
 | `bulk_job_results` | `job_id`, `successful_results_path`, `failed_results_path`, `unprocessed_results_path` | `{successful_results_path, failed_results_path, unprocessed_results_path}` — three CSVs written under a saved location |
 | `bulk_job_abort` | `job_id` | `{job_id, state, processed_records, failed_records, error_message}` |
@@ -386,11 +386,14 @@ plugin-level `job_id`/`status: queued` in milliseconds, and the *Salesforce*
 Bulk job's own id/state is delivered separately when that dispatch's job
 completes — two independent async layers, never conflate the two ids.
 
-- **`bulk_ingest_submit`** runs `sf data <operation> bulk --async --json` and
-  returns the instant Salesforce ACKNOWLEDGES the job (state `Open` or
-  similar) — never `--wait`, because a Bulk v2 job can run minutes, well past
-  this connector's 30s per-call subprocess bound (`SF_CLI_TIMEOUT_SECONDS`).
-  `operation` is one of `insert`/`update`/`upsert`/`delete`/`hardDelete`.
+- **`bulk_ingest_submit`** runs `sf data <command> bulk --json` with the
+  file's line ending (`--line-ending`, read from its first line, so LF and CRLF
+  files both load) and never `--wait`, because a Bulk v2 job can run for
+  minutes. It answers once the job is made and the file is sent.
+  `operation` is one of `insert`/`update`/`upsert`/`delete`/`hardDelete`;
+  `insert` runs the CLI's `import` command. When the CLI answers with the job
+  id alone, the verb reads the job's state; if that read fails, the error names
+  the job id and says not to submit the file again.
   `hardDelete` runs `sf data delete bulk --hard-delete`: the records bypass the
   recycle bin, and Salesforce itself refuses the job unless the user holds the
   "Bulk API Hard Delete" system permission — the vendor's permission is the
@@ -410,7 +413,9 @@ completes — two independent async layers, never conflate the two ids.
   design choice over the CLI's own `sf data bulk results --job-id`, which
   writes into its own resolved cwd outside this plugin's containment
   boundary; REST + our own contained file write keeps every byte this verb
-  writes inside the same gate `export_soql` already uses.
+  writes inside the same gate `export_soql` already uses. When a fetch is
+  refused and the job is not `JobComplete`, the error gives the job's state and
+  Salesforce's `errorMessage`.
 - **`bulk_job_abort`** does `PATCH /jobs/ingest/{id}` with `state: Aborted` —
   the recovery lever for a job submitted in error. Records already processed
   before the abort are NOT rolled back.
@@ -496,7 +501,7 @@ false positive the gate cannot resolve statically. One whole-file
 | `src/salesforce_plugin/errors.py` | Topology-safe error classification (`classify_salesforce_error`) over `SalesforceCliCallError` (error_code + detail_message from the CLI's `--json` error envelope or the `api request rest` raw error array). |
 | `src/salesforce_plugin/soql_actions.py` | `soql_query` — file-based query, `SF_ORG_MAX_QUERY_LIMIT` env cap + client-side slice; no manual pagination (the CLI autofetches). |
 | `src/salesforce_plugin/record_actions.py` | `get_record`/`describe_sobject`/`delete_record` via stable ID-based commands; `create_record`/`update_record`/`list_sobjects` via `run_rest` (the `--values` mini-language's `stringToDictionary` parser has a proven correctness bug — see the executor model section above). |
-| `plugins/salesforce_plugin/src/salesforce_plugin/bulk_actions.py` | Bulk API v2 ingest — `bulk_ingest_submit` (`data <op> bulk --async`), `bulk_job_status`/`bulk_job_abort` (`run_rest` against `/jobs/ingest/{id}`), `bulk_job_results` (raw-text `run_rest` → three contained CSV writes). |
+| `plugins/salesforce_plugin/src/salesforce_plugin/bulk_actions.py` | Bulk API v2 ingest — `bulk_ingest_submit` (`data <command> bulk --line-ending`), `bulk_job_status`/`bulk_job_abort` (`run_rest` against `/jobs/ingest/{id}`), `bulk_job_results` (raw-text `run_rest` → three contained CSV writes). |
 | `ananta/src/ananta/file_locations/containment.py` | Shared read/write containment from saved path addresses, the session folder and solet home. Ingest inputs must already exist; the installation tree is excluded. |
 | `plugins/salesforce_plugin/src/salesforce_plugin/request_actions.py` | `authenticated_request`: one forwarded call returning the vendor result as received, an audit line built only from method, path without query values, status, duration and correlation id, plus the typed-only media proof for the CLI's header/body boundary. |
 | `plugins/salesforce_plugin/src/salesforce_plugin/transfers.py` | The local-file operations: the multipart Metadata deploy package (`saved locations`, `.zip`), the base64 ContentVersion upload and the `--stream-to-file` download proven against `ContentSize` and `Checksum` (`saved locations`). |

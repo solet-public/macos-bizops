@@ -44,7 +44,7 @@ def candidate_statement_budget(harness: Harness) -> None:
     def remember(index: int, name: str, *, eligible: bool = True) -> str:
         document = max(index, 1)
         tags = ["knowledge:official", "knowledge:scope:workspace", f"knowledge:kb_id:{name}", f"knowledge:doc:{document}.md"]
-        result = harness.backend.remember(f"Owned retrieval fixture {index}", tags=tags if eligible else [], embed=False)
+        result = harness.backend.records.remember(f"Owned retrieval fixture {index}", tags=tags if eligible else [], embed=False)
         return str(result["memory_id"])
 
     semantic = [remember(index, "owned-a") for index in range(10)]
@@ -109,7 +109,7 @@ def assert_candidate_read_failure(harness: Harness, memory_id: str) -> None:
     refusal = {"action_status": "error", "error": "owned candidate read refusal"}
     with patch.object(harness.state, "read_state", return_value=refusal), patch.object(harness.vectors, "search_similar", return_value=vector_response([memory_id])):
         try:
-            harness.backend.recall("owned read failure", score_by_similarity=True)
+            harness.backend.recall.recall("owned read failure", score_by_similarity=True)
         except FrameworkError as error:
             assert "owned candidate read refusal" in str(error), error
         else:

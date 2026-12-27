@@ -97,7 +97,7 @@ def _create_schema_tables(provider: PostgresProvider) -> None:
     schema_name = provider.config.schema_name
     ops = [op for table in schema.tables.values() for op in emit_create_table_ops(NAMESPACE, table, schema_name)]
     with provider.get_transactional_connection() as conn, conn.cursor() as cur:
-        provider.apply_schema_change_ops(cur, schema, ops)
+        provider.tables.apply_schema_change_ops(cur, schema, ops)
 
 
 def _count_events(provider: PostgresProvider, schema_name: str) -> int:

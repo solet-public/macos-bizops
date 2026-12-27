@@ -44,7 +44,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Final
 
-from macos_self_deployment_plugin import process_identity
+from macos_self_deployment_plugin import process_identity, stand_by
 from macos_self_deployment_plugin.constants import (
     DEFAULT_BACKSTOP_TERM_VERIFY_SECONDS,
     DEFAULT_BRIDGE_PORT_POLL_INTERVAL_SECONDS,
@@ -57,6 +57,7 @@ from macos_self_deployment_plugin.constants import (
     PLUGIN_NAME,
 )
 from macos_self_deployment_plugin.pending_finisher import (
+    PENDING_FINISHER_SUFFIX,
     PendingFinisher,
     clear_pending_finisher,
     read_pending_finisher,
@@ -692,6 +693,7 @@ def _run_pending_finisher_backstop(
     )
     if outcome in _CONVERGED_OUTCOMES:
         clear_pending_finisher(pending_finisher_file)
+        stand_by.start_job(pending_finisher_file.name.removesuffix(PENDING_FINISHER_SUFFIX), logger)
     if outcome in (
         RECONCILE_TERMINATED_ORPHAN,
         RECONCILE_UNREGISTERED_DEAD,

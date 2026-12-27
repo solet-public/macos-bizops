@@ -1,0 +1,2 @@
+# An old one-folder plugin registration is refused by the update preview, with the removing command.
+plugins/github_midwife_plugin/tests/plugin_cache_registry_scope_smoke.py

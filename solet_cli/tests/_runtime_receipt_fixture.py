@@ -30,6 +30,7 @@ type Check = Callable[[object, str], None]
 _REPO = Path(__file__).resolve().parents[2]
 _ADAPTER_PACKAGE = Path("plugins/github_midwife_plugin/src/github_midwife_plugin")
 CACHE_REF = "existing::runtime.plugin_cache_refresh"
+_BLOCKED = "Marketplace 'fixture' is not in the allowed marketplace list"
 _CONFIGURED = "coordination-hooks@fixture"
 _PROVEN_MODULES = ("setup_adapter", "existing_install_operations", "existing_install_migrations", "setup_plugin_operations")
 _OBSERVER_MODULE = "_t4_receipt_fixture_observer"
@@ -198,6 +199,11 @@ def record_adapter_origins():
         claude.chmod(0o755)
         self.select(configured=True)
 
+    def refuse_all(self) -> None:
+        """Claude loads no copy: every row stays enabled and carries its load error."""
+        rows = json.loads(self.list_path.read_text(encoding="utf-8"))
+        self.list_path.write_text(json.dumps([{**row, "enabled": True, "errors": [_BLOCKED]} for row in rows]), encoding="utf-8")
+
     def select(self, *, configured: bool, marketplace: str = "allowed-market") -> Path:
         fixture = self.fixture
         base = fixture.home / ".claude/plugins"
@@ -210,7 +216,8 @@ def record_adapter_origins():
         if not configured:
             roots[selector] = [{"installPath": str(alternate)}]
         (base / "installed_plugins.json").write_text(json.dumps({"plugins": roots}), encoding="utf-8")
-        rows = [{"id": _CONFIGURED, "enabled": configured, "installPath": str(original)}]
+        # Claude keeps a copy it refused to load ``enabled`` and adds ``errors``.
+        rows: list[dict[str, object]] = [{"id": _CONFIGURED, "enabled": True, "installPath": str(original), **({} if configured else {"errors": [_BLOCKED]})}]
         if not configured:
             rows.append({"id": selector, "enabled": True, "installPath": str(alternate)})
         self.list_path.write_text(json.dumps(rows), encoding="utf-8")

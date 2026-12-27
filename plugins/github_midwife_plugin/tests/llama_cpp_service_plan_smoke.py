@@ -31,7 +31,7 @@ import plistlib
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NoReturn, cast
 
 import yaml
 
@@ -74,8 +74,7 @@ def _never_touches_lm_studio(helper: str) -> bool:
 
 def _check_pins(registry: llama.LlamaRegistry) -> None:
     for role in registry.roles.values():
-        _check(f"{role.name} is pinned by revision, size and SHA-256",
-               len(role.model.revision) == 40 and len(role.model.sha256) == 64 and role.model.size_bytes > 0)
+        _check(f"{role.name} is pinned by revision, size and SHA-256", len(role.model.revision) == 40 and len(role.model.sha256) == 64 and role.model.size_bytes > 0)
         _check(f"{role.name} downloads from its pinned revision", f"/resolve/{role.model.revision}/" in role.model.url)
 
 
@@ -84,18 +83,12 @@ def _check_registry() -> llama.LlamaRegistry:
     summaries, embeddings = registry.roles["summaries"], registry.roles["embeddings"]
     _check("services bind loopback only", registry.host == "127.0.0.1")
     _check_pins(registry)
-    _check("summaries serve Qwen3 8B Q4_K_M from lmstudio-community", summaries.model.filename == "Qwen3-8B-Q4_K_M.gguf"
-           and summaries.model.repository == "lmstudio-community/Qwen3-8B-GGUF")
-    _check("embeddings serve the Nomic v1.5 GGUF LM Studio serves",
-           embeddings.model.repository == "gaianet/Nomic-embed-text-v1.5-Embedding-GGUF"
-           and embeddings.model.filename == "nomic-embed-text-v1.5.f16.gguf")
+    _check("summaries serve Qwen3 8B Q4_K_M from lmstudio-community", summaries.model.filename == "Qwen3-8B-Q4_K_M.gguf" and summaries.model.repository == "lmstudio-community/Qwen3-8B-GGUF")
+    _check("embeddings serve the Nomic v1.5 GGUF LM Studio serves", embeddings.model.repository == "gaianet/Nomic-embed-text-v1.5-Embedding-GGUF" and embeddings.model.filename == "nomic-embed-text-v1.5.f16.gguf")
     _check("embeddings declare the 2048-token budget", embeddings.max_input_tokens == 2048)
-    _check("summaries disable reasoning so summaries are plain content", "--reasoning" in summaries.server_args
-           and summaries.server_args[summaries.server_args.index("--reasoning") + 1] == "off")
-    _check("the embedding batch holds a whole 2048-token input", "--ubatch-size" in embeddings.server_args
-           and embeddings.server_args[embeddings.server_args.index("--ubatch-size") + 1] == "2048")
-    _check("the summaries context matches the served slot",
-           summaries.plugin_config.get("context.model_context_tokens") == 8192)
+    _check("summaries disable reasoning so summaries are plain content", "--reasoning" in summaries.server_args and summaries.server_args[summaries.server_args.index("--reasoning") + 1] == "off")
+    _check("the embedding batch holds a whole 2048-token input", "--ubatch-size" in embeddings.server_args and embeddings.server_args[embeddings.server_args.index("--ubatch-size") + 1] == "2048")
+    _check("the summaries context matches the served slot", summaries.plugin_config.get("context.model_context_tokens") == 8192)
     _check_one_line_swap()
     return registry
 
@@ -108,9 +101,7 @@ def _check_one_line_swap() -> None:
         path = Path(raw) / "llama_cpp_models.yaml"
         path.write_text(swapped, encoding="utf-8")
         alternate = llama.load_registry(path)
-    _check("a summaries model swap is a one-line edit", len(changed) == 1
-           and alternate.roles["summaries"].model.alias == "qwen3-4b"
-           and llama.inference_settings(alternate)["model"] == "qwen3-4b", changed)
+    _check("a summaries model swap is a one-line edit", len(changed) == 1 and alternate.roles["summaries"].model.alias == "qwen3-4b" and llama.inference_settings(alternate)["model"] == "qwen3-4b", changed)
 
 
 def _check_binding(registry: llama.LlamaRegistry) -> None:
@@ -122,28 +113,19 @@ def _check_binding(registry: llama.LlamaRegistry) -> None:
         _check(f"{role.name}: the template binds llama.cpp to {role.consumed_by}", options.get("llama_cpp") == role.consumed_by, options)
     for decision, (_service, options) in table.items():
         for option, plugin in options.items():
-            _check(f"{decision}={option} enables {plugin} in the flow",
-                   condition_matches(flow["plugins"][plugin]["enabled_when"], {decision: option}))
+            _check(f"{decision}={option} enables {plugin} in the flow", condition_matches(flow["plugins"][plugin]["enabled_when"], {decision: option}))
     for role in registry.roles.values():
         activates = flow["decisions"][role.decision]["option_source"]["options"]["llama_cpp"]["activates"]
-        _check(f"the flow's llama.cpp {role.name} option activates {role.consumed_by} and the services",
-               activates["plugin_refs"] == [role.consumed_by]
-               and {"install_llama_cpp", "install_llama_cpp_services"} <= set(activates["operation_refs"]), activates)
+        _check(f"the flow's llama.cpp {role.name} option activates {role.consumed_by} and the services", activates["plugin_refs"] == [role.consumed_by] and {"install_llama_cpp", "install_llama_cpp_services"} <= set(activates["operation_refs"]), activates)
 
-    resolved = resolve_implementations(template, dict(BOTH))
+    resolved = resolve_implementations(template, cast(dict[str, str], dict(BOTH)))
     plugins = cast(list[str], resolved["plugins"])
     bindings = cast(dict[str, str], resolved["service_bindings"])
-    _check("the resolved roster carries both llama.cpp consumers",
-           {"openai_embeddings_plugin", "default_inference_plugin"} <= set(plugins), plugins)
-    _check("the resolved roster carries no Apple-native plugin",
-           not {"coreai_embeddings_plugin", "macos_inference_plugin"} & set(plugins), plugins)
-    _check("the services bind to the llama.cpp consumers",
-           bindings.get("embedding_service") == "openai_embeddings_plugin"
-           and bindings.get("inference_service") == "default_inference_plugin", bindings)
-    _check("the Apple config override leaves with its plugin",
-           "coreai_embeddings_plugin" not in cast(dict[str, object], resolved.get("plugin_config_overrides") or {}))
-    _check("the Apple template roster is unchanged by default",
-           resolve_implementations(template, {})["plugins"] == template["plugins"])
+    _check("the resolved roster carries both llama.cpp consumers", {"openai_embeddings_plugin", "default_inference_plugin"} <= set(plugins), plugins)
+    _check("the resolved roster carries no Apple-native plugin", not {"coreai_embeddings_plugin", "macos_inference_plugin"} & set(plugins), plugins)
+    _check("the services bind to the llama.cpp consumers", bindings.get("embedding_service") == "openai_embeddings_plugin" and bindings.get("inference_service") == "default_inference_plugin", bindings)
+    _check("the Apple config override leaves with its plugin", "coreai_embeddings_plugin" not in cast(dict[str, object], resolved.get("plugin_config_overrides") or {}))
+    _check("the Apple template roster is unchanged by default", resolve_implementations(template, {})["plugins"] == template["plugins"])
 
 
 def _check_rendering(registry: llama.LlamaRegistry, home: Path) -> None:
@@ -151,12 +133,9 @@ def _check_rendering(registry: llama.LlamaRegistry, home: Path) -> None:
         plist_text, helper = llama.render_service(home, registry, role, SERVER)
         plist = plistlib.loads(plist_text.encode())
         _check(f"{role.name}: host-shared label", plist["Label"] == f"local.solet.llama-server.{role.name}")
-        _check(f"{role.name}: launchd retries a failed start", plist["KeepAlive"] == {"SuccessfulExit": False}
-               and plist["RunAtLoad"] is True and plist["ThrottleInterval"] == 60)
-        _check(f"{role.name}: serves 127.0.0.1 on its port with its alias",
-               f"--host 127.0.0.1 --port {role.port} --no-webui" in helper and f"--alias {role.model.alias}" in helper)
-        _check(f"{role.name}: verifies size and SHA-256 before serving",
-               helper.index(role.model.sha256) < helper.index("exec ") and f"!= {role.model.size_bytes} ]" in helper)
+        _check(f"{role.name}: launchd retries a failed start", plist["KeepAlive"] == {"SuccessfulExit": False} and plist["RunAtLoad"] is True and plist["ThrottleInterval"] == 60)
+        _check(f"{role.name}: serves 127.0.0.1 on its port with its alias", f"--host 127.0.0.1 --port {role.port} --no-webui" in helper and f"--alias {role.model.alias}" in helper)
+        _check(f"{role.name}: verifies size and SHA-256 before serving", helper.index(role.model.sha256) < helper.index("exec ") and f"!= {role.model.size_bytes} ]" in helper)
         _check(f"{role.name}: resumes the pinned download", "--continue-at -" in helper and role.model.url in helper)
         _check(f"{role.name}: never touches LM Studio", _never_touches_lm_studio(helper))
         for reference in (
@@ -165,13 +144,11 @@ def _check_rendering(registry: llama.LlamaRegistry, home: Path) -> None:
             "--port 1234",
             ".lmstudio",
         ):
-            _check(f"{role.name}: LM Studio guard rejects {reference}",
-                   _never_touches_lm_studio(helper) and not _never_touches_lm_studio(helper + reference))
+            _check(f"{role.name}: LM Studio guard rejects {reference}", _never_touches_lm_studio(helper) and not _never_touches_lm_studio(helper + reference))
 
     role = registry.roles["summaries"]
     _plist_text, incidental_digits_helper = llama.render_service(home / "fixture1234", registry, role, SERVER)
-    _check("summaries: never touches LM Studio with incidental 1234 in its home path",
-           _never_touches_lm_studio(incidental_digits_helper))
+    _check("summaries: never touches LM Studio with incidental 1234 in its home path", _never_touches_lm_studio(incidental_digits_helper))
 
 
 def _check_service_operation(registry: llama.LlamaRegistry, root: Path) -> None:
@@ -189,9 +166,7 @@ def _check_service_operation(registry: llama.LlamaRegistry, root: Path) -> None:
     _check("apply installs both services", _status(applied) == "applied", applied)
     _check("apply loads both jobs in the GUI domain", runtime.loaded == {role.label for role in registry.roles.values()})
     for role in registry.roles.values():
-        _check(f"{role.name}: plist 0644 and helper 0700",
-               llama.plist_path(home, role).stat().st_mode & 0o777 == 0o644
-               and llama.helper_path(home, role).stat().st_mode & 0o777 == 0o700)
+        _check(f"{role.name}: plist 0644 and helper 0700", llama.plist_path(home, role).stat().st_mode & 0o777 == 0o644 and llama.helper_path(home, role).stat().st_mode & 0o777 == 0o700)
     current = llama.services_current(request(target, "setup::llama_cpp.services_current", phase="probe"), runtime)
     _check("the postcondition verifies", _status(current) == "verified", current)
 
@@ -204,27 +179,21 @@ def _check_service_operation(registry: llama.LlamaRegistry, root: Path) -> None:
     stale = llama.services_current(request(target, "setup::llama_cpp.services_current", phase="probe"), runtime)
     _check("a stale definition is not current", _status(stale) == "pending", stale)
     llama.install_services(request(target, reference, phase="apply"), runtime)
-    _check("a stale loaded job is reloaded from the reviewed definition",
-           ("/bin/launchctl", "bootout", f"gui/{os.getuid()}/local.solet.llama-server.summaries") in runtime.commands
-           and "# drift" not in helper.read_text(encoding="utf-8"))
+    _check("a stale loaded job is reloaded from the reviewed definition", ("/bin/launchctl", "bootout", f"gui/{os.getuid()}/local.solet.llama-server.summaries") in runtime.commands and "# drift" not in helper.read_text(encoding="utf-8"))
 
     only = FixtureRuntime(root / "only-home")
-    llama.install_services(request(target, reference, phase="apply", inputs={
-        "embeddings_implementation": "llama_cpp", "inference_implementation": "none"}), only)
+    llama.install_services(request(target, reference, phase="apply", inputs={"embeddings_implementation": "llama_cpp", "inference_implementation": "none"}), only)
     _check("only the selected role is installed", only.loaded == {"local.solet.llama-server.embeddings"}, only.loaded)
 
     headless = FixtureRuntime(root / "headless-home")
     headless.gui_session = False
     blocked = llama.install_services(request(target, reference, phase="apply"), headless)
-    _check("an absent GUI session stops before any write", blocked["error_kind"] == "llama_cpp_service_gui_session_required"
-           and not (root / "headless-home" / "Library").exists(), blocked)
+    _check("an absent GUI session stops before any write", blocked["error_kind"] == "llama_cpp_service_gui_session_required" and not (root / "headless-home" / "Library").exists(), blocked)
 
     missing = FixtureRuntime(root / "missing-home")
     missing.server_installed = False
-    _check("preview before llama.cpp is installed still plans the services",
-           _status(llama.install_services(request(target, reference, phase="probe"), missing)) == "pending")
-    _check("apply without llama-server blocks loud",
-           llama.install_services(request(target, reference, phase="apply"), missing)["error_kind"] == "llama_cpp_server_missing")
+    _check("preview before llama.cpp is installed still plans the services", _status(llama.install_services(request(target, reference, phase="probe"), missing)) == "pending")
+    _check("apply without llama-server blocks loud", llama.install_services(request(target, reference, phase="apply"), missing)["error_kind"] == "llama_cpp_server_missing")
 
 
 def _check_configuration(registry: llama.LlamaRegistry, root: Path) -> None:
@@ -242,21 +211,15 @@ def _check_configuration(registry: llama.LlamaRegistry, root: Path) -> None:
     applied = llama.configure_embeddings(request(target, "setup::llama_cpp.configure_embeddings", phase="apply"), runtime)
     entries = cast(list[JsonObject], json.loads(seed.read_text(encoding="utf-8"))["entries"])
     fields = {cast(str, item["field_type"]): item["value"] for item in cast(list[JsonObject], entries[-1]["entries"])}
-    _check("the openai_embeddings entry points at the loopback embeddings server",
-           _status(applied) == "applied" and entries[-1]["name"] == "openai_embeddings"
-           and fields == {"base_url": "http://127.0.0.1:18181/v1", "model": "nomic-embed-text-v1.5", "max_input_tokens": "2048"}, fields)
+    _check("the openai_embeddings entry points at the loopback embeddings server", _status(applied) == "applied" and entries[-1]["name"] == "openai_embeddings" and fields == {"base_url": "http://127.0.0.1:18181/v1", "model": "nomic-embed-text-v1.5", "max_input_tokens": "2048"}, fields)
     _check("other address-book entries are preserved", entries[0] == pgvector)
-    _check("the embeddings config then verifies", _status(llama.embedding_config_valid(
-        request(target, "setup::llama_cpp.embedding_config_valid", phase="probe"), runtime)) == "verified")
+    _check("the embeddings config then verifies", _status(llama.embedding_config_valid(request(target, "setup::llama_cpp.embedding_config_valid", phase="probe"), runtime)) == "verified")
 
     llama.configure_inference(request(target, "setup::llama_cpp.configure_inference", phase="apply"), runtime)
     config = cast(dict[str, object], json.loads(inference.read_text(encoding="utf-8")))
-    _check("default_inference_plugin points at the loopback summaries server",
-           config["base_url"] == "http://127.0.0.1:18180/v1" and config["model"] == "qwen3-8b"
-           and config["context.model_context_tokens"] == 8192, config)
+    _check("default_inference_plugin points at the loopback summaries server", config["base_url"] == "http://127.0.0.1:18180/v1" and config["model"] == "qwen3-8b" and config["context.model_context_tokens"] == 8192, config)
     _check("other inference config keys are preserved", config["temperature"] == 0.1)
-    _check("the inference config then verifies", _status(llama.inference_config_valid(
-        request(target, "setup::llama_cpp.inference_config_valid", phase="probe"), runtime)) == "verified")
+    _check("the inference config then verifies", _status(llama.inference_config_valid(request(target, "setup::llama_cpp.inference_config_valid", phase="probe"), runtime)) == "verified")
     del registry
 
 
@@ -267,20 +230,25 @@ def _hold_target(root: Path, roster: list[str]) -> Path:
     manifest.write_text(yaml.safe_dump({"profile_name": "macos-bizops", "plugins": roster}), encoding="utf-8")
     seed = target / "profile/config/plugins/default_address_book_plugin/entries.json"
     seed.parent.mkdir(parents=True, exist_ok=True)
-    seed.write_text(json.dumps({"entries": [{"name": "pgvector_service_db", "address_type": "database",
-                                             "description": "db", "tags": [], "entries": []}]}), encoding="utf-8")
+    seed.write_text(json.dumps({"entries": [{"name": "pgvector_service_db", "address_type": "database", "description": "db", "tags": [], "entries": []}]}), encoding="utf-8")
     return target
 
 
-def _refuse_launchctl(*_args: object, **_kwargs: object) -> object:
+def _refuse_launchctl(*_args: object, **_kwargs: object) -> NoReturn:
     raise AssertionError("the LaunchAgent was installed while autostart must be held")
 
 
 def _genesis_autostart(target: Path, embeddings: str | None) -> tuple[str, list[dict[str, Any]]]:
     phases: list[dict[str, Any]] = []
     status, _label = genesis._run_autostart_phase(  # pyright: ignore[reportPrivateUsage]
-        name="tahoe-fixture", clone_root=target, enabled=True, plist_dir=target / "agents", home_dir=target,
-        launchctl_run=_refuse_launchctl, phases=phases, finalize_marker=lambda _status: None,
+        name="tahoe-fixture",
+        clone_root=target,
+        enabled=True,
+        plist_dir=target / "agents",
+        home_dir=target,
+        launchctl_run=_refuse_launchctl,
+        phases=phases,
+        finalize_marker=lambda _status: None,
         embeddings_implementation=embeddings,
     )
     return status, phases
@@ -288,28 +256,21 @@ def _genesis_autostart(target: Path, embeddings: str | None) -> tuple[str, list[
 
 def _check_autostart_hold(root: Path) -> None:
     target = _hold_target(root, ["default_address_book_plugin", "openai_embeddings_plugin", "default_inference_plugin"])
-    probe = request(target, "genesis::solet.run", phase="probe", inputs={
-        **BOTH, "solet_name": "tahoe-fixture", "clone_directory": str(target),
-        "setup_profile": "macos-bizops", "autostart": "enabled"})
+    probe = request(target, "genesis::solet.run", phase="probe", inputs={**BOTH, "solet_name": "tahoe-fixture", "clone_directory": str(target), "setup_profile": "macos-bizops", "autostart": "enabled"})
     held = setup_operations._launchagent_deferral(probe, autostart=True, artifacts_valid=True)  # pyright: ignore[reportPrivateUsage]
-    _check("the genesis probe holds autostart until the llama.cpp embeddings entry exists",
-           held is not None and "openai_embeddings" in held, held)
+    _check("the genesis probe holds autostart until the llama.cpp embeddings entry exists", held is not None and "openai_embeddings" in held, held)
     status, phases = _genesis_autostart(target, "llama_cpp")
-    _check("genesis defers the first boot on the llama.cpp path",
-           status == "deferred_llama_cpp_config_pending" and phases[-1]["reason"] == "llama_cpp_config_pending", phases)
-    _check("an LM Studio roster is not held", setup_operations.autostart_deferral(target, "lm_studio") is None)
+    _check("genesis defers the first boot on the llama.cpp path", status == "deferred_embeddings_entry_pending" and phases[-1]["reason"] == "embeddings_entry_pending", phases)
+    _check("an LM Studio roster waits for its entry too", setup_operations.autostart_deferral(target, "lm_studio") is not None)
     llama.configure_embeddings(request(target, "setup::llama_cpp.configure_embeddings", phase="apply"), FixtureRuntime(root / "hold-home"))
-    _check("the written entry releases the hold",
-           setup_operations._launchagent_deferral(probe, autostart=True, artifacts_valid=True) is None)  # pyright: ignore[reportPrivateUsage]
+    _check("the written entry releases the hold", setup_operations._launchagent_deferral(probe, autostart=True, artifacts_valid=True) is None)  # pyright: ignore[reportPrivateUsage]
+    _check("any written entry releases an LM Studio roster", setup_operations.autostart_deferral(target, "lm_studio") is None)
 
     apple = _hold_target(root / "apple", ["default_address_book_plugin", "coreai_embeddings_plugin", "macos_inference_plugin"])
     expected = setup_operations.coreai_autostart_deferral(apple)
-    _check("control: a Core AI roster keeps exactly its own asset gate",
-           expected is not None and setup_operations.autostart_deferral(apple, "coreai") == expected
-           and setup_operations.autostart_deferral(apple, None) == expected, expected)
+    _check("control: a Core AI roster keeps exactly its own asset gate", expected is not None and setup_operations.autostart_deferral(apple, "coreai") == expected and setup_operations.autostart_deferral(apple, None) == expected, expected)
     status, phases = _genesis_autostart(apple, "coreai")
-    _check("control: genesis still reports the Core AI asset hold",
-           status == "deferred_coreai_asset_pending" and phases[-1]["reason"] == "coreai_asset_pending", phases)
+    _check("control: genesis still reports the Core AI asset hold", status == "deferred_coreai_asset_pending" and phases[-1]["reason"] == "coreai_asset_pending", phases)
 
 
 def main() -> int:

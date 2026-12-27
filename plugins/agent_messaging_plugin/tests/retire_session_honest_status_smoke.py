@@ -122,6 +122,7 @@ def _live_row(state: StateManagementInterface, instance: str, host: str) -> None
             label=instance,
             session_origin="registered" if host == "operator" else "spawned",
             host=host,
+            agent_runtime="claude_code",
         ),
     )
     transition_lifecycle_state(
@@ -153,12 +154,12 @@ def test_operator_host_retire_reports_the_host_was_not_stopped() -> None:
 def test_terminating_host_reports_terminated() -> None:
     state = _state()
     driver = _KillingDriver()
-    session_hosts._REGISTRY[_KILLING_HOST] = driver  # noqa: SLF001 -- test-only monkeypatch
+    session_hosts._REGISTRY[(session_hosts.AGENT_RUNTIME_CLAUDE_CODE, _KILLING_HOST)] = driver  # noqa: SLF001 -- test-only monkeypatch
     try:
         _live_row(state, "agi-kill", _KILLING_HOST)
         result = retire_session(state, agent_instance_id="agi-kill", directed_by=_WHO)
     finally:
-        session_hosts._REGISTRY.pop(_KILLING_HOST, None)  # noqa: SLF001
+        session_hosts._REGISTRY.pop((session_hosts.AGENT_RUNTIME_CLAUDE_CODE, _KILLING_HOST), None)  # noqa: SLF001
     _check(result.get("host_action") == "terminated", "a driver that ended its host reports host_action=terminated")
     _check(result.get("host_remedy") is None, "a terminated host carries no remedy")
     _check(len(driver.terminated) == 1, "the driver was asked to terminate exactly once")
@@ -250,14 +251,14 @@ def test_plugin_verb_lists_what_was_not_done() -> None:
 def test_plugin_verb_retire_after_an_earlier_teardown_lists_nothing_it_left_undone() -> None:
     """F2: a lane torn down by an earlier terminate (or the sweep) is not a false open item."""
     state = _state()
-    session_hosts._REGISTRY[_KILLING_HOST] = _KillingDriver()  # noqa: SLF001 -- test-only monkeypatch
+    session_hosts._REGISTRY[(session_hosts.AGENT_RUNTIME_CLAUDE_CODE, _KILLING_HOST)] = _KillingDriver()  # noqa: SLF001 -- test-only monkeypatch
     try:
         _live_row(state, "agi-earlier", _KILLING_HOST)
         earlier = terminate_session(state, agent_instance_id="agi-earlier", directed_by=_WHO)
         data = _retire_through_plugin(_plugin(state, _registry_with("agi-someone-else")), "agi-earlier")
         again = _retire_through_plugin(_plugin(state, _registry_with("agi-someone-else")), "agi-earlier")
     finally:
-        session_hosts._REGISTRY.pop(_KILLING_HOST, None)  # noqa: SLF001
+        session_hosts._REGISTRY.pop((session_hosts.AGENT_RUNTIME_CLAUDE_CODE, _KILLING_HOST), None)  # noqa: SLF001
     _check(earlier["host_action"] == "terminated", "setup: the earlier terminate really ended the host")
     _check(data["host_action"] == "not_attempted", "retire after a terminate reports it attempted no host action")
     _check(data["not_done"] == [], "observed-dead earlier teardown has no gaps")
@@ -281,24 +282,24 @@ def test_plugin_verb_still_reports_a_registration_left_after_an_earlier_terminat
 
 def test_plugin_verb_clean_teardown_has_nothing_left() -> None:
     state = _state()
-    session_hosts._REGISTRY[_KILLING_HOST] = _KillingDriver()  # noqa: SLF001
+    session_hosts._REGISTRY[(session_hosts.AGENT_RUNTIME_CLAUDE_CODE, _KILLING_HOST)] = _KillingDriver()  # noqa: SLF001
     try:
         _live_row(state, "agi-clean", _KILLING_HOST)
         data = _retire_through_plugin(_plugin(state, _registry_with("agi-someone-else")), "agi-clean")
     finally:
-        session_hosts._REGISTRY.pop(_KILLING_HOST, None)  # noqa: SLF001
+        session_hosts._REGISTRY.pop((session_hosts.AGENT_RUNTIME_CLAUDE_CODE, _KILLING_HOST), None)  # noqa: SLF001
     _check(data.get("not_done") == [], "a terminated host with no registration left reports not_done=[]")
     _check(data.get("peer_registration") is None, "no registration is reported when none is bound")
 
 
 def test_plugin_verb_without_a_registry_says_it_did_not_look() -> None:
     state = _state()
-    session_hosts._REGISTRY[_KILLING_HOST] = _KillingDriver()  # noqa: SLF001
+    session_hosts._REGISTRY[(session_hosts.AGENT_RUNTIME_CLAUDE_CODE, _KILLING_HOST)] = _KillingDriver()  # noqa: SLF001
     try:
         _live_row(state, "agi-noreg", _KILLING_HOST)
         data = _retire_through_plugin(_plugin(state, None), "agi-noreg")
     finally:
-        session_hosts._REGISTRY.pop(_KILLING_HOST, None)  # noqa: SLF001
+        session_hosts._REGISTRY.pop((session_hosts.AGENT_RUNTIME_CLAUDE_CODE, _KILLING_HOST), None)  # noqa: SLF001
     _check(
         isinstance(data.get("not_done"), list) and any("registration was not checked" in g for g in data["not_done"]),
         "with no peer registry the verb says it did not check the registration, rather than claiming none",
@@ -366,7 +367,7 @@ def test_collision_races() -> None:
     for field in ("last_heartbeat_at", "last_transition_at", "host_ref", "host", "lifecycle_state"):
         state = _state()
         driver = _RacingDriver(state, field)
-        session_hosts._REGISTRY[_KILLING_HOST] = driver  # noqa: SLF001
+        session_hosts._REGISTRY[(session_hosts.AGENT_RUNTIME_CLAUDE_CODE, _KILLING_HOST)] = driver  # noqa: SLF001
         try:
             _live_row(state, "agi-race", _KILLING_HOST)
             state.update_state(
@@ -386,7 +387,7 @@ def test_collision_races() -> None:
             if field != "host":
                 _check(driver.probes == 2, "stale observation discarded and freshly probed")
         finally:
-            session_hosts._REGISTRY.pop(_KILLING_HOST, None)  # noqa: SLF001
+            session_hosts._REGISTRY.pop((session_hosts.AGENT_RUNTIME_CLAUDE_CODE, _KILLING_HOST), None)  # noqa: SLF001
 
 
 class _NewIncumbentDriver(_ProbeDriver):
@@ -416,7 +417,7 @@ def test_collision_full_set() -> None:
     for add_new in (False, True):
         state = _state()
         driver = _NewIncumbentDriver(state, add_new)
-        session_hosts._REGISTRY[_KILLING_HOST] = driver  # noqa: SLF001
+        session_hosts._REGISTRY[(session_hosts.AGENT_RUNTIME_CLAUDE_CODE, _KILLING_HOST)] = driver  # noqa: SLF001
         try:
             _named_row(state, "agi-old1", "test-many")
             _named_row(state, "agi-old2", "test-many")
@@ -429,7 +430,7 @@ def test_collision_full_set() -> None:
             _check(len(driver.probed) == (3 if add_new else 2), "whole same-name set probed including new row")
             _check(driver.terminated == [], "multiple ghost repair has zero kill calls")
         finally:
-            session_hosts._REGISTRY.pop(_KILLING_HOST, None)  # noqa: SLF001
+            session_hosts._REGISTRY.pop((session_hosts.AGENT_RUNTIME_CLAUDE_CODE, _KILLING_HOST), None)  # noqa: SLF001
 
 
 def test_observed_teardown() -> None:
@@ -437,7 +438,7 @@ def test_observed_teardown() -> None:
         for checked in (False, True):
             state = _state()
             driver = _ProbeDriver(observation)
-            session_hosts._REGISTRY[_KILLING_HOST] = driver  # noqa: SLF001
+            session_hosts._REGISTRY[(session_hosts.AGENT_RUNTIME_CLAUDE_CODE, _KILLING_HOST)] = driver  # noqa: SLF001
             try:
                 _live_row(state, "agi-observed", _KILLING_HOST)
                 registry = _registry_with("agi-unrelated") if checked else None
@@ -455,7 +456,7 @@ def test_observed_teardown() -> None:
                 _check(repeat.get("teardown_complete") is expected, "repeat reobserves proof")
                 _check(len(driver.terminated) == 1, "M6 repeat makes zero additional host calls")
             finally:
-                session_hosts._REGISTRY.pop(_KILLING_HOST, None)  # noqa: SLF001
+                session_hosts._REGISTRY.pop((session_hosts.AGENT_RUNTIME_CLAUDE_CODE, _KILLING_HOST), None)  # noqa: SLF001
 
 
 def test_legacy_attempt_unknown() -> None:
@@ -480,7 +481,7 @@ def test_dead_name_repair() -> None:
     for observation in ("dead", "alive", "unknown"):
         state = _state()
         driver = _ProbeDriver(observation)
-        session_hosts._REGISTRY[_KILLING_HOST] = driver  # noqa: SLF001
+        session_hosts._REGISTRY[(session_hosts.AGENT_RUNTIME_CLAUDE_CODE, _KILLING_HOST)] = driver  # noqa: SLF001
         try:
             _live_row(state, "agi-incumbent", _KILLING_HOST)
             state.update_state(
@@ -498,7 +499,7 @@ def test_dead_name_repair() -> None:
             _check(current == (LIFECYCLE_TERMINATED if observation == "dead" else LIFECYCLE_LIVE), "only dead transitions")
             _check(driver.terminated == [], "collision repair never terminates a host")
         finally:
-            session_hosts._REGISTRY.pop(_KILLING_HOST, None)  # noqa: SLF001
+            session_hosts._REGISTRY.pop((session_hosts.AGENT_RUNTIME_CLAUDE_CODE, _KILLING_HOST), None)  # noqa: SLF001
 
 
 # Built from parts so a text search for the deleted name finds only live references.
@@ -574,7 +575,7 @@ def _pid_alive(pid: int) -> bool:
 
 def _tmux_row(state: StateManagementInterface, instance: str, host_ref: str) -> None:
     """A spawned tmux lane that reported its own end (finished): the self-end path, with no host stop."""
-    insert_managed_session(state, ManagedSessionSpec(agent_instance_id=instance, label=instance, session_origin="spawned", host="tmux"))
+    insert_managed_session(state, ManagedSessionSpec(agent_instance_id=instance, label=instance, session_origin="spawned", host="tmux", agent_runtime="claude_code"))
     transition_lifecycle_state(state, agent_instance_id=instance, from_state=LIFECYCLE_SPAWNING, to_state=LIFECYCLE_LIVE, directed_by=_WHO)
     state.update_state(
         AGENT_ROLE_BINDING_NAMESPACE,

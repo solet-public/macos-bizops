@@ -1,0 +1,2 @@
+# prb_a64e64dd (chg_1b2ecbfe): the router holds its descriptor budget past 256. Runs offline; no launchctl or systemd.
+plugins/macos_self_deployment_plugin/tests/blue_green_router/descriptor_headroom_smoke.py

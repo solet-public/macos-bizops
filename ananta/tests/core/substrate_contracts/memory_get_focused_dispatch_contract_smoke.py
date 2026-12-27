@@ -4,7 +4,7 @@
 Background: ``service_interface::memory_service::get_focused`` was dead on
 arrival over ``process_call`` since registration — the implementation chain
 returned ``list[dict]`` while the service-interface dispatch contract
-(``ActionProcessor._execute_standard_service_method``) rejects any non-dict
+(``ServiceCalls.execute_standard_service_method``) rejects any non-dict
 return with ``FrameworkError: Service method '<provider>.<name>' must return
 dict``. The fix wraps the verb's return as the platform-standard envelope
 ``{"memories": [...], "count": N}`` (the same shape ``recall`` uses) across
@@ -15,7 +15,7 @@ consumer. The REL-11 Part-2 sweep found exactly one more same-class defect —
 with the GTE-07 gate's R1 collision fail-closed classifier rule (case K).
 
 This smoke pins both fixes through the SAME act-time contract that killed
-the verbs, at the real entrypoint (``_execute_service_interface_action``),
+the verbs, at the real entrypoint (``execute_service_interface_action``),
 with the REAL registry entries built from the decorator metadata — not a
 curated subset.
 
@@ -26,7 +26,7 @@ Cases:
      interface method (backend stand-in at the plugin's internal
      ``_backend`` seam) returns the envelope. Reverting the wrap = red.
   C. get_focused act-time dispatch pin through the REAL
-     ``_execute_service_interface_action`` (pre-fix list shape raised
+     ``execute_service_interface_action`` (pre-fix list shape raised
      ``FrameworkError`` right here — red-first proven by revert).
   D. Negative control: a bare-list return through the same entrypoint
      raises ``FrameworkError`` — the pinned contract check is live.
@@ -38,7 +38,7 @@ Cases:
      reverting the plugin wrap).
   H. get_recent_memory_structured act-time dispatch pin through the REAL
      entrypoint — including the declared-parameter path (``session_id`` is
-     schema-declared, so ``_filter_and_inject_arguments`` injects it).
+     schema-declared, so ``filter_and_inject_arguments`` injects it).
   I. Negative control for the structured verb: bare-list return raises
      ``FrameworkError`` through the same entrypoint.
   J. Consumer-seam pin: ``context_attachments.fetch_recent_memory_records``
@@ -69,7 +69,7 @@ sys.path.insert(0, str(_REPO_ROOT / "plugins" / "actr_memory_plugin" / "src"))
 
 from actr_memory_plugin.plugin import ACTRMemoryPlugin  # noqa: E402
 from ananta.core.actions.action_processor import ActionProcessor  # noqa: E402
-from ananta.core.actions.action_queue_poller import QueuedAction  # noqa: E402
+from ananta.core.actions.action_queue_types import QueuedAction  # noqa: E402
 from ananta.core.plans.advancement import has_focused_plan  # noqa: E402
 from ananta.core.plugins.plugin_manager import PluginManager  # noqa: E402
 from ananta.core.prompts.context import ACTIVE_PLAN_MARKER  # noqa: E402
@@ -124,13 +124,16 @@ _EVENT_ROWS: list[dict[str, Any]] = [
 ]
 
 
-class _StandInBackend:
-    """Stand-in at the plugin's internal ``_backend`` seam (list-returning,
-    like the real ``ACTRMemoryBackend`` methods, session-scoped per JOS-02)."""
+class _StandInFocus:
+    """Return list-shaped focus rows, as the real focus component does."""
 
     def get_focused(self, *, session_id: str) -> list[dict[str, Any]]:
         del session_id
         return list(_BACKEND_RECORDS)
+
+
+class _StandInSessionEvents:
+    """Return list-shaped session events, as the real events component does."""
 
     def get_recent_memory_structured(
         self,
@@ -141,6 +144,14 @@ class _StandInBackend:
     ) -> list[dict[str, Any]]:
         del session_id, max_events, max_age_hours, namespace_filter
         return list(_EVENT_ROWS)
+
+
+class _StandInBackend:
+    """Provide the components used at the plugin's backend seam."""
+
+    def __init__(self) -> None:
+        self.focus = _StandInFocus()
+        self.session_events = _StandInSessionEvents()
 
 
 def _real_plugin_with_standin_backend() -> ACTRMemoryPlugin:
@@ -355,7 +366,7 @@ def _pin_act_time_dispatch(checker: Checker) -> None:
         _wrapper_shaped_service(_real_plugin_with_standin_backend()),
     )
     try:
-        result = processor._execute_service_interface_action(  # noqa: SLF001
+        result = processor.service_calls.execute_service_interface_action(  # noqa: SLF001
             _PROVIDER,
             _VERB,
             {},
@@ -367,14 +378,14 @@ def _pin_act_time_dispatch(checker: Checker) -> None:
     else:
         checker.check(
             result.get("memories") == _BACKEND_RECORDS and result.get("count") == len(_BACKEND_RECORDS),
-            "C1: _execute_service_interface_action returns the envelope (pre-fix list shape raised FrameworkError here)",
+            "C1: execute_service_interface_action returns the envelope (pre-fix list shape raised FrameworkError here)",
         )
 
     processor_h = _real_action_processor(
         _wrapper_shaped_service(_real_plugin_with_standin_backend()),
     )
     try:
-        result_h = processor_h._execute_service_interface_action(  # noqa: SLF001
+        result_h = processor_h.service_calls.execute_service_interface_action(  # noqa: SLF001
             _PROVIDER,
             _STRUCTURED_VERB,
             {"max_events": 5},
@@ -385,7 +396,7 @@ def _pin_act_time_dispatch(checker: Checker) -> None:
     else:
         checker.check(
             result_h.get("events") == _EVENT_ROWS and result_h.get("count") == len(_EVENT_ROWS),
-            "H1: _execute_service_interface_action returns the envelope through the declared-parameter path (pre-fix list shape raised here)",
+            "H1: execute_service_interface_action returns the envelope through the declared-parameter path (pre-fix list shape raised here)",
         )
 
 
@@ -395,7 +406,7 @@ def _pin_negative_controls(checker: Checker) -> None:
     checker.expect_raises(
         FrameworkError,
         "D1: bare-list return raises FrameworkError('must return dict') through the SAME entrypoint",
-        lambda: broken._execute_service_interface_action(  # noqa: SLF001
+        lambda: broken.service_calls.execute_service_interface_action(  # noqa: SLF001
             _PROVIDER,
             _VERB,
             {},
@@ -407,7 +418,7 @@ def _pin_negative_controls(checker: Checker) -> None:
     checker.expect_raises(
         FrameworkError,
         "I1: bare-list get_recent_memory_structured raises FrameworkError through the SAME entrypoint",
-        lambda: broken_i._execute_service_interface_action(  # noqa: SLF001
+        lambda: broken_i.service_calls.execute_service_interface_action(  # noqa: SLF001
             _PROVIDER,
             _STRUCTURED_VERB,
             {},

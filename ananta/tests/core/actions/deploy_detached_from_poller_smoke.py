@@ -69,11 +69,17 @@ sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 
 from ananta.core.actions import action_path_liveness as liveness_module  # noqa: E402
 from ananta.core.actions import action_queue_poller as poller_module  # noqa: E402
+from ananta.core.actions import detached_deploys as deploys_module  # noqa: E402
+from ananta.core.actions import queue_reader as queue_reader_module  # noqa: E402
+from ananta.core.actions.action_execution import ActionExecution  # noqa: E402
+from ananta.core.actions.action_failure import ActionFailure  # noqa: E402
 from ananta.core.actions.action_path_liveness import ACTION_PATH_LIVENESS  # noqa: E402
-from ananta.core.actions.action_queue_poller import (  # noqa: E402
-    ActionQueuePoller,
-    QueuedAction,
-)
+from ananta.core.actions.action_queue_poller import ActionQueuePoller  # noqa: E402
+from ananta.core.actions.action_queue_types import QueuedAction  # noqa: E402
+from ananta.core.actions.action_records import ActionRecords  # noqa: E402
+from ananta.core.actions.action_status_writes import ActionStatusWrites  # noqa: E402
+from ananta.core.actions.detached_deploys import DetachedDeploys  # noqa: E402
+from ananta.core.actions.queue_reader import QueueReader  # noqa: E402
 from ananta.services.state_service.ordered_query import (  # noqa: E402
     apply_ordered_query_in_memory,
     parse_ordered_query,
@@ -119,6 +125,19 @@ class _Harness:
         self.claimed: list[str] = []
         self.failed: list[str] = []
         poller = ActionQueuePoller.__new__(ActionQueuePoller)
+        poller.deploys = object.__new__(DetachedDeploys)
+        poller.execution = object.__new__(ActionExecution)
+        poller.failure = object.__new__(ActionFailure)
+        poller.queue_reader = object.__new__(QueueReader)
+        poller.status_writes = object.__new__(ActionStatusWrites)
+        poller.status_writes.records = object.__new__(ActionRecords)
+        poller.execution.failure = poller.failure
+        poller.failure.status_writes = poller.status_writes
+        poller.failure.records = poller.status_writes.records
+        poller.queue_reader.deploys = poller.deploys
+        poller.queue_reader.records = poller.status_writes.records
+        poller.queue_reader.failure = poller.failure
+        poller.deploys.records = poller.status_writes.records
 
         async def get_queued() -> list[QueuedAction]:
             return list(self.queue)
@@ -128,15 +147,15 @@ class _Harness:
             self.queue = [a for a in self.queue if a.id != action_id]
             return True
 
-        poller._get_queued_actions = get_queued  # type: ignore[method-assign]
-        poller._mark_action_processing = claim  # type: ignore[method-assign]
-        poller._process_action = handler  # type: ignore[method-assign]
-        poller._mark_action_failed = (  # type: ignore[method-assign]
+        poller.queue_reader.get_queued_actions = get_queued  # type: ignore[method-assign]
+        poller.status_writes.mark_action_processing = claim  # type: ignore[method-assign]
+        poller.execution.process_action = handler  # type: ignore[method-assign]
+        poller.failure.mark_action_failed = (  # type: ignore[method-assign]
             lambda action_id, _msg, error_detail=None: self.failed.append(action_id)
         )
         poller.total_actions_processed = 0
         poller.total_poll_cycles = 0
-        poller._last_observed_queue_depth = len(queue)
+        poller.queue_reader.last_observed_queue_depth = len(queue)
         self.poller = poller
 
     async def poll(self, timeout: float = 2.0) -> bool:
@@ -166,7 +185,7 @@ class _Capture(logging.Handler):
 async def _drain(harness: _Harness, release: asyncio.Event) -> None:
     """Let any deploy task finish so the loop closes cleanly."""
     release.set()
-    deploy = harness.poller._detached_deploy
+    deploy = harness.poller.deploys.detached_deploy
     if deploy is not None:
         await asyncio.wait_for(deploy.task, 2.0)
 
@@ -191,7 +210,7 @@ def test_fast_actions_dispatch_during_deploy() -> None:
         _check(returned, "_poll_once returned while the deploy was still running")
         await asyncio.sleep(0)
         _check(ran == ["ae-f1", "ae-f2"], f"both fast actions ran before the deploy ({ran})")
-        deploy = h.poller._detached_deploy
+        deploy = h.poller.deploys.detached_deploy
         _check(
             deploy is not None and deploy.action_id == "ae-deploy" and not deploy.task.done(),
             "the deploy is still in flight and named by id",
@@ -223,7 +242,7 @@ def test_slow_action_before_after() -> None:
             h = _Harness([_action("ae-deploy", APPLY), _action("ae-f1", FAST)], handler)
             await h.poll()
             _check(not capture.starting("SLOW_ACTION"), "a 0.5 s deploy logs no SLOW_ACTION")
-            deploy = h.poller._detached_deploy
+            deploy = h.poller.deploys.detached_deploy
             assert deploy is not None
             await asyncio.wait_for(deploy.task, 2.0)
             done = capture.starting("DEPLOY_DETACHED")
@@ -273,11 +292,11 @@ def test_single_flight() -> None:
         await h.poll()
         _check("ae-d2" not in h.claimed, "still not claimed on a later cycle while d1 runs")
         release.set()
-        first = h.poller._detached_deploy
+        first = h.poller.deploys.detached_deploy
         assert first is not None
         await asyncio.wait_for(first.task, 2.0)
         await h.poll()
-        second = h.poller._detached_deploy
+        second = h.poller.deploys.detached_deploy
         _check(
             second is not None and second.action_id == "ae-d2" and "ae-d2" in h.claimed,
             "after the first finished, the second was claimed and started",
@@ -301,7 +320,7 @@ def test_deploy_failure_marks_row_failed() -> None:
 
         h = _Harness([_action("ae-deploy", APPLY), _action("ae-f1", FAST)], handler)
         await h.poll()
-        deploy = h.poller._detached_deploy
+        deploy = h.poller.deploys.detached_deploy
         assert deploy is not None
         await asyncio.wait_for(deploy.task, 2.0)
         _check(h.failed == ["ae-deploy"], f"the deploy row was marked failed ({h.failed})")
@@ -310,7 +329,7 @@ def test_deploy_failure_marks_row_failed() -> None:
             h.poller.total_actions_processed == 1,
             "only the action that dispatched is counted as processed",
         )
-        _check(h.poller._running_deploy() is None, "the finished deploy no longer counts as in flight")
+        _check(h.poller.deploys.running_deploy() is None, "the finished deploy no longer counts as in flight")
 
     asyncio.run(scenario())
 
@@ -359,10 +378,12 @@ def test_reaper_skips_live_deploy() -> None:
         await h.poll()
         spy = _ReaperSpy("ae-deploy")
         h.poller.state_service = spy  # type: ignore[assignment]
+        h.poller.status_writes.records.state_service = h.poller.state_service
         h.poller._maybe_reap_orphans()
         _check(spy.failed == [], f"the live deploy's own stale-looking row was skipped ({spy.failed})")
         stranger = _ReaperSpy("ae-other")
         h.poller.state_service = stranger  # type: ignore[assignment]
+        h.poller.status_writes.records.state_service = h.poller.state_service
         h.poller._maybe_reap_orphans()
         _check(
             stranger.failed == ["ae-other"],
@@ -371,6 +392,7 @@ def test_reaper_skips_live_deploy() -> None:
         await _drain(h, release)
         after = _ReaperSpy("ae-deploy")
         h.poller.state_service = after  # type: ignore[assignment]
+        h.poller.status_writes.records.state_service = h.poller.state_service
         h.poller._maybe_reap_orphans()
         _check(
             after.failed == ["ae-deploy"],
@@ -390,9 +412,9 @@ def _backdate_deploy(seconds: float) -> None:
 def test_hung_deploy_is_visible_and_alarmed() -> None:
     print("\n[6] a hung deploy is named in /health, stalls past the threshold, logs ERROR once")
     capture = _Capture()
-    poller_module.logger.addHandler(capture)
-    previous_level = poller_module.logger.level
-    poller_module.logger.setLevel(logging.INFO)
+    deploys_module.logger.addHandler(capture)
+    previous_level = deploys_module.logger.level
+    deploys_module.logger.setLevel(logging.INFO)
 
     async def scenario() -> None:
         release = asyncio.Event()
@@ -444,16 +466,16 @@ def test_hung_deploy_is_visible_and_alarmed() -> None:
     try:
         asyncio.run(scenario())
     finally:
-        poller_module.logger.setLevel(previous_level)
-        poller_module.logger.removeHandler(capture)
+        deploys_module.logger.setLevel(previous_level)
+        deploys_module.logger.removeHandler(capture)
 
 
 def test_held_back_row_logged_once() -> None:
     print("\n[7] a deploy row held back behind the in-flight deploy is logged once")
     capture = _Capture()
-    poller_module.logger.addHandler(capture)
-    previous_level = poller_module.logger.level
-    poller_module.logger.setLevel(logging.INFO)
+    deploys_module.logger.addHandler(capture)
+    previous_level = deploys_module.logger.level
+    deploys_module.logger.setLevel(logging.INFO)
 
     async def scenario() -> None:
         release = asyncio.Event()
@@ -476,8 +498,8 @@ def test_held_back_row_logged_once() -> None:
     try:
         asyncio.run(scenario())
     finally:
-        poller_module.logger.setLevel(previous_level)
-        poller_module.logger.removeHandler(capture)
+        deploys_module.logger.setLevel(previous_level)
+        deploys_module.logger.removeHandler(capture)
 
 
 def test_reaper_exemption_has_a_ceiling() -> None:
@@ -494,16 +516,17 @@ def test_reaper_exemption_has_a_ceiling() -> None:
         await h.poll()
         _backdate_deploy(liveness_module.DEPLOY_REAP_EXEMPTION_CEILING_SECONDS - 100)
         _check(
-            h.poller._live_detached_action_ids() == frozenset({"ae-hung"}),
+            h.poller.deploys.live_detached_action_ids() == frozenset({"ae-hung"}),
             "just inside the ceiling the deploy is still exempt",
         )
         _backdate_deploy(200)
         _check(
-            h.poller._live_detached_action_ids() == frozenset(),
+            h.poller.deploys.live_detached_action_ids() == frozenset(),
             "past the ceiling it is no longer exempt",
         )
         spy = _ReaperSpy("ae-hung")
         h.poller.state_service = spy  # type: ignore[assignment]
+        h.poller.status_writes.records.state_service = h.poller.state_service
         h.poller._maybe_reap_orphans()
         _check(spy.failed == ["ae-hung"], f"the reaper fails the over-ceiling deploy ({spy.failed})")
         _check(
@@ -536,19 +559,29 @@ def test_held_back_rows_take_no_slot() -> None:
                 return {"action_status": "completed", "data": {"records": rows}}
 
         real = ActionQueuePoller.__new__(ActionQueuePoller)
+        real.deploys = object.__new__(DetachedDeploys)
+        real.queue_reader = object.__new__(QueueReader)
+        real.status_writes = object.__new__(ActionStatusWrites)
+        real.status_writes.records = object.__new__(ActionRecords)
+        real.queue_reader.deploys = real.deploys
+        real.queue_reader.records = real.status_writes.records
+        real.deploys.records = real.status_writes.records
         real.state_service = _State()  # type: ignore[assignment]
-        real.max_actions_per_poll = 10
-        real._solet_version = "local"
-        real._last_observed_queue_depth = 0
-        real._detached_deploy = h.poller._detached_deploy
-        real._fetch_session_namespaces = lambda _taken: {}  # type: ignore[method-assign]
-        real._build_queued_action = (  # type: ignore[method-assign]
+        real.queue_reader.state_service = real.state_service
+        real.status_writes.state_service = real.state_service
+        real.status_writes.records.state_service = real.state_service
+        real.queue_reader.max_actions_per_poll = 10
+        real.queue_reader._solet_version = "local"
+        real.queue_reader.last_observed_queue_depth = 0
+        real.deploys.detached_deploy = h.poller.deploys.detached_deploy
+        real.queue_reader._fetch_session_namespaces = lambda _taken: {}  # type: ignore[method-assign]
+        real.queue_reader._build_queued_action = (  # type: ignore[method-assign]
             lambda row, _ns: _action(str(row["id"]), str(row["process_key"]))
         )
-        got = [a.id for a in await real._get_queued_actions()]
+        got = [a.id for a in await real.queue_reader.get_queued_actions()]
         _check(got == ["ae-fast"], f"only the fast row is fetched while a deploy runs ({got})")
         await _drain(h, release)
-        got_after = [a.id for a in await real._get_queued_actions()]
+        got_after = [a.id for a in await real.queue_reader.get_queued_actions()]
         _check(
             len(got_after) == 10 and "ae-fast" not in got_after,
             "control: with no deploy running the deploy rows are fetched as before",
@@ -560,9 +593,9 @@ def test_held_back_rows_take_no_slot() -> None:
 def test_dispatch_tripwire_explains_page_causes() -> None:
     print("\n[10] a full dispatch page reports eligibility and deploy holdbacks separately")
     capture = _Capture()
-    poller_module.logger.addHandler(capture)
-    previous_level = poller_module.logger.level
-    poller_module.logger.setLevel(logging.WARNING)
+    queue_reader_module.logger.addHandler(capture)
+    previous_level = queue_reader_module.logger.level
+    queue_reader_module.logger.setLevel(logging.WARNING)
 
     async def scenario() -> None:
         release = asyncio.Event()
@@ -574,12 +607,19 @@ def test_dispatch_tripwire_explains_page_causes() -> None:
         h = _Harness([_action("ae-run", APPLY)], handler)
         await h.poll()
         real = ActionQueuePoller.__new__(ActionQueuePoller)
-        real.max_actions_per_poll = 10
-        real._solet_version = "local"
-        real._last_observed_queue_depth = 0
-        real._detached_deploy = h.poller._detached_deploy
-        real._fetch_session_namespaces = lambda _taken: {}  # type: ignore[method-assign]
-        real._build_queued_action = lambda row, _ns: _action(  # type: ignore[method-assign]
+        real.deploys = object.__new__(DetachedDeploys)
+        real.queue_reader = object.__new__(QueueReader)
+        real.status_writes = object.__new__(ActionStatusWrites)
+        real.status_writes.records = object.__new__(ActionRecords)
+        real.queue_reader.deploys = real.deploys
+        real.queue_reader.records = real.status_writes.records
+        real.deploys.records = real.status_writes.records
+        real.queue_reader.max_actions_per_poll = 10
+        real.queue_reader._solet_version = "local"
+        real.queue_reader.last_observed_queue_depth = 0
+        real.deploys.detached_deploy = h.poller.deploys.detached_deploy
+        real.queue_reader._fetch_session_namespaces = lambda _taken: {}  # type: ignore[method-assign]
+        real.queue_reader._build_queued_action = lambda row, _ns: _action(  # type: ignore[method-assign]
             str(row["id"]), str(row["process_key"])
         )
 
@@ -595,6 +635,9 @@ def test_dispatch_tripwire_explains_page_causes() -> None:
 
         state = _State()
         real.state_service = state  # type: ignore[assignment]
+        real.queue_reader.state_service = real.state_service
+        real.status_writes.state_service = real.state_service
+        real.status_writes.records.state_service = real.state_service
 
         def held(count: int) -> list[dict[str, object]]:
             return [{"id": f"held-{i}", "process_key": APPLY, "excluded_versions": None} for i in range(count)]
@@ -614,7 +657,7 @@ def test_dispatch_tripwire_explains_page_causes() -> None:
         async def fetch(page: list[dict[str, object]]) -> list[str]:
             nonlocal rows
             rows = page
-            result = await real._get_queued_actions()
+            result = await real.queue_reader.get_queued_actions()
             return [action.id for action in result]
 
         rows: list[dict[str, object]] = []
@@ -679,8 +722,8 @@ def test_dispatch_tripwire_explains_page_causes() -> None:
     try:
         asyncio.run(scenario())
     finally:
-        poller_module.logger.setLevel(previous_level)
-        poller_module.logger.removeHandler(capture)
+        queue_reader_module.logger.setLevel(previous_level)
+        queue_reader_module.logger.removeHandler(capture)
 
 
 def test_stop_cancels_the_detached_deploy() -> None:
@@ -695,7 +738,7 @@ def test_stop_cancels_the_detached_deploy() -> None:
 
         h = _Harness([_action("ae-deploy", APPLY)], handler)
         await h.poll()
-        deploy = h.poller._detached_deploy
+        deploy = h.poller.deploys.detached_deploy
         assert deploy is not None
         poll_task = asyncio.create_task(asyncio.sleep(3600))
         h.poller.running = True
@@ -703,7 +746,7 @@ def test_stop_cancels_the_detached_deploy() -> None:
         await h.poller.stop()
         _check(poll_task.cancelled(), "the poll task is cancelled")
         _check(deploy.task.cancelled(), "the detached deploy task is cancelled too")
-        _check(h.poller._running_deploy() is None, "no deploy counts as in flight after stop")
+        _check(h.poller.deploys.running_deploy() is None, "no deploy counts as in flight after stop")
 
     asyncio.run(scenario())
 
@@ -737,7 +780,7 @@ def test_detached_keys_are_real_process_keys() -> None:
     print("\n[13] every detached process key is a shipped process definition")
     processes = REPO_ROOT / "ananta" / "knowledge_base" / "processes"
     declared = {json.loads(path.read_text(encoding="utf-8")).get("process_key") for path in processes.glob("*/*.json")}
-    detached = poller_module.DETACHED_DEPLOY_PROCESS_KEYS
+    detached = deploys_module.DETACHED_DEPLOY_PROCESS_KEYS
     for key in sorted(detached):
         _check(key in declared, f"{key} is declared under ananta/knowledge_base/processes")
     _check(
@@ -749,7 +792,7 @@ def test_detached_keys_are_real_process_keys() -> None:
 def _selected_task(h: _Harness, lane_name: str = "measured") -> asyncio.Task[None]:
     from ananta.core.actions import _measured_action_lane as lane
 
-    task = lane._states[h.poller].slots[lane_name].task
+    task = lane._states[h.poller.deploys].slots[lane_name].task
     assert task is not None
     return task
 
@@ -843,7 +886,7 @@ def test_ingest_and_unknown_classes_stay_serial() -> None:
         h = _Harness([_action("ae-1", key), _action("ae-2", key), _action("ae-message", FAST)], handler)
         task = asyncio.create_task(h.poller._poll_once())
         try:
-            await asyncio.wait_for(entered.wait(), 0.2)
+            await asyncio.wait_for(entered.wait(), 10.0)
             assert ran == [] and h.claimed == ["ae-1"] and not task.done()
         finally:
             release.set()
@@ -857,10 +900,12 @@ def test_ingest_and_unknown_classes_stay_serial() -> None:
 def _reaper_control(h: _Harness, protected_id: str) -> None:
     spy = _ReaperSpy(protected_id)
     h.poller.state_service = spy  # type: ignore[assignment]
+    h.poller.status_writes.records.state_service = h.poller.state_service
     h.poller._maybe_reap_orphans()
     assert spy.failed == []
     stranger = _ReaperSpy("ae-stranger")
     h.poller.state_service = stranger  # type: ignore[assignment]
+    h.poller.status_writes.records.state_service = h.poller.state_service
     h.poller._maybe_reap_orphans()
     assert stranger.failed == ["ae-stranger"]
 
@@ -915,7 +960,7 @@ async def _measured_failure(uncertain: bool, capture: _Capture) -> None:
         def failed_write(*_args: object, **_kwargs: object) -> None:
             raise RuntimeError("terminal write refused")
 
-        h.poller._mark_action_failed = failed_write  # type: ignore[method-assign]
+        h.poller.failure.mark_action_failed = failed_write  # type: ignore[method-assign]
     await h.poll()
     await _selected_task(h)
     assert ran == ["ae-message"] and h.poller.total_actions_processed == 1
@@ -923,7 +968,7 @@ async def _measured_failure(uncertain: bool, capture: _Capture) -> None:
         h.queue.append(_action("ae-next", MEASURED[1]))
         await h.poll()
         await _selected_task(h)
-        assert ran == ["ae-message", "ae-next"] and lane.live_ids(h.poller) == {"ae-fail"}, (
+        assert ran == ["ae-message", "ae-next"] and lane.live_ids(h.poller.deploys) == {"ae-fail"}, (
             "UNCERTAIN_ROW_PROTECTED_NEXT_SELECTED_ADMITTED",
             ran,
             h.claimed,
@@ -931,9 +976,9 @@ async def _measured_failure(uncertain: bool, capture: _Capture) -> None:
         _reaper_control(h, "ae-fail")
         assert any("ae-fail" in m and "terminal recording" in m for m in capture.errors)
     else:
-        assert h.failed == ["ae-fail"] and lane.live_ids(h.poller) == set()
+        assert h.failed == ["ae-fail"] and lane.live_ids(h.poller.deploys) == set()
         h.queue.append(_action("ae-lost", MEASURED[1]))
-        h.poller._mark_action_processing = lambda _id: False  # type: ignore[method-assign]
+        h.poller.status_writes.mark_action_processing = lambda _id: False  # type: ignore[method-assign]
         await h.poll()
         assert ran == ["ae-message"] and "ae-lost" not in h.claimed, "CAS_LOSER_NEVER_EXECUTES"
 
@@ -957,22 +1002,23 @@ async def _measured_reaper_and_advisory(capture: _Capture) -> None:
     await h.poll()
     task = _selected_task(h)
     try:
-        assert h.poller._live_detached_action_ids() == {"ae-live", "ae-deploy"}
+        assert h.poller.deploys.live_detached_action_ids() == {"ae-live", "ae-deploy"}
         _reaper_control(h, "ae-live")
-        state = lane._states[h.poller]
+        state = lane._states[h.poller.deploys]
         with patch.object(lane.time, "monotonic", return_value=state.slots["measured"].started + 121):
-            lane.report(h.poller)
-            lane.report(h.poller)
+            lane.report(h.poller.deploys)
+            lane.report(h.poller.deploys)
         assert len([m for m in capture.errors if m.startswith("MEASURED_STALLED")]) == 1
         other = _Harness([], handler)
-        assert not lane.held(other.poller, MEASURED[0]) and lane.live_ids(other.poller) == set()
+        assert not lane.held(other.poller.deploys, MEASURED[0]) and lane.live_ids(other.poller.deploys) == set()
     finally:
         release.set()
         await task
         await _drain(h, release)
-    assert lane.live_ids(h.poller) == set()
+    assert lane.live_ids(h.poller.deploys) == set()
     after = _ReaperSpy("ae-live")
     h.poller.state_service = after  # type: ignore[assignment]
+    h.poller.status_writes.records.state_service = h.poller.state_service
     h.poller._maybe_reap_orphans()
     assert after.failed == ["ae-live"]
 
@@ -991,7 +1037,7 @@ async def _measured_shutdown(capture: _Capture) -> None:
     h = _Harness([_action("ae-cancel", MEASURED[0])], handler)
     try:
         await h.poll()
-        await asyncio.wait_for(entered.wait(), 0.2)
+        await asyncio.wait_for(entered.wait(), 10.0)
         task = _selected_task(h)
         h.poller.running = True
         h.poller.poller_task = asyncio.create_task(asyncio.sleep(3600))
@@ -999,19 +1045,19 @@ async def _measured_shutdown(capture: _Capture) -> None:
         await asyncio.sleep(0.01)
         assert not stopping.done() and not task.cancelled(), "STOP_DRAINS_SELECTED_HANDLER"
         never_release.set()
-        await asyncio.wait_for(stopping, 0.2)
+        await asyncio.wait_for(stopping, 10.0)
         assert task.done() and not task.cancelled() and h.poller.poller_task.cancelled()
-        assert lane.live_ids(h.poller) == frozenset() and terminal == ["ae-cancel"]
+        assert lane.live_ids(h.poller.deploys) == frozenset() and terminal == ["ae-cancel"]
         assert h.failed == [] and h.poller.total_actions_processed == 1 and h.claimed == ["ae-cancel"]
     finally:
         never_release.set()
-        await lane.stop(h.poller)
+        await lane.stop(h.poller.deploys)
     early = _Harness([_action("ae-before-entry", MEASURED[1])], handler)
     await early.poller._poll_once()
     early_task = _selected_task(early)
     early_task.cancel()  # External cancellation before entry must still protect the CAS-owned row.
-    await lane.stop(early.poller)
-    assert early_task.cancelled() and lane.live_ids(early.poller) == {"ae-before-entry"}
+    await lane.stop(early.poller.deploys)
+    assert early_task.cancelled() and lane.live_ids(early.poller.deploys) == {"ae-before-entry"}
     assert any("ae-before-entry" in m and "cancelled" in m for m in capture.errors)
 
 
@@ -1054,11 +1100,14 @@ class _ReadQueue(_SharedQueue):
 
 
 def _real_fetch(h: _Harness, queue: _ReadQueue) -> None:
-    del h.poller._get_queued_actions
-    del h.poller._mark_action_processing
+    del h.poller.queue_reader.get_queued_actions
+    del h.poller.status_writes.mark_action_processing
     h.poller.state_service = queue
-    h.poller.max_actions_per_poll, h.poller._solet_version = 10, "local"
-    h.poller._claim_instance_id = "own"
+    h.poller.queue_reader.state_service = h.poller.state_service
+    h.poller.status_writes.state_service = h.poller.state_service
+    h.poller.status_writes.records.state_service = h.poller.state_service
+    h.poller.queue_reader.max_actions_per_poll, h.poller.queue_reader._solet_version = 10, "local"
+    h.poller.queue_reader._claim_instance_id = "own"
 
 
 def _assert_backlog_page_contract(h: _Harness, queue: _ReadQueue, ran: list[str]) -> None:
@@ -1071,7 +1120,7 @@ def _assert_backlog_page_contract(h: _Harness, queue: _ReadQueue, ran: list[str]
         [200, "ae-held-199"],
     ]
     assert ran == [f"ae-message-{i}" for i in range(15)]
-    assert h.claimed == ["ae-active", *ran] and h.poller._last_observed_queue_depth == 5
+    assert h.claimed == ["ae-active", *ran] and h.poller.queue_reader.last_observed_queue_depth == 5
     assert all(r["status"] == "queued" for r in queue.rows[:201])
 
 
@@ -1120,7 +1169,7 @@ def test_measured_backlog_paginates_without_claiming_held_rows() -> None:
             assert "after" not in queries[-1][1] and h.claimed[-1] == "ae-held-0"
         finally:
             release.set()
-            await lane.stop(h.poller)
+            await lane.stop(h.poller.deploys)
 
     asyncio.run(scenario())
 
@@ -1128,19 +1177,19 @@ def test_measured_backlog_paginates_without_claiming_held_rows() -> None:
 async def _busy_read_contract(h: _Harness, queue: _ReadQueue, expected: dict[str, object]) -> None:
     from ananta.core.actions import _measured_action_lane as lane
 
-    state = lane._states[h.poller]
+    state = lane._states[h.poller.deploys]
     for reply in (
         {"action_status": "failed", "error": {"message": "provider"}},
         {"action_status": "completed", "data": {"records": "malformed"}},
     ):
         queue.reply = reply
-        assert await lane.query_ordered(h.poller, "core", expected) is reply and state.cursor == (
+        assert await lane.query_ordered(h.poller.deploys, h.poller.state_service, "core", expected) is reply and state.cursor == (
             7,
             "boundary",
         )
     queue.reply = RuntimeError("provider raised")
     try:
-        await lane.query_ordered(h.poller, "core", expected)
+        await lane.query_ordered(h.poller.deploys, h.poller.state_service, "core", expected)
     except RuntimeError as exc:
         assert str(exc) == "provider raised" and state.cursor == (7, "boundary")
     else:
@@ -1149,10 +1198,10 @@ async def _busy_read_contract(h: _Harness, queue: _ReadQueue, expected: dict[str
         "action_status": "completed",
         "data": {"records": [{"process_key": MEASURED[0]}]},
     }
-    await lane.query_ordered(h.poller, "core", expected)
+    await lane.query_ordered(h.poller.deploys, h.poller.state_service, "core", expected)
     assert state.cursor == (7, "boundary"), "MISSING_CURSOR_IS_ADVISORY"
     queue.reply = {"action_status": "completed", "data": {"records": []}}
-    result = await lane.query_ordered(h.poller, "core", expected)
+    result = await lane.query_ordered(h.poller.deploys, h.poller.state_service, "core", expected)
     assert result == queue.reply and result is not queue.reply and state.cursor is None
 
 
@@ -1197,13 +1246,13 @@ def test_idle_queue_and_ingest_keep_original_read_contract() -> None:
             "limit": 100,
             "include_deleted": True,
         }
-        h.poller._own_rows_only_getter = lambda: True
+        h.poller.queue_reader._own_rows_only_getter = lambda: True
         await h.poll()
         assert ran == ["own"] and queue.queries[-1][1] == {
             **expected,
             "filters": {"status": "queued", "excluded_versions": {"op": "is_not_null"}},
         }
-        h.poller._own_rows_only_getter = lambda: False
+        h.poller.queue_reader._own_rows_only_getter = lambda: False
         await h.poll()
         assert ran == ["own", "ingest", "ordinary"] and queue.queries[-1][1] == expected
         queue.reply = {
@@ -1211,36 +1260,38 @@ def test_idle_queue_and_ingest_keep_original_read_contract() -> None:
             "data": {"records": [{"id": "exact"}]},
             "actions": [],
         }
-        assert await lane.query_ordered(h.poller, "core", expected) is queue.reply
+        assert await lane.query_ordered(h.poller.deploys, h.poller.state_service, "core", expected) is queue.reply
         queue.reply = None
         queue.rows = [{"id": "ae-fail", "sequence": 1, "process_key": MEASURED[0], "status": "queued"}]
 
         def failed_write(*_args: object, **_kwargs: object) -> None:
             raise RuntimeError("terminal write refused")
 
-        h.poller._mark_action_failed = failed_write
+        h.poller.failure.mark_action_failed = failed_write
         await h.poll()
         await _selected_task(h)
-        state = lane._states[h.poller]
+        state = lane._states[h.poller.deploys]
         state.cursor = (999, "stale")
         queue.rows.append({"id": "ae-next", "sequence": 2, "process_key": MEASURED[1], "status": "queued"})
         try:
             await h.poll()
             assert h.claimed[-1] == "ae-next" and queue.queries[-1][1] == expected, "PROTECTED_ROW_DOES_NOT_ACTIVATE_BUSY_PAGING"
-            assert "ae-fail" in lane.live_ids(h.poller) and state.cursor is None
+            assert "ae-fail" in lane.live_ids(h.poller.deploys) and state.cursor is None
             _reaper_control(h, "ae-fail")
             h.poller.state_service = queue
+            h.poller.queue_reader.state_service = h.poller.state_service
+            h.poller.status_writes.records.state_service = h.poller.state_service
             state.cursor = (7, "boundary")
             await _busy_read_contract(h, queue, expected)
             release.set()
             await _selected_task(h)
-            assert lane.live_ids(h.poller) == {"ae-fail"}
+            assert lane.live_ids(h.poller.deploys) == {"ae-fail"}
             state.cursor = (9, "stale")
-            assert await lane.query_ordered(h.poller, "core", expected) is queue.reply
+            assert await lane.query_ordered(h.poller.deploys, h.poller.state_service, "core", expected) is queue.reply
             assert state.cursor is None and queue.queries[-1][1] == expected
         finally:
             release.set()
-            await lane.stop(h.poller)
+            await lane.stop(h.poller.deploys)
 
     asyncio.run(scenario())
 

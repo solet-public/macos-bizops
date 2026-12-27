@@ -15,7 +15,8 @@ primitives the lifecycle uses to do so safely:
 
   2. **Index adoption.** Introspect ``pg_indexes`` per table. For each
      declared index, look up an on-disk index that matches by shape
-     (columns + ``unique`` + ``where``):
+     (each key's text and opclass, ``unique``, ``where``, method and
+     reloptions):
        * Match found, name already follows the resolved convention → no-op.
        * Match found, legacy bare logical name → ``ALTER INDEX … RENAME``.
        * No match → ``CREATE INDEX`` (covers the legacy "duplicate logical
@@ -78,18 +79,14 @@ class AdoptionDivergenceError(RuntimeError):
     """Live shape diverges from declared in a way the lifecycle won't fix automatically."""
 
 
-def introspect_table_columns(
-    conn: Any, schema_name: str, full_table_name: str
-) -> dict[str, dict[str, Any]]:
+def introspect_table_columns(conn: Any, schema_name: str, full_table_name: str) -> dict[str, dict[str, Any]]:
     """Read live column types + defaults for one table.
 
     Returns ``{column_name: {"data_type": <pg_type>, "column_default": <text|None>}}``.
     """
     with conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
-            "SELECT column_name, data_type, column_default "
-            "FROM information_schema.columns "
-            "WHERE table_schema = %s AND table_name = %s",
+            "SELECT column_name, data_type, column_default FROM information_schema.columns WHERE table_schema = %s AND table_name = %s",
             (schema_name, full_table_name),
         )
         return {
@@ -101,25 +98,25 @@ def introspect_table_columns(
         }
 
 
-def introspect_table_indexes(
-    conn: Any, schema_name: str, full_table_name: str
-) -> list[dict[str, Any]]:
+def introspect_table_indexes(conn: Any, schema_name: str, full_table_name: str) -> list[dict[str, Any]]:
     """Read live indexes for one table from ``pg_indexes`` + ``pg_index``.
 
-    Returns a list of ``{"name": physical_name, "columns": [...],
-    "unique": bool, "where": text|None, "is_primary": bool, "using":
-    str|None, "column_operator_classes": {col: opclass, ...},
+    Returns a list of ``{"name": physical_name, "keys": [{"text": str,
+    "opclass": str|None, "opclass_default": bool|None}, ...], "columns":
+    [key text, ...], "unique": bool, "where": text|None, "is_primary": bool,
+    "using": str|None, "column_operator_classes": {key text: opclass, ...},
     "index_with_options": {key: str, ...}}`` dicts. Excludes
     constraint-backed indexes the platform manages implicitly (PRIMARY
     KEY, UNIQUE constraint on ``external_id``).
 
-    W5.E §5.2 G2: the `using` / `column_operator_classes` /
-    `index_with_options` fields are extracted so adoption can match a
-    declared HNSW index against the live one without falsely matching
-    it against a default-btree on the same column. `column_exprs`
-    already carries the per-column opclass when non-default (e.g.
-    ``content_text gin_trgm_ops``); we split it. `reloptions` comes
-    from ``pg_class.reloptions`` as a TEXT[] of ``key=value`` strings.
+    Each key's text is ``pg_get_indexdef(indexrelid, k + 1, true)``, read
+    whole: an expression key's text can contain spaces, and this per-column
+    form never prints the operator class. The opclass of each key column
+    (``k < indnkeyatts``) is read from ``pg_opclass`` through
+    ``indclass[k]``, with ``opcdefault``; an INCLUDE column has none.
+    ``columns`` and ``column_operator_classes`` (non-default opclasses only)
+    are kept for messages. ``reloptions`` comes from ``pg_class.reloptions``
+    as a TEXT[] of ``key=value`` strings.
     """
     with conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
@@ -131,10 +128,19 @@ def introspect_table_indexes(
                 idx.indisprimary AS is_primary,
                 pg_get_expr(idx.indpred, idx.indrelid) AS where_clause,
                 c.reloptions AS reloptions,
-                array(
-                    SELECT pg_get_indexdef(idx.indexrelid, k + 1, true)
+                (
+                    SELECT json_agg(
+                        json_build_object(
+                            'text', pg_get_indexdef(idx.indexrelid, k + 1, true),
+                            'opclass', opc.opcname,
+                            'opclass_default', opc.opcdefault
+                        )
+                        ORDER BY k
+                    )
                     FROM generate_subscripts(idx.indkey, 1) AS k
-                ) AS column_exprs
+                    LEFT JOIN pg_opclass opc
+                        ON k < idx.indnkeyatts AND opc.oid = idx.indclass[k]
+                ) AS keys
             FROM pg_indexes i
             JOIN pg_class c ON c.relname = i.indexname
                 AND c.relnamespace = (
@@ -149,16 +155,17 @@ def introspect_table_indexes(
         rows = cur.fetchall()
     result: list[dict[str, Any]] = []
     for row in rows:
-        columns, opclasses = _split_column_exprs(list(row["column_exprs"]))
+        keys: list[dict[str, Any]] = list(row["keys"] or [])
         result.append(
             {
                 "name": row["name"],
-                "columns": columns,
+                "keys": keys,
+                "columns": [key["text"] for key in keys],
                 "unique": bool(row["is_unique"]),
                 "where": row["where_clause"],
                 "is_primary": bool(row["is_primary"]),
                 "using": _parse_using_method(row["def"]),
-                "column_operator_classes": opclasses,
+                "column_operator_classes": {key["text"]: key["opclass"] for key in keys if key["opclass_default"] is False},
                 "index_with_options": _parse_reloptions(row["reloptions"]),
             }
         )
@@ -176,32 +183,6 @@ def _parse_using_method(indexdef: str | None) -> str | None:
         return None
     match = re.search(r"\bUSING\s+(\w+)", indexdef, re.IGNORECASE)
     return match.group(1).lower() if match else None
-
-
-def _split_column_exprs(
-    column_exprs: list[str],
-) -> tuple[list[str], dict[str, str]]:
-    """Split ``[\"col1\", \"col2 opclass\"]`` into bare columns + opclass map.
-
-    ``pg_get_indexdef(indexrelid, k+1, true)`` returns the per-column
-    indexed expression with its operator class appended when the
-    opclass is NON-default for the index method. So
-    ``content_text gin_trgm_ops`` becomes ``("content_text",
-    "gin_trgm_ops")``; a default-btree column like ``event_at`` stays
-    bare.
-    """
-    columns: list[str] = []
-    opclasses: dict[str, str] = {}
-    for expr in column_exprs:
-        parts = expr.strip().split()
-        if len(parts) >= 2:
-            col = parts[0]
-            opclass = parts[1]
-            columns.append(col)
-            opclasses[col] = opclass
-        else:
-            columns.append(expr.strip())
-    return columns, opclasses
 
 
 def _parse_reloptions(reloptions: list[str] | None) -> dict[str, str]:
@@ -254,11 +235,7 @@ def plan_column_normalizations(
             # path would handle this as ADD COLUMN in update mode, but
             # adoption is for "live matches declared shape" — surface as
             # divergence and let the operator decide.
-            raise AdoptionDivergenceError(
-                f"adoption: declared column {namespace}.{table.table_name}.{col_name} "
-                "is not present on disk. Run uninstall_plugin_schema then re-install, "
-                "or add the column manually before retry."
-            )
+            raise AdoptionDivergenceError(f"adoption: declared column {namespace}.{table.table_name}.{col_name} is not present on disk. Run uninstall_plugin_schema then re-install, or add the column manually before retry.")
 
         live_type = (live["data_type"] or "").lower()
         if live_type in {t.lower() for t in _DECLARED_TO_LIVE_OK[declared_col.type]}:
@@ -275,11 +252,7 @@ def plan_column_normalizations(
                 "(INTEGER→BOOLEAN, JSON→JSONB). Reconcile manually before retry."
             )
 
-        ops.extend(
-            _emit_normalize_column_ops(
-                namespace, table.table_name, col_name, declared_col, live, schema_name
-            )
-        )
+        ops.extend(_emit_normalize_column_ops(namespace, table.table_name, col_name, declared_col, live, schema_name))
         preflights.append((col_name, declared_col.type, live_type))
 
     # Detect extra columns on disk that aren't in the declared schema.
@@ -289,17 +262,15 @@ def plan_column_normalizations(
         # whether we're adopting or fresh-installing, so a mismatch here is
         # genuine divergence — not noise.
         raise AdoptionDivergenceError(
-            f"adoption: live table {namespace}.{table.table_name} has columns "
-            f"{sorted(standard_extra)} that are not in the declared schema. "
-            "(Standard fields should have been added by SchemaStandardizer; if "
-            "they're missing from declared, that's a SchemaStandardizer bug.) "
-            "Reconcile manually before retry."
+            f"adoption: live table {namespace}.{table.table_name} has columns {sorted(standard_extra)} that are not in the declared schema. (Standard fields should have been added by SchemaStandardizer; if they're missing from declared, that's a SchemaStandardizer bug.) Reconcile manually before retry."
         )
 
     if preflights:
         logger.info(
             "adoption: %s.%s — %d legacy column-type normalization(s) planned",
-            namespace, table.table_name, len(preflights),
+            namespace,
+            table.table_name,
+            len(preflights),
         )
     return ops, preflights
 
@@ -331,18 +302,12 @@ def _emit_normalize_column_ops(
     table_id = sql.Identifier(schema_name, full_table_name)
     col_id = sql.Identifier(col_name)
 
-    drop_default = sql.SQL("ALTER TABLE {} ALTER COLUMN {} DROP DEFAULT").format(
-        table_id, col_id
-    )
+    drop_default = sql.SQL("ALTER TABLE {} ALTER COLUMN {} DROP DEFAULT").format(table_id, col_id)
 
     if declared_col.type == ColumnType.BOOLEAN:
-        type_change = sql.SQL(
-            "ALTER TABLE {} ALTER COLUMN {} TYPE BOOLEAN USING ({}::int::bool)"
-        ).format(table_id, col_id, col_id)
+        type_change = sql.SQL("ALTER TABLE {} ALTER COLUMN {} TYPE BOOLEAN USING ({}::int::bool)").format(table_id, col_id, col_id)
     elif declared_col.type == ColumnType.JSON:
-        type_change = sql.SQL(
-            "ALTER TABLE {} ALTER COLUMN {} TYPE JSONB USING ({}::jsonb)"
-        ).format(table_id, col_id, col_id)
+        type_change = sql.SQL("ALTER TABLE {} ALTER COLUMN {} TYPE JSONB USING ({}::jsonb)").format(table_id, col_id, col_id)
     else:  # pragma: no cover — guarded by caller
         raise AssertionError(f"no normalization rule for {declared_col.type.name}")
 
@@ -350,10 +315,7 @@ def _emit_normalize_column_ops(
 
     new_default_clause = _render_typed_default_for_normalize(declared_col)
     if new_default_clause is not None:
-        ops.append(
-            sql.SQL("ALTER TABLE {} ALTER COLUMN {} SET ").format(table_id, col_id)
-            + new_default_clause
-        )
+        ops.append(sql.SQL("ALTER TABLE {} ALTER COLUMN {} SET ").format(table_id, col_id) + new_default_clause)
 
     return ops
 
@@ -407,38 +369,22 @@ def preflight_normalization(
 
     if declared_type == ColumnType.BOOLEAN and live_type == "integer":
         with conn.cursor() as cur:
-            cur.execute(
-                sql.SQL(
-                    "SELECT COUNT(*) AS dirty FROM {} WHERE {} IS NOT NULL AND {} NOT IN (0, 1)"
-                ).format(table_id, col_id, col_id)
-            )
+            cur.execute(sql.SQL("SELECT COUNT(*) AS dirty FROM {} WHERE {} IS NOT NULL AND {} NOT IN (0, 1)").format(table_id, col_id, col_id))
             row = cur.fetchone()
         # Tolerate either dict (dict_row) or tuple (default) row factory
         dirty_count = row["dirty"] if isinstance(row, dict) else row[0]
         if dirty_count:
-            raise AdoptionDivergenceError(
-                f"adoption preflight failed: {namespace}.{table_name}.{col_name} "
-                f"has {dirty_count} row(s) with values not in {{0, 1}}; cannot "
-                "safely cast INTEGER → BOOLEAN. Reconcile data manually before retry."
-            )
+            raise AdoptionDivergenceError(f"adoption preflight failed: {namespace}.{table_name}.{col_name} has {dirty_count} row(s) with values not in {{0, 1}}; cannot safely cast INTEGER → BOOLEAN. Reconcile data manually before retry.")
         return
 
     if declared_type == ColumnType.JSON and live_type == "text":
         with conn.cursor() as cur:
             try:
                 cur.execute("SAVEPOINT _adoption_preflight")
-                cur.execute(
-                    sql.SQL("SELECT {}::jsonb FROM {} WHERE {} IS NOT NULL").format(
-                        col_id, table_id, col_id
-                    )
-                )
+                cur.execute(sql.SQL("SELECT {}::jsonb FROM {} WHERE {} IS NOT NULL").format(col_id, table_id, col_id))
             except Exception as exc:
                 cur.execute("ROLLBACK TO SAVEPOINT _adoption_preflight")
-                raise AdoptionDivergenceError(
-                    f"adoption preflight failed: {namespace}.{table_name}.{col_name} "
-                    f"has values that don't parse as JSON ({type(exc).__name__}). "
-                    "Reconcile data manually before retry."
-                ) from exc
+                raise AdoptionDivergenceError(f"adoption preflight failed: {namespace}.{table_name}.{col_name} has values that don't parse as JSON ({type(exc).__name__}). Reconcile data manually before retry.") from exc
             else:
                 cur.execute("RELEASE SAVEPOINT _adoption_preflight")
         return
@@ -502,7 +448,10 @@ def _plan_one_index(
         # because another table already had that bare logical name) — create it.
         logger.info(
             "adoption: %s.%s — creating missing declared index %r as %r",
-            namespace, table_name, declared_idx.name, resolved_name,
+            namespace,
+            table_name,
+            declared_idx.name,
+            resolved_name,
         )
         return emit_create_index_op(namespace, table_name, declared_idx, schema_name)
 
@@ -512,7 +461,10 @@ def _plan_one_index(
     # Live index matches shape but uses legacy bare name → rename
     logger.info(
         "adoption: %s.%s — renaming legacy index %r → %r",
-        namespace, table_name, match["name"], resolved_name,
+        namespace,
+        table_name,
+        match["name"],
+        resolved_name,
     )
     return sql.SQL("ALTER INDEX {} RENAME TO {}").format(
         sql.Identifier(schema_name, match["name"]),
@@ -531,9 +483,7 @@ def _check_resolved_name_divergences(
     A real divergence — operator must drop the index manually before retry.
     """
     full_table_name = build_table_name(namespace, table.table_name)
-    declared_by_resolved = {
-        resolve_index_name(namespace, table.table_name, idx.name): idx for idx in table.indexes
-    }
+    declared_by_resolved = {resolve_index_name(namespace, table.table_name, idx.name): idx for idx in table.indexes}
     for live in user_indexes:
         declared_idx = declared_by_resolved.get(live["name"])
         if declared_idx is None:
@@ -543,14 +493,18 @@ def _check_resolved_name_divergences(
                 f"adoption: live index {schema_name}.{live['name']} on "
                 f"{full_table_name} has the resolved name for declared "
                 f"index {declared_idx.name!r} but a different shape "
-                f"(live columns={live['columns']}, unique={live['unique']}, "
-                f"where={live['where']!r}). Drop the index manually and retry."
+                f"(live keys=[{_describe_live_keys(live)}], unique={live['unique']}, "
+                f"where={live['where']!r}, using={live.get('using')!r}, "
+                f"options={live.get('index_with_options')!r}; declared "
+                f"columns={list(declared_idx.columns)}, "
+                f"expression_columns={declared_idx.expression_columns!r}, "
+                f"column_operator_classes={declared_idx.column_operator_classes!r}). "
+                "Correct the declaration to the live key text and opclass, or drop "
+                "the index manually and retry."
             )
 
 
-def _find_index_by_shape(
-    declared: IndexDefinition, live_indexes: list[dict[str, Any]]
-) -> dict[str, Any] | None:
+def _find_index_by_shape(declared: IndexDefinition, live_indexes: list[dict[str, Any]]) -> dict[str, Any] | None:
     """Return the first live index whose shape matches the declared one."""
     for live in live_indexes:
         if _index_matches_shape(declared, live):
@@ -561,26 +515,41 @@ def _find_index_by_shape(
 def _index_matches_shape(declared: IndexDefinition, live: dict[str, Any]) -> bool:
     """Compare declared IndexDefinition shape against an introspected live index.
 
-    W5.E §5.2 G2: shape comparison now covers `using` (index method),
-    `column_operator_classes` (per-column opclass map), and
-    `index_with_options` (build-time reloptions). Without these,
-    declared HNSW would falsely match a live default btree on the
-    same column. Method match is case-insensitive (pg_indexes lowercases
-    it; declarations might use mixed-case). Reloptions normalize to
-    ``{key: str(value)}`` form on BOTH sides — declared values may be
-    typed (``{"m": 16}``); live values surface as strings
-    (``["m=16"]``).
+    Keys compare position by position (:func:`_keys_match`); then ``unique``,
+    ``where`` (one-sided WHERE diverges), the method (case-insensitive,
+    declared None = btree) and the reloptions, normalized to
+    ``{key: str(value)}`` on BOTH sides (declared ``{"m": 16}`` matches live
+    ``["m=16"]``). Without the method and opclass a declared HNSW or GIN
+    index would falsely match a live default btree on the same key.
     """
     return (
-        list(declared.columns) == list(live["columns"])
+        _keys_match(declared, live["keys"])
         and bool(declared.unique) == bool(live["unique"])
         and _where_clauses_match(declared.where, live.get("where"))
         and _methods_match(declared.using, live.get("using"))
-        and (declared.column_operator_classes or {})
-        == (live.get("column_operator_classes") or {})
-        and _normalize_index_options(declared.index_with_options)
-        == _normalize_index_options(live.get("index_with_options"))
+        and _normalize_index_options(declared.index_with_options) == _normalize_index_options(live.get("index_with_options"))
     )
+
+
+def _keys_match(declared: IndexDefinition, live_keys: list[dict[str, Any]]) -> bool:
+    """Match each declared key against the live key at the same position.
+
+    The declared text is ``expression_columns[key]`` for an expression key,
+    else the key name; it must equal the live text exactly (an expression is
+    declared as PostgreSQL prints it, so there is no normalizer). With no
+    declared opclass the live opclass must be the method's default;
+    otherwise the live ``opcname`` must equal the declared one.
+    """
+    if len(declared.columns) != len(live_keys):
+        return False
+    expressions = declared.expression_columns or {}
+    opclasses = declared.column_operator_classes or {}
+    return all(live_key["text"] == expressions.get(key, key) and (live_key["opclass_default"] is True if key not in opclasses else live_key["opclass"] == opclasses[key]) for key, live_key in zip(declared.columns, live_keys, strict=True))
+
+
+def _describe_live_keys(live: dict[str, Any]) -> str:
+    """Name each live key's text and opclass, so a declaration can be corrected from it."""
+    return ", ".join(f"{key['text']!r} opclass={key['opclass']!r}" + (" (default)" if key["opclass_default"] else "") for key in live["keys"])
 
 
 def _where_clauses_match(declared: str | None, live: str | None) -> bool:
@@ -623,6 +592,7 @@ def _is_constraint_backed(live_index: dict[str, Any]) -> bool:
 # Foreign-key reconciliation (W5.P §3.2)
 # ---------------------------------------------------------------------------
 
+
 def _fk_constraint_name(namespace: str, table_name: str, col_name: str) -> str:
     """Constraint-naming convention: ``<plugin_namespace>__<table>__<col>_fkey``.
 
@@ -634,7 +604,9 @@ def _fk_constraint_name(namespace: str, table_name: str, col_name: str) -> str:
 
 
 def introspect_table_foreign_keys(
-    conn: Any, schema_name: str, full_table_name: str,
+    conn: Any,
+    schema_name: str,
+    full_table_name: str,
 ) -> list[dict[str, Any]]:
     """Read live FK constraints on one table.
 
@@ -707,18 +679,20 @@ def plan_fk_reconciliation(
         live = live_by_column.get(col_name)
         if live is not None:
             _check_fk_shape_match(
-                namespace, table.table_name, col_name,
-                target_table, target_column,
-                col_def.on_delete, col_def.on_update,
+                namespace,
+                table.table_name,
+                col_name,
+                target_table,
+                target_column,
+                col_def.on_delete,
+                col_def.on_update,
                 live,
             )
             continue
         constraint_name = _fk_constraint_name(namespace, table.table_name, col_name)
         ops.append(
             sql.SQL(
-                "ALTER TABLE {table} ADD CONSTRAINT {constraint} "
-                "FOREIGN KEY ({col}) REFERENCES {target_table}({target_col}) "
-                "ON DELETE {on_delete} ON UPDATE {on_update}",
+                "ALTER TABLE {table} ADD CONSTRAINT {constraint} FOREIGN KEY ({col}) REFERENCES {target_table}({target_col}) ON DELETE {on_delete} ON UPDATE {on_update}",
             ).format(
                 table=table_id,
                 constraint=sql.Identifier(constraint_name),
@@ -730,14 +704,22 @@ def plan_fk_reconciliation(
             )
         )
         logger.info(
-            "adoption: %s.%s — adding FK %r on column %r → %s(%s) "
-            "ON DELETE %s ON UPDATE %s",
-            namespace, table.table_name, constraint_name, col_name,
-            target_table, target_column, col_def.on_delete, col_def.on_update,
+            "adoption: %s.%s — adding FK %r on column %r → %s(%s) ON DELETE %s ON UPDATE %s",
+            namespace,
+            table.table_name,
+            constraint_name,
+            col_name,
+            target_table,
+            target_column,
+            col_def.on_delete,
+            col_def.on_update,
         )
 
     _warn_undeclared_live_fks(
-        namespace, table.table_name, live_constraints, declared_columns,
+        namespace,
+        table.table_name,
+        live_constraints,
+        declared_columns,
     )
     return ops
 
@@ -773,23 +755,14 @@ def _check_fk_shape_match(
 ) -> None:
     """Raise :class:`AdoptionDivergenceError` when live FK shape differs from declared."""
     if live.get("_composite"):
-        raise AdoptionDivergenceError(
-            f"adoption FK: {namespace}.{table_name}.{col_name} has a composite "
-            f"live FK constraint; ColumnDefinition.foreign_key models only "
-            "single-column FKs. Reconcile manually before retry."
-        )
+        raise AdoptionDivergenceError(f"adoption FK: {namespace}.{table_name}.{col_name} has a composite live FK constraint; ColumnDefinition.foreign_key models only single-column FKs. Reconcile manually before retry.")
     live_target_table = str(live["target_table"])
     live_target_column = str(live["target_column"])
     live_on_delete = str(live["on_delete"]).upper()
     live_on_update = str(live["on_update"]).upper()
     declared_on_delete_upper = declared_on_delete.upper()
     declared_on_update_upper = declared_on_update.upper()
-    if (
-        live_target_table != declared_target_table
-        or live_target_column != declared_target_column
-        or live_on_delete != declared_on_delete_upper
-        or live_on_update != declared_on_update_upper
-    ):
+    if live_target_table != declared_target_table or live_target_column != declared_target_column or live_on_delete != declared_on_delete_upper or live_on_update != declared_on_update_upper:
         raise AdoptionDivergenceError(
             f"adoption FK: {namespace}.{table_name}.{col_name} has live FK "
             f"target={live_target_table}({live_target_column}) "
@@ -816,8 +789,9 @@ def _warn_undeclared_live_fks(
         col = live["column_name"]
         if col not in declared_columns:
             logger.warning(
-                "adoption: %s.%s — live FK %r on column %r is NOT declared; "
-                "leaving in place (v1 does not drop). Reconcile by declaring "
-                "or dropping manually.",
-                namespace, table_name, live["constraint_name"], col,
+                "adoption: %s.%s — live FK %r on column %r is NOT declared; leaving in place (v1 does not drop). Reconcile by declaring or dropping manually.",
+                namespace,
+                table_name,
+                live["constraint_name"],
+                col,
             )

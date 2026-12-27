@@ -19,6 +19,7 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
@@ -34,7 +35,7 @@ from agent_messaging_plugin.http_routes import (  # noqa: E402
 from agent_messaging_plugin.mcp_bridge.__main__ import (  # noqa: E402
     TOOLS as STDIO_TOOLS,
 )
-from agent_messaging_plugin.mcp_bridge.forwarder import Forwarder  # noqa: E402
+from agent_messaging_plugin.mcp_bridge.bridge_calls import BridgeCalls  # noqa: E402
 from agent_messaging_plugin.mcp_streamable.dispatch import (  # noqa: E402
     _tool_peer_send as _streamable_peer_send,
 )
@@ -92,7 +93,12 @@ def _registry() -> PeerRegistry:
 
 
 def _binding(
-    *, bridge_id: str, agent_id: str, instance_id: str, session_id: str, label: str,
+    *,
+    bridge_id: str,
+    agent_id: str,
+    instance_id: str,
+    session_id: str,
+    label: str,
 ) -> BridgeBinding:
     return BridgeBinding(
         bridge_id=bridge_id,
@@ -127,7 +133,11 @@ class _Harness:
         )
 
     def add_target(
-        self, *, instance_id: str, session_id: str, label: str,
+        self,
+        *,
+        instance_id: str,
+        session_id: str,
+        label: str,
         agent_id: str = "claude_code",
     ) -> None:
         bridge = self.manager.open("")
@@ -178,15 +188,12 @@ def test_l4b_rotated_instance_falls_back_to_the_stable_session() -> None:
     correct = h.registry.resolve_by_agent_session_id("ases-stable")
     wrong = h.registry.resolve_by_agent_session_id("ases-not-this-session")
     _check(
-        correct is not None
-        and correct.agent_instance_id == "agi-replacement"
-        and wrong is None,
+        correct is not None and correct.agent_instance_id == "agi-replacement" and wrong is None,
         "fixture precondition: real registry session filter matches X and rejects not-X",
     )
     status, payload = h.send(instance_id="agi-rotated-away", session_id="ases-stable")
     _check(
-        status == 200
-        and payload.get("delivered_to_agent_instance_id") == "agi-replacement",
+        status == 200 and payload.get("delivered_to_agent_instance_id") == "agi-replacement",
         "L4b absent instance plus valid stable key delivers to the replacement",
     )
 
@@ -194,17 +201,12 @@ def test_l4b_rotated_instance_falls_back_to_the_stable_session() -> None:
 def test_l4c_unknown_session_key_preserves_the_original_error() -> None:
     h = _Harness()
     status, payload = h.send(
-        instance_id="agi-never-registered", session_id="ases-unknown",
+        instance_id="agi-never-registered",
+        session_id="ases-unknown",
     )
-    expected = (
-        "peer_unreachable: no binding for "
-        "'claude_code'/'agi-never-registered'"
-    )
+    expected = "peer_unreachable: no binding for 'claude_code'/'agi-never-registered'"
     _check(
-        status == 404
-        and payload.get("code") == "peer_unreachable"
-        and payload.get("message") == expected
-        and not h.service.requests,
+        status == 404 and payload.get("code") == "peer_unreachable" and payload.get("message") == expected and not h.service.requests,
         "L4c unknown stable key returns the original instance error without delivery",
     )
 
@@ -212,15 +214,17 @@ def test_l4c_unknown_session_key_preserves_the_original_error() -> None:
 def test_session_fallback_refuses_a_different_agent_kind() -> None:
     h = _Harness()
     h.add_target(
-        instance_id="agi-wrong-kind", session_id="ases-cross-kind",
-        label="Wrong kind", agent_id="codex",
+        instance_id="agi-wrong-kind",
+        session_id="ases-cross-kind",
+        label="Wrong kind",
+        agent_id="codex",
     )
     status, payload = h.send(
-        instance_id="agi-rotated-away", session_id="ases-cross-kind",
+        instance_id="agi-rotated-away",
+        session_id="ases-cross-kind",
     )
     _check(
-        status == 404 and payload.get("code") == "peer_unreachable"
-        and not h.service.requests,
+        status == 404 and payload.get("code") == "peer_unreachable" and not h.service.requests,
         "session fallback refuses a binding whose agent kind differs from peer_id",
     )
 
@@ -228,17 +232,19 @@ def test_session_fallback_refuses_a_different_agent_kind() -> None:
 def test_peer_list_does_not_expose_session_fallback_key() -> None:
     h = _Harness()
     h.add_target(
-        instance_id="agi-listed", session_id="ases-private", label="Listed",
+        instance_id="agi-listed",
+        session_id="ases-private",
+        label="Listed",
     )
     listed = serialize_peer_list(h.registry.list_agent_ids())
     instances = listed["instances"]["claude_code"]
     selected = next(row for row in instances if row["agent_instance_id"] == "agi-listed")
     _check(
-        "agent_session_id" not in selected
-        and "peer_agent_session_id" not in selected
-        and selected.get("agent_instance_id") == "agi-listed",
+        "agent_session_id" not in selected and "peer_agent_session_id" not in selected and selected.get("agent_instance_id") == "agi-listed",
         "peer_list exposes the live instance but not the reply-hint session fallback key",
     )
+
+
 def test_l5_ambiguous_session_key_fails_with_candidate_ids() -> None:
     h = _Harness()
     h.add_target(instance_id="agi-dup-a", session_id="ases-dup", label="A")
@@ -246,12 +252,7 @@ def test_l5_ambiguous_session_key_fails_with_candidate_ids() -> None:
     status, payload = h.send(instance_id="agi-rotated-away", session_id="ases-dup")
     candidates = payload.get("candidate_instance_ids")
     _check(
-        status == 404
-        and payload.get("code") == "peer_unreachable"
-        and set(candidates or []) == {"agi-dup-a", "agi-dup-b"}
-        and "agi-dup-a" in str(payload.get("message"))
-        and "agi-dup-b" in str(payload.get("message"))
-        and not h.service.requests,
+        status == 404 and payload.get("code") == "peer_unreachable" and set(candidates or []) == {"agi-dup-a", "agi-dup-b"} and "agi-dup-a" in str(payload.get("message")) and "agi-dup-b" in str(payload.get("message")) and not h.service.requests,
         "L5 ambiguous stable key is peer_unreachable with candidates and no delivery",
     )
 
@@ -279,25 +280,18 @@ def test_l6_hint_and_meta_keep_both_sender_keys() -> None:
         thread_cursor=1,
     )
     _check(
-        "peer_agent_instance_id=agi-sender" in hint
-        and "peer_agent_session_id=ases-sender" in hint
-        and meta.get("from_agent_instance_id") == "agi-sender"
-        and meta.get("from_agent_session_id") == "ases-sender",
+        "peer_agent_instance_id=agi-sender" in hint and "peer_agent_session_id=ases-sender" in hint and meta.get("from_agent_instance_id") == "agi-sender" and meta.get("from_agent_session_id") == "ases-sender",
         "L6 reply hint and event meta carry stable and instance keys together",
     )
 
 
 def _tool_declares_instance_first_fallback(
-    description: object, schema: dict[str, Any] | None,
+    description: object,
+    schema: dict[str, Any] | None,
 ) -> bool:
     text = str(description)
     properties = (schema or {}).get("properties", {})
-    return (
-        "exact instance FIRST" in text
-        and "only after that instance is peer_unreachable" in text
-        and "live instance" in text
-        and "peer_agent_session_id" in properties
-    )
+    return "exact instance FIRST" in text and "only after that instance is peer_unreachable" in text and "live instance" in text and "peer_agent_session_id" in properties
 
 
 def test_l7_both_tool_schemas_state_instance_first_order() -> None:
@@ -305,18 +299,18 @@ def test_l7_both_tool_schemas_state_instance_first_order() -> None:
     streamable = next(tool for tool in STREAMABLE_TOOLS if tool.get("name") == "peer_send")
     _check(
         _tool_declares_instance_first_fallback(
-            stdio.description, stdio.inputSchema,
+            stdio.description,
+            stdio.inputSchema,
         )
         and _tool_declares_instance_first_fallback(
-            streamable.get("description"), streamable.get("inputSchema"),
+            streamable.get("description"),
+            streamable.get("inputSchema"),
         ),
         "L7 stdio and streamable schemas expose the key and teach instance-first fallback",
     )
 
 
 def test_stdio_forwarder_carries_the_session_key_to_http() -> None:
-    forwarder = object.__new__(Forwarder)
-    forwarder._bridge_id = "agc-sender"  # noqa: SLF001
     captured: list[tuple[str, dict[str, Any]]] = []
 
     async def post(path: str, body: dict[str, Any]) -> dict[str, Any]:
@@ -324,14 +318,16 @@ def test_stdio_forwarder_carries_the_session_key_to_http() -> None:
         return {"ok": True}
 
     async def call_with_reconnect(
-        _operation: str, call: Any,
+        _operation: str,
+        call: Any,
     ) -> dict[str, Any]:
         return await call()
 
-    forwarder._post = post  # type: ignore[method-assign]  # noqa: SLF001
-    forwarder._call_with_reconnect = call_with_reconnect  # type: ignore[method-assign]  # noqa: SLF001
+    transport = Mock(post=post, bridge_path=lambda suffix: f"/api/v1/bridge/agc-sender{suffix}")
+    connection = Mock(call_with_reconnect=call_with_reconnect)
+    calls = BridgeCalls(transport, Mock(), connection, "")
     asyncio.run(
-        forwarder.peer_send(
+        calls.peer_send(
             peer_id="claude_code",
             peer_agent_instance_id="agi-old",
             peer_agent_session_id="ases-stable",
@@ -339,9 +335,7 @@ def test_stdio_forwarder_carries_the_session_key_to_http() -> None:
         ),
     )
     _check(
-        captured
-        and captured[0][0] == "/api/v1/bridge/agc-sender/peer/send"
-        and captured[0][1].get("peer_agent_session_id") == "ases-stable",
+        captured and captured[0][0] == "/api/v1/bridge/agc-sender/peer/send" and captured[0][1].get("peer_agent_session_id") == "ases-stable",
         "stdio forwarder preserves peer_agent_session_id on the HTTP body",
     )
 

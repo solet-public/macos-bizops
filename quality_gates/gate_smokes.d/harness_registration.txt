@@ -1,0 +1,8 @@
+# A third (runtime, host) driver and runtime adapter registered by a plugin outside agent_messaging_plugin/src reach spawn, ensure and the model catalog; a duplicate provider is refused by name.
+plugins/agent_messaging_plugin/tests/third_driver_registration_smoke.py
+# A row or session with no runtime or peer kind is refused by name, never read as Claude.
+plugins/agent_messaging_plugin/tests/runtime_missing_refusal_smoke.py
+# A seed update gives an existing install the peer kind its Claude sessions need: an r75 fleet file and every shipped rename skill since r43 are refreshed; an edited or another solet's copy is left.
+plugins/github_midwife_plugin/tests/agent_identity_refresh_smoke.py
+# Each behaviour that differs by runtime comes from a driver or client module; a third runtime takes no Claude or Codex branch.
+plugins/agent_messaging_plugin/tests/runtime_seam_behaviour_smoke.py

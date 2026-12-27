@@ -44,10 +44,7 @@ class PromptContract:
 
     def __post_init__(self) -> None:
         if self.kind not in _PROMPT_CONTRACT_KINDS:
-            msg = (
-                f"Invalid prompt_contract kind {self.kind!r}; "
-                f"must be one of {sorted(_PROMPT_CONTRACT_KINDS)}"
-            )
+            msg = f"Invalid prompt_contract kind {self.kind!r}; must be one of {sorted(_PROMPT_CONTRACT_KINDS)}"
             raise ValueError(msg)
 
     def to_dict(self) -> dict[str, str]:
@@ -324,9 +321,7 @@ class MergeResultProcessorCustomizations:
     # Output action guidance - what should the LLM do with the result?
     # Keep general — do NOT mention specific process names (overfitting).
     # The model already knows about post_message from SYSTEM_PROMPT_PROCESS_KEYS.
-    output_action_guidance: str = (
-        "Determine the appropriate next action based on the context and action result."
-    )
+    output_action_guidance: str = "Determine the appropriate next action based on the context and action result."
 
     # Optional output schema override - enforces structural constraints on LLM response
     # Use this when the default schema (allowing multiple actions) is too permissive
@@ -365,9 +360,7 @@ class MergeResultProcessorCustomizations:
         if self.blob_fields is not None:
             result["blob_fields"] = self._serialize_blob_fields(self.blob_fields)
         if self.blob_fields_list is not None:
-            result["blob_fields_list"] = [
-                self._serialize_blob_fields(bf) for bf in self.blob_fields_list
-            ]
+            result["blob_fields_list"] = [self._serialize_blob_fields(bf) for bf in self.blob_fields_list]
         return result
 
     def _serialize_blob_fields(self, blob_fields: dict[str, object]) -> dict[str, object]:
@@ -430,22 +423,12 @@ class ActionMetadata:
     workflow_patterns: list[WorkflowPattern] = field(default_factory=list)
     ai_guidance: Optional["AIGuidance"] = None
     return_value_schema: ReturnValueSchema | None = None
-    default_result_processor: dict[str, object] | None = (
-        None  # Default template for user-facing result presentation
-    )
+    default_result_processor: dict[str, object] | None = None  # Default template for user-facing result presentation
     # Customizations for result/error processing - merged into inference VERTEX's action_definition_template at runtime
-    result_processor_customizations: MergeResultProcessorCustomizations | None = (
-        None  # optional since the 2026-07-15 relax
-    )
-    error_processor_customizations: MergeErrorProcessorCustomizations | None = (
-        None  # optional — but §16 requires presence for deterministic_continuation verbs
-    )
-    requires_result_processor: bool = (
-        False  # If True, a result_processor must be attached to the action
-    )
-    processor_policy_category: Optional["ProcessorPolicyCategory"] = (
-        None  # Category for processor policy enforcement
-    )
+    result_processor_customizations: MergeResultProcessorCustomizations | None = None  # optional since the 2026-07-15 relax
+    error_processor_customizations: MergeErrorProcessorCustomizations | None = None  # optional — but §16 requires presence for deterministic_continuation verbs
+    requires_result_processor: bool = False  # If True, a result_processor must be attached to the action
+    processor_policy_category: Optional["ProcessorPolicyCategory"] = None  # Category for processor policy enforcement
     # Complete action definition template for VERTEX processes (e.g., process_results, process_error)
     # When an EDGE completes, this template is fetched and customized with result/error data
     action_definition_template: dict[str, object] | None = None
@@ -512,9 +495,7 @@ class ActionMetadata:
         if self.default_result_processor:
             result["default_result_processor"] = self.default_result_processor
         if self.result_processor_customizations:
-            result["result_processor_customizations"] = (
-                self.result_processor_customizations.to_dict()
-            )
+            result["result_processor_customizations"] = self.result_processor_customizations.to_dict()
         if self.error_processor_customizations:
             result["error_processor_customizations"] = self.error_processor_customizations.to_dict()
         if self.processor_policy_category:
@@ -639,9 +620,7 @@ class ActionMetadata:
 
         # Include chain-compatible processes from return schema if available
         if self.return_value_schema and self.return_value_schema.chain_compatible_processes:
-            result["chain_compatible_processes"] = (
-                self.return_value_schema.chain_compatible_processes
-            )
+            result["chain_compatible_processes"] = self.return_value_schema.chain_compatible_processes
 
         # Include usage patterns from return schema if available
         if self.return_value_schema and self.return_value_schema.usage_patterns:

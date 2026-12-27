@@ -18,7 +18,7 @@ sys.path.insert(0, str(REPO_ROOT / "plugins" / "agent_messaging_plugin" / "src")
 
 from _register_unit_double import coordinator_state  # noqa: E402
 
-import agent_messaging_plugin.plugin as plugin_module  # noqa: E402
+from agent_messaging_plugin import fleet_qualification  # noqa: E402
 from agent_messaging_plugin.models import BridgeBinding  # noqa: E402
 from agent_messaging_plugin.plugin import AgentMessagingPlugin  # noqa: E402
 from agent_messaging_plugin.role_claim import RoleClaimSuccess  # noqa: E402
@@ -54,14 +54,13 @@ class _Registry:
 
 
 class _FakePlugin:
-    _qualify_fleet_worker = AgentMessagingPlugin._qualify_fleet_worker
-    _wait_for_qualification_binding = AgentMessagingPlugin._wait_for_qualification_binding
-    _qualification_action_error = staticmethod(AgentMessagingPlugin._qualification_action_error)
-    _retire_qualification_worker = staticmethod(AgentMessagingPlugin._retire_qualification_worker)
+    name = "agent_messaging_plugin"
+    _peer_delivery = AgentMessagingPlugin._peer_delivery
 
     def __init__(self, delivery: str) -> None:
         self._peer_registry = _Registry()
         self._bridge_manager = object()
+        self._session_manager = None
         self.delivery = delivery
         self.releases = 0
         self.state_service = coordinator_state()
@@ -69,7 +68,7 @@ class _FakePlugin:
     def _get_state_service(self) -> Any:
         return self.state_service
 
-    def _handover_service(self) -> None:
+    def _require_service(self) -> Any:
         return None
 
     def peer_send_by_name(
@@ -96,31 +95,36 @@ class _FakePlugin:
 def _run(delivery: str) -> tuple[dict[str, Any], _FakePlugin, list[str]]:
     fake = _FakePlugin(delivery)
     retired: list[str] = []
-    original_spawn = plugin_module.lifecycle_spawn_session
-    original_claim = plugin_module.claim_role_for_session
-    original_retire = plugin_module.lifecycle_retire_session
-    plugin_module.lifecycle_spawn_session = (  # type: ignore[assignment]
+    original_spawn = fleet_qualification.lifecycle_spawn_session
+    original_claim = fleet_qualification.claim_role_for_session
+    original_retire = fleet_qualification.lifecycle_retire_session
+    fleet_qualification.lifecycle_spawn_session = (  # type: ignore[assignment]
         lambda state, request: {"agent_instance_id": _INSTANCE_ID}
     )
-    plugin_module.claim_role_for_session = lambda **kwargs: RoleClaimSuccess(  # type: ignore[assignment]
+    fleet_qualification.claim_role_for_session = lambda **kwargs: RoleClaimSuccess(  # type: ignore[assignment]
         action="claimed",
         name="qualify-fleet-worker",
         agent_instance_id=_INSTANCE_ID,
         agent_session_id=_SESSION_ID,
     )
-    plugin_module.lifecycle_retire_session = lambda state, *, agent_instance_id, directed_by: (  # type: ignore[assignment]
-        retired.append(agent_instance_id) or {"already_retired": False, "dependencies_fired": 0}
+    fleet_qualification.lifecycle_retire_session = lambda state, *, agent_instance_id, directed_by: (  # type: ignore[assignment]
+        retired.append(agent_instance_id) or {"already_retired": False}
     )
     try:
-        result = AgentMessagingPlugin.qualify_fleet(
-            cast(Any, fake),
+        result = fleet_qualification.qualify_fleet(
             {},
             {},
+            get_state_service=fake._get_state_service,
+            get_peer_registry=lambda: cast(Any, fake._peer_registry),
+            get_bridge_manager=lambda: cast(Any, fake._bridge_manager),
+            get_handover_service=lambda: fake._peer_delivery()._handover_service(),
+            peer_send_by_name=fake.peer_send_by_name,
+            peer_release_role=fake.peer_release_role,
         )
     finally:
-        plugin_module.lifecycle_spawn_session = original_spawn
-        plugin_module.claim_role_for_session = original_claim
-        plugin_module.lifecycle_retire_session = original_retire
+        fleet_qualification.lifecycle_spawn_session = original_spawn
+        fleet_qualification.claim_role_for_session = original_claim
+        fleet_qualification.lifecycle_retire_session = original_retire
     return result, fake, retired
 
 

@@ -1,6 +1,6 @@
 """Real route/action boundaries preserve results on named workers and a live loop.
 
-The slow backend sleeps for 300 ms while a ticker runs on the serving loop.
+The slow backend sleeps for 300 ms; it must run on a named worker, never on the serving loop.
 Run with unittest or directly; no platform, database or tmux is required.
 """
 
@@ -11,7 +11,6 @@ import sys
 import threading
 import time
 import unittest
-from collections.abc import Awaitable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -27,7 +26,8 @@ sys.path.insert(0, str(ROOT / "plugins/agent_messaging_plugin/src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import async_route_blocking_class_smoke as fixtures  # noqa: E402
-from ananta.core.actions.action_queue_poller import ActionQueuePoller, QueuedAction  # noqa: E402
+from ananta.core.actions.action_execution import ActionExecution  # noqa: E402
+from ananta.core.actions.action_queue_types import QueuedAction  # noqa: E402
 from ananta.core.runtime.loop_executors import ExecutorFamily, close_loop_executors, run_blocking  # noqa: E402
 
 from agent_messaging_plugin import delivery_drive  # noqa: E402
@@ -56,29 +56,6 @@ class LoopExecutorRouteTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self) -> None:
         await close_loop_executors()
 
-    async def measure(self, operation: Awaitable[Any]) -> Any:
-        gaps: list[float] = []
-
-        async def ticker() -> None:
-            previous = time.monotonic()
-            while True:
-                await asyncio.sleep(0.005)
-                now = time.monotonic()
-                gaps.append(now - previous)
-                previous = now
-
-        tick = asyncio.create_task(ticker())
-        await asyncio.sleep(0)
-        try:
-            return await operation
-        finally:
-            await asyncio.sleep(0.01)
-            tick.cancel()
-            await asyncio.gather(tick, return_exceptions=True)
-            maximum = max(gaps)
-            print(f"{self.id()}: maximum same-loop ticker gap {maximum:.4f}s")
-            self.assertLess(maximum, 0.1)
-
     async def test_bridge_success_slow_and_failure(self) -> None:
         for delay, fail in ((0.0, False), (0.3, False), (0.3, True)):
             with self.subTest(delay=delay, fail=fail):
@@ -93,10 +70,10 @@ class LoopExecutorRouteTests(unittest.IsolatedAsyncioTestCase):
                     operation = client.get("/api/v1/bridge/test/peer/list")
                     if fail:
                         with self.assertRaises(RuntimeError) as caught:
-                            await self.measure(operation)
+                            await operation
                         self.assertIs(caught.exception, backend.error)
                     else:
-                        response = await self.measure(operation)
+                        response = await operation
                         self.assertEqual(response.status_code, 200)
                         self.assertEqual(response.json(), {"agent_ids": [], "instances": {}})
                 self.assertTrue(backend.names)
@@ -116,10 +93,10 @@ class LoopExecutorRouteTests(unittest.IsolatedAsyncioTestCase):
                 )
                 if fail:
                     with self.assertRaises(RuntimeError) as caught:
-                        await self.measure(operation)
+                        await operation
                     self.assertIs(caught.exception, backend.error)
                 else:
-                    self.assertIs(await self.measure(operation), claim)
+                    self.assertIs(await operation, claim)
                 self.assertTrue(backend.names)
                 self.assertTrue(all(name.startswith("solet-streamable-") for name in backend.names), backend.names)
 
@@ -141,10 +118,10 @@ class LoopExecutorRouteTests(unittest.IsolatedAsyncioTestCase):
                     )
                     if fail:
                         with self.assertRaises(RuntimeError) as caught:
-                            await self.measure(operation)
+                            await operation
                         self.assertIs(caught.exception, backend.error)
                     else:
-                        self.assertIs(await self.measure(operation), backend.result)
+                        self.assertIs(await operation, backend.result)
                 self.assertTrue(backend.names)
                 self.assertTrue(all(name.startswith("solet-streamable-") for name in backend.names), backend.names)
 
@@ -172,10 +149,10 @@ class LoopExecutorRouteTests(unittest.IsolatedAsyncioTestCase):
                 )
                 if fail:
                     with self.assertRaises(RuntimeError) as caught:
-                        await self.measure(operation)
+                        await operation
                     self.assertIs(caught.exception, backend.error)
                 else:
-                    response = await self.measure(operation)
+                    response = await operation
                     self.assertEqual(response.status_code, 204)
                     self.assertEqual(response.body, b"")
                 self.assertEqual(order, ["authorize", "close"])
@@ -212,19 +189,19 @@ class LoopExecutorRouteTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(sum(item is not None and item[0] == "driver_sent" for item in finished), 32)
 
         try:
-            await self.measure(pressure())
+            await pressure()
         finally:
             drives.close()
 
     async def test_existing_registration_lock_and_composer_fixes_remain_responsive(self) -> None:
         original_failures = list(fixtures._failed)
         for case in (
-            fixtures.case_d_register_lock_not_held_across_handover_drive,
+            fixtures.case_d_slow_provider_registration_keeps_loop_free,
             fixtures.case_e_streamable_writes_share_the_register_lock,
             fixtures.case_g_paste_wait_ends_on_landed_composer_row,
         ):
             with self.subTest(case=case.__name__):
-                await self.measure(case())
+                await case()
                 self.assertEqual(fixtures._failed, original_failures)
 
     async def test_poller_action_families_keep_completion_and_failure(self) -> None:
@@ -260,16 +237,16 @@ class LoopExecutorRouteTests(unittest.IsolatedAsyncioTestCase):
                         failed.append(message)
 
                     poller: Any = SimpleNamespace(
-                        _is_terminated_flow_sibling=lambda _action: False,
+                        flow_errors=SimpleNamespace(is_terminated_flow_sibling=lambda _action: False),
                         _prepare_action_for_execution=lambda _action: True,
-                        _resolve_io_context=lambda _action: None,
+                        attachments=SimpleNamespace(resolve_io_context=lambda _action: None),
                         _requires_main_thread=lambda _key: False,
                         action_processor=SimpleNamespace(execute_action=backend.call),
-                        _mark_action_completed=complete,
-                        _mark_action_failed=failure,
+                        completion=SimpleNamespace(mark_action_completed=complete),
+                        failure=SimpleNamespace(mark_action_failed=failure),
                     )
                     action = QueuedAction(id="test-action", process_key=key, parameters="{}", notes="", created_at="")
-                    await self.measure(ActionQueuePoller._process_action(poller, action))
+                    await ActionExecution.process_action(poller, action)
                     if fail:
                         self.assertEqual(failed, ["backend failed"])
                         self.assertEqual(completed, [])

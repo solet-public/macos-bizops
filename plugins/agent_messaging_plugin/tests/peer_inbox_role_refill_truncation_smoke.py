@@ -21,10 +21,10 @@ Each check names the mutation that turns it red (the mutation sweep runs each on
                                           (``the read does not raise`` checks)
 - discard the rows found at the budget -> ``_query_visible_role_page`` returns ``[]`` at the budget
                                           (``the unserved row is returned`` checks)
-- truncation reported False            -> ``_read_role_section`` builds coverage with
+- truncation reported False            -> ``read_role_section`` builds coverage with
                                           ``scan_truncated=False`` (``coverage says the scan was
                                           truncated`` checks)
-- section claims exhaustion            -> ``_read_role_section`` passes no truncated scan key to
+- section claims exhaustion            -> ``read_role_section`` passes no truncated scan key to
                                           ``build_role_section`` (``a continuation cursor exists``
                                           checks)
 - field dropped from the view          -> ``serialize_peer_inbox_page`` omits ``scan_truncated``
@@ -48,7 +48,7 @@ sys.path.insert(0, str(REPO_ROOT / "plugins" / "agent_messaging_plugin" / "src")
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(REPO_ROOT / "ananta" / "tests" / "llm" / "agent_messaging"))
 
-import ananta.llm.agent_messaging.service as service_mod  # noqa: E402
+import ananta.llm.agent_messaging.role_reading as role_reading_mod  # noqa: E402
 from _real_state_fake import RealShapeState  # noqa: E402
 from ananta.llm.agent_messaging.role_read_receipts import receipt_external_id  # noqa: E402
 from ananta.llm.agent_messaging.schema import (  # noqa: E402
@@ -86,36 +86,46 @@ def _check(condition: object, label: str) -> None:
 def _write_role(state: RealShapeState, plugin: Any, message_id: str, *, second: int) -> None:
     """A role row written through the REAL persist path at a controlled clock."""
     state.now_iso = lambda: _at(second)
-    _service(plugin).persist_role_message(
-        recipient_kind="role", recipient_key=_ROLE, message_id=message_id,
-        sender_agent_id="claude_code", sender_agent_instance_id="agi-lane",
-        sender_session_label="Lane", important=True, content=[],
+    _service(plugin).role_delivery.persist_role_message(
+        recipient_kind="role",
+        recipient_key=_ROLE,
+        message_id=message_id,
+        sender_agent_id="claude_code",
+        sender_agent_instance_id="agi-lane",
+        sender_session_label="Lane",
+        important=True,
+        content=[],
     )
 
 
 def _acknowledge(state: RealShapeState, message_id: str) -> None:
     """A read receipt for the row ``message_id`` in the shape ``acknowledge_role_read_page`` writes."""
-    row = next(
-        r for r in state.rows(ROLE_NAMESPACE, "agent_role_message")
-        if r.get("message_id") == message_id
-    )
+    row = next(r for r in state.rows(ROLE_NAMESPACE, "agent_role_message") if r.get("message_id") == message_id)
     row_id = str(row["id"])
-    result = state.upsert_state(ROLE_NAMESPACE, {
-        "table": TABLE_ROLE_READ_RECEIPT,
-        "record": {
-            "external_id": receipt_external_id(_ROLE, _INSTANCE_ID, row_id),
-            "recipient_key": _ROLE, "agent_instance_id": _INSTANCE_ID,
-            "role_row_id": row_id, "role_message_id": message_id,
-            "role_created_at": str(row.get("created_at", "")),
-            "acknowledged_at": (_at(0)),
+    result = state.upsert_state(
+        ROLE_NAMESPACE,
+        {
+            "table": TABLE_ROLE_READ_RECEIPT,
+            "record": {
+                "external_id": receipt_external_id(_ROLE, _INSTANCE_ID, row_id),
+                "recipient_key": _ROLE,
+                "agent_instance_id": _INSTANCE_ID,
+                "role_row_id": row_id,
+                "role_message_id": message_id,
+                "role_created_at": str(row.get("created_at", "")),
+                "acknowledged_at": (_at(0)),
+            },
+            "conflict_columns": ["external_id"],
+            "on_conflict": "do_nothing",
         },
-        "conflict_columns": ["external_id"], "on_conflict": "do_nothing",
-    })
+    )
     assert result["action_status"] == "completed", result
 
 
 def _world(
-    *, acknowledged: int, unserved_deep: tuple[int, ...] = (),
+    *,
+    acknowledged: int,
+    unserved_deep: tuple[int, ...] = (),
 ) -> tuple[RealShapeState, Any]:
     """``acknowledged`` read rows (seconds 0..n-1), then one fresh unserved row ``arm-fresh``.
 
@@ -138,7 +148,8 @@ def _world(
 def _read(plugin: Any, **params: object) -> dict[str, Any]:
     """A non-observer read, the one that applies read receipts and so refills."""
     result = plugin.peer_inbox_action(
-        {"agent_session_id": _SESSION_ID, "observer": False, "limit": _LIMIT, **params}, {},
+        {"agent_session_id": _SESSION_ID, "observer": False, "limit": _LIMIT, **params},
+        {},
     )
     assert result["action_status"] == "completed", result
     return cast("dict[str, Any]", result["data"])
@@ -165,23 +176,18 @@ def test_budget_exhausted_returns_the_unserved_row() -> None:
     """The failing-first case: an unserved newest row in front of more acknowledged rows than the budget."""
     acknowledged = _LOWERED_BUDGET * _PAGE_ROWS * 2
     _, plugin = _world(acknowledged=acknowledged)
-    original = service_mod._ROLE_RECEIPT_REFILL_MAX_PAGES
-    service_mod._ROLE_RECEIPT_REFILL_MAX_PAGES = _LOWERED_BUDGET
+    original = role_reading_mod._ROLE_RECEIPT_REFILL_MAX_PAGES
+    role_reading_mod._ROLE_RECEIPT_REFILL_MAX_PAGES = _LOWERED_BUDGET
     try:
         page = _read(plugin)
     finally:
-        service_mod._ROLE_RECEIPT_REFILL_MAX_PAGES = original
+        role_reading_mod._ROLE_RECEIPT_REFILL_MAX_PAGES = original
     cover = _role_coverage(page)
-    _check(page["role_section_status"] == "ok" and page["role_section_error"] is None,
-           "the read does not raise: a spent refill budget leaves role_section_status ok, no role_section_error")
-    _check(_role_seconds(page) == ["arm-fresh"],
-           "the unserved row is returned: the fresh row in front of the acknowledged history is read")
-    _check(cover.get("scan_truncated") is True,
-           "coverage says the scan was truncated: scan_truncated is true on the role's coverage")
-    _check(cover.get("receipt_hidden") == _LOWERED_BUDGET * _PAGE_ROWS - 1,
-           "coverage still counts what the scan saw: every scanned acknowledged row is receipt_hidden")
-    _check(bool(page["next_role_cursor"]),
-           "a continuation cursor exists: the section does not claim there are no older rows")
+    _check(page["role_section_status"] == "ok" and page["role_section_error"] is None, "the read does not raise: a spent refill budget leaves role_section_status ok, no role_section_error")
+    _check(_role_seconds(page) == ["arm-fresh"], "the unserved row is returned: the fresh row in front of the acknowledged history is read")
+    _check(cover.get("scan_truncated") is True, "coverage says the scan was truncated: scan_truncated is true on the role's coverage")
+    _check(cover.get("receipt_hidden") == _LOWERED_BUDGET * _PAGE_ROWS - 1, "coverage still counts what the scan saw: every scanned acknowledged row is receipt_hidden")
+    _check(bool(page["next_role_cursor"]), "a continuation cursor exists: the section does not claim there are no older rows")
 
 
 def test_a_walk_of_the_cursor_finds_older_unserved_mail() -> None:
@@ -189,65 +195,55 @@ def test_a_walk_of_the_cursor_finds_older_unserved_mail() -> None:
     acknowledged = _LOWERED_BUDGET * _PAGE_ROWS * 3
     deep = _LOWERED_BUDGET * _PAGE_ROWS * 2 + 2
     _, plugin = _world(acknowledged=acknowledged, unserved_deep=(deep,))
-    original = service_mod._ROLE_RECEIPT_REFILL_MAX_PAGES
-    service_mod._ROLE_RECEIPT_REFILL_MAX_PAGES = _LOWERED_BUDGET
+    original = role_reading_mod._ROLE_RECEIPT_REFILL_MAX_PAGES
+    role_reading_mod._ROLE_RECEIPT_REFILL_MAX_PAGES = _LOWERED_BUDGET
     try:
         first = _read(plugin)
         seen, pages = _walk(plugin, first, max_pages=20)
     finally:
-        service_mod._ROLE_RECEIPT_REFILL_MAX_PAGES = original
+        role_reading_mod._ROLE_RECEIPT_REFILL_MAX_PAGES = original
     last = pages[-1]
-    _check(seen == ["arm-fresh", f"arm-deep{deep}"],
-           "a continuation cursor exists: walking next_role_cursor reaches the older unserved row, once, in order")
-    _check(not last.get("next_role_cursor") and _role_coverage(last).get("scan_truncated") is not True,
-           "the walk ends on a page that is not truncated and has no cursor: exhaustion is claimed only then")
-    _check(all(p["role_section_status"] == "ok" for p in pages),
-           "the read does not raise: no page of the walk is a role error")
+    _check(seen == ["arm-fresh", f"arm-deep{deep}"], "a continuation cursor exists: walking next_role_cursor reaches the older unserved row, once, in order")
+    _check(not last.get("next_role_cursor") and _role_coverage(last).get("scan_truncated") is not True, "the walk ends on a page that is not truncated and has no cursor: exhaustion is claimed only then")
+    _check(all(p["role_section_status"] == "ok" for p in pages), "the read does not raise: no page of the walk is a role error")
 
 
 def test_a_read_within_the_budget_is_unchanged() -> None:
     acknowledged = _PAGE_ROWS  # fewer pages than the lowered budget
     _, plugin = _world(acknowledged=acknowledged)
-    original = service_mod._ROLE_RECEIPT_REFILL_MAX_PAGES
-    service_mod._ROLE_RECEIPT_REFILL_MAX_PAGES = _LOWERED_BUDGET
+    original = role_reading_mod._ROLE_RECEIPT_REFILL_MAX_PAGES
+    role_reading_mod._ROLE_RECEIPT_REFILL_MAX_PAGES = _LOWERED_BUDGET
     try:
         page = _read(plugin)
     finally:
-        service_mod._ROLE_RECEIPT_REFILL_MAX_PAGES = original
+        role_reading_mod._ROLE_RECEIPT_REFILL_MAX_PAGES = original
     cover = _role_coverage(page)
-    _check(_role_seconds(page) == ["arm-fresh"] and page["next_role_cursor"] is None
-           and cover.get("scan_truncated") is not True and cover.get("receipt_hidden") == acknowledged,
-           "control: a refill that ends inside the budget is exhausted (no cursor) and not marked truncated")
-    _check("scan_truncated" not in cover,
-           "control: a read that stays within the budget serializes exactly the coverage keys it did before")
+    _check(_role_seconds(page) == ["arm-fresh"] and page["next_role_cursor"] is None and cover.get("scan_truncated") is not True and cover.get("receipt_hidden") == acknowledged, "control: a refill that ends inside the budget is exhausted (no cursor) and not marked truncated")
+    _check("scan_truncated" not in cover, "control: a read that stays within the budget serializes exactly the coverage keys it did before")
 
 
 def test_the_view_carries_scan_truncated() -> None:
     acknowledged = _LOWERED_BUDGET * _PAGE_ROWS * 2
     _, plugin = _world(acknowledged=acknowledged)
-    original = service_mod._ROLE_RECEIPT_REFILL_MAX_PAGES
-    service_mod._ROLE_RECEIPT_REFILL_MAX_PAGES = _LOWERED_BUDGET
+    original = role_reading_mod._ROLE_RECEIPT_REFILL_MAX_PAGES
+    role_reading_mod._ROLE_RECEIPT_REFILL_MAX_PAGES = _LOWERED_BUDGET
     try:
         page = _read(plugin)
     finally:
-        service_mod._ROLE_RECEIPT_REFILL_MAX_PAGES = original
-    _check(_role_coverage(page).get("scan_truncated") is True,
-           "the view carries scan_truncated: the serialized peer_inbox page names it on the role entry")
+        role_reading_mod._ROLE_RECEIPT_REFILL_MAX_PAGES = original
+    _check(_role_coverage(page).get("scan_truncated") is True, "the view carries scan_truncated: the serialized peer_inbox page names it on the role entry")
 
 
 def test_the_real_budget_holds_the_same_shape() -> None:
     """The unmodified constant: more acknowledged rows than 100 pages can cover."""
-    budget = service_mod._ROLE_RECEIPT_REFILL_MAX_PAGES
+    budget = role_reading_mod._ROLE_RECEIPT_REFILL_MAX_PAGES
     acknowledged = budget * _PAGE_ROWS + _PAGE_ROWS
     started = time.monotonic()
     _, plugin = _world(acknowledged=acknowledged)
     page = _read(plugin)
     elapsed = time.monotonic() - started
     cover = _role_coverage(page)
-    _check(page["role_section_status"] == "ok" and _role_seconds(page) == ["arm-fresh"]
-           and cover.get("scan_truncated") is True and bool(page["next_role_cursor"]),
-           f"the real constant ({budget} pages): the unserved row is read, truncated, with a cursor "
-           f"({acknowledged} acknowledged rows, {elapsed:.1f}s)")
+    _check(page["role_section_status"] == "ok" and _role_seconds(page) == ["arm-fresh"] and cover.get("scan_truncated") is True and bool(page["next_role_cursor"]), f"the real constant ({budget} pages): the unserved row is read, truncated, with a cursor ({acknowledged} acknowledged rows, {elapsed:.1f}s)")
 
 
 def main() -> int:

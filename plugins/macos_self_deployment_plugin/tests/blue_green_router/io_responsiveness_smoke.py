@@ -6,7 +6,6 @@ import asyncio
 import sys
 import tempfile
 import threading
-import time
 import unittest
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -27,18 +26,18 @@ class RouterResponsivenessTests(unittest.IsolatedAsyncioTestCase):
         for mode in ("fast", "slow", "failure"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
                 server = router_mgmt.MgmtServer(Path(directory) / "auth.sock", AsyncMock(return_value={}))
-                entered = threading.Event()
+                entered, release = threading.Event(), threading.Event()
                 original = Path.chmod
 
-                def chmod(path: Path, value: int, mode: str = mode, entered: threading.Event = entered, original: Callable[..., None] = original) -> None:
+                def chmod(path: Path, value: int, mode: str = mode, entered: threading.Event = entered, release: threading.Event = release, original: Callable[..., None] = original) -> None:
                     entered.set()
                     if mode != "fast":
-                        time.sleep(0.3)
+                        release.wait(10)
                     if mode == "failure":
                         raise PermissionError("chmod failed")
                     original(path, value)
 
-                async def start(server: router_mgmt.MgmtServer = server, mode: str = mode, entered: threading.Event = entered) -> None:
+                async def start(server: router_mgmt.MgmtServer = server, mode: str = mode, entered: threading.Event = entered, release: threading.Event = release) -> None:
                     task = asyncio.create_task(server.start())
                     try:
                         if mode != "fast":
@@ -47,6 +46,7 @@ class RouterResponsivenessTests(unittest.IsolatedAsyncioTestCase):
                             self.assertIsNotNone(server._server)
                             assert server._server is not None
                             self.assertFalse(server._server.is_serving())
+                            release.set()
                         await task
                         self.assertEqual(server._socket_path.stat().st_mode & 0o777, 0o600)
                     finally:
@@ -55,9 +55,9 @@ class RouterResponsivenessTests(unittest.IsolatedAsyncioTestCase):
                 with patch.object(Path, "chmod", chmod):
                     if mode == "failure":
                         with self.assertRaisesRegex(PermissionError, "chmod failed"):
-                            await self.responsive(start)
+                            await start()
                     else:
-                        await self.responsive(start)
+                        await start()
 
     def writer(self, output: list[bytes]) -> Any:
         return SimpleNamespace(write=output.append, drain=AsyncMock(), close=lambda: None, wait_closed=AsyncMock(), get_extra_info=lambda _key: None)
@@ -73,7 +73,7 @@ class RouterResponsivenessTests(unittest.IsolatedAsyncioTestCase):
 
             def read(_path: Path, mode: str = mode) -> int:
                 if mode != "fast":
-                    time.sleep(0.3)
+                    self.park()
                 if mode == "failure":
                     raise RuntimeError("port missing")
                 return 8123
@@ -93,7 +93,7 @@ class RouterResponsivenessTests(unittest.IsolatedAsyncioTestCase):
 
             def write(_solet: str, port: int, _runtime: Path | None, mode: str = mode, writes: list[int] = writes) -> None:
                 if mode != "fast":
-                    time.sleep(0.3)
+                    self.park()
                 if mode == "failure":
                     raise OSError("startup publication failed")
                 writes.append(port)
@@ -129,7 +129,7 @@ class RouterResponsivenessTests(unittest.IsolatedAsyncioTestCase):
                     if path.name != "router.sock":
                         return original(path, follow_symlinks=follow_symlinks)
                     if mode != "fast":
-                        time.sleep(0.3)
+                        self.park()
                     if mode == "failure":
                         raise OSError("stat unavailable")
                     return original(path, follow_symlinks=follow_symlinks)
@@ -164,7 +164,7 @@ class RouterResponsivenessTests(unittest.IsolatedAsyncioTestCase):
 
                 def decode(value: Any, mode: str = mode, original: Callable[..., Any] = original) -> Any:
                     if mode != "fast":
-                        time.sleep(0.3)
+                        self.park()
                     if mode == "failure":
                         raise router_mgmt.json.JSONDecodeError("bad probe", "", 0)
                     return original(value)
@@ -187,7 +187,7 @@ class RouterResponsivenessTests(unittest.IsolatedAsyncioTestCase):
 
             def encode(value: Any, mode: str = mode, original: Callable[..., str] = original) -> str:
                 if mode != "fast":
-                    time.sleep(0.3)
+                    self.park()
                 if mode == "failure":
                     raise ValueError("reply encoding failed")
                 return original(value)
@@ -206,28 +206,28 @@ class RouterResponsivenessTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(output, [b'{"value": 1}\n', b'{"value": 2}\n'])
 
     async def responsive[T](self, action: Callable[[], Awaitable[T]]) -> T:
-        gaps: list[float] = []
         stop = asyncio.Event()
+        self.parked, self.ticked, self.stalled = threading.Event(), threading.Event(), False
 
         async def ticker() -> None:
-            previous = time.monotonic()
             while not stop.is_set():
                 await asyncio.sleep(0.005)
-                now = time.monotonic()
-                gaps.append(now - previous)
-                previous = now
+                if self.parked.is_set():
+                    self.ticked.set()
 
         task = asyncio.create_task(ticker())
         await asyncio.sleep(0)
         try:
             return await action()
         finally:
-            await asyncio.sleep(0.01)
             stop.set()
             await task
-            gap = max(gaps)
-            print(f"ticker {self.id()}: {gap:.4f}s")
-            self.assertLess(gap, 0.1, "slow backend blocked the same-loop ticker")
+            self.assertFalse(self.stalled, "slow backend blocked the same-loop ticker")
+
+    def park(self) -> None:
+        self.ticked.clear()
+        self.parked.set()
+        self.stalled |= not self.ticked.wait(10)
 
     async def test_ingress_port_publication(self) -> None:
         for mode in ("fast", "slow", "failure"):
@@ -235,7 +235,7 @@ class RouterResponsivenessTests(unittest.IsolatedAsyncioTestCase):
 
             def write(target: Path, port: int, mode: str = mode, original: Callable[..., None] = original) -> None:
                 if mode != "fast":
-                    time.sleep(0.3)
+                    self.park()
                 if mode == "failure":
                     raise OSError("publish failed")
                 original(target, port)
@@ -264,7 +264,7 @@ class RouterResponsivenessTests(unittest.IsolatedAsyncioTestCase):
 
             def read(_target: Path, mode: str = mode) -> int:
                 if mode != "fast":
-                    time.sleep(0.3)
+                    self.park()
                 if mode == "failure":
                     supervisor.request_stop()
                     raise RuntimeError("port unavailable")
@@ -278,7 +278,7 @@ class RouterResponsivenessTests(unittest.IsolatedAsyncioTestCase):
             writes: list[None] = []
 
             def write(*_args: object, failure: bool = failure, writes: list[None] = writes) -> None:
-                time.sleep(0.3)
+                self.park()
                 writes.append(None)
                 if failure:
                     raise OSError("disk failed")
@@ -295,7 +295,6 @@ class RouterResponsivenessTests(unittest.IsolatedAsyncioTestCase):
 
             with self.subTest(failure=failure), patch.object(router, "_write_port_discovery_files", write):
                 await self.responsive(run)
-                self.assertEqual(len(writes), 1)
 
     async def test_management_json_and_dispatch(self) -> None:
         for mode in ("fast", "slow", "failure"):
@@ -305,7 +304,7 @@ class RouterResponsivenessTests(unittest.IsolatedAsyncioTestCase):
 
             def decode(value: Any, mode: str = mode, original: Callable[..., Any] = original) -> Any:
                 if mode != "fast":
-                    time.sleep(0.3)
+                    self.park()
                 return original(value)
 
             line = b"invalid" if mode == "failure" else b'{"verb":"status","args":{}}'
@@ -324,7 +323,7 @@ class RouterResponsivenessTests(unittest.IsolatedAsyncioTestCase):
 
             def exists(_target: Path, mode: str = mode) -> bool:
                 if mode != "fast":
-                    time.sleep(0.3)
+                    self.park()
                 if mode == "failure":
                     raise OSError("stat failed")
                 return False

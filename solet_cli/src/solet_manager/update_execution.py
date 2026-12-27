@@ -102,8 +102,22 @@ from .seed_lock_parser import SeedLockFields
 from .state_io import ensure_private_directory, instance_lock
 from .target_git import GitLayout, run_target_git
 from .transaction import utc_now
-from .update_candidate import TRANSITION_BUNDLE_DIRECTORY, UpdateCandidate, acquire_pinned_candidate, acquire_update_candidate
-from .update_hook_pin_carry import PinCarry, finish_pin_carry, pin_disclosure, put_pins_back, set_pins_aside, with_pins
+from .update_candidate import (
+    TRANSITION_BUNDLE_DIRECTORY,
+    UpdateCandidate,
+    acquire_pinned_candidate,
+    acquire_update_candidate,
+)
+from .update_dropped_tables import disclose as disclose_dropped_tables
+from .update_dropped_tables import dropped_tables
+from .update_hook_pin_carry import (
+    PinCarry,
+    finish_pin_carry,
+    pin_disclosure,
+    put_pins_back,
+    set_pins_aside,
+    with_pins,
+)
 from .update_hydration_carry import CarryPlan, carry_into_journal, put_back, set_aside, with_carry
 from .update_journal import (
     DOCTOR_STATUSES,
@@ -115,8 +129,15 @@ from .update_journal import (
     read_update_journal,
     write_update_journal,
 )
-from .update_local_state import LocalStateReport, host_preflight, rebaseline_revision, require_instance_interpreter, verify_local_state
+from .update_local_state import (
+    LocalStateReport,
+    host_preflight,
+    rebaseline_revision,
+    require_instance_interpreter,
+    verify_local_state,
+)
 from .update_pointer_repair import release_terminal_pointer
+from .update_postgres import check_postgres, disclose
 from .update_preview import (
     VERIFY_PLANNED_ACTIONS,
     UpdatePreview,
@@ -125,7 +146,13 @@ from .update_preview import (
 from .update_reduction import is_ancestor, reduce_update
 from .update_release_identity import release_identity_mismatches, release_identity_refusal
 from .update_runtime_execution import RuntimeExecution
-from .update_runtime_plan import PlanContext, RuntimeSeams
+from .update_runtime_plan import (
+    PlanContext,
+    RuntimeSeams,
+    plugin_baseline_commit,
+    require_release_removals_unbound,
+    shipped_plugin_removals,
+)
 from .update_topology import (
     CollisionRow,
     UpdateTopology,
@@ -258,7 +285,9 @@ class UpdateProbe:
 
 def preview_update_instance(request: UpdateRequest) -> CommandResult:
     """Render the closed update preview; may write only the Manager candidate cache."""
-    from .update_preview_render import preview_instance  # noqa: PLC0415 - the renderer imports this module's executor
+    from .update_preview_render import (
+        preview_instance,  # noqa: PLC0415 - the renderer imports this module's executor
+    )
 
     return preview_instance(request)
 
@@ -273,18 +302,22 @@ def apply_update(request: UpdateRequest, approved_fingerprint: str | None) -> Co
     with instance_lock(paths.lock_path(request.name), create=True):
         # iss_836499b3: a Manager-created instance with no v2 row is enrolled inline, under this lock,
         # only once the approved fingerprint (which binds the enrollment) is proven current.
-        from .update_enrollment import enroll_pending, plan_create_origin_enrollment  # noqa: PLC0415 - it imports this module
+        from .update_enrollment import (  # noqa: PLC0415 - it imports this module
+            enroll_pending,
+            plan_create_origin_enrollment,
+        )
 
         pending = plan_create_origin_enrollment(request)
+        record = pending.record if pending is not None else load_update_record(request)
+        warning = check_postgres(record)
         if pending is not None:
-            return _apply_fresh(request, enroll_pending(request, pending, approved_fingerprint), approved_fingerprint)
-        record = load_update_record(request)
+            return disclose(_apply_fresh(request, enroll_pending(request, pending, approved_fingerprint), approved_fingerprint), warning)
         # Step 6 section 4.4: a pointer naming a promoted, abandoned, retired, or
         # verified-import journal is released on sight before anything else.
         record = release_terminal_pointer(paths, record) or record
         if record.active_operation is None:
-            return _apply_fresh(request, record, approved_fingerprint)
-        return _apply_resume(request, record, approved_fingerprint)
+            return disclose(_apply_fresh(request, record, approved_fingerprint), warning)
+        return disclose(_apply_resume(request, record, approved_fingerprint), warning)
 
 
 def load_update_record(request: UpdateRequest) -> InstanceInventoryRecordV2:
@@ -382,6 +415,10 @@ def probe_update(
     journal_path = paths.operation_path(record.instance_id, operation_id)
     planned = VERIFY_PLANNED_ACTIONS if source_mode == "verify" else with_pins(with_carry(PLANNED_ACTIONS, reduction.hydration), reduction.hook_pins)
     actionable = actionable_reasons(reduction.reasons, source_mode)
+    if source_mode == "advance" and actionable:
+        cache = update_candidate_cache(paths, candidate.descriptor_digest).repository
+        plugin_baseline = (record.verified_release or record.source_release).commit
+        require_release_removals_unbound(target, shipped_plugin_removals(candidate, cache, record.source_release.commit, plugin_baseline))
     preview = preview_update(
         candidate,
         UpdateTopology(reduction.reasons, actionable, None if reduction.local_state is None else reduction.local_state.state),
@@ -492,7 +529,11 @@ def _inspect(request: UpdateRequest, record: InstanceInventoryRecordV2, metadata
 
 
 def _require_target_identity(result: ExistingInstallInspectionResult, record: InstanceInventoryRecordV2) -> None:
-    from .enrolled_target import identity_drift_message, identity_mismatches, identity_repair  # noqa: PLC0415
+    from .enrolled_target import (  # noqa: PLC0415
+        identity_drift_message,
+        identity_mismatches,
+        identity_repair,
+    )
 
     observed = result.target_identity
     # The enrolled ``device`` is not compared: macOS renumbers a volume's st_dev across boots, and the canonical path
@@ -784,7 +825,8 @@ def _apply_runtime(request: UpdateRequest, record: InstanceInventoryRecordV2, jo
         # Section 4.1: a crash between the source_advanced journal write and the
         # inventory CAS is closed here too, whichever fingerprint resumes it.
         execution.publish_source_axis()
-    return RuntimeExecution(
+    rows = dropped_tables(request.runtime_seams or RuntimeSeams(), execution.record)
+    result = RuntimeExecution(
         request.manager_paths,
         execution.record,
         execution.plan_context("pre_apply"),
@@ -795,6 +837,7 @@ def _apply_runtime(request: UpdateRequest, record: InstanceInventoryRecordV2, jo
         request=request,
         source=execution,
     ).run()
+    return disclose_dropped_tables(result, rows)
 
 
 def _new_journal(probe: UpdateProbe, approved: str) -> dict[str, JsonValue]:
@@ -1080,6 +1123,7 @@ class _Execution:
             seams,
             probe_purpose,
             dict(self.request.operator_selections),
+            plugin_baseline_commit=plugin_baseline_commit(self.request.manager_paths, record, self.journal),
         )
 
     def _block(self, exc: ManagerError) -> None:

@@ -1,7 +1,7 @@
 {
   "process_key": "service_interface::vault_service::oauth_client_revoke",
   "display_name": "Revoke OAuth Client",
-  "description": "Remove a previously-registered OAuth client_credentials pair from the vault registry. Idempotent: returns removed=0 when the client_id is already absent.",
+  "description": "Revoke an OAuth client and remove its managed vault credential. Returns removed=0 when the client row is already absent.",
   "embedding_description": "Revoke an OAuth client previously registered for the MCP transport. Args: public client_id. Returns client_id echo + count of registry rows removed (0 if absent / never registered). After revocation the (client_id, client_secret) pair cannot obtain access tokens at /oauth/token. Use to retire a leaked credential or clean up after a connector teardown.",
   "result_processor_customizations": {
     "action_label": "OAuth client revoked",

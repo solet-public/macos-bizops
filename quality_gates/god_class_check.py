@@ -25,10 +25,17 @@ So the default counting model excludes the platform-process veneer:
     Detection is cross-file: parent class source files are parsed via
     `importlib.util.find_spec` to collect all `@abstractmethod` names;
     results are cached per module path for the duration of the run.
+  - Declarations without a body are excluded from both counts: a method that
+    holds only a docstring, `...` or `pass`, and that is marked
+    `@abstractmethod` or stands in a class that names `Protocol` among its
+    bases.
   - The contract-mandated `get_edge_process_definitions` body (one entry
     per EDGE process by `EdgeProcessProvider` protocol requirement) is
     excluded from the LOC count but still counted as a public method,
     because it is part of the structural class surface.
+
+LOC also excludes the contiguous blank and comment lines directly before
+each excluded method. A class with no excluded methods keeps its full span.
 
 What's left is the structural / helper veneer — that's where a genuine
 god class shows up (a class doing audio AND credentials AND messaging
@@ -146,6 +153,29 @@ def _decorator_is_abstractmethod(dec: ast.expr) -> bool:
     return False
 
 
+def _is_protocol_class(class_node: ast.ClassDef) -> bool:
+    """Return True if `Protocol`, with or without type arguments, is a direct base."""
+    return any(_base_class_name(base.value if isinstance(base, ast.Subscript) else base) == "Protocol" for base in class_node.bases)
+
+
+def _has_empty_body(method: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """Return True if the body holds nothing but a docstring, `...` or `pass`."""
+    statements = method.body[1:] if ast.get_docstring(method) is not None else method.body
+    return all(isinstance(s, ast.Pass) or (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant) and s.value.value is Ellipsis) for s in statements)
+
+
+def _declaration_ids(
+    class_node: ast.ClassDef,
+    methods: list[ast.FunctionDef | ast.AsyncFunctionDef],
+) -> frozenset[int]:
+    """Return the `id()` of each method that only declares a function.
+
+    Each method is judged by itself, because a class can hold two of one name.
+    """
+    protocol = _is_protocol_class(class_node)
+    return frozenset(id(m) for m in methods if _has_empty_body(m) and (protocol or any(_decorator_is_abstractmethod(dec) for dec in m.decorator_list)))
+
+
 def _find_module_source_path(module_name: str) -> Path | None:
     """Resolve a dotted module name to its source `.py` path via importlib."""
     if module_name in _module_path_cache:
@@ -247,15 +277,9 @@ def _instance_attrs(class_node: ast.ClassDef) -> set[str]:
     for node in ast.walk(class_node):
         if not isinstance(node, (ast.Assign, ast.AnnAssign)):
             continue
-        targets: list[ast.expr] = (
-            list(node.targets) if isinstance(node, ast.Assign) else [node.target]
-        )
+        targets: list[ast.expr] = list(node.targets) if isinstance(node, ast.Assign) else [node.target]
         for target in targets:
-            if (
-                isinstance(target, ast.Attribute)
-                and isinstance(target.value, ast.Name)
-                and target.value.id == "self"
-            ):
+            if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id == "self":
                 attrs.add(target.attr)
     return attrs
 
@@ -270,16 +294,13 @@ def _class_methods(
     node: ast.ClassDef,
 ) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
     """Direct (non-inherited) methods on the class body."""
-    return [
-        n
-        for n in node.body
-        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
-    ]
+    return [n for n in node.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
 
 
 def _split_process_methods(
     methods: list[ast.FunctionDef | ast.AsyncFunctionDef],
     interface_method_names: frozenset[str] = frozenset(),
+    declaration_ids: frozenset[int] = frozenset(),
 ) -> tuple[
     list[ast.FunctionDef | ast.AsyncFunctionDef],
     list[ast.FunctionDef | ast.AsyncFunctionDef],
@@ -288,8 +309,9 @@ def _split_process_methods(
     """Partition methods into (loc_pub_excluded, loc_only_excluded, non_excluded).
 
     loc_pub_excluded — stripped from both LOC and public-method count:
-      @platform_process methods, @service_lifecycle methods, and concrete
-      implementations of @abstractmethod interface requirements.
+      @platform_process methods, @service_lifecycle methods, concrete
+      implementations of @abstractmethod interface requirements, and
+      declarations without a body.
 
     loc_only_excluded — stripped from LOC but still counted as public methods:
       `get_edge_process_definitions` (contract-mandated EdgeProcessProvider boilerplate).
@@ -302,11 +324,7 @@ def _split_process_methods(
     excluded_ids: set[int] = set()
 
     for m in methods:
-        if (
-            _has_platform_process_decorator(m)
-            or _has_service_lifecycle_decorator(m)
-            or m.name in interface_method_names
-        ):
+        if _has_platform_process_decorator(m) or _has_service_lifecycle_decorator(m) or m.name in interface_method_names or id(m) in declaration_ids:
             loc_pub_excluded.append(m)
             excluded_ids.add(id(m))
         elif m.name == "get_edge_process_definitions":
@@ -317,11 +335,38 @@ def _split_process_methods(
     return loc_pub_excluded, loc_only_excluded, non_excluded
 
 
+def _excluded_method_loc(
+    node: ast.ClassDef,
+    excluded_methods: list[ast.FunctionDef | ast.AsyncFunctionDef],
+    source_lines: list[str],
+) -> int:
+    """Count excluded method extents and their leading blank and comment lines."""
+    excluded_by_id = {id(method): method for method in excluded_methods}
+    excluded_loc = 0
+    previous_end = node.lineno
+    for statement in node.body:
+        method = excluded_by_id.get(id(statement))
+        if method is not None:
+            extent = _function_extent_loc(method)
+            end = method.end_lineno or method.lineno
+            preceding_line = end - extent
+            # A preceding statement can end inside a string that looks like a comment.
+            while preceding_line > previous_end:
+                line = source_lines[preceding_line - 1].lstrip()
+                if line and not line.startswith("#"):
+                    break
+                preceding_line -= 1
+            excluded_loc += end - preceding_line
+        previous_end = statement.end_lineno or statement.lineno
+    return excluded_loc
+
+
 def _compute_metrics(
     node: ast.ClassDef,
     methods: list[ast.FunctionDef | ast.AsyncFunctionDef],
     raw: bool,
     import_map: dict[str, str],
+    source_lines: list[str],
 ) -> tuple[int, int]:
     """Return (loc, public_method_count) under raw or coherence-aware counting."""
     total_loc = _class_total_loc(node)
@@ -329,19 +374,12 @@ def _compute_metrics(
         public = sum(1 for m in methods if not m.name.startswith("_"))
         return total_loc, public
     interface_method_names = _collect_interface_method_names(node, import_map)
-    loc_pub_excluded, loc_only_excluded, _ = _split_process_methods(
-        methods, interface_method_names
-    )
-    excluded_loc = sum(_function_extent_loc(m) for m in loc_pub_excluded) + sum(
-        _function_extent_loc(m) for m in loc_only_excluded
-    )
+    loc_pub_excluded, loc_only_excluded, _ = _split_process_methods(methods, interface_method_names, _declaration_ids(node, methods))
+    excluded_loc = _excluded_method_loc(node, loc_pub_excluded + loc_only_excluded, source_lines)
     loc = max(0, total_loc - excluded_loc)
     # get_edge_process_definitions is in loc_only_excluded — still a public method
     loc_pub_excluded_ids = {id(m) for m in loc_pub_excluded}
-    public = sum(
-        1 for m in methods
-        if not m.name.startswith("_") and id(m) not in loc_pub_excluded_ids
-    )
+    public = sum(1 for m in methods if not m.name.startswith("_") and id(m) not in loc_pub_excluded_ids)
     return loc, public
 
 
@@ -357,9 +395,10 @@ def _check_class(
     thresholds: Thresholds,
     raw: bool,
     import_map: dict[str, str],
+    source_lines: list[str],
 ) -> tuple[str, ...]:
     methods = _class_methods(node)
-    loc, public_method_count = _compute_metrics(node, methods, raw, import_map)
+    loc, public_method_count = _compute_metrics(node, methods, raw, import_map, source_lines)
     attrs = _instance_attrs(node)
 
     candidates = [
@@ -385,11 +424,12 @@ def _scan(path: Path, thresholds: Thresholds, raw: bool) -> list[Finding]:
     except Exception as exc:  # noqa: BLE001 — any analyser failure is a non-verdict
         raise GateCrashError(path, f"{type(exc).__name__} in ast.parse: {exc}") from exc
     import_map = {} if raw else _build_import_map(tree)
+    source_lines = source.split("\n")
     findings: list[Finding] = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.ClassDef):
             continue
-        violations = _check_class(node, thresholds, raw, import_map)
+        violations = _check_class(node, thresholds, raw, import_map, source_lines)
         if violations:
             findings.append(Finding(path, node.lineno, node.name, violations))
     return findings
@@ -436,10 +476,7 @@ def _load_allowlist(path: Path) -> frozenset[tuple[str, str]]:
     for key in _load_tagged_allowlist(path):
         entry_path, separator, class_name = key.rpartition("::")
         if not separator or not entry_path or not class_name:
-            raise ValueError(
-                "malformed god-class allowlist entry "
-                f"(need <repo-relative-path>::<class-name>): {key!r}"
-            )
+            raise ValueError(f"malformed god-class allowlist entry (need <repo-relative-path>::<class-name>): {key!r}")
         entries.add((entry_path, class_name))
     return frozenset(entries)
 
@@ -447,23 +484,17 @@ def _load_allowlist(path: Path) -> frozenset[tuple[str, str]]:
 def _is_allowlisted(finding: Finding, allowlist: frozenset[tuple[str, str]]) -> bool:
     """Return whether a finding matches its exact path-qualified debt entry."""
     finding_path = finding.path.as_posix()
-    return any(
-        finding.class_name == class_name
-        and (finding_path == entry_path or finding_path.endswith(f"/{entry_path}"))
-        for entry_path, class_name in allowlist
-    )
+    return any(finding.class_name == class_name and (finding_path == entry_path or finding_path.endswith(f"/{entry_path}")) for entry_path, class_name in allowlist)
 
 
 def _print_findings(
-    findings: list[Finding], allowlist: frozenset[tuple[str, str]],
+    findings: list[Finding],
+    allowlist: frozenset[tuple[str, str]],
 ) -> None:
     for finding in findings:
         joined = ", ".join(finding.violations)
         marker = " [allowlisted]" if _is_allowlisted(finding, allowlist) else ""
-        print(
-            f"GOD CLASS: {finding.path}:{finding.lineno} "
-            f"{finding.class_name}: {joined}{marker}"
-        )
+        print(f"GOD CLASS: {finding.path}:{finding.lineno} {finding.class_name}: {joined}{marker}")
 
 
 def _summarize(
@@ -480,8 +511,7 @@ def _summarize(
         allowlisted = sum(1 for finding in findings if _is_allowlisted(finding, allowlist))
         failing = total - allowlisted
         print(
-            f"\n{total} god-class violation(s) "
-            f"({allowlisted} allowlisted; {failing} still failing).",
+            f"\n{total} god-class violation(s) ({allowlisted} allowlisted; {failing} still failing).",
             file=sys.stderr,
         )
         return 2 if failing > 0 else 0
@@ -506,12 +536,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument(
         "--raw",
         action="store_true",
-        help=(
-            "Restore the textbook counting model: count @platform_process "
-            "methods and the get_edge_process_definitions body in both LOC "
-            "and public-method totals. Use for diagnostic A/B comparison; "
-            "the SKILL gate uses the default coherence-aware counting."
-        ),
+        help=("Restore the textbook counting model: count @platform_process methods and the get_edge_process_definitions body in both LOC and public-method totals. Use for diagnostic A/B comparison; the SKILL gate uses the default coherence-aware counting."),
     )
     parser.add_argument(
         "--allowlist",
@@ -557,8 +582,7 @@ def main(argv: list[str]) -> int:
     except GateCrashError as crash:
         print(f"GATE-CRASH: {crash}", file=sys.stderr)
         print(
-            "No verdict was produced. This is NOT a violation count: the "
-            "analyser aborted, so this run measured nothing about the tree.",
+            "No verdict was produced. This is NOT a violation count: the analyser aborted, so this run measured nothing about the tree.",
             file=sys.stderr,
         )
         return GATE_CRASH_EXIT

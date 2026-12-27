@@ -45,10 +45,12 @@ from ananta.llm.agent_messaging.role_binding import (  # noqa: E402
     TABLE_ROLE_BINDING,
     role_binding_external_id,
 )
+from ananta.llm.agent_messaging.role_delivery import (  # noqa: E402
+    DEFAULT_RE_EMIT_CAP,
+)
 from ananta.llm.agent_messaging.schema import NAMESPACE as ROLE_NAMESPACE  # noqa: E402
 from ananta.llm.agent_messaging.schema import TABLE_AGENT_ROLE_MESSAGE  # noqa: E402
 from ananta.llm.agent_messaging.service import (  # noqa: E402
-    DEFAULT_RE_EMIT_CAP,
     AgentMessagingConfig,
     AgentMessagingService,
 )
@@ -211,7 +213,7 @@ def _seed_owed(state: _CountingState) -> None:
 
 def _poll(state: _CountingState) -> _Cost:
     state.reset_counters()
-    rows = _service(state).list_undelivered_for_instance(
+    rows = _service(state).role_delivery.list_undelivered_for_instance(
         agent_instance_id=_INSTANCE,
         limit=_LIMIT,
         now=_NOW,

@@ -14,7 +14,7 @@ best-effort handover notifications, folded onto the same wake machinery:
 
 Role names are treated as OPAQUE, operator-defined strings throughout (arbitrary
 role assertions). Drives the real orchestration (``_notify_role_handover``) and
-the real best-effort sender (``_send_handover_notice``) with stubs.
+the real best-effort sender (``send_handover_notice``) with stubs.
 
 Run:
     .venv/bin/python3 plugins/agent_messaging_plugin/tests/role_claim_handover_smoke.py
@@ -28,6 +28,7 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
@@ -42,6 +43,7 @@ from ananta.llm.agent_messaging.role_binding import (  # noqa: E402
     TABLE_AGENT_ROLE_BINDING,
 )
 
+from agent_messaging_plugin import plugin_startup  # noqa: E402
 from agent_messaging_plugin import role_claim as role_claim_module  # noqa: E402
 from agent_messaging_plugin.bridge_sessions import (  # noqa: E402
     DEFAULT_BINDING_LIVENESS_WINDOW_S,
@@ -132,7 +134,7 @@ class _FakeRegistry:
 
 
 # ---------------------------------------------------------------------------
-# Orchestration — _notify_role_handover (real), _send_handover_notice recorded
+# Orchestration — _notify_role_handover (real), send_handover_notice recorded
 # ---------------------------------------------------------------------------
 
 
@@ -349,7 +351,7 @@ def test_displaced_peer_id_falls_back_to_new_agent() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Best-effort sender — _send_handover_notice (real dispatch, never raises)
+# Best-effort sender — send_handover_notice (real dispatch, never raises)
 # ---------------------------------------------------------------------------
 
 
@@ -461,22 +463,14 @@ class _DirectManager:
         return None
 
 
-class _NoticePlugin(AgentMessagingPlugin):
-    def __init__(self, registry: Any, manager: Any, service: Any) -> None:
-        self._peer_registry = registry
-        self._bridge_manager = manager
-        self._service = service
-
-
 def test_notice_delivers_when_live() -> None:
     adapter = _WakeAdapter()
     service = _DirectService()
-    plugin = _NoticePlugin(
-        _DirectRegistry(online=True, adapter=adapter),
-        _DirectManager(),
-        service,
-    )
-    delivered = plugin._send_handover_notice(
+    delivered = role_claim_module.send_handover_notice(
+        bridge_manager=_DirectManager(),  # type: ignore[arg-type]
+        peer_registry=_DirectRegistry(online=True, adapter=adapter),  # type: ignore[arg-type]
+        agent_messaging_service=service,
+        state_service=None,
         peer_id="claude_code",
         peer_agent_instance_id="agi-old",
         prose=_displaced_prose(_ARBITRARY_ROLE, "agi-new"),
@@ -513,15 +507,14 @@ def test_notice_reaches_watcher_via_stable_session_fallback() -> None:
 
 
 def test_notice_unreachable_never_raises_claim_survives() -> None:
-    plugin = _NoticePlugin(
-        _DirectRegistry(online=False, adapter=None),
-        _DirectManager(),
-        _DirectService(),
-    )
     raised = False
     delivered: bool | None = None
     try:
-        delivered = plugin._send_handover_notice(
+        delivered = role_claim_module.send_handover_notice(
+            bridge_manager=_DirectManager(),  # type: ignore[arg-type]
+            peer_registry=_DirectRegistry(online=False, adapter=None),  # type: ignore[arg-type]
+            agent_messaging_service=_DirectService(),
+            state_service=None,
             peer_id="claude_code",
             peer_agent_instance_id="agi-dead",
             prose="IMPORTANT: displaced",
@@ -529,16 +522,19 @@ def test_notice_unreachable_never_raises_claim_survives() -> None:
         )
     except Exception:  # noqa: BLE001 — the whole point is it must NOT propagate
         raised = True
-    _check(not raised, "unreachable displaced holder → _send_handover_notice does NOT raise")
+    _check(not raised, "unreachable displaced holder → send_handover_notice does NOT raise")
     _check(delivered is False, "unreachable → returns False (loud log); the claim proceeds")
 
 
 def test_notice_skipped_when_bridge_not_started() -> None:
-    plugin = _NoticePlugin(None, None, _DirectService())
     raised = False
     delivered: bool | None = None
     try:
-        delivered = plugin._send_handover_notice(
+        delivered = role_claim_module.send_handover_notice(
+            bridge_manager=None,
+            peer_registry=None,
+            agent_messaging_service=None,
+            state_service=None,
             peer_id="claude_code",
             peer_agent_instance_id="agi-x",
             prose="IMPORTANT: hi",
@@ -789,7 +785,8 @@ def test_startup_backfills_no_legacy_role_write() -> None:
     _run_startup_backfills writes NO legacy row — so it can never strand rows out of v4
     after the migration marker is set."""
     state = RealShapeState()
-    _BackfillPlugin(state)._run_startup_backfills()
+    plugin = _BackfillPlugin(state)
+    plugin_startup._run_startup_backfills(plugin.name, plugin.orchestrator_ref, plugin._resolve_config_provider)
     legacy = state.rows(AGENT_ROLE_BINDING_NAMESPACE, TABLE_AGENT_ROLE_BINDING)
     _check(
         len(legacy) == 0,
@@ -810,7 +807,7 @@ class _LazyServicePlugin(AgentMessagingPlugin):
     """A plugin that resolves its service the way PRODUCTION does: lazily.
 
     ``__init__`` leaves ``_service`` as ``None`` and ``_require_service`` BUILDS
-    it on first use. ``_build_service`` is overridden only to avoid standing up a
+    it on first use. ``_build_service`` is patched only to avoid standing up a
     whole service graph — ``_require_service`` itself, the method under test, is
     the real one.
     """
@@ -819,11 +816,12 @@ class _LazyServicePlugin(AgentMessagingPlugin):
         self.orchestrator_ref = _OrchStub(state)
         self.name = "agent_messaging_plugin"
         self._service = None
+        self._session_manager = None
         self._bridge_manager = cast("Any", object())
         self._peer_registry = registry
         self.builds = 0
 
-    def _build_service(self) -> Any:
+    def build_service(self, *_args: Any) -> Any:
         self.builds += 1
         return _SentinelService()
 
@@ -884,15 +882,16 @@ def test_verb_resolves_its_service_the_way_production_does() -> None:
 
     role_claim_module.send_handover_notice = _capture
     try:
-        result = plugin.peer_claim_role(
-            {
-                "name": _ARBITRARY_ROLE,
-                "agent_id": "claude_code",
-                "agent_instance_id": "agi-new",
-                "agent_session_id": "sess-new",
-            },
-            {},
-        )
+        with patch.object(plugin_startup, "_build_service", side_effect=plugin.build_service):
+            result = plugin.peer_claim_role(
+                {
+                    "name": _ARBITRARY_ROLE,
+                    "agent_id": "claude_code",
+                    "agent_instance_id": "agi-new",
+                    "agent_session_id": "sess-new",
+                },
+                {},
+            )
     finally:
         role_claim_module.send_handover_notice = original
 

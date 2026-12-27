@@ -25,10 +25,15 @@ logger = logging.getLogger(__name__)
 # absent here, which rul_73886083, rul_18bd93a3 and rul_cc1afc13 make a warning:
 # the plugin stays ready and degraded, so the roster accepts it and the warning
 # stays visible. PROBE_FAILED (the SDK raised) is a real provider error.
-DEGRADED_REASONS = frozenset({
-    "APPLE_INTELLIGENCE_NOT_ENABLED", "DEVICE_NOT_ELIGIBLE", "MODEL_NOT_READY", "UNKNOWN",
-    "SDK_UNAVAILABLE",
-})
+DEGRADED_REASONS = frozenset(
+    {
+        "APPLE_INTELLIGENCE_NOT_ENABLED",
+        "DEVICE_NOT_ELIGIBLE",
+        "MODEL_NOT_READY",
+        "UNKNOWN",
+        "SDK_UNAVAILABLE",
+    }
+)
 
 
 class Plugin(PluginBase, InferenceProvider, ContextManagementContract):
@@ -76,9 +81,7 @@ class Plugin(PluginBase, InferenceProvider, ContextManagementContract):
 
     def is_ready(self) -> bool:
         """Recheck an unavailable model so the service can recover after repair."""
-        if self.provider is not None and (
-            self.readiness_error is not None or self.readiness_warning is not None
-        ):
+        if self.provider is not None and (self.readiness_error is not None or self.readiness_warning is not None):
             self.validate_availability()
         return super().is_ready()
 
@@ -100,9 +103,7 @@ class Plugin(PluginBase, InferenceProvider, ContextManagementContract):
     def generate_completion(self, request: InferenceRequest) -> ActionResult:
         """Generate prose or an explicitly supplied guided summary schema."""
         if request.use_structured_output and request.response_schema is None:
-            raise InferenceValidationError(
-                "Apple summaries require an explicit schema; action generation is unsupported"
-            )
+            raise InferenceValidationError("Apple summaries require an explicit schema; action generation is unsupported")
         return self._provider().generate_completion(request)
 
     def get_model_info(self) -> ActionResult:
@@ -114,15 +115,10 @@ class Plugin(PluginBase, InferenceProvider, ContextManagementContract):
     def get_inference_defaults(self) -> InferenceDefaults:
         config = self._config()
         return InferenceDefaults(
-            temperature=config["temperature"], max_tokens=config["max_tokens"],
+            temperature=config["temperature"],
+            max_tokens=config["max_tokens"],
             action_vertex_temperature=config["temperature"],
             action_vertex_max_tokens=config["max_tokens"],
-        )
-
-    def propose_name(self, params: dict[str, Any], state: dict[str, Any]) -> ActionResult:
-        del params, state
-        raise InferenceValidationError(
-            "Naming is outside the Apple summary contract; use the frontier session"
         )
 
     def get_context_management_config(self) -> ContextManagementConfig:
@@ -130,19 +126,17 @@ class Plugin(PluginBase, InferenceProvider, ContextManagementContract):
 
     def generate_compaction_summary(self, request: CompactionRequest) -> str:
         """Summarize bounded caller-supplied context; oversized input fails explicitly."""
-        source = "\n".join(
-            f"{message.get('role', 'unknown')}: {message.get('content', '')}"
-            for message in request.messages_to_summarize
+        source = "\n".join(f"{message.get('role', 'unknown')}: {message.get('content', '')}" for message in request.messages_to_summarize)
+        prompt = f"Summarize the following conversation in at most {request.summary_budget_chars} characters. Preserve decisions and key facts.\nPrevious summary: {request.existing_summary or ''}\nConversation:\n{source}"
+        result = self.generate_completion(
+            InferenceRequest(
+                prompt,
+                temperature=request.temperature,
+                max_tokens=request.max_tokens,
+                use_structured_output=False,
+                hide_from_context=True,
+            )
         )
-        prompt = (
-            f"Summarize the following conversation in at most {request.summary_budget_chars} "
-            f"characters. Preserve decisions and key facts.\n"
-            f"Previous summary: {request.existing_summary or ''}\nConversation:\n{source}"
-        )
-        result = self.generate_completion(InferenceRequest(
-            prompt, temperature=request.temperature, max_tokens=request.max_tokens,
-            use_structured_output=False, hide_from_context=True,
-        ))
         payload = result.get("data", {}).get("result")
         if not isinstance(payload, dict) or not isinstance(payload.get("completion"), str):
             raise InferenceValidationError("Apple summary result has no completion text")

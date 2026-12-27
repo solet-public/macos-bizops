@@ -131,9 +131,7 @@ def inspect_declared_platform_probe_ref(
             expected={"probe_name": probe_name, "runner": "platform_process"},
             source="target_setup_contract",
         )
-    matches = [
-        item for item in _nested_objects(cast(JsonValue, loaded)) if item.get("name") == probe_name
-    ]
+    matches = [item for item in _nested_objects(cast(JsonValue, loaded)) if item.get("name") == probe_name]
     if len(matches) != 1:
         return _projection_contract_failure(
             "The target setup contract does not declare exactly one expected platform probe.",
@@ -300,11 +298,7 @@ def _static_receipt_evidence(
 ) -> tuple[str, JsonValue]:
     missing = receipt.status is base.DiagnosticStatus.MISSING
     return (
-        (
-            "The released binding rule is valid, but the target genesis receipt is missing."
-            if missing
-            else f"The released binding rule is valid, but {receipt.summary}"
-        ),
+        ("The released binding rule is valid, but the target genesis receipt is missing." if missing else f"The released binding rule is valid, but {receipt.summary}"),
         {
             "state": "missing" if missing else "invalid",
             "detail": receipt.summary,
@@ -322,10 +316,7 @@ def _valid_contract_static_receipt(
     return base.DiagnosticCheck(
         check_id=contract.check_id,
         status=receipt.status,
-        summary=(
-            "The released binding rule is valid, but the target genesis receipt "
-            f"is not usable: {receipt.summary}"
-        ),
+        summary=(f"The released binding rule is valid, but the target genesis receipt is not usable: {receipt.summary}"),
         reason_code="apply_manifest_binding_contract_conflict",
         repair_code="repair_refused_contract_metadata_owner",
         observed={
@@ -424,11 +415,7 @@ def read_target_solet_name(root_manifest_path: Path) -> str | None:
     loaded = base._read_static_text(root_manifest_path)
     if loaded.status is not base.DiagnosticStatus.VERIFIED or loaded.text is None:
         return None
-    candidates = [
-        line.removeprefix("solet_name:").strip()
-        for line in loaded.text.splitlines()
-        if line.startswith("solet_name:")
-    ]
+    candidates = [line.removeprefix("solet_name:").strip() for line in loaded.text.splitlines() if line.startswith("solet_name:")]
     if len(candidates) != 1 or _SOLET_NAME_PATTERN.fullmatch(candidates[0]) is None:
         return None
     return candidates[0]
@@ -447,166 +434,3 @@ def _receipt_steps(value: object) -> tuple[list[str], list[str]]:
         else:
             invalid.append(cast(str, raw_step["step_name"]))
     return completed, invalid
-
-
-def inspect_declared_python_dependency(
-    pyproject_path: Path,
-    source_path: Path,
-    *,
-    dependency: str,
-    target_available: bool | None,
-    availability_evidence: JsonValue,
-) -> base.DiagnosticCheck:
-    """Expose guardedness, declaration, and target availability independently."""
-    check_id = "doctor::seat_rotation_dependency_closure_v1"
-    reason_code = "seat_rotation_dependency_missing"
-    repair_code = "repair_requires_declared_dependency_plan"
-    normalized = base._normalize_package_name(dependency)
-    source = base._read_static_text(source_path)
-    if source.status is not base.DiagnosticStatus.VERIFIED:
-        return base.artifact_check(
-            check_id=check_id,
-            loaded=source,
-            reason_code=reason_code,
-            repair_code=repair_code,
-            expected=dependency,
-            source="static_python_source",
-        )
-    metadata = base._read_static_text(pyproject_path)
-    if metadata.status is not base.DiagnosticStatus.VERIFIED:
-        return base.artifact_check(
-            check_id=check_id,
-            loaded=metadata,
-            reason_code=reason_code,
-            repair_code=repair_code,
-            expected=dependency,
-            source="static_package_metadata",
-        )
-    if source.text is None or metadata.text is None:
-        raise AssertionError("verified static read lacks text")
-    imports = base.parse_imported_names(source.text, source_path.name)
-    if isinstance(imports, str):
-        return base.failed_check(
-            check_id,
-            imports,
-            reason_code,
-            repair_code,
-            observed="invalid_python_source",
-            expected=dependency,
-            source="static_python_source",
-        )
-    all_imports, unguarded_imports = imports
-    if normalized not in all_imports:
-        return base.DiagnosticCheck(
-            check_id=check_id,
-            status=base.DiagnosticStatus.NOT_APPLICABLE,
-            summary=f"The inspected helper does not import {dependency!r}.",
-            reason_code=None,
-            repair_code=None,
-            observed={"imported": False, "dependency": dependency},
-            expected=dependency,
-            source="static_python_source",
-        )
-    requirements = base.parse_project_dependencies(metadata.text)
-    if isinstance(requirements, str):
-        return base.failed_check(
-            check_id,
-            requirements,
-            reason_code,
-            repair_code,
-            observed="invalid_dependency_table",
-            expected=dependency,
-            source="static_package_metadata",
-        )
-    facts: dict[str, JsonValue] = {
-        "imported": True,
-        "import_guarded": normalized not in unguarded_imports,
-        "declared_direct_dependency": normalized
-        in {requirement.normalized_name for requirement in requirements},
-        "dependency": dependency,
-    }
-    return _dependency_verdict(
-        facts,
-        target_available=target_available,
-        availability_evidence=availability_evidence,
-    )
-
-
-def _dependency_verdict(
-    facts: dict[str, JsonValue],
-    *,
-    target_available: bool | None,
-    availability_evidence: JsonValue,
-) -> base.DiagnosticCheck:
-    check_id = "doctor::seat_rotation_dependency_closure_v1"
-    dependency = cast(str, facts["dependency"])
-    guarded = facts["import_guarded"] is True
-    declared = facts["declared_direct_dependency"] is True
-    if not guarded and not declared:
-        return base.DiagnosticCheck(
-            check_id=check_id,
-            status=base.DiagnosticStatus.MISSING,
-            summary=f"The unguarded helper import {dependency!r} is not declared directly.",
-            reason_code="seat_rotation_dependency_missing",
-            repair_code="repair_requires_declared_dependency_plan",
-            observed={**facts, "target_available": target_available},
-            expected={**facts, "declared_direct_dependency": True, "target_available": True},
-            source="static_package_metadata",
-        )
-    if target_available is None:
-        return _dependency_unprobed(facts, availability_evidence)
-    if not target_available:
-        return base.DiagnosticCheck(
-            check_id=check_id,
-            status=base.DiagnosticStatus.MISSING,
-            summary=f"The selected target cannot import runtime dependency {dependency!r}.",
-            reason_code="seat_rotation_dependency_missing",
-            repair_code="repair_requires_declared_dependency_plan",
-            observed={
-                **facts,
-                "target_available": False,
-                "availability_evidence": availability_evidence,
-                "next_action": f"Install {dependency!r} into the selected target venv.",
-            },
-            expected={**facts, "target_available": True},
-            source="static_contract_and_target_venv",
-        )
-    return base.verified_check(
-        check_id,
-        f"The selected target can import runtime dependency {dependency!r}.",
-        observed={
-            **facts,
-            "target_available": True,
-            "availability_evidence": availability_evidence,
-        },
-        expected={**facts, "target_available": True},
-        source="static_contract_and_target_venv",
-    )
-
-
-def _dependency_unprobed(
-    facts: dict[str, JsonValue], availability_evidence: JsonValue
-) -> base.DiagnosticCheck:
-    dependency = cast(str, facts["dependency"])
-    if facts["import_guarded"] is not True:
-        return base.verified_check(
-            "doctor::seat_rotation_dependency_closure_v1",
-            f"The owning package declares imported dependency {dependency!r}.",
-            observed={**facts, "target_available": None},
-            expected={**facts, "target_available": None},
-            source="static_package_metadata",
-        )
-    return base.DiagnosticCheck(
-        check_id="doctor::seat_rotation_dependency_closure_v1",
-        status=base.DiagnosticStatus.UNKNOWN,
-        summary=f"The helper guards {dependency!r}, but target availability was not probed.",
-        reason_code="dependency_requirement_indeterminate",
-        repair_code="repair_requires_dependency_requirement_evidence",
-        observed={
-            **facts,
-            "target_available": None,
-            "availability_evidence": availability_evidence,
-        },
-        expected={**facts, "target_available": True},
-        source="static_python_source",
-    )

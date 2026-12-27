@@ -16,7 +16,8 @@ description: |
   deployment report card article (the fully-deployed-state roster and
   operator-facing card, added 2026-08-11), and the Homebrew install
   troubleshooting runbook (driving `solet create` past its stops on the
-  brew-install path, added 2026-09-08). The seed factory data files (seed_manifest.yaml,
+  brew-install path, added 2026-09-08), and the runbook for moving a
+  solet to a newer PostgreSQL major on a Mac. The seed factory data files (seed_manifest.yaml,
   capability_bundles.yaml), the seed-README render-source, and the seed
   publish/licensing articles moved to seed_factory_plugin in the 2026-07-20
   split.

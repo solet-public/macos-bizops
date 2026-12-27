@@ -9,7 +9,7 @@ import sys
 import tempfile
 from dataclasses import replace
 from pathlib import Path
-from typing import BinaryIO
+from typing import Any, BinaryIO, cast
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -130,7 +130,7 @@ class IndexRuntime(FixtureRuntime):
         return super().http_json(url, timeout_seconds=timeout_seconds, payload=payload)
 
 
-def call(runtime: IndexRuntime, reference: str, *, phase: str = "probe") -> JsonObject:
+def call(runtime: IndexRuntime, reference: str, *, phase: str = "probe") -> dict[str, Any]:
     with patch.object(lm_studio_provisioning, "reviewed_models", return_value=runtime.models):
         return dispatch_request(request(reference, phase=phase), runtime)
 
@@ -153,7 +153,7 @@ def _check_positive_index(runtime: IndexRuntime) -> None:
     pending = call(runtime, INDEX_REF)
     assert pending["checkpoint_status"] == "pending" and pending["planned_actions"], pending
     assert str(runtime.source) in str(pending["planned_actions"])
-    assert str(runtime.alias) in str(pending["planned_actions"])
+    assert str(runtime.alias) in str(pending["evidence"])
     indexed = call(runtime, INDEX_REF, phase="apply")
     assert indexed["checkpoint_status"] == "applied", indexed
     assert [item["id"] for item in indexed["evidence"]] == [
@@ -282,8 +282,8 @@ def check_local_handoff(runtime: IndexRuntime) -> None:
         def __init__(self) -> None:
             self.calls: list[tuple[str, str]] = []
 
-        def resolve(self, ref: str, received: object) -> VerifiedLocalSource:
-            self.calls.append((ref, received.operation_ref))
+        def resolve(self, ref: str, request: AdapterRequest) -> VerifiedLocalSource:
+            self.calls.append((ref, request.operation_ref))
             return source
 
     resolver = Resolver()
@@ -309,8 +309,8 @@ def _check_local_handoff_refusals(
     stale = replace(source, approval_fingerprint="sha256:" + "d" * 64)
 
     class StaleResolver:
-        def resolve(self, ref: str, received: AdapterRequest) -> VerifiedLocalSource:
-            del ref, received
+        def resolve(self, ref: str, request: AdapterRequest) -> VerifiedLocalSource:
+            del ref, request
             return stale
 
     rejected = dispatch_request(pull, runtime, local_source_resolver=StaleResolver())
@@ -369,7 +369,7 @@ def check_unknown_v0(runtime: IndexRuntime) -> None:
     assert checked["checkpoint_status"] == "blocked" and checked["error_kind"] == "lm_studio_served_protocol_error", checked
     assert checked["retry_safe"] is False and clock_reads[0] >= 2
     assert [command[1:] for command in runtime.commands[before:]] == [("ls", "--llm", "--json"), ("ps", "--json")]
-    assert any("terminal_class=lm_studio_served_protocol_error" in str(item.get("observed")) for item in checked["evidence"]), checked
+    assert any("terminal_class=lm_studio_served_protocol_error" in str(item.get("observed")) for item in cast("list[JsonObject]", checked["evidence"])), checked
 
 
 def main() -> int:

@@ -26,6 +26,7 @@ from unittest.mock import MagicMock
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "plugins" / "g_suite_plugin" / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from g_suite_plugin.slides_actions import (  # noqa: E402
     batch_update,
@@ -33,6 +34,7 @@ from g_suite_plugin.slides_actions import (  # noqa: E402
     export_presentation,
     get_presentation,
 )
+from gsuite_fakes import blob_saver  # noqa: E402
 
 _passed = 0
 _failed: list[str] = []
@@ -122,7 +124,7 @@ def test_export_presentation_default_pdf() -> None:
         captured["mime"] = mime_type
         return "bl-deck-1"
 
-    result = export_presentation(drive, {"id": "p1"}, writer)
+    result = export_presentation(drive, {"id": "p1"}, writer, blob_saver)
     _assert("returns deck_blob_key", result["deck_blob_key"] == "bl-deck-1")
     _assert("default mime is application/pdf", captured.get("mime") == "application/pdf")
 
@@ -136,11 +138,10 @@ def test_export_presentation_pptx() -> None:
         captured["mime"] = mime_type
         return "bl-deck-2"
 
-    export_presentation(drive, {"id": "p1", "format": "pptx"}, writer)
+    export_presentation(drive, {"id": "p1", "format": "pptx"}, writer, blob_saver)
     _assert(
         "pptx mime resolved",
-        captured.get("mime")
-        == "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        captured.get("mime") == "application/vnd.openxmlformats-officedocument.presentationml.presentation",
     )
 
 
@@ -149,7 +150,7 @@ def test_export_presentation_rejects_non_bytes() -> None:
     drive.files.return_value.export_media.return_value.execute.return_value = "not bytes"
     raised = False
     try:
-        export_presentation(drive, {"id": "p1"}, _unused_writer)
+        export_presentation(drive, {"id": "p1"}, _unused_writer, blob_saver)
     except ValueError:
         raised = True
     _assert("non-bytes export content raises ValueError", raised)

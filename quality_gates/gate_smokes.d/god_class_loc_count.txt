@@ -1,0 +1,1 @@
+quality_gates/tests/god_class_loc_count_smoke.py

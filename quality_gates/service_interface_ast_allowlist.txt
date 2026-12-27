@@ -22,7 +22,7 @@
 # is dead code (it's overridden by a working concrete method with
 # session_id/params defaulted and resolved via _resolve_acting_session
 # or built internally), so these are NOT live dispatch bugs like
-# inference_service::qualify or thinking_service::resume_thinking_completion
+# inference_service::qualify or the former planning resume verb
 # (both fixed, not allowlisted). Fixing the ABC stub signature to match
 # the concrete implementation is legitimate follow-up cleanup, filed as
 # iss_64999dbe follow-ups rather than expanded into this unit's scope.

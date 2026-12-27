@@ -117,7 +117,7 @@ ignored: named here so it isn't rediscovered as a surprise.
 
 ## The driver channel's honest contract: fire-and-forget, no submission ack
 
-`_TmuxSendKeysDriverChannel.send()` (the `DriverChannel` behind
+`tmux_driver_channel._TmuxSendKeysDriverChannel.send()` (the `DriverChannel` behind
 `drive_session`/`clear_session`/`compact_session`, and drive-on-delivery's
 own notice) loads the payload into a private tmux buffer and BRACKETED-pastes
 it, followed by a separate `send-keys Enter`. It injected literal keystrokes

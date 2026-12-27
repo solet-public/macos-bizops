@@ -103,11 +103,7 @@ def _canonical_event_at(event_at: datetime) -> str:
     derived ``external_id``s diverge and re-ingest no longer dedups. (Inlined
     rather than importing ``base._naive_utc`` to avoid a base↔shared cycle.)
     """
-    naive = (
-        event_at.astimezone(UTC).replace(tzinfo=None)
-        if event_at.tzinfo is not None
-        else event_at
-    )
+    naive = event_at.astimezone(UTC).replace(tzinfo=None) if event_at.tzinfo is not None else event_at
     return naive.isoformat()
 
 
@@ -227,7 +223,7 @@ def _as_aware_utc(value: object) -> datetime:
     The ledger stores timestamps as Postgres ``TIMESTAMP`` (no tz) holding the
     naive-UTC wall-clock (the 2026-06-12 F1 TZ-storage seam), so the typed-txn
     ``query_state`` read path surfaces them as **naive** datetimes (or naive ISO
-    strings via ``provider._serialize_for_json``); an aware ``datetime`` can
+    strings via ``statement_values.serialize_for_json``); an aware ``datetime`` can
     still arrive from an in-memory test double on a ``timestamptz`` column. All
     normalize to an **aware UTC** ``datetime`` — naive cells are taken as UTC —
     so a Python ``min``/``max`` against a vendor-supplied event time (the
@@ -245,8 +241,7 @@ def _as_aware_utc(value: object) -> datetime:
         dt = datetime.fromisoformat(value)
     else:
         raise TypeError(
-            f"expected a datetime or ISO-8601 string timestamp cell, got "
-            f"{type(value).__name__!r}",
+            f"expected a datetime or ISO-8601 string timestamp cell, got {type(value).__name__!r}",
         )
     return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
 

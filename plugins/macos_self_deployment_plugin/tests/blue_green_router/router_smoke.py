@@ -99,9 +99,7 @@ class _MockColor:
         self.request_log: list[dict[str, object]] = []
 
     async def start(self) -> None:
-        self._server = await asyncio.start_server(
-            self._handle, host="127.0.0.1", port=self.port
-        )
+        self._server = await asyncio.start_server(self._handle, host="127.0.0.1", port=self.port)
 
     async def stop(self) -> None:
         if self._server is not None:
@@ -167,18 +165,13 @@ class _MockColor:
             writer.close()
             return
         session_id = self._extract_session_id(head)
-        issued_sid = (
-            None if session_id is not None
-            else f"sid-{self.color}-{uuid.uuid4().hex[:8]}"
-        )
+        issued_sid = None if session_id is not None else f"sid-{self.color}-{uuid.uuid4().hex[:8]}"
         effective_sid = session_id or issued_sid or "unknown"
         response = self._build_response_bytes(effective_sid, issued_sid)
         writer.write(response)
         await writer.drain()
         writer.close()
-        self.request_log.append(
-            {"sid": session_id, "issued": issued_sid, "ts": time.time()}
-        )
+        self.request_log.append({"sid": session_id, "issued": issued_sid, "ts": time.time()})
 
 
 @asynccontextmanager
@@ -226,9 +219,7 @@ def _require_object_records(value: object, field_name: str) -> list[dict[str, ob
         raise AssertionError(f"status {field_name} must be a list")
     records: list[dict[str, object]] = []
     for record in cast(list[object], value):
-        if not isinstance(record, dict) or not all(
-            isinstance(key, str) for key in cast(dict[object, object], record)
-        ):
+        if not isinstance(record, dict) or not all(isinstance(key, str) for key in cast(dict[object, object], record)):
             raise AssertionError(f"each {field_name} record must be an object with string keys")
         records.append(cast(dict[str, object], record))
     return records
@@ -255,9 +246,7 @@ def _case_runtime_isolation(
     return ok
 
 
-async def _curl_public(
-    port: int, sid: str | None = None
-) -> tuple[int, dict[str, str], dict[str, object]]:
+async def _curl_public(port: int, sid: str | None = None) -> tuple[int, dict[str, str], dict[str, object]]:
     """Send a GET /probe through the router; return (status, headers, body)."""
 
     headers: dict[str, str] = {}
@@ -330,9 +319,7 @@ async def _affinity_step_after_drain(
 ) -> bool:
     """Step 3: past drain window — same sid → 503 or color=green per §2.5 Option α."""
     status, _, body_or_none = await _curl_public(public_port, sid=sid)
-    ok_drain_or_green = (status == 503) or (
-        status == 200 and body_or_none.get("color") == "green"
-    )
+    ok_drain_or_green = (status == 503) or (status == 200 and body_or_none.get("color") == "green")
     _stamp(
         f"same sid after drain → 503 or green (status={status})",
         ok_drain_or_green,
@@ -422,9 +409,7 @@ async def case_status_and_rollback(mgmt: _Mgmt) -> bool:
     # After rollback to blue, GREEN is now in drain (it was the active
     # color at the rollback moment). Try to rollback to itself: blue is
     # now active, not draining, so this should be rejected.
-    rb_self = await mgmt.call(
-        "rollback", {"color": "blue", "instance_id": newest_blue_id}
-    )
+    rb_self = await mgmt.call("rollback", {"color": "blue", "instance_id": newest_blue_id})
     ok_rb_self = rb_self.get("rolled_back") is False
     _stamp(
         "rollback to blue when already active → rejected",
@@ -432,13 +417,7 @@ async def case_status_and_rollback(mgmt: _Mgmt) -> bool:
         repr(rb_self),
     )
 
-    return (
-        has_active
-        and has_two_blue_drains
-        and ok_rb
-        and restored_exact_instance
-        and ok_rb_self
-    )
+    return has_active and has_two_blue_drains and ok_rb and restored_exact_instance and ok_rb_self
 
 
 async def case_heartbeat(mgmt: _Mgmt) -> bool:
@@ -468,6 +447,15 @@ async def case_no_band_enforcement(mgmt: _Mgmt) -> bool:
     return ok
 
 
+async def case_no_active_color(port: int) -> bool:
+    async with httpx.AsyncClient(timeout=5.0) as client:
+        response = await client.get(f"http://127.0.0.1:{port}/probe")
+    body = response.text
+    expected = ("no_active_color", "five minutes", "solet doctor <name>", "Leave the router itself running")
+    ok = response.status_code == 503 and all(part in body for part in expected)
+    return _stamp("no active color", ok and "LaunchAgent" not in body and "systemd" not in body, body)
+
+
 async def main_async() -> int:
     logging.basicConfig(level=logging.WARNING)
     public_port = _pick_free_port()
@@ -479,14 +467,12 @@ async def main_async() -> int:
     green = _MockColor("green", GREEN_PORT)
     await blue.start()
     await green.start()
-    print(
-        f"router_smoke: public_port={public_port} socket={socket_path} "
-        f"drain={SMOKE_DRAIN_SECONDS}s"
-    )
+    print(f"router_smoke: public_port={public_port} socket={socket_path} drain={SMOKE_DRAIN_SECONDS}s")
     try:
         async with _router_running(socket_path, public_port, runtime_dir):
             mgmt = _Mgmt(socket_path)
             results = [
+                ("no_active_color", await case_no_active_color(public_port)),
                 ("basic_routing", await case_basic_routing(mgmt, public_port)),
                 ("swap_to_green", await case_swap_to_green(mgmt, public_port)),
                 ("session_affinity", await case_session_affinity(mgmt, public_port)),

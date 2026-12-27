@@ -16,6 +16,7 @@ from __future__ import annotations
 
 # ruff: noqa: E402
 import os
+import plistlib
 import subprocess
 import sys
 import tempfile
@@ -128,8 +129,7 @@ def _check_rendered_plist_fields(root: Path) -> None:
     )
     _check(
         "plist WorkingDirectory is the per-solet runtime dir, not the clone root",
-        f"<key>WorkingDirectory</key>\n  <string>{expected_working_dir}</string>" in xml
-        and str(clone) not in xml.split("WorkingDirectory")[1].split("</string>")[0],
+        f"<key>WorkingDirectory</key>\n  <string>{expected_working_dir}</string>" in xml and str(clone) not in xml.split("WorkingDirectory")[1].split("</string>")[0],
         xml,
     )
     _check(
@@ -181,6 +181,15 @@ def _check_rendered_plist_fields(root: Path) -> None:
     )
 
 
+def _check_start_output_is_kept(root: Path) -> None:
+    for folder in (root, root / "a&b"):
+        renderer = _make_renderer(folder, _FakeLaunchctl())
+        parsed = plistlib.loads(renderer._render_plist())  # noqa: SLF001
+        expected = str(folder / "home" / ".ananta" / "logs" / "testhum_autostart.log")
+        observed = (parsed.get("StandardOutPath"), parsed.get("StandardErrorPath"))
+        _check("plist sends both start outputs to ~/.ananta/logs/<name>_autostart.log", observed == (expected, expected), str(observed))
+
+
 def _check_path_is_not_an_ambient_capture(root: Path) -> None:
     """The anti-capture negative control for §39.2's PATH, rebuilt 2026-08-10
     to be ENVIRONMENT-INDEPENDENT.
@@ -217,14 +226,12 @@ def _check_path_is_not_an_ambient_capture(root: Path) -> None:
         else:
             os.environ["PATH"] = previous
     _check(
-        "plist PATH is a fixed literal, NOT a capture of the ambient $PATH "
-        "(rendered under a sentinel PATH; a capturing renderer would leak it)",
+        "plist PATH is a fixed literal, NOT a capture of the ambient $PATH (rendered under a sentinel PATH; a capturing renderer would leak it)",
         _PATH_CAPTURE_SENTINEL not in xml,
         xml,
     )
     _check(
-        "and the render still carries the module literal even while the ambient "
-        "PATH is the sentinel — proving the renderer ignores the environment",
+        "and the render still carries the module literal even while the ambient PATH is the sentinel — proving the renderer ignores the environment",
         f"<key>PATH</key>\n    <string>{_PATH_ENV}</string>" in xml,
         xml,
     )
@@ -289,9 +296,7 @@ def _check_uninstall_idempotent(root: Path) -> None:
     present_result = renderer.uninstall()
     _check(
         "uninstall on a loaded LaunchAgent unloads + removes the plist",
-        present_result.status == "success"
-        and present_result.prior_state == "present_and_loaded"
-        and not renderer.plist_path.exists(),
+        present_result.status == "success" and present_result.prior_state == "present_and_loaded" and not renderer.plist_path.exists(),
         f"result={present_result!r} plist_exists={renderer.plist_path.exists()}",
     )
 
@@ -338,8 +343,7 @@ def _check_status_raises_on_launchctl_execution_failure() -> None:
             renderer.status()
         except LaunchctlObservationError as exc:
             _check(
-                "status() on a launchctl execution failure raises LaunchctlObservationError, "
-                "not a fabricated not_installed result",
+                "status() on a launchctl execution failure raises LaunchctlObservationError, not a fabricated not_installed result",
                 "could not be executed" in str(exc),
                 str(exc),
             )
@@ -404,8 +408,7 @@ def _check_unrecognized_nonzero_exit_is_not_coerced_to_not_loaded() -> None:
             renderer.status()
         except LaunchctlObservationError as exc:
             _check(
-                "an unrecognized nonzero exit (not the documented not-found signal) raises "
-                "rather than being read as not-loaded",
+                "an unrecognized nonzero exit (not the documented not-found signal) raises rather than being read as not-loaded",
                 "unrecognized failure shape" in str(exc),
                 str(exc),
             )
@@ -419,6 +422,8 @@ def main() -> int:
             _check_label_and_paths(Path(tmp))
         with tempfile.TemporaryDirectory() as tmp:
             _check_rendered_plist_fields(Path(tmp))
+        with tempfile.TemporaryDirectory() as tmp:
+            _check_start_output_is_kept(Path(tmp))
         with tempfile.TemporaryDirectory() as tmp:
             _check_path_is_not_an_ambient_capture(Path(tmp))
         with tempfile.TemporaryDirectory() as tmp:

@@ -1,6 +1,5 @@
 import json
 import logging
-from collections.abc import Sized
 from typing import Protocol
 
 from ananta.constants import ProviderType
@@ -15,9 +14,7 @@ logger = logging.getLogger(__name__)
 class TemplateValidator(Protocol):
     """Protocol for template validator interface."""
 
-    def validate_process_template(
-        self, template: dict[str, object], process_name: str
-    ) -> tuple[bool, str | None, dict[str, object] | None]:
+    def validate_process_template(self, template: dict[str, object], process_name: str) -> tuple[bool, str | None, dict[str, object] | None]:
         """Validate a process template."""
         ...
 
@@ -111,36 +108,6 @@ class ProcessValidationManager:
                     original_error=e,
                 ) from e
 
-    def check_process_exists(self, process_key: str) -> bool:
-        """
-        Check if process exists in the process registry.
-
-        EXTRACTED FROM: ActionValidator._check_process_exists() - B(6) complexity
-
-        Args:
-            process_key: Process key to check in format "provider_type::provider::function"
-
-        Returns:
-            True if process exists, False otherwise
-        """
-        if not self.process_registry_util:
-            return True  # Skip validation if no process registry util
-
-        try:
-            # Use ProcessRegistryUtil for centralized process registry operations
-            result = self.process_registry_util.query_by_process_key(process_key)
-
-            if result:
-                records = result.get("records", [])
-                if isinstance(records, Sized):
-                    return len(records) > 0
-
-            return False
-
-        except Exception as e:
-            logger.error(f"Error checking process existence for '{process_key}': {e}")
-            return False  # Assume process doesn't exist if we can't check
-
     def get_process_schema(self, process_key: str) -> dict[str, object] | None:
         """
         Retrieve process schema from the process registry.
@@ -204,9 +171,7 @@ class ProcessValidationManager:
             logger.error(f"Error retrieving process schema for '{process_key}': {e}")
             return None
 
-    def validate_process_registry_entry(
-        self, process_data: dict[str, object], process_name: str = "unknown"
-    ) -> tuple[bool, str | None]:
+    def validate_process_registry_entry(self, process_data: dict[str, object], process_name: str = "unknown") -> tuple[bool, str | None]:
         """
         Validate process registry entry structure and content.
 
@@ -236,9 +201,7 @@ class ProcessValidationManager:
 
         return True, None
 
-    def _validate_required_fields(
-        self, process_data: dict[str, object], process_name: str
-    ) -> tuple[bool, str | None]:
+    def _validate_required_fields(self, process_data: dict[str, object], process_name: str) -> tuple[bool, str | None]:
         """Validate that all required fields are present and non-empty."""
         has_template = "process_template" in process_data
 
@@ -262,9 +225,7 @@ class ProcessValidationManager:
 
         return True, None
 
-    def _validate_process_structure(
-        self, process_data: dict[str, object], process_name: str
-    ) -> tuple[bool, str | None]:
+    def _validate_process_structure(self, process_data: dict[str, object], process_name: str) -> tuple[bool, str | None]:
         """Validate provider type and process key format."""
         # Validate provider_type
         provider_type = process_data.get("provider_type")
@@ -285,9 +246,7 @@ class ProcessValidationManager:
 
         return True, None
 
-    def _validate_templates_and_schemas(
-        self, process_data: dict[str, object], process_name: str
-    ) -> tuple[bool, str | None]:
+    def _validate_templates_and_schemas(self, process_data: dict[str, object], process_name: str) -> tuple[bool, str | None]:
         """Validate process template, parameter schema, and result schema if present."""
         # Validate process template if present (OLD - deprecated)
         valid, error = self._validate_process_template(process_data, process_name)
@@ -316,9 +275,7 @@ class ProcessValidationManager:
 
         return True, None
 
-    def _validate_process_template(
-        self, process_data: dict[str, object], process_name: str
-    ) -> tuple[bool, str | None]:
+    def _validate_process_template(self, process_data: dict[str, object], process_name: str) -> tuple[bool, str | None]:
         """Validate process template if present in the data."""
         has_template = "process_template" in process_data
         if not has_template:
@@ -347,9 +304,7 @@ class ProcessValidationManager:
                 if not isinstance(name, str):
                     return False, f"Process '{process_name}' name must be a string"
 
-                template_valid, template_error, _ = (
-                    self.template_validator.validate_process_template(process_template, name)
-                )
+                template_valid, template_error, _ = self.template_validator.validate_process_template(process_template, name)
                 if not template_valid:
                     return False, template_error
 
@@ -358,25 +313,19 @@ class ProcessValidationManager:
 
         return True, None
 
-    def _validate_parameter_schema_optional(
-        self, process_data: dict[str, object], process_name: str
-    ) -> tuple[bool, str | None]:
+    def _validate_parameter_schema_optional(self, process_data: dict[str, object], process_name: str) -> tuple[bool, str | None]:
         """Validate parameter schema if present and non-empty."""
         parameter_schema = process_data.get("parameter_schema")
         if parameter_schema and parameter_schema != "{}":
             if isinstance(parameter_schema, str):
-                schema_valid, schema_error = self.validate_parameter_schema(
-                    parameter_schema, process_name
-                )
+                schema_valid, schema_error = self.validate_parameter_schema(parameter_schema, process_name)
                 if not schema_valid:
                     return False, schema_error
             else:
                 return False, f"Process '{process_name}' parameter_schema must be a string"
         return True, None
 
-    def _validate_result_schema(
-        self, process_data: dict[str, object], process_name: str
-    ) -> tuple[bool, str | None]:
+    def _validate_result_schema(self, process_data: dict[str, object], process_name: str) -> tuple[bool, str | None]:
         """Validate result schema if present and non-empty."""
         result_schema = process_data.get("result_schema")
         if result_schema and result_schema != "{}":
@@ -392,9 +341,7 @@ class ProcessValidationManager:
                 )
         return True, None
 
-    def _validate_input_contract(
-        self, process_data: dict[str, object], process_name: str
-    ) -> tuple[bool, str | None]:
+    def _validate_input_contract(self, process_data: dict[str, object], process_name: str) -> tuple[bool, str | None]:
         """Validate input_contract if present (NEW - Codex's design)."""
         input_contract = process_data.get("input_contract")
         if not input_contract or input_contract == "{}":
@@ -413,9 +360,7 @@ class ProcessValidationManager:
         except json.JSONDecodeError as e:
             return False, f"Process '{process_name}' has invalid JSON in input_contract: {str(e)}"
 
-    def _validate_contract_structure(
-        self, contract_obj: dict[str, object], process_name: str
-    ) -> tuple[bool, str | None]:
+    def _validate_contract_structure(self, contract_obj: dict[str, object], process_name: str) -> tuple[bool, str | None]:
         """Validate the structure of an input contract object."""
         # Validate expected structure
         if "parameters" not in contract_obj:
@@ -444,18 +389,14 @@ class ProcessValidationManager:
 
         return True, None
 
-    def _validate_action_blueprint(
-        self, process_data: dict[str, object], process_name: str
-    ) -> tuple[bool, str | None]:
+    def _validate_action_blueprint(self, process_data: dict[str, object], process_name: str) -> tuple[bool, str | None]:
         """Validate action_blueprint if present (NEW - Codex's design)."""
         action_blueprint = process_data.get("action_blueprint")
         if not action_blueprint or action_blueprint == "{}":
             return True, None  # Optional field
 
         try:
-            blueprint_obj = self._parse_json_field(
-                action_blueprint, process_name, "action_blueprint"
-            )
+            blueprint_obj = self._parse_json_field(action_blueprint, process_name, "action_blueprint")
             if blueprint_obj is None:
                 return (
                     False,
@@ -467,9 +408,7 @@ class ProcessValidationManager:
         except json.JSONDecodeError as e:
             return False, f"Process '{process_name}' has invalid JSON in action_blueprint: {str(e)}"
 
-    def _parse_json_field(
-        self, field_value: object, process_name: str, field_name: str
-    ) -> dict[str, object] | None:
+    def _parse_json_field(self, field_value: object, process_name: str, field_name: str) -> dict[str, object] | None:
         """Parse a JSON field that can be a string or dict."""
         if isinstance(field_value, str):
             parsed = json.loads(field_value)
@@ -480,9 +419,7 @@ class ProcessValidationManager:
             return field_value
         return None
 
-    def _validate_blueprint_structure(
-        self, blueprint_obj: dict[str, object], process_name: str
-    ) -> tuple[bool, str | None]:
+    def _validate_blueprint_structure(self, blueprint_obj: dict[str, object], process_name: str) -> tuple[bool, str | None]:
         """Validate the structure of an action blueprint object."""
         # Validate required fields
         required_fields = ["process_key", "arguments"]
@@ -508,9 +445,7 @@ class ProcessValidationManager:
 
         return self._validate_blueprint_optional_fields(blueprint_obj, process_name)
 
-    def _validate_blueprint_optional_fields(
-        self, blueprint_obj: dict[str, object], process_name: str
-    ) -> tuple[bool, str | None]:
+    def _validate_blueprint_optional_fields(self, blueprint_obj: dict[str, object], process_name: str) -> tuple[bool, str | None]:
         """Validate optional fields in an action blueprint."""
         context_overrides = blueprint_obj.get("context_overrides")
         if context_overrides is not None and not isinstance(context_overrides, dict):
@@ -532,9 +467,7 @@ class ProcessValidationManager:
 
         return True, None
 
-    def validate_parameter_schema(
-        self, parameter_schema: str, process_name: str
-    ) -> tuple[bool, str | None]:
+    def validate_parameter_schema(self, parameter_schema: str, process_name: str) -> tuple[bool, str | None]:
         """
         Validate parameter schema JSON format.
 

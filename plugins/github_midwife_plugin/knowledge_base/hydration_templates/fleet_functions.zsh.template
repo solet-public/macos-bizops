@@ -124,6 +124,8 @@ _claude_for_{{SOLET_NAME}}() {
     *) return 1 ;;
   esac
 
+  # The peer kind: `{{SOLET_NAME}} watch` and the MCP bridge refuse a session with
+  # no AGENT_IDENTITY rather than reading it as Claude.
   typeset -a extra_flags
   [[ -n "$model" ]]  && extra_flags+=(--model "$model")
   [[ -n "$effort" ]] && extra_flags+=(--effort "$effort")
@@ -132,6 +134,7 @@ _claude_for_{{SOLET_NAME}}() {
 
   SOLET_NAME="{{SOLET_NAME}}" \
   FLEET_TRANSPORT="${{{SOLET_NAME}}_FLEET_TRANSPORT:-watch}" \
+  AGENT_IDENTITY="claude_code" \
   AGENT_SESSION_LABEL="$role" \
   AGENT_SESSION_ID="ases-$(date +%s)-$$-${RANDOM}" \
   AGENT_WAKE_CLI="{{SOLET_NAME}}" \

@@ -65,7 +65,7 @@ def action_execution_context(flow_token_id: str | None) -> Generator[None]:
     Any calls to create_job() within this scope will automatically
     capture the flow_token_id.
 
-    Usage in ActionProcessor._execute_plugin_method():
+    Usage:
         with action_execution_context(action.flow_token_id):
             result = plugin_handler(params, state, ...)
     """

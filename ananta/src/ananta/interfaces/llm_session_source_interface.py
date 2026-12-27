@@ -93,8 +93,7 @@ class PullingSourceMixin(ABC):
 
         Opt-in cursor JSON uses version, state (backfilling/caught_up), and
         after. Actual EOF clears after. caught_up covers regular work only.
-        The low-priority recheck may change ONLY state to backfilling, keeping
-        version/after byte-equivalent; oversized success changes neither.
+        A visit to a deferred file leaves the discovery cursor unchanged.
         Default None means no hook-owned write.
         """
         return None
@@ -132,10 +131,10 @@ class PullingSourceMixin(ABC):
         read_event_cursor: Callable[[str], dict[str, object] | None],
         threshold: int,
     ) -> OversizedSelection:
-        """Under source lease, recheck regular work before selecting one large ref.
+        """Under the source lease after a caught-up sweep, select one deferred ref.
 
-        Default is dormant. Return regular_pending OR a candidate OR neither.
-        Eligibility is recomputed next heartbeat, not kept in an in-memory queue.
+        Recompute eligibility from the unread input on each visit. The default
+        returns an empty selection.
         """
         return OversizedSelection()
 

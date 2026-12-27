@@ -8,7 +8,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import httpx
 
@@ -98,13 +98,6 @@ class _CatalogMessagingPlugin:
     a recording ``peer_send_by_name`` that the guard must never call."""
 
     def __init__(self, state: RealShapeState, *, handler: Any = _healthy_handler) -> None:
-        from ananta.interfaces.state_management_interface import StateManagementInterface
-
-        from agent_messaging_plugin.model_catalog_policy import read_catalog_policy, set_catalog_configuration
-
-        typed = cast("StateManagementInterface", state)
-        if read_catalog_policy(typed, "catalog") is None:
-            set_catalog_configuration(typed, {"stable_id": "catalog", "action": "set", "expected_revision": None, "reason": "explicit guard fixture", "values": {"staleness_window_hours": 72}}, actor="guard-smoke-operator", source=False)
         self.state = state
         self.handler = handler
         self.touch_models: list[str] | None = None  # canned mode: refresh these seeded cells to "now"

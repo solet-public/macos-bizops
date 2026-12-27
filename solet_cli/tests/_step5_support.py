@@ -136,6 +136,8 @@ class FakeHost:
     keychain_present: bool = True
     ps_calls: int = 0
     ps_fails: bool = False
+    retired_rows: dict[str, int | None] = field(default_factory=dict)
+    state_read_fails: bool = False
 
     def run_ps(self, timeout: int) -> subprocess.CompletedProcess[str]:
         del timeout
@@ -178,6 +180,8 @@ class FakeHost:
     def invoke_bridge(self, registry: ExistingInstallAdapterRegistry, key: str, arguments: dict[str, JsonValue], kind: str, timeout: int) -> dict[str, JsonValue]:
         del registry, timeout
         self.bridge_calls.append((key, arguments))
+        if kind == "state.read":
+            return self.read_state(key, arguments)
         if kind == "self_deployment.attest":
             if not self.attestations:
                 raise _attest_unreachable()
@@ -185,6 +189,15 @@ class FakeHost:
         if kind == "knowledge.read":
             return {"results": []} if self.search is None else self.search(arguments)
         return {"status": "ok", "process_key": key}
+
+    def read_state(self, key: str, arguments: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        if self.state_read_fails:
+            raise _attest_unreachable()
+        namespace = str(arguments["namespace"])
+        if key.endswith("::describe_schema"):
+            return {"tables": {name: {} for name in self.retired_rows if name.startswith(namespace + "__")}}
+        table = str(cast(dict[str, JsonValue], arguments["data"])["table"])
+        return {"result": {"value": self.retired_rows[f"{namespace}__{table}"]}}
 
     def invoke_reconciliation(self, registry: ExistingInstallAdapterRegistry, envelope: dict[str, JsonValue], timeout: int) -> ReconciliationOutcome:
         del registry, timeout

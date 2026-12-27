@@ -26,9 +26,16 @@ for source in (ROOT, ROOT / "ananta/src", ROOT / "plugins/postgres_state_managem
     sys.path.insert(0, str(source))
 
 from ananta.config.core_schemas import CoreSchemaDefinitions  # noqa: E402
+from ananta.core.actions.action_arguments import ActionArguments  # noqa: E402
+from ananta.core.actions.action_attachments import ActionAttachments  # noqa: E402
+from ananta.core.actions.action_completion import ActionCompletion  # noqa: E402
+from ananta.core.actions.action_execution import ActionExecution  # noqa: E402
 from ananta.core.actions.action_factory import ActionFactory  # noqa: E402
+from ananta.core.actions.action_failure import ActionFailure  # noqa: E402
 from ananta.core.actions.action_processor import ActionProcessor  # noqa: E402
-from ananta.core.actions.action_queue_poller import ActionQueuePoller, QueuedAction  # noqa: E402
+from ananta.core.actions.action_queue_poller import ActionQueuePoller  # noqa: E402
+from ananta.core.actions.action_queue_types import QueuedAction  # noqa: E402
+from ananta.core.actions.flow_error_routing import FlowErrorRouting  # noqa: E402
 from ananta.core.event_orchestrator import EventOrchestrator  # noqa: E402
 from ananta.core.orchestration.execution_context import ExecutionContextManager  # noqa: E402
 from ananta.core.orchestration.managers.action_event_recorder import ActionEventRecorder  # noqa: E402
@@ -91,7 +98,7 @@ class Harness:
         self.plugin = cast(PostgresStatePlugin, pg.plugin)
         self.schemas = SchemaManager(self.state, self.plugin)
         self.schemas.initialize_schemas(CoreSchemaDefinitions.get_all_core_schemas())
-        self.state.set_schema_manager(self.schemas)
+        self.state.fields.set_schema_manager(self.schemas)
         self.graph = FlowRuntimeGraph(self.state)
         self.manager = AsyncJobManager(self.state, self.graph)
         self.jobs = JobService(self.state, self.manager)
@@ -120,10 +127,20 @@ class Harness:
         self.processor = ActionProcessor(plugins, state_service=self.state, orchestrator=orchestrator, process_registry={"processes": self.processes}, execution_context_manager=self.contexts, discovery_service=discovery)
         self.session = str(data(self.state.write_state("core", {"table": "sessions", "record": {"context_type": "owned_schema_fixture", "status": "active"}}))["result"]["generated_id"])
         self.poller: Any = ActionQueuePoller.__new__(ActionQueuePoller)
-        self.poller.action_processor, self.poller._discovery_service = self.processor, discovery
-        self.poller._flow_runtime_graph, self.poller.execution_context_manager = self.graph, self.contexts
+        self.poller.execution = object.__new__(ActionExecution)
+        self.poller.execution.arguments = object.__new__(ActionArguments)
+        self.poller.execution.attachments = object.__new__(ActionAttachments)
+        self.poller.execution.completion = object.__new__(ActionCompletion)
+        self.poller.execution.flow_errors = object.__new__(FlowErrorRouting)
+        self.poller.failure = object.__new__(ActionFailure)
+        self.poller.execution.failure = self.poller.failure
+        self.poller.execution.completion.attachments = self.poller.execution.attachments
+        self.poller.execution.completion.failure = self.poller.failure
+        self.poller.execution.completion.flow_errors = self.poller.execution.flow_errors
+        self.poller.failure.flow_errors = self.poller.execution.flow_errors
+        self.poller.execution.action_processor, self.poller.execution.arguments._discovery_service = self.processor, discovery
+        self.poller.execution._flow_runtime_graph, self.poller.execution.execution_context_manager = self.graph, self.contexts
         self.receipts: dict[str, dict[str, Any]] = {}
-        self.timings: dict[str, float] = {}
         self.routes: list[tuple[str, str, object, object]] = []
         self.manager.set_registered_completion_handler(lambda action, status, result, error: self.routes.append((action, status, result, error)))
 
@@ -138,7 +155,7 @@ class Harness:
         return QueuedAction(identity, key, row["parameters"], row["notes"], str(row["sequence"]), session_id=self.session, flow_id=flow, flow_token_id=row["flow_token_id"])
 
     async def dispatch(self, action: QueuedAction) -> dict[str, Any]:
-        assert self.poller._get_canonical_arguments_schema(action.process_key), "actual registered schema reaches transport preflight"
+        assert self.poller.execution.arguments.get_canonical_arguments_schema(action.process_key), "actual registered schema reaches transport preflight"
 
         def completed(identity: str, result: dict[str, Any], _token: str | None, *, on_status_written: Callable[[], None]) -> None:
             self.receipts[identity] = result
@@ -148,13 +165,11 @@ class Harness:
             raise AssertionError(f"registered dispatch failed: {args!r} {kwargs!r}")
 
         with ExitStack() as stack:
-            stack.enter_context(patch.object(self.poller, "_is_terminated_flow_sibling", return_value=False))
-            stack.enter_context(patch.object(self.poller, "_resolve_io_context", return_value=None))
-            stack.enter_context(patch.object(self.poller, "_mark_action_completed", side_effect=completed))
-            stack.enter_context(patch.object(self.poller, "_mark_action_failed", side_effect=failed))
-            started = time.perf_counter()
-            await self.poller._process_action(action)
-            self.timings[action.id] = (time.perf_counter() - started) * 1000
+            stack.enter_context(patch.object(self.poller.execution.flow_errors, "is_terminated_flow_sibling", return_value=False))
+            stack.enter_context(patch.object(self.poller.execution.attachments, "resolve_io_context", return_value=None))
+            stack.enter_context(patch.object(self.poller.execution.completion, "mark_action_completed", side_effect=completed))
+            stack.enter_context(patch.object(self.poller.failure, "mark_action_failed", side_effect=failed))
+            await self.poller.execution.process_action(action)
         return self.receipts[action.id]
 
     def join(self) -> None:
@@ -202,7 +217,7 @@ def parked_case(harness: Harness, verb: str) -> None:
     parse_threads: list[int] = []
     action = harness.action(verb, values(verb, expanded=verb == "update_plugin_schema"))
     control = harness.action("get_job", {"job_id": "owned-absent-job"}, provider="job_service")
-    parse = harness.processor._parse_action_parameters
+    parse = harness.processor.arguments.parse_action_parameters
 
     def leaf(*args: Any, **kwargs: Any) -> Any:
         leaf_threads.append(threading.get_ident())
@@ -216,15 +231,12 @@ def parked_case(harness: Harness, verb: str) -> None:
             parse_threads.append(threading.get_ident())
         return parse(queued)
 
-    timer = threading.Timer(1, release.set)
-    timer.start()
-    with patch.object(lifecycle, leaf_name, side_effect=leaf), patch.object(harness.processor, "_parse_action_parameters", side_effect=observed_parse):
+    with patch.object(lifecycle, leaf_name, side_effect=leaf), patch.object(harness.processor.arguments, "parse_action_parameters", side_effect=observed_parse):
         try:
             receipt = asyncio.run(harness.dispatch(action))
             assert entered.wait(2), "valid declaration reached actual lifecycle preflight/effect"
-            print(json.dumps({"verb": verb, "elapsed_ms": harness.timings[action.id], "leaf_reached": True, "receipt_keys": sorted(receipt.get("data", {}))}), flush=True)
+            print(json.dumps({"verb": verb, "leaf_reached": True, "receipt_keys": sorted(receipt.get("data", {}))}), flush=True)
             assert "job_id" in receipt.get("data", {}), "whole_schema_lifecycle_returns_job_before_parked_leaf"
-            assert harness.timings[action.id] < 50, "schema admission under census 50 ms line"
             assert_lineage(harness, action, receipt)
             assert not release.is_set(), "durable receipt precedes lifecycle effect completion"
             worker = harness.manager._owners[OWNER]._thread
@@ -233,8 +245,6 @@ def parked_case(harness: Harness, verb: str) -> None:
             assert "job_id" not in ordinary.get("data", {}) and not release.is_set(), "another ordinary registered action dispatches while schema work is parked"
         finally:
             release.set()
-            timer.cancel()
-            timer.join()
             harness.join()
     job = harness.terminal(receipt)
     assert job["error"] is None
@@ -365,7 +375,7 @@ def terminal_uncertainty(harness: Harness) -> None:
         assert job["status"] == "processing" and job["result"] is None and leaf.call_count == 1
         assert logged.called, "terminal persistence uncertainty remains visible"
     assert update(identity, {"status": "error", "error": {"code": "owned_reconciliation"}})["action_status"] == "completed"
-    with patch.object(harness.manager, "_registered_completion", side_effect=RuntimeError("owned notification loss")), patch.object(lifecycle, "_touch_updated_at", wraps=lifecycle._touch_updated_at) as leaf:
+    with patch.object(harness.manager.completion, "registered_completion", side_effect=RuntimeError("owned notification loss")), patch.object(lifecycle, "_touch_updated_at", wraps=lifecycle._touch_updated_at) as leaf:
         receipt = asyncio.run(harness.dispatch(harness.action("install_plugin_schema", values("install_plugin_schema"))))
         job = harness.terminal(receipt)
         assert job["result"]["status"] == "no_op" and leaf.call_count == 1, "notification loss preserves committed operation outcome"

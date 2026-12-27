@@ -51,10 +51,17 @@ proving is the dispatcher contract, not the storage backend.
 
 from __future__ import annotations
 
+import json
+import os
 import sys
+import tempfile
+import time
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import Mock, patch
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
@@ -66,6 +73,7 @@ sys.path.insert(
 from ananta.services.blob_storage_service import BlobStorageService  # noqa: E402
 
 from default_blob_storage_plugin.plugin import DefaultBlobStoragePlugin  # noqa: E402
+from default_blob_storage_plugin.providers.filesystem_provider import FilesystemProvider  # noqa: E402
 
 _passed = 0
 _failed: list[str] = []
@@ -119,7 +127,13 @@ class _StubProvider:
 
     def retrieve_blob(self, blob_id: str) -> dict[str, Any]:  # pragma: no cover (not exercised)
         _ = blob_id
-        return {"action_status": "error", "data": {}, "actions": [], "error": "stub", "timestamp": ""}
+        return {
+            "action_status": "error",
+            "data": {},
+            "actions": [],
+            "error": "stub",
+            "timestamp": "",
+        }
 
     def set_state_service(self, _state_service: object) -> None:
         return None
@@ -268,8 +282,192 @@ def test_end_to_end_through_blob_storage_service() -> None:
         print(f"    error envelope: {err!r}")
 
 
+def test_blob_cleanup() -> None:
+    """Exercise the real provider and public dispatcher against isolated dependencies."""
+
+    def ok(**values: Any) -> dict[str, Any]:
+        return {"action_status": "completed", "data": values, "error": None}
+
+    plugin = DefaultBlobStoragePlugin()
+    plugin.set_ready()
+    service = BlobStorageService(
+        plugin_manager=cast(Any, _StubPluginManager(plugin)),
+        blob_storage_plugin_name=plugin.name,
+        app_home="/tmp/fake-app-home",
+    )
+    service.bootstrap_mode = False
+    manager = Mock()
+    scheduler = Mock()
+    plugin.set_orchestrator_ref(cast(Any, SimpleNamespace(async_job_manager=manager, get_service=lambda name: scheduler)))
+    done = Event()
+    terminal: dict[str, Any] = {}
+
+    def update(job_id: str, fields: dict[str, Any]) -> dict[str, Any]:
+        if fields.get("status") in ("completed", "error"):
+            terminal.update(fields)
+            done.set()
+        return ok(job_id=job_id)
+
+    manager.create_job.return_value = ok(job_id="fixture")
+    manager.get_job.return_value = ok(job={"status": "queued"})
+    manager.update_job.side_effect = update
+
+    def run(**params: Any) -> dict[str, Any]:
+        terminal.clear()
+        done.clear()
+        receipt = service.cleanup_orphaned_files({"session_id": "test", "flow_id": "fixture"}, **params)
+        assert receipt.get("data", {}).get("job_id") == "fixture", receipt
+        assert manager.create_job.call_args.kwargs["job_metadata"] == {
+            "session_id": "test",
+            "flow_id": "fixture",
+        }
+        assert done.wait(10), "cleanup did not terminate"
+        return terminal["result"]["data"]
+
+    check_provider(plugin, manager, terminal, run, ok)
+    plugin._cleanup_pool.shutdown()
+    check_schedule(service, scheduler, ok)
+
+
+def check_provider(plugin: DefaultBlobStoragePlugin, manager: Any, terminal: dict[str, Any], run: Any, ok: Any) -> None:
+    with tempfile.TemporaryDirectory() as home:
+        provider = FilesystemProvider(home, {})
+        plugin.provider = provider
+        state = Mock(bootstrap_mode=False)
+        provider.set_state_service(state)
+        root = provider.blobs_dir
+        refused, malformed, truncated, changed, denied, stray, records = cleanup_fixtures(root)
+        state.query_ordered.side_effect = metadata_probe(plugin.name, records, refused, malformed, truncated, changed, ok)
+
+        _check(run()["eligible"] == 2 and stray.exists(), "preview retains eligible files")
+        unlink = os.unlink
+
+        def remove(name: str, *, dir_fd: int) -> None:
+            if name == denied.name:
+                raise PermissionError("denied")
+            unlink(name, dir_fd=dir_fd)
+
+        with patch("os.unlink", side_effect=remove):
+            report = run(apply=True)
+            _check(
+                report["removed"] == 1 and report["failed"] == 4 and terminal["status"] == "error" and not stray.exists(),
+                "partial failures and removal totals",
+            )
+            _check(run(apply=True)["removed"] == 0, "repeat does not remove another file")
+        _check(
+            all((root / f"bmd-{i:013d}").exists() for i in range(10)) and (root / "bmd-1111111111111").is_symlink(),
+            "pending, deleted, late reference, young, links, replacements and uncertain files survive",
+        )
+        _check(
+            any("status_reason" in call.args[1] for call in manager.update_job.call_args_list),
+            "multi-batch progress",
+        )
+        check_store_roundtrip(provider, state, ok)
+        state.bootstrap_mode = True
+        run(apply=True)
+        _check(
+            terminal["status"] == "error" and denied.exists(),
+            "bootstrap empty reads cannot authorize removal",
+        )
+
+
+def cleanup_fixtures(root: Path) -> tuple[Path, Path, Path, Path, Path, Path, list[dict[str, object]]]:
+    """Place live and pending references beyond the former listing limit."""
+    old = time.time() - 90000
+
+    def make(index: int) -> Path:
+        file = root / f"bmd-{index:013d}"
+        file.write_bytes(b"fixture")
+        os.utime(file, (old, old))
+        return file
+
+    pending, deleted, owned, young, linked, changed, refused, malformed, truncated, denied = [make(i) for i in range(10)]
+    os.utime(young, None)
+    os.link(linked, root / "second-link")
+    (root / "bmd-1111111111111").symlink_to(owned)
+    for i in range(260):
+        (root / f"unknown-{i}").touch()
+    stray = make(99)
+    records: list[dict[str, object]] = [{"id": str(i), "blob_id": str(i)} for i in range(10001)]
+    records.extend(
+        [
+            {"id": pending.name},
+            {"id": "deleted", "blob_id": deleted.name, "is_deleted": True},
+            {"id": "live", "blob_id": owned.name},
+        ]
+    )
+
+    return refused, malformed, truncated, changed, denied, stray, records
+
+
+def check_store_roundtrip(provider: FilesystemProvider, state: Any, ok: Any) -> None:
+    """Check publication and retrieval after a scan."""
+    state.write_state.return_value = ok(result={"generated_id": "bmd-2222222222222"})
+    state.update_state.return_value = ok(updated=1)
+    state.read_state.return_value = ok(records=[])
+    stored = provider.store_blob("fixture", b"sample", {"filename": "sample.txt"})
+    assert stored.get("action_status") == "completed", stored
+    blob_id = stored.get("data", {}).get("blob_id")
+    assert isinstance(blob_id, str)
+    state.read_state.return_value = ok(records=[{"id": blob_id, "blob_id": blob_id, "plugin_namespace": "fixture"}])
+    _check(
+        provider.retrieve_blob(blob_id).get("data", {}).get("content") == b"sample".hex(),
+        "normal store and read",
+    )
+
+
+def check_schedule(service: BlobStorageService, scheduler: Any, ok: Any) -> None:
+    def ensure() -> dict[str, Any]:
+        return dict(service.ensure_blob_cleanup_schedule({}))
+
+    scheduler.get_schedules_by_tag.return_value = ok(complete=True, schedules=[], count=0)
+    scheduler.create_cron_schedule.return_value = ok(schedule_id="weekly")
+    assert ensure()["action_status"] == "completed"
+    request = scheduler.create_cron_schedule.call_args.kwargs
+    assert request["actions"][0]["arguments"] == {"apply": True} and request["cron_expression"] == "17 3 * * 0"
+    row = {
+        "schedule_id": "weekly",
+        "status": "scheduled",
+        "cron_expression": request["cron_expression"],
+        "action_definitions": request["actions"],
+    }
+    scheduler.get_schedules_by_tag.return_value = ok(complete=True, schedules=[row], count=1)
+    _check(
+        ensure()["data"]["status"] == "present" and scheduler.create_cron_schedule.call_count == 1,
+        "weekly apply schedule is stable",
+    )
+    row["status"] = "paused"
+    _check(
+        ensure()["data"]["status"] == "disabled" and not scheduler.clear_scheduled_action.called,
+        "owner pause survives",
+    )
+    row["status"] = "scheduled"
+    row["cron_expression"] = "* * * * *"
+    scheduler.clear_scheduled_action.return_value = ok()
+    _check(
+        ensure()["data"]["status"] == "created" and scheduler.clear_scheduled_action.call_count == 1,
+        "drift repaired",
+    )
+    scheduler.get_schedules_by_tag.return_value = {"action_status": "error", "error": "refused"}
+    _check(ensure()["action_status"] == "error", "registry refusal is visible")
+    from ananta.core.process_registry.invocation_schema_generator import InvocationSchemaGenerator
+    from ananta.core.process_registry.service_interface_scanner import ServiceInterfaceScanner
+
+    registry: dict[str, Any] = {"processes": {}}
+    ServiceInterfaceScanner(InvocationSchemaGenerator()).scan(registry)
+    for name in ("cleanup_orphaned_files", "ensure_blob_cleanup_schedule"):
+        artifact = REPO_ROOT / "ananta/knowledge_base/processes/blob_storage_service" / f"{name}.json"
+        key = f"service_interface::blob_storage_service::{name}"
+        _check(
+            json.loads(artifact.read_text())["process_key"] == key and key in registry["processes"] and callable(getattr(BlobStorageService, name)),
+            name,
+        )
+    assert request["actions"][0]["process_key"] == "service_interface::blob_storage_service::cleanup_orphaned_files"
+
+
 def main() -> int:
     print("=== take_action_regression_smoke (Task #29) ===")
+    test_blob_cleanup()
     test_take_action_is_public_callable()
     test_take_action_dispatch_matches_service_call_shape()
     test_execute_action_still_works_via_framework_hook()
@@ -280,6 +478,35 @@ def main() -> int:
             print(f"  FAILED: {label}")
         return 1
     return 0
+
+
+def metadata_probe(
+    plugin_name: str,
+    records: list[dict[str, object]],
+    refused: Path,
+    malformed: Path,
+    truncated: Path,
+    changed: Path,
+    ok: Any,
+) -> Any:
+    def query(namespace: str, data: dict[str, Any]) -> dict[str, Any]:
+        from ananta.services.state_service.ordered_query import parse_ordered_query
+
+        parse_ordered_query(data)
+        assert namespace == plugin_name and data["include_deleted"] is True and data["limit"] == 1
+        key, name = next(iter(data["filters"].items()))
+        if name == refused.name:
+            return {"action_status": "error", "error": "refused"}
+        if name == malformed.name:
+            return ok(records=None)
+        if name == truncated.name:
+            return ok(records=[], truncated=True)
+        if name == changed.name and key == "blob_id" and changed.read_bytes() == b"fixture":
+            changed.unlink()
+            changed.write_bytes(b"replacement")
+        return ok(records=[row for row in records if row.get(key) == name][:1])
+
+    return query
 
 
 if __name__ == "__main__":

@@ -152,7 +152,7 @@ Line references are to this checkout after build 6.
 | `plugins/salesforce_plugin/knowledge_base/01_salesforce_overview.md:224-274` | Many orgs: `org` on every verb, bindings made from what the CLI and org report, login methods, logout and disconnect, secrets never parameters, results or log lines, migration of the pre-build-6 entry |
 | `plugins/salesforce_plugin/knowledge_base/01_salesforce_overview.md:276-316` | Org lifecycle: scratch orgs and sandboxes created, resumed and deleted first-class, creates always `--async`, the live smoke |
 | `plugins/salesforce_plugin/knowledge_base/01_salesforce_overview.md:318-358` | The 32-verb inventory including the nine typed families, the bound-org verbs, `org_lifecycle` and the generic request |
-| `plugins/salesforce_plugin/knowledge_base/01_salesforce_overview.md:379-426` | Bulk ingest with first-class hardDelete and the `bulk_jobs` query lifecycle |
+| `plugins/salesforce_plugin/knowledge_base/01_salesforce_overview.md:379-431` | Bulk ingest with first-class hardDelete and the `bulk_jobs` query lifecycle |
 | `plugins/salesforce_plugin/knowledge_base/hydration_guidance.md:13` | Hydration presents several bound orgs, their lifecycle, creates, updates, permanent deletes, hardDelete, report and dashboard changes, invocable actions, Tooling changes, anonymous Apex, metadata deployments, Files uploads and deletes, and scratch org and sandbox deletes as the operator's own user in each org, and states there is no read-only integration user |
 | `plugins/salesforce_plugin/knowledge_base/hydration_guidance.md:22-25` | Setup binds each org by browser login or `bind_org`, unattended orgs by a vault-held JWT key, and the saved locations for Bulk, deploy, Files and definition files |
 | `plugins/salesforce_plugin/src/salesforce_plugin/plugin.py:15-54` | Source-level verb posture, with no plugin-wide read-only gate; only bound orgs are reached |
@@ -160,9 +160,9 @@ Line references are to this checkout after build 6.
 | `plugins/salesforce_plugin/src/salesforce_plugin/transfers.py:23` | The local-file operations (deploy, upload, download) classify nothing as read or write either |
 | `plugins/salesforce_plugin/src/salesforce_plugin/org_lifecycle.py:29-32` | The org lifecycle classifies nothing as safe or unsafe; scratch org and sandbox deletes are first-class and the bound user's permissions decide |
 | `plugins/salesforce_plugin/src/salesforce_plugin/cli_commands.py:6-10` | CLI flags pass to the vendor unchanged; the plugin sets only the flags it manages, each with its reason |
-| `plugins/salesforce_plugin/src/salesforce_plugin/constants.py:136-137` | The Bulk ingest operation set includes `hardDelete` |
-| `plugins/salesforce_plugin/src/salesforce_plugin/bulk_actions.py:74-77` | `hardDelete` maps to `sf data delete bulk --hard-delete`; no local refusal |
-| `plugins/salesforce_plugin/tests/smoke_bulk.py:218-225` | Smoke coverage proves the hardDelete command line and that unknown operations are still refused |
+| `plugins/salesforce_plugin/src/salesforce_plugin/constants.py:140-149` | The Bulk ingest operation set includes `hardDelete` |
+| `plugins/salesforce_plugin/src/salesforce_plugin/bulk_actions.py:80-82` | `hardDelete` maps to `sf data delete bulk --hard-delete`; no local refusal |
+| `plugins/salesforce_plugin/tests/smoke_bulk.py:215-245` | Smoke coverage proves the hardDelete command line and that unknown operations are still refused |
 | `ananta/knowledge_bases/ananta_platform/23_plugin_inventory/01_full_plugin_roster.md:120` | Roster records `salesforce_plugin` as active and full R/W including delete; its "`run_apex`/bulk ops/file verbs out of v1" note is stale after builds 3 to 6 (it also predates many bound orgs) and is outside this plugin's scope fence (recorded as a follow-up on the build 6 Unit) |
 
 There is no Salesforce plugin statement allowlist, method allowlist, or

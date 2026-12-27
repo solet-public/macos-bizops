@@ -1,0 +1,3 @@
+# prb_8b9fb807 (chg_f539d916): the install doctor's router_ready probe waits, bounded, for a solet in its first start.
+# Virtual clock, offline, well under 2 s.
+plugins/github_midwife_plugin/tests/router_ready_wait_smoke.py

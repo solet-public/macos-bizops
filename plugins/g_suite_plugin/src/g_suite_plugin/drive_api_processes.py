@@ -553,7 +553,7 @@ class DriveAPIProcesses:
         is_async=True,
         is_long_running=True,
         parameters=process_parameters("drive_files_export"),
-        return_value_schema=ReturnValueSchema(type=ParameterType.OBJECT, description="Queued job_id and status; completion carries response and account, or a file_blob_key for media."),
+        return_value_schema=ReturnValueSchema(type=ParameterType.OBJECT, description="Queued job_id and status; completion carries account and the saved file's path and saved_by, or file_blob_key for a blob."),
         error_processor_customizations=MergeErrorProcessorCustomizations(retryable=True),
         context_handling=ContextHandling.NONE,
     )
@@ -598,7 +598,7 @@ class DriveAPIProcesses:
         is_async=True,
         is_long_running=True,
         parameters=process_parameters("drive_files_get"),
-        return_value_schema=ReturnValueSchema(type=ParameterType.OBJECT, description="Queued job_id and status; completion carries response and account, or a file_blob_key for media."),
+        return_value_schema=ReturnValueSchema(type=ParameterType.OBJECT, description="Queued job_id and status; completion carries account and response; with alt=media the saved file's path and saved_by, or file_blob_key for a blob."),
         error_processor_customizations=MergeErrorProcessorCustomizations(retryable=True),
         context_handling=ContextHandling.NONE,
     )
@@ -868,7 +868,7 @@ class DriveAPIProcesses:
         is_async=True,
         is_long_running=True,
         parameters=process_parameters("drive_revisions_get"),
-        return_value_schema=ReturnValueSchema(type=ParameterType.OBJECT, description="Queued job_id and status; completion carries response and account, or a file_blob_key for media."),
+        return_value_schema=ReturnValueSchema(type=ParameterType.OBJECT, description="Queued job_id and status; completion carries account and response; with alt=media the saved file's path and saved_by, or file_blob_key for a blob."),
         error_processor_customizations=MergeErrorProcessorCustomizations(retryable=True),
         context_handling=ContextHandling.NONE,
     )

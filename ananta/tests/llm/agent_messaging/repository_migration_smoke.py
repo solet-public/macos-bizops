@@ -62,7 +62,7 @@ def _check(condition: object, label: str) -> None:
 
 
 # A faithful ``query_state`` record: a ``SELECT *`` dict with ISO-string
-# datetimes (the read layer's ``_serialize_for_json`` output) and JSONB
+# datetimes (the read layer's ``statement_values.serialize_for_json`` output) and JSONB
 # ``metadata`` as a dict — exactly the shape the live primitive returns.
 _THREAD_RECORD: dict[str, Any] = {
     "id": "agt-probe1",
@@ -152,12 +152,8 @@ class _SpyState:
         self.calls.append((namespace, cast("dict[str, Any]", filters)))
         inner = cast("dict[str, Any]", filters.get("filters", {}))
         # Single-namespace equality semantics: a record matches when every
-        # filter column equals the record's value (covers R1's {id} and R5's
-        # {thread_id}). UNCAPPED — recent_messages relies on this.
-        matched = [
-            r for r in self._rows
-            if all(r.get(col) == val for col, val in inner.items())
-        ]
+        # filter column equals the record's value (covers R1's {id}).
+        matched = [r for r in self._rows if all(r.get(col) == val for col, val in inner.items())]
         return _envelope(matched)
 
     def query_ordered(self, namespace: str, data: dict[str, object]) -> ActionResult:
@@ -167,9 +163,7 @@ class _SpyState:
         # the hex-aware id sentinel behave exactly as they will over
         # postgres/rds (the role_inbox_smoke precedent).
         spec = parse_ordered_query(data)
-        rows = apply_ordered_query_in_memory(
-            cast("list[dict[str, object]]", self._rows), spec
-        )
+        rows = apply_ordered_query_in_memory(cast("list[dict[str, object]]", self._rows), spec)
         return _envelope(cast("list[dict[str, Any]]", rows))
 
 
@@ -197,9 +191,7 @@ def _check_peer_forward_reads() -> None:
         _msg("agt-1", 5, "5" * 8, created_at="2026-06-20T12:00:05"),
     ]
     forward_spy = _SpyState(forward_rows)
-    forward_repo = AgentMessagingRepository(
-        cast("StateManagementInterface", forward_spy)
-    )
+    forward_repo = AgentMessagingRepository(cast("StateManagementInterface", forward_spy))
 
     forward_page, forward_exhausted = forward_repo.list_peer_messages_for(
         recipient_agent_id="claude_code",
@@ -211,13 +203,11 @@ def _check_peer_forward_reads() -> None:
     forward_cursors = [message.cursor for message in forward_page]
     _check(
         (forward_cursors, forward_exhausted) == ([2, 3, 4, 5], True),
-        "R3b forward since_created_at merges both threads oldest-first "
-        f"(cursors={forward_cursors!r}, exhausted={forward_exhausted!r})",
+        f"R3b forward since_created_at merges both threads oldest-first (cursors={forward_cursors!r}, exhausted={forward_exhausted!r})",
     )
     _check(
         1 not in forward_cursors,
-        "R3b forward since_created_at excludes the row exactly at the horizon "
-        f"(cursors={forward_cursors!r})",
+        f"R3b forward since_created_at excludes the row exactly at the horizon (cursors={forward_cursors!r})",
     )
 
     expected_forward_queries = [
@@ -254,9 +244,7 @@ def _check_peer_forward_reads() -> None:
     ]
     _check(
         forward_spy.ordered_calls == expected_forward_queries,
-        "R3b forward query uses strict gt, ascending composite order, capped+1 "
-        "lookahead and unbounded=True without after "
-        f"(calls={forward_spy.ordered_calls!r})",
+        f"R3b forward query uses strict gt, ascending composite order, capped+1 lookahead and unbounded=True without after (calls={forward_spy.ordered_calls!r})",
     )
 
     capped_page, capped_exhausted = forward_repo.list_peer_messages_for(
@@ -269,8 +257,7 @@ def _check_peer_forward_reads() -> None:
     capped_cursors = [message.cursor for message in capped_page]
     _check(
         (capped_cursors, capped_exhausted) == ([2, 3], False),
-        "R3b forward limit=2 returns the oldest two of four matches and is not "
-        f"exhausted (cursors={capped_cursors!r}, exhausted={capped_exhausted!r})",
+        f"R3b forward limit=2 returns the oldest two of four matches and is not exhausted (cursors={capped_cursors!r}, exhausted={capped_exhausted!r})",
     )
 
     tied_at = datetime.fromisoformat("2026-06-20T12:00:02")
@@ -329,11 +316,8 @@ def _check_peer_forward_reads() -> None:
         ),
     ]
     _check(
-        (tied_spy.ordered_calls, continued_cursors, continued_exhausted)
-        == (expected_continuation_queries, [12, 13], True),
-        "R3b forward since_after reaches every per-thread after key and resumes "
-        f"past the tied id (cursors={continued_cursors!r}, "
-        f"exhausted={continued_exhausted!r}, calls={tied_spy.ordered_calls!r})",
+        (tied_spy.ordered_calls, continued_cursors, continued_exhausted) == (expected_continuation_queries, [12, 13], True),
+        f"R3b forward since_after reaches every per-thread after key and resumes past the tied id (cursors={continued_cursors!r}, exhausted={continued_exhausted!r}, calls={tied_spy.ordered_calls!r})",
     )
 
     errors: list[str] = []
@@ -375,8 +359,7 @@ def main() -> int:
     call = spy.calls[-1] if spy.calls else None
     _check(
         call == ("core", {"table": "agent_thread", "filters": {"id": "agt-probe1"}}),
-        f"get_thread issues query_state('core', {{table:agent_thread, "
-        f"filters:{{id}}}}) — single-namespace equality, no raw SQL (call={call!r})",
+        f"get_thread issues query_state('core', {{table:agent_thread, filters:{{id}}}}) — single-namespace equality, no raw SQL (call={call!r})",
     )
     _check(
         thread is not None
@@ -390,8 +373,7 @@ def main() -> int:
         and thread.originator_bridge_id == "agc-1"
         and thread.created_at.isoformat() == "2026-06-20T12:00:00"
         and thread.closed_at is None,
-        f"get_thread marshals the query_state record -> correct AgentThreadRow "
-        f"(unchanged _row_to_thread; ISO datetimes + dict metadata) (thread={thread!r})",
+        f"get_thread marshals the query_state record -> correct AgentThreadRow (unchanged _row_to_thread; ISO datetimes + dict metadata) (thread={thread!r})",
     )
 
     missing = repo.get_thread("agt-does-not-exist")
@@ -422,18 +404,11 @@ def main() -> int:
     )
     _check(
         ocall == expected,
-        f"find_peer_thread issues query_ordered(filters{{3 eq}}, "
-        f"order_by[[created_at,desc],[id,desc]], limit 1) — the (id,desc) "
-        f"tie-break is FORCED by the >=2-col contract + STRENGTHENS the raw "
-        f"bare `created_at DESC` (no behavior change) (ocall={ocall!r})",
+        f"find_peer_thread issues query_ordered(filters{{3 eq}}, order_by[[created_at,desc],[id,desc]], limit 1) — the (id,desc) tie-break is FORCED by the >=2-col contract + STRENGTHENS the raw bare `created_at DESC` (no behavior change) (ocall={ocall!r})",
     )
     _check(
-        peer is not None
-        and peer.id == "agt-probe1"
-        and peer.target_backend == "peer:claude_code"
-        and peer.recipient_agent_instance_id == "agi-r",
-        f"find_peer_thread marshals the query_ordered record -> AgentThreadRow "
-        f"(peer={peer!r})",
+        peer is not None and peer.id == "agt-probe1" and peer.target_backend == "peer:claude_code" and peer.recipient_agent_instance_id == "agi-r",
+        f"find_peer_thread marshals the query_ordered record -> AgentThreadRow (peer={peer!r})",
     )
     none_peer = repo.find_peer_thread(
         originator_bridge_id="nope",
@@ -460,88 +435,30 @@ def main() -> int:
     )
     _check(
         mcall == expected_m,
-        f"list_messages issues query_ordered(filters{{thread_id}}, "
-        f"order_by[[cursor,asc],[id,asc]], after=[after_cursor, '<prefix>_g'], "
-        f"limit) (mcall={mcall!r})",
+        f"list_messages issues query_ordered(filters{{thread_id}}, order_by[[cursor,asc],[id,asc]], after=[after_cursor, '<prefix>_g'], limit) (mcall={mcall!r})",
     )
     _check(
         [m.cursor for m in page] == [6],
-        f"list_messages(after_cursor=5) -> STRICT boundary: ONLY cursor 6 (the "
-        f"cursor==5 row EXCLUDED via the hex-aware sentinel; no off-by-one) "
-        f"(cursors={[m.cursor for m in page]!r})",
+        f"list_messages(after_cursor=5) -> STRICT boundary: ONLY cursor 6 (the cursor==5 row EXCLUDED via the hex-aware sentinel; no off-by-one) (cursors={[m.cursor for m in page]!r})",
     )
     full = msg_repo.list_messages("agt-t", after_cursor=0, limit=10)
     _check(
-        [m.cursor for m in full] == [5, 6]
-        and full[0].thread_id == "agt-t"
-        and full[0].role is MessageRole.ORIGINATOR,
-        f"list_messages(after_cursor=0) -> both messages, cursor ASC, "
-        f"marshalled to AgentMessageRow (cursors={[m.cursor for m in full]!r})",
+        [m.cursor for m in full] == [5, 6] and full[0].thread_id == "agt-t" and full[0].role is MessageRole.ORIGINATOR,
+        f"list_messages(after_cursor=0) -> both messages, cursor ASC, marshalled to AgentMessageRow (cursors={[m.cursor for m in full]!r})",
     )
 
     # R4 MULTI-DIGIT boundary (the bug the 5->6 case missed): cursors 9/10/11.
-    md_spy = _SpyState(
-        [_msg("agt-t", 9, "9" * 8), _msg("agt-t", 10, "a" * 8), _msg("agt-t", 11, "b" * 8)]
-    )
+    md_spy = _SpyState([_msg("agt-t", 9, "9" * 8), _msg("agt-t", 10, "a" * 8), _msg("agt-t", 11, "b" * 8)])
     md_repo = AgentMessagingRepository(cast("StateManagementInterface", md_spy))
     md_page = md_repo.list_messages("agt-t", after_cursor=9, limit=10)
     _check(
         [m.cursor for m in md_page] == [10, 11],
-        f"list_messages(after_cursor=9) -> [10,11] across the 9→10 DIGIT boundary "
-        f"(pre-fix lexical comparator gave []) (cursors={[m.cursor for m in md_page]!r})",
+        f"list_messages(after_cursor=9) -> [10,11] across the 9→10 DIGIT boundary (pre-fix lexical comparator gave []) (cursors={[m.cursor for m in md_page]!r})",
     )
     md_full = md_repo.list_messages("agt-t", after_cursor=0, limit=10)
     _check(
         [m.cursor for m in md_full] == [9, 10, 11],
-        f"list_messages numeric ASC = [9,10,11], not lexical [10,11,9] "
-        f"(cursors={[m.cursor for m in md_full]!r})",
-    )
-
-    # --- R5: recent_messages -> query_state (UNCAPPED) + Python numeric DESC -
-    # Gap-C sidestep: a caller requests limit=128 > the query_ordered 100-cap,
-    # so query_state(uncapped) + in-Python sort. Rows are SCRAMBLED so the
-    # numeric DESC sort (not insertion order, not lexical) is what's asserted.
-    r5_spy = _SpyState(
-        [
-            _msg("agt-r5", 10, "a" * 8),
-            _msg("agt-r5", 5, "5" * 8),
-            _msg("agt-r5", 11, "b" * 8),
-            _msg("agt-r5", 9, "9" * 8),
-            _msg("agt-r5", 6, "6" * 8),
-        ]
-    )
-    r5_repo = AgentMessagingRepository(cast("StateManagementInterface", r5_spy))
-
-    recent = r5_repo.recent_messages("agt-r5", limit=128)
-    r5_call = r5_spy.calls[-1] if r5_spy.calls else None
-    _check(
-        r5_call
-        == ("core", {"table": "agent_message", "filters": {"thread_id": "agt-r5"}}),
-        f"recent_messages issues query_state('core', {{table:agent_message, "
-        f"filters:{{thread_id}}}}) — UNCAPPED (a caller needs limit=128 > the "
-        f"query_ordered 100-cap) (r5_call={r5_call!r})",
-    )
-    _check(
-        not r5_spy.ordered_calls,
-        "recent_messages does NOT use query_ordered (Gap-C sidestep avoids the "
-        "100-cap silent truncation)",
-    )
-    _check(
-        [m.cursor for m in recent] == [11, 10, 9, 6, 5],
-        f"recent_messages -> NEWEST-first, NUMERIC cursor DESC across the 9→10 "
-        f"digit boundary (not lexical, not insertion order) "
-        f"(cursors={[m.cursor for m in recent]!r})",
-    )
-    capped = r5_repo.recent_messages("agt-r5", limit=2)
-    _check(
-        [m.cursor for m in capped] == [11, 10],
-        f"recent_messages(limit=2) -> head(2) of the DESC order = [11,10] "
-        f"(cursors={[m.cursor for m in capped]!r})",
-    )
-    zero = r5_repo.recent_messages("agt-r5", limit=0)
-    _check(
-        zero == [],
-        "recent_messages(limit=0) -> [] (matches raw `LIMIT max(0,limit)`)",
+        f"list_messages numeric ASC = [9,10,11], not lexical [10,11,9] (cursors={[m.cursor for m in md_full]!r})",
     )
 
     # --- R3a+R3b: list_peer_messages_for -> query_state(2-eq) + per-thread
@@ -562,8 +479,11 @@ def main() -> int:
         _msg("agt-2", 4, "4" * 8, created_at="2026-06-20T12:00:04"),
         _msg("agt-1", 5, "5" * 8, created_at="2026-06-20T12:00:05"),
         _msg(
-            "agt-1", 6, "6" * 8,
-            created_at="2026-06-20T12:00:06", role=MessageRole.AGENT.value,
+            "agt-1",
+            6,
+            "6" * 8,
+            created_at="2026-06-20T12:00:06",
+            role=MessageRole.AGENT.value,
         ),
         _msg("agt-3", 7, "7" * 8, created_at="2026-06-20T12:00:07"),
         # Soft-deleted originator message — INVARIANT TRIPWIRE: core__agent_message
@@ -595,43 +515,24 @@ def main() -> int:
                 },
             },
         ),
-        f"R3a: list_peer_messages_for issues query_state(2-eq "
-        f"{{target_backend, recipient_agent_instance_id}}) — no JOIN, no raw SQL "
-        f"(r3a_call={r3a_call!r})",
+        f"R3a: list_peer_messages_for issues query_state(2-eq {{target_backend, recipient_agent_instance_id}}) — no JOIN, no raw SQL (r3a_call={r3a_call!r})",
     )
-    queried_threads = sorted(
-        cast("dict[str, Any]", d["filters"])["thread_id"]
-        for _, d in p_spy.ordered_calls
-    )
+    queried_threads = sorted(cast("dict[str, Any]", d["filters"])["thread_id"] for _, d in p_spy.ordered_calls)
     _check(
         queried_threads == ["agt-1", "agt-2"],
-        f"R3a: resolved threads = the 2 agi-r peer threads (agt-3/agi-other "
-        f"EXCLUDED); one query_ordered per thread (queried={queried_threads!r})",
+        f"R3a: resolved threads = the 2 agi-r peer threads (agt-3/agi-other EXCLUDED); one query_ordered per thread (queried={queried_threads!r})",
     )
     sample = next(
-        (
-            d for _, d in p_spy.ordered_calls
-            if cast("dict[str, Any]", d["filters"])["thread_id"] == "agt-1"
-        ),
+        (d for _, d in p_spy.ordered_calls if cast("dict[str, Any]", d["filters"])["thread_id"] == "agt-1"),
         None,
     )
     _check(
-        sample is not None
-        and sample["filters"]
-        == {"thread_id": "agt-1", "role": "originator", "important": False}
-        and sample["order_by"] == [["created_at", "desc"], ["id", "desc"]]
-        and "after" not in sample
-        and sample["limit"] == 51
-        and sample["unbounded"] is True,
-        f"R3b: per-thread query_ordered uses SCALAR filters "
-        f"{{thread_id, role:'originator', important:False}} (NOT =ANY), newest-first "
-        f"composite order, explicit capped+1 lookahead (sample={sample!r})",
+        sample is not None and sample["filters"] == {"thread_id": "agt-1", "role": "originator", "important": False} and sample["order_by"] == [["created_at", "desc"], ["id", "desc"]] and "after" not in sample and sample["limit"] == 51 and sample["unbounded"] is True,
+        f"R3b: per-thread query_ordered uses SCALAR filters {{thread_id, role:'originator', important:False}} (NOT =ANY), newest-first composite order, explicit capped+1 lookahead (sample={sample!r})",
     )
     _check(
         [m.cursor for m in silent] == [5, 4, 2, 1, 0],
-        f"R3b silent_only: important=True (cursor 3) EXCLUDED, role!=originator "
-        f"(cursor 6) EXCLUDED, MERGED across agt-1/agt-2 by created_at desc "
-        f"(cursors={[m.cursor for m in silent]!r})",
+        f"R3b silent_only: important=True (cursor 3) EXCLUDED, role!=originator (cursor 6) EXCLUDED, MERGED across agt-1/agt-2 by created_at desc (cursors={[m.cursor for m in silent]!r})",
     )
 
     full, _ = p_repo.list_peer_messages_for(
@@ -643,8 +544,7 @@ def main() -> int:
     )
     _check(
         [m.cursor for m in full] == [5, 4, 3, 2, 1, 0],
-        f"R3b silent_only=False (audit): IMPORTANT cursor 3 INCLUDED; role "
-        f"filter still excludes cursor 6 (cursors={[m.cursor for m in full]!r})",
+        f"R3b silent_only=False (audit): IMPORTANT cursor 3 INCLUDED; role filter still excludes cursor 6 (cursors={[m.cursor for m in full]!r})",
     )
     _check(
         8 not in [m.cursor for m in silent] and 8 not in [m.cursor for m in full],
@@ -663,9 +563,7 @@ def main() -> int:
     )
     _check(
         [m.cursor for m in after_page] == [1, 0],
-        f"R3b after_created_at=...02: backward cursor, STRICT boundary keeps only "
-        f"created_at<02 (cursors 1,0 newest-first; 02 itself excluded) via the sentinel "
-        f"(cursors={[m.cursor for m in after_page]!r})",
+        f"R3b after_created_at=...02: backward cursor, STRICT boundary keeps only created_at<02 (cursors 1,0 newest-first; 02 itself excluded) via the sentinel (cursors={[m.cursor for m in after_page]!r})",
     )
 
     capped_page, _ = p_repo.list_peer_messages_for(
@@ -676,9 +574,7 @@ def main() -> int:
     )
     _check(
         [m.cursor for m in capped_page] == [1, 0],
-        f"R3b limit=2 older than 02: global newest-first top-2 = [1,0] (BOTH from "
-        f"agt-1) — proves per-thread limit=capped + merge (a per-thread limit=1 "
-        f"would WRONGLY drop cursor 0) (cursors={[m.cursor for m in capped_page]!r})",
+        f"R3b limit=2 older than 02: global newest-first top-2 = [1,0] (BOTH from agt-1) — proves per-thread limit=capped + merge (a per-thread limit=1 would WRONGLY drop cursor 0) (cursors={[m.cursor for m in capped_page]!r})",
     )
 
     empty, empty_exhausted = p_repo.list_peer_messages_for(
@@ -689,8 +585,7 @@ def main() -> int:
     )
     _check(
         empty == [] and empty_exhausted is True,
-        "R3b no matching peer threads -> [] (R3a empty -> short-circuit, no "
-        "message query)",
+        "R3b no matching peer threads -> [] (R3a empty -> short-circuit, no message query)",
     )
 
     _check_peer_forward_reads()

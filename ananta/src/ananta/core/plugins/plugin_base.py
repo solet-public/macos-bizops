@@ -14,8 +14,7 @@ What stays here:
     `set_error` / `initialize` / `prepare_for_readiness`).
   - Service-injection setters (`set_orchestrator_ref` / `set_event_bus` /
     `set_action_factory` / `set_config_provider` / `set_validation_registry`)
-    — these are called by `_setup_plugin_context` via `hasattr`/`setattr`
-    and are part of the protocol surface.
+    — part of the protocol surface.
   - Configuration introspection (`get_default_config`, `get_config_schema`).
   - Action lifecycle delegates (`execute`, `get_available_actions`) — one
     line each, forwarding to the extracted modules.
@@ -80,7 +79,8 @@ class OrchestratorProtocol(Protocol):
         ...
 
     def apply_knowledge_base_updates(
-        self, updates: dict[str, dict[str, object]],
+        self,
+        updates: dict[str, dict[str, object]],
     ) -> dict[str, object]:
         """Apply knowledge base text updates to the process registry at runtime."""
         ...
@@ -156,9 +156,7 @@ class PluginBase:
     # Action lifecycle — slim delegates to action_discovery / action_execution
     # ------------------------------------------------------------------
 
-    async def execute(
-        self, action_name: str, parameters: dict[str, object]
-    ) -> dict[str, object]:
+    async def execute(self, action_name: str, parameters: dict[str, object]) -> dict[str, object]:
         """Run an action by name. Delegates to `action_execution.execute`."""
         return await action_execution.execute(self, action_name, parameters)
 
@@ -223,8 +221,7 @@ class PluginBase:
         return {}
 
     # ------------------------------------------------------------------
-    # Service injection setters — called by _setup_plugin_context via
-    # hasattr/setattr at plugin wire-up time. Keep all five.
+    # Service injection setters — part of the protocol surface. Keep all five.
     # ------------------------------------------------------------------
 
     def set_orchestrator_ref(self, orchestrator: OrchestratorProtocol) -> None:
@@ -283,9 +280,7 @@ class PluginBase:
     # Action-result follow-up plumbing
     # ------------------------------------------------------------------
 
-    def _process_follow_ups(
-        self, results: dict[str, object], result_processor: dict[str, object] | None = None
-    ) -> None:
+    def _process_follow_ups(self, results: dict[str, object], result_processor: dict[str, object] | None = None) -> None:
         """
         Standard fail-fast processing of actions array and result_processor templates.
         Can be overridden by subclasses if custom behavior needed.
@@ -308,9 +303,7 @@ class PluginBase:
                 if not isinstance(action_def, dict):
                     raise ValueError(f"Action {i} must be dict, got {type(action_def)}")
                 if not action_def.get(CONTEXT_KEY_FLOW_ID):
-                    raise ValueError(
-                        f"Action {i} missing {CONTEXT_KEY_FLOW_ID} - all actions require flow context"
-                    )
+                    raise ValueError(f"Action {i} missing {CONTEXT_KEY_FLOW_ID} - all actions require flow context")
                 if not self.action_factory:
                     raise RuntimeError("ActionFactory not available for action submission")
                 self.action_factory.submit_action_definition(action_def)
@@ -354,9 +347,7 @@ class PluginBase:
         result = flow_service.get_flow_input(str(flow_id))
         source_namespace: str = result["data"]["result"].get("source_namespace", "")
         if not source_namespace:
-            raise RuntimeError(
-                f"Empty source_namespace in flow trigger_data for flow {flow_id}"
-            )
+            raise RuntimeError(f"Empty source_namespace in flow trigger_data for flow {flow_id}")
         return f"plugin::{source_namespace}::post_message"
 
 

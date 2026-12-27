@@ -42,6 +42,7 @@ import time
 from collections.abc import Generator
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT))
@@ -49,10 +50,11 @@ sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 sys.path.insert(0, str(REPO_ROOT / "plugins" / "agent_messaging_plugin" / "src"))
 
 from composer_tmux_fixture import FixtureSession  # noqa: E402
-from tmux_adapter_private_server_smoke import _private_tmux_server, session_on_default_server, test_real_tier_leaves_the_default_server_alone  # noqa: E402
+from tmux_adapter_private_server_smoke import _private_tmux_server, check_lane_environment, session_on_default_server, test_real_tier_leaves_the_default_server_alone  # noqa: E402
 
-from agent_messaging_plugin import headless_adapter  # noqa: E402
-from agent_messaging_plugin.channel_support import THIRD_PARTY_PROVIDER_ENV_MARKERS, provider_ignores_dev_channels  # noqa: E402
+from agent_messaging_plugin import headless_adapter, tmux_adapter  # noqa: E402
+from agent_messaging_plugin.channel_support import THIRD_PARTY_PROVIDER_ENV_MARKERS  # noqa: E402
+from agent_messaging_plugin.codex_tmux import CodexTmuxHostDriver  # noqa: E402
 from agent_messaging_plugin.headless_adapter import (  # noqa: E402
     _ALLOW_MANAGED_PERMISSION_RULES_ONLY_KEY,
     _WORKER_INJECTED_HOOK_FILENAMES,
@@ -60,16 +62,16 @@ from agent_messaging_plugin.headless_adapter import (  # noqa: E402
 from agent_messaging_plugin.host_end_notice import session_closed_hook_command  # noqa: E402
 from agent_messaging_plugin.session_hosts import DriverChannelSendError, HostCannotSpawnError  # noqa: E402
 from agent_messaging_plugin.tmux_adapter import (  # noqa: E402
-    DEFAULT_PASTE_STABLE_SAMPLES_REQUIRED,
-    DEFAULT_PASTE_STABLE_TIMEOUT_SECONDS,
-    DEFAULT_SEND_BOUNDARY_TIMEOUT_SECONDS,
     TmuxHostDriver,
-    _effective_spawn_env,
     _emit_role_tag_path,
-    _needs_dev_channels_confirmation,
     _parse_tmux_version,
     _sanitize_session_name,
     _tmux_denied_tools,
+)
+from agent_messaging_plugin.tmux_driver_channel import (  # noqa: E402
+    DEFAULT_PASTE_STABLE_SAMPLES_REQUIRED,
+    DEFAULT_PASTE_STABLE_TIMEOUT_SECONDS,
+    DEFAULT_SEND_BOUNDARY_TIMEOUT_SECONDS,
     _TmuxSendKeysDriverChannel,
 )
 
@@ -85,6 +87,7 @@ _failed: list[str] = []
 # workbench/2026-08-08_undeclared_system_dependencies_findings_d3-impl.md.
 _SKIP_EXIT_CODE = 77
 _tmux_tier_skipped = False
+_BEDROCK_MARKER = "CLAUDE_CODE_USE_BEDROCK"
 
 
 def _check(condition: object, label: str) -> None:
@@ -402,7 +405,7 @@ def test_verify_config_refuses_old_tmux_version() -> None:
         driver = _configured_driver(tmp_dir, run_fn=_old_version_run_fn)
         remedies = driver.verify_config()
         _check(
-            any("3.3" in r and "3.0a" in r for r in remedies),
+            any("3.3" in r and "version 3.0" in r for r in remedies),
             "RED: an old tmux version (3.0a, below the 3.3 allow-passthrough floor) is refused, naming both the found and required version",
         )
 
@@ -541,15 +544,18 @@ def test_spawn_workspace() -> None:
     """Check the cwd encoded in tmux's launch command for both forms of the spec.
 
     A plain directory is sufficient. The worker's import search path is
-    managed by the host independently of the pane's working directory.
+    managed by the host independently of the pane's working directory. Only a
+    supplier workspace, removed after the session, has bytecode writing off.
     """
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp, patch.object(tmux_adapter, "_run_workspace_trust_sequence", return_value=None):
         root = Path(tmp).resolve()
         workspace = root / "ordinary directory"
         workspace.mkdir()
         calls: list[list[str]] = []
         identity = {"agent_instance_id": "agi-abc123ef"}
-        for fields, expected in (({"workspace": str(workspace)}, workspace), ({}, root)):
+        given = {"workspace": str(workspace)}
+        panes: list[list[str]] = []
+        for fields, expected in ((given | {"supplier_workspace": workspace}, workspace), (given, workspace), (given | {"supplier_workspace": root}, workspace), ({}, root)):
             calls.clear()
             driver = _configured_driver(root, run_fn=_confirm_flow_run_fn(calls))
             driver.spawn({**identity, **fields})
@@ -557,6 +563,10 @@ def test_spawn_workspace() -> None:
             cwd_arg, import_root = _spawn_cwd_and_import_root(cmd)
             _check(cwd_arg == str(expected), f"pane starts in {expected} (got {cwd_arg!r})")
             _check(import_root != cwd_arg, f"host manages PYTHONPATH independently of {cwd_arg!r}")
+            panes.append([cmd[i + 1] for i, arg in enumerate(cmd) if arg == "-e"])
+        supplied, ordinary, elsewhere, _default = panes
+        _check("PYTHONDONTWRITEBYTECODE=1" not in ordinary, "a spawn with no supplier workspace leaves bytecode writing on")
+        _check([supplied, elsewhere] == [[*ordinary, "PYTHONDONTWRITEBYTECODE=1"], ordinary], "only a supplier workspace equal to cwd switches it off; other pairs are unchanged")
 
         calls.clear()
         driver = _configured_driver(root, run_fn=_confirm_flow_run_fn(calls))
@@ -564,7 +574,7 @@ def test_spawn_workspace() -> None:
         try:
             driver.spawn({**identity, "workspace": str(missing)})
         except HostCannotSpawnError as exc:
-            _check(str(missing) in str(exc), "refusal identifies the missing directory")
+            _check("not an existing directory" in str(exc) and str(missing) not in str(exc), "refusal identifies the missing directory")
         else:
             _check(False, "host refuses an explicit missing directory")
         _check(all("new-session" not in cmd for cmd in calls), "missing workspace refused before opening a pane")
@@ -935,7 +945,7 @@ def test_spawn_wraps_nonzero_exit() -> None:
             driver.spawn({"agent_instance_id": "agi-dup"})
         except HostCannotSpawnError as exc:
             refused = True
-            _check("duplicate session" in str(exc), "a tmux new-session failure's stderr reaches the caller")
+            _check("exit 1" in str(exc) and "duplicate session" not in str(exc), "a tmux new-session failure's exit code reaches the caller, not its stderr")
         _check(refused, "a non-zero tmux new-session exit raises HostCannotSpawnError")
 
 
@@ -1050,393 +1060,29 @@ def test_driver_channel_fails_open_when_baseline_never_changes() -> None:
     )
 
 
-def test_needs_dev_channels_confirmation_guard() -> None:
-    """The no-flag path: an argv that never carries
-    --dangerously-load-development-channels must never trigger the confirm
-    loop -- the pure gate function is the single place that decision is
-    made, so proving it here proves every non-dev-channels spawn stays
-    exactly as untouched as before this fix (zero capture-pane polls, zero
-    extra send-keys)."""
-    _check(
-        _needs_dev_channels_confirmation(
-            ["claude", "--dangerously-load-development-channels", "server:example"],
-        )
-        is True,
-        "an argv carrying the flag needs confirmation",
-    )
-    _check(
-        _needs_dev_channels_confirmation(["claude", "--model", "opus"]) is False,
-        "an argv without the flag skips the confirm loop entirely (no-flag path untouched)",
-    )
-
-
-_BEDROCK_MARKER = "CLAUDE_CODE_USE_BEDROCK"
-
-
-@contextlib.contextmanager
-def _effective_env_marker(value: str | None) -> Any:
-    """Set (or SCRUB) the third-party-provider marker in this process's own
-    environment for the duration of a leg, then restore it exactly.
-
-    Scrubbing matters as much as setting: this smoke can run inside a spawned
-    fleet worker, whose environment is whatever the daemon that spawned it
-    carried. A leg asserting "no third-party behaviour" that merely INHERITED
-    the ambient environment would be a negative control that never controlled
-    anything -- it would pass on a clean box and silently invert on a
-    Bedrock-configured one. ``value=None`` is the ``env -u`` equivalent.
-    """
-    previous = os.environ.get(_BEDROCK_MARKER)
-    if value is None:
-        os.environ.pop(_BEDROCK_MARKER, None)
-    else:
-        os.environ[_BEDROCK_MARKER] = value
-    try:
-        yield
-    finally:
-        if previous is None:
-            os.environ.pop(_BEDROCK_MARKER, None)
-        else:
-            os.environ[_BEDROCK_MARKER] = previous
-
-
-def _third_party_provider_run_fn(calls: list[list[str]]) -> Any:
-    """A fake ``run_fn`` that plays what a third-party provider ACTUALLY does
-    (adopter's live pane capture, §39.1): Claude Code reports the dev-channels
-    flag as ignored and sits at a ready prompt -- the confirmation markers
-    never appear, on any poll, ever. Under the pre-fix driver this is precisely
-    the input that burned the full confirm timeout and then killed a
-    fully-booted worker."""
-
-    def _fake(cmd: list[str], **_kw: Any) -> _FakeCompleted:
-        calls.append(cmd)
-        if "capture-pane" in cmd:
-            return _FakeCompleted(
-                stdout=("--dangerously-load-development-channels ignored (server:testhom)\nChannels are not available on third-party providers\n> \n"),
-            )
-        return _FakeCompleted(returncode=0)
-
-    return _fake
-
-
-def test_dev_channels_provider_predicate() -> None:
-    """The pure predicate, §39.1/§40.1 -- adopter's shape, keyed on OUR
-    effective spawn environment. Only the literal ``"1"`` counts: Claude Code's
-    own switch is a 1/unset flag, and treating any truthy-looking string as
-    enabled would omit the flag (and silently drop dev channels) on an
-    Anthropic spawn that merely had the variable set to ``0``.
-
-    FAILING MUTATION: return a constant ``False`` -> the first leg reds.
-    Return a constant ``True`` -> every remaining leg reds.
-    """
-    _check(
-        provider_ignores_dev_channels({_BEDROCK_MARKER: "1"}) is True,
-        "marker set to '1' -> the flag is inert, omit it",
-    )
-    _check(
-        provider_ignores_dev_channels({_BEDROCK_MARKER: " 1 "}) is True,
-        "surrounding whitespace is stripped before comparison",
-    )
-    _check(
-        provider_ignores_dev_channels({}) is False,
-        "no marker at all -> Anthropic path, keep the flag",
-    )
-    _check(
-        provider_ignores_dev_channels({_BEDROCK_MARKER: "0"}) is False,
-        "marker explicitly disabled ('0') -> keep the flag",
-    )
-    _check(
-        provider_ignores_dev_channels({_BEDROCK_MARKER: ""}) is False,
-        "empty marker -> keep the flag",
-    )
-    _check(
-        provider_ignores_dev_channels({_BEDROCK_MARKER: "true"}) is False,
-        "only the literal '1' counts -- 'true' is not the vendor's switch value",
-    )
-    _check(
-        _BEDROCK_MARKER in THIRD_PARTY_PROVIDER_ENV_MARKERS,
-        "the field-verified marker is the one the predicate actually reads",
-    )
-
-
-def test_effective_spawn_env_is_process_env_plus_optional_overlay() -> None:
-    """The effective spawn environment is what the WORKER will receive, which
-    today is this process's own environment (the driver injects only identity
-    vars via ``new-session -e``). The ``provider_env`` overlay read is the seam
-    the per-spawn provider-selection lane composes into -- inert until that
-    lands, and asserted here so the seam cannot rot unnoticed."""
-    with _effective_env_marker(None):
-        _check(
-            _effective_spawn_env({}).get(_BEDROCK_MARKER) is None,
-            "with the marker scrubbed, the effective env carries no provider switch",
-        )
-        _check(
-            _effective_spawn_env({"provider_env": {_BEDROCK_MARKER: "1"}}).get(
-                _BEDROCK_MARKER,
-            )
-            == "1",
-            "a per-spawn overlay reaches the effective env (forward-compat seam)",
-        )
-    with _effective_env_marker("1"):
-        _check(
-            _effective_spawn_env({"provider_env": {_BEDROCK_MARKER: "0"}}).get(
-                _BEDROCK_MARKER,
-            )
-            == "0",
-            "the per-spawn overlay WINS over the inherited daemon environment",
-        )
-    # Fast failure, not a silent fallback: a malformed overlay must never be
-    # quietly ignored -- ignoring it would resolve to the daemon environment
-    # and silently re-arm the confirm loop on a third-party spawn.
-    raised = False
-    try:
-        _effective_spawn_env({"provider_env": "CLAUDE_CODE_USE_BEDROCK=1"})
-    except TypeError:
-        raised = True
-    _check(raised, "a non-mapping provider_env fails loud rather than being ignored")
-
-
-def test_third_party_provider_spawn_omits_flag_and_skips_confirm_loop() -> None:
-    """RED-FIRST (§39.1/§40.1): with the marker set, the pre-fix driver appended
-    the dev-channels flag unconditionally, entered the confirm loop, never saw a
-    prompt the provider does not raise, and KILLED a fully-booted worker --
-    ``spawn`` raised ``host_cannot_spawn`` every single time, making the
-    swap-durable tmux fleet unspawnable on that provider. This asserts all three
-    halves of the fix: flag omitted, loop never entered, spawn succeeds.
-
-    FAILING MUTATION: revert ``provider_ignores_dev_channels`` to a constant
-    ``False`` -> the flag returns, the loop runs against a pane that never shows
-    the prompt, and this whole leg reds with the original kill.
-    """
-    calls: list[list[str]] = []
-    with tempfile.TemporaryDirectory() as tmp, _effective_env_marker("1"):
-        driver = _configured_driver(
-            Path(tmp),
-            run_fn=_third_party_provider_run_fn(calls),
-        )
-        session_name = driver.spawn(
-            {"agent_instance_id": "agi-bedrock-1", "transport": "watch", "permission_mode": "default"},
-        )
-        _check(
-            bool(session_name),
-            "spawn RETURNS a session on a third-party provider (pre-fix: killed + raised)",
-        )
-        new_session_call = next(c for c in calls if "new-session" in c)
-        claude_argv = _extract_claude_argv_from_pane_command(new_session_call[-1])
-        _check(
-            "--dangerously-load-development-channels" not in claude_argv,
-            "the inert dev-channels flag is OMITTED when the provider ignores it",
-        )
-        _check(
-            f"server:{'testhom'}" not in claude_argv,
-            "the flag's server: argument goes with it -- no orphaned value left in argv",
-        )
-        _check(
-            not any("capture-pane" in c for c in calls),
-            "the expect loop is never ENTERED -- zero capture-pane polls, so zero chance of the assume-hung branch killing a ready worker",
-        )
-        _check(
-            not any(_is_send_enter(c) for c in calls),
-            "no confirmation Enter is sent for a prompt that never appears",
-        )
-        _check(
-            not any("kill-session" in c for c in calls),
-            "the booted worker is NOT killed",
-        )
-
-
-def test_anthropic_path_keeps_flag_and_confirm_loop_byte_for_byte() -> None:
-    """The negative control for the leg above, with the marker explicitly
-    SCRUBBED rather than merely assumed absent (this smoke may run inside a
-    spawned worker whose environment is inherited, not clean).
-
-    FAILING MUTATION: make ``provider_ignores_dev_channels`` return a constant
-    ``True`` -> the flag disappears from the Anthropic path and this leg reds.
-    """
-    calls: list[list[str]] = []
-    with tempfile.TemporaryDirectory() as tmp, _effective_env_marker(None):
-        driver = _configured_driver(Path(tmp), run_fn=_confirm_flow_run_fn(calls))
-        driver.spawn({"agent_instance_id": "agi-anthropic-1", "transport": "watch"})
-        new_session_call = next(c for c in calls if "new-session" in c)
-        claude_argv = _extract_claude_argv_from_pane_command(new_session_call[-1])
-        idx = claude_argv.index("--dangerously-load-development-channels")
-        _check(
-            claude_argv[idx + 1] == "server:testhom",
-            "with no third-party marker the flag AND its server: argument are unchanged",
-        )
-        _check(
-            any("capture-pane" in c for c in calls),
-            "the confirm loop still runs on the Anthropic path",
-        )
-        _check(
-            any(_is_send_enter(c) for c in calls),
-            "the confirmation Enter is still sent on the Anthropic path",
-        )
-
-
-def test_spawn_confirms_dev_channels_prompt_before_returning() -> None:
-    """RED-FIRST: before this fix, spawn() returned immediately once ``tmux
-    new-session`` exited zero -- it never looked at the pane again, so a
-    real claude sitting at the --dangerously-load-development-channels
-    confirmation (D2 live-acceptance evidence, 2026-08-04 13:0xZ: no CLI
-    bypass flag exists, one send-keys Enter clears it) would be reported as
-    a successfully spawned session while actually hung forever. This
-    fixture's fake pane shows the prompt on every poll until it observes
-    the driver's own literal Enter -- a spawn() that doesn't poll/confirm
-    would either hang against this fixture or (the pre-fix code) return a
-    host_ref without ever having sent Enter at all."""
-    calls: list[list[str]] = []
-    with tempfile.TemporaryDirectory() as tmp:
-        driver = _configured_driver(Path(tmp), run_fn=_confirm_flow_run_fn(calls))
-        host_ref = driver.spawn({"agent_instance_id": "agi-confirm01", "label": "lane-confirm"})
-        _check(
-            host_ref == "fleet-testhom-lane-confirm-onfirm01",
-            f"spawn() returns the sanitized host_ref once the prompt is confirmed (got {host_ref!r})",
-        )
-        enter_indices = [i for i, c in enumerate(calls) if _is_send_enter(c)]
-        _check(
-            len(enter_indices) == 1,
-            f"send-keys Enter is sent exactly once to clear the prompt (got {len(enter_indices)})",
-        )
-        enter_index = enter_indices[0]
-        pre_enter_captures = sum(1 for i, c in enumerate(calls) if i < enter_index and "capture-pane" in c)
-        post_enter_captures = sum(1 for i, c in enumerate(calls) if i > enter_index and "capture-pane" in c)
-        _check(
-            pre_enter_captures >= 1,
-            f"capture-pane was polled to detect the prompt before Enter was sent (got {pre_enter_captures})",
-        )
-        _check(
-            post_enter_captures >= 1,
-            f"capture-pane was polled again after Enter, to verify the TUI actually arrived (got {post_enter_captures})",
-        )
-
-
-def test_spawn_kills_pane_and_fails_closed_when_prompt_never_appears() -> None:
-    """RED-FIRST: a pane that never shows the confirmation prompt (e.g. a
-    genuinely hung/crashed launch) must not be handed back as a live
-    host_ref -- fail-closed means HostCannotSpawnError AND the half-alive
-    tmux session gets killed, never left dangling for a caller to discover
-    later via a silent hang."""
-    calls: list[list[str]] = []
-
-    def _fake(cmd: list[str], **_kw: Any) -> _FakeCompleted:
-        calls.append(cmd)
-        if "capture-pane" in cmd:
-            return _FakeCompleted(stdout="")
-        return _FakeCompleted(returncode=0)
-
-    with tempfile.TemporaryDirectory() as tmp:
-        driver = _configured_driver(
-            Path(tmp),
-            run_fn=_fake,
-            confirm_timeout_seconds=0.05,
-            confirm_poll_interval_seconds=0.01,
-        )
-        refused = False
-        try:
-            driver.spawn({"agent_instance_id": "agi-hang01", "label": "lane-hang"})
-        except HostCannotSpawnError as exc:
-            refused = True
-            _check(
-                "confirmation prompt" in str(exc),
-                f"the refusal names the confirmation-prompt timeout (got: {exc})",
-            )
-        _check(
-            refused,
-            "a confirmation prompt that never appears fails closed -- never returns a host_ref",
-        )
-        kill_calls = [c for c in calls if "kill-session" in c]
-        _check(len(kill_calls) == 1, "the half-alive pane is killed before the error is raised")
-        enter_calls = [c for c in calls if _is_send_enter(c)]
-        _check(len(enter_calls) == 0, "Enter is never sent when the prompt itself never appeared")
-
-
-def test_spawn_kills_pane_and_fails_closed_when_prompt_never_clears() -> None:
-    """RED-FIRST companion: the prompt DOES appear (so Enter gets sent) but
-    never clears -- a stuck confirmation, distinct from one that never
-    showed up at all. Same fail-closed contract: kill the pane, raise,
-    never return a host_ref for a pane still sitting at the prompt."""
-    calls: list[list[str]] = []
-
-    def _fake(cmd: list[str], **_kw: Any) -> _FakeCompleted:
-        calls.append(cmd)
-        if "capture-pane" in cmd:
-            return _FakeCompleted(
-                stdout="WARNING: Loading development channels\nEnter to confirm\n",
-            )
-        return _FakeCompleted(returncode=0)
-
-    with tempfile.TemporaryDirectory() as tmp:
-        driver = _configured_driver(
-            Path(tmp),
-            run_fn=_fake,
-            confirm_timeout_seconds=0.05,
-            confirm_poll_interval_seconds=0.01,
-        )
-        refused = False
-        try:
-            driver.spawn({"agent_instance_id": "agi-stuck01", "label": "lane-stuck"})
-        except HostCannotSpawnError as exc:
-            refused = True
-            _check(
-                "confirmation prompt" in str(exc),
-                f"the refusal names the still-showing confirmation prompt (got: {exc})",
-            )
-        _check(refused, "a prompt that never clears after Enter fails closed -- never returns a host_ref")
-        kill_calls = [c for c in calls if "kill-session" in c]
-        _check(len(kill_calls) == 1, "the half-alive pane is killed before the error is raised")
-        enter_calls = [c for c in calls if _is_send_enter(c)]
-        _check(
-            len(enter_calls) == 1,
-            "Enter WAS sent once (the prompt appeared) before the clear-check timed out",
-        )
-
-
 def test_emit_role_tag_wrapped_vs_raw() -> None:
-    """RED-FIRST proof of the exact FINDINGS.md trap this whole driver
-    exists to avoid: a raw OSC 1337 emitted inside tmux is swallowed, so the
-    shipped script MUST choose the DCS-passthrough-wrapped form whenever
-    $TMUX is set, and the two forms must be provably different (not the
-    same bytes under a different label)."""
-    script = _emit_role_tag_path()
-    _check(script.exists(), f"the shipped emit_role_tag.sh reference impl exists at {script}")
-    if not script.exists():
-        return
-    expected_b64 = base64.b64encode(b"probe-role").decode()
-
-    wrapped = subprocess.run(  # noqa: S603
-        ["sh", str(script), "probe-role"],
-        capture_output=True,
-        text=True,
-        env={"TMUX": "/tmp/fake,0,0"},
-    )
-    _check(
-        wrapped.stdout.startswith("\x1bPtmux;"),
-        "RED-vs-GREEN: with $TMUX set, the script emits the DCS tmux-passthrough wrapper prefix (ESC P tmux;) -- the wrapped form",
-    )
-    _check(
-        f"1337;SetUserVar=role={expected_b64}" in wrapped.stdout,
-        "the wrapped form carries the correctly base64-encoded role label",
-    )
-
-    raw = subprocess.run(  # noqa: S603
-        ["sh", str(script), "probe-role"],
-        capture_output=True,
-        text=True,
-        env={},
-    )
-    _check(
-        not raw.stdout.startswith("\x1bPtmux;"),
-        "GREEN: with $TMUX unset, the script emits the RAW (unwrapped) form -- confirms the two branches are genuinely different, not the same output gated on a condition that never actually changes anything",
-    )
-    _check(
-        f"1337;SetUserVar=role={expected_b64}" in raw.stdout,
-        "the raw form still carries the correctly base64-encoded role label",
-    )
-    _check(wrapped.stdout != raw.stdout, "the wrapped and raw outputs are provably distinct byte sequences")
+    """tmux swallows a raw OSC 1337, so each pane marker enables passthrough."""
+    command = ["sh", str(_emit_role_tag_path()), "probe-role"]
+    payload = b"]1337;SetUserVar=role=" + base64.b64encode(b"probe-role") + b"\x07"
+    raw = b"\x1b" + payload
+    wrapped = b"\x1bPtmux;\x1b\x1b" + payload + b"\x1b\\"
+    _check(subprocess.check_output(command, env={"TMUX": "/tmp/fake,0,0"}) == wrapped, "TMUX produces the wrapped role tag")
+    _check(subprocess.check_output(command, env={"TMUX_PANE": "%7"}) == wrapped, "TMUX_PANE alone produces the wrapped role tag")
+    _check(subprocess.check_output(command, env={}) == raw, "outside tmux the role tag is raw")
+    _check(subprocess.check_output([*command, "--raw"], env={"TMUX_PANE": "%7"}) == raw, "--raw overrides wrapping inside a pane")
 
 
 def _real_tmux_available() -> str | None:
     return shutil.which("tmux")
+
+
+def _lane_pane_commands(root: Path, agent: list[str]) -> dict[str, str]:
+    path = os.environ["PATH"]
+    codex = CodexTmuxHostDriver(cwd=root, codex_home=root, solet_name="fixture")
+    return {
+        "claude": tmux_adapter._pane_command(agent, label="claude", solet_bin="/bin/true", path=path, transport="mcp"),  # noqa: SLF001
+        "codex": codex._pane_command(agent, label="codex", solet_bin="/bin/true", worker_cli_path=path, transport="mcp"),  # noqa: SLF001
+    }
 
 
 def test_real_tmux_spawn_alive_driver_channel_terminate() -> None:
@@ -1446,6 +1092,7 @@ def test_real_tmux_spawn_alive_driver_channel_terminate() -> None:
         print("  SKIP  no 'tmux' binary on this machine -- real-tmux tier skipped, not failed")
         _tmux_tier_skipped = True
         return
+    check_lane_environment(tmux_bin, _lane_pane_commands, _check)
     with tempfile.TemporaryDirectory() as tmp, _private_tmux_server(Path(tmp)) as tmux_bin:
         tmp_dir = Path(tmp)
         fake_claude = tmp_dir / "fake-claude"
@@ -1700,7 +1347,7 @@ def test_tmux_managed_policy_hooks_plugin_only_refuses_spawn() -> None:
         )
         text = remedies[0] if remedies else ""
         _check(
-            "strictPluginOnlyCustomization" in text and str(policy) in text,
+            "strictPluginOnlyCustomization" in text and policy.name in text and str(policy) not in text,
             "naming the offending key AND the file it read it from",
         )
         _check(
@@ -1898,7 +1545,7 @@ def test_tmux_oversized_command_uses_stdin() -> None:
         try:
             driver._launch_new_session(command)
         except HostCannotSpawnError as exc:
-            assert "unrelated refusal" in str(exc), "unrelated tmux error propagated"
+            assert "exit 1" in str(exc) and "unrelated refusal" not in str(exc), "unrelated tmux failure propagated by its exit code"
         else:
             raise AssertionError("unrelated tmux error must refuse")
         assert failures == [command], "unrelated failures are never retried"
@@ -1993,14 +1640,6 @@ def main() -> int:
     test_capability_report_shape()
     test_driver_channel_enter_waits_for_baseline_change()
     test_driver_channel_fails_open_when_baseline_never_changes()
-    test_needs_dev_channels_confirmation_guard()
-    test_dev_channels_provider_predicate()
-    test_effective_spawn_env_is_process_env_plus_optional_overlay()
-    test_third_party_provider_spawn_omits_flag_and_skips_confirm_loop()
-    test_anthropic_path_keeps_flag_and_confirm_loop_byte_for_byte()
-    test_spawn_confirms_dev_channels_prompt_before_returning()
-    test_spawn_kills_pane_and_fails_closed_when_prompt_never_appears()
-    test_spawn_kills_pane_and_fails_closed_when_prompt_never_clears()
     test_emit_role_tag_wrapped_vs_raw()
     test_real_tier_leaves_the_default_server_alone(_check)
     test_real_tmux_spawn_alive_driver_channel_terminate()

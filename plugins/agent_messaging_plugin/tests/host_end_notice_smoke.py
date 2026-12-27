@@ -123,6 +123,7 @@ class EndNoticeSmoke(unittest.TestCase):
                 label="race",
                 session_origin="spawned",
                 host="tmux",
+                agent_runtime="claude_code",
             ),
         )
         transition_lifecycle_state(

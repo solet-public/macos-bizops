@@ -80,7 +80,7 @@ its grant until it reconnects (`test_connection` lists `missing_default_scopes`)
 | users.messages.trash / untrash | `gmail_trash_message` / `gmail_untrash_message` | gmail.modify |
 | users.messages.delete | `gmail_delete_message` | mail.google.com (opt-in) |
 | users.messages.batchDelete | `gmail_batch_delete_messages` | mail.google.com (opt-in) |
-| users.messages.attachments.get | `gmail_get_attachment` (blob or local path) | gmail.modify |
+| users.messages.attachments.get | `gmail_get_attachment` (saved file, or blob on request) | gmail.modify |
 | users.threads.list / get | `gmail_list_threads` / `gmail_get_thread` | gmail.modify |
 | users.threads.modify | `gmail_modify_thread` | gmail.modify |
 | users.threads.trash / untrash | `gmail_trash_thread` / `gmail_untrash_thread` | gmail.modify |

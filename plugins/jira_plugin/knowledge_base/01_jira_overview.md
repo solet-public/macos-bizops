@@ -28,7 +28,8 @@ vendor operation inventory and the standard-library JSON transport. See
   2026-07-15: friction, not security, on a single-user substrate where every
   MCP session is the operator (see
   `workbench/2026-07-15_result_error_processing_architecture_deep_dive.md`).
-- **Attachments are blob-only.** No verb accepts a local filesystem path.
+- **Uploads are blob-only.** No upload verb accepts a local filesystem path.
+  Downloads are saved as files; see *Where downloads go*.
 
 ## Credentials — the `jira_site` address-book entry
 
@@ -100,7 +101,7 @@ mystery 401.
 3. **Blob-only attachment ingest.** `add_attachment` takes a `blob_key` only;
    there is no local-path parameter (a local-file read on a verb that writes to a
    corporate ticket would be a secret-exfiltration primitive). `download_attachment`
-   returns an `attachment_blob_key`.
+   writes only inside the allowed folders.
 4. **No export deny.** Every verb is directly `process_call`-able; see the
    Posture note above.
 
@@ -117,9 +118,31 @@ mystery 401.
 | `list_comments` | R | Read an issue's comment thread; returns rows inline, one complete result up to the row limit |
 | `list_transitions` | R | Discover valid workflow moves from the current status |
 | `transition_issue` | W | Move an issue through a transition (optional comment) |
-| `download_attachment` | R | Fetch an attachment's bytes into blob storage |
+| `download_attachment` | R | Save an attachment as a file, or on request as a blob |
 | `add_attachment` | W | Attach bytes from a blob to an issue |
 | `test_connection` | R | Health check: confirm auth + resolved site/account |
+
+## Where downloads go
+
+`download_attachment` writes a file and replies with `path`, `saved_by`,
+`address_name`, `file_kind` and `advisories`. The order: `as_blob=true` stores a
+blob; then `path` (a file, or an existing folder, inside an allowed folder);
+then the folder saved with the tag `project:<name>` or
+`file_kind:jira_attachment`, the folder the session was started in, and the
+solet home's `Exports.nosync`. A blob is also the result when no such folder can
+be written. An existing file is replaced only when `path` names it and
+`overwrite=true`. With a blob the reply carries `attachment_blob_key` and
+`saved_by: blob`; pass `as_blob=true` when `add_attachment` consumes the result.
+
+To save a folder for the kind, register a path address with
+`default_address_book_plugin::register`:
+
+```json
+{"name": "ticket_files", "address_type": "path",
+ "description": "Where Jira attachments are saved",
+ "entries": [{"field_type": "path", "description": "folder", "value": "/absolute/folder"}],
+ "tags": ["file_kind:jira_attachment"]}
+```
 
 ## Business-data limits migration (2026-08-02, revised 2026-08-03)
 
@@ -162,7 +185,7 @@ validation purposes are not the mass-exposure risk this migration targets
 
 - **REST API v2** is pinned (plain-text description and comment bodies). v3 uses
   Atlassian Document Format (ADF) JSON, which would leak ADF structure into verb
-  parameters.
+  parameters. For formatted descriptions use the `issues` family.
 - **`jira.bad_request`** is the general code for an HTTP 400. On `jql_search` this
   almost always means malformed JQL (unknown field, bad operator, unbalanced
   quotes); that guidance lives in the `jql_search` process definition.
@@ -219,6 +242,12 @@ The inventory enumerates every operation in those seven vendor groups, including
 writes, deletes, project archive/restore, sprint start/close, property set/clear,
 version release/undo, and worklog correction/removal. Vendor-owned objects use
 vendor permissions/concurrency/history; no invented local version is sent.
+
+Three further families, `issue_properties`, `user_search` and `issues`, take the
+same arguments and hold only part of their vendor groups: `issue_properties` has
+getIssuePropertyKeys, getIssueProperty, setIssueProperty and deleteIssueProperty
+(no bulk operations); `user_search` has findUsers; `issues` has createIssue,
+editIssue and getIssue on REST v3, for formatted descriptions.
 
 For example, `sprints` createSprint takes body name/originBoardId and optional
 goal/startDate/endDate; moveIssuesToSprintAndRank takes path sprintId and body

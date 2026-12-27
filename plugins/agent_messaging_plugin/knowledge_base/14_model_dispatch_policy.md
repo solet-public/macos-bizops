@@ -70,82 +70,6 @@ The dispatching engine’s `dispatch-lane` and `delivered-to-review` discard the
 success; persisting them on the Unit is separate follow-on work. This selector change
 makes the shortfall loud in the verb reply, without claiming Unit persistence.
 
-## Model catalog policy and source lifecycle
-
-The catalog's measured policy and provider-source configuration are separate
-versioned records. Use `read_model_catalog_policy` for ordinary readback; it
-requires `kind` (`policy` or `source`) and a stable `stable_id`, needs no
-Operator role, and changes no state. Its `current` result is the complete
-typed snapshot, including provenance and `lifecycle_state` (`active` or
-`retired`). An absent record is `current: null` with an advisory warning, not
-an implicit configuration or numeric default. Optional values that were never
-set or were cleared remain `null`.
-
-For immutable history, pass an explicit positive `history_limit`. The response
-contains a page ordered by revision and row id and a `next_after` frontier;
-continue by passing that exact `[revision, id]` as `after` with the same
-`history_limit`. Omitting `history_limit` requests current only and returns
-`history` and `next_after` as `null`. History snapshots retain `revision_id`,
-`expected_revision`, `predecessor_revision_id`, server-derived `actor`,
-`reason`, `action`, `recorded_at`, and `lifecycle_state`.
-
-The writers are `set_model_catalog_policy` and `set_model_catalog_source`;
-any session with a derived identity may call them, and holding Operator is
-not required. Both require `stable_id`, `action`,
-`expected_revision`, and a nonblank `reason`. An initial `set` creates an
-absent record with an explicit `expected_revision: null`; existing-record
-actions use the positive revision returned by `read_model_catalog_policy`.
-`correct` changes supplied values, `clear` takes a nonempty `clear_fields`
-list, `retire` transitions active to retired, and `reopen` transitions retired
-to active. Only `set` and `correct` accept `values`, and values omit nulls.
-Correct and clear preserve the lifecycle state. Each successful result is the
-new complete snapshot with its revision and predecessor, and the matching
-immutable history snapshot is committed atomically. A stale premise or
-history failure rolls back the whole change; retirement is reversible and
-history is retained.
-
-Policy `values` may set or correct `dispatch_score_margin`,
-`cost_tie_tolerance`, `confidence_level`, `interval_method`,
-`interval_method_revision`, `bootstrap_resamples`, `outcome_window_hours`,
-`staleness_window_hours`, `refresh_interval_seconds`, and
-`refresh_dedupe_seconds`. `clear_fields` may name any of those fields.
-Numerical values must be finite; probabilities stay strictly between their
-endpoints, counts and windows/cadences are positive, and margins, tolerances,
-and deduplication values are nonnegative. Method names and revisions are
-nonblank strings. Clearing removes the value and supplies no replacement
-default. This policy configuration does not invoke `set_model_cells_enabled`
-and does not change cell flags, acceptance, or eligibility.
-
-Source `values` initially require `provider_id`, `source_id`,
-`implementation_id`, `implementation_version`, `metric_units`, `aliases`,
-and strict-boolean `enabled`. Provider, source, implementation, and version
-identifiers are nonblank strings; `metric_units` and `aliases` are
-string-to-string objects. Correct may change these fields, and empty objects
-clear `metric_units` or `aliases`. Optional `endpoint`, `credential_ref`, and
-`priority` support set/correct/clear; `priority` is nonnegative. An endpoint
-is nonblank and contains no user information, authentication, query string,
-or fragment. `credential_ref` is a nonblank credential-service reference:
-store and expose the reference only, never a secret, and do not resolve it in
-this process. Registration `enabled` and lifecycle state remain independent
-of model-cell enablement. Read source current/history with
-`read_model_catalog_policy` using `kind: "source"` and the same stable id.
-
-These processes do not fetch networks, apply schemas, resolve credentials,
-deploy, or manage sessions. The server derives the calling session and records
-it with the required `reason` in the immutable history; that history is
-advisory data about who changed what, not an authority check. Callers must not
-supply `actor`, `agent_session_id`, or `agent_instance_id`.
-On `parameter_invalid`, correct the action, kind, stable id, reason, typed
-values/clear fields, revision, or pagination frontier. On
-`stale_catalog_revision`, read current state again and make a new decision.
-On `invalid_transition`, read `lifecycle_state` before choosing retire or
-reopen. `dispatch_authentication_required` and `dispatch_identity_unregistered`
-mean call from a registered session with a derived identity (no role is
-needed); `operator_identity_spoofed` means remove caller identity fields.
-`state_service_unavailable` means restore the state-service binding and retry
-after checking current state. These errors never justify inventing defaults or
-partially applying a revision.
-
 ## Operator cell enablement
 
 Every catalog cell has `enabled=true` by default, independently of acceptance.
@@ -389,7 +313,7 @@ the value is null. The number does not expose patch changes. A change from the n
 earlier completed run with a recorded version, an unknown version with usable API pairs,
 or unavailable comparison history appears in the run note, terminal advisories and
 refresh log. The first known version and an unchanged version are quiet. Score and cost
-reconciliation continues as usual.
+reconciliation continues as usual. When the version changes, note the version and the date, and read a shift in every model's number as a change of yardstick, not of the models.
 
 **What a harness list may prove.** A list is `ok` when it was read from its authoritative
 source and offers models. A Codex list read from the shared cache file is `degraded`, a list
@@ -475,17 +399,11 @@ The landing companion `quality_gates/schema_init_gate.py` boots the real
 `initialize_schemas` path against a candidate tree. A successful dispatch
 selection does not replace that landing gate.
 
-## Main-seat hook transition and failures
+## Main-seat model choice and dispatch failures
 
 The Main seat chooses and configures its launcher model separately from the
-work-unit selector, under operator-present seat authority. The fixed Claude
-Main-seat model list is retired. The Claude Code project settings file (.claude/settings.json) no longer registers
-`orchestrator_model_gate.py` for `PreToolUse` or `SessionStart`. That script is
-temporarily callable as a no-op for active Claude processes retaining a cached
-hook command; it makes no model or role-authorization decision. After relevant
-seats confirm settings reload, a separate cleanup can remove the script and its
-registered transition smoke. The server still authenticates managed-dispatch
-role authority before host dispatch.
+work-unit selector, under operator-present seat authority. The server
+authenticates managed-dispatch role authority before host dispatch.
 
 The dispatch ledger records source and detail. Missing or malformed
 policy/profile data returns `dispatch_policy_unavailable` or

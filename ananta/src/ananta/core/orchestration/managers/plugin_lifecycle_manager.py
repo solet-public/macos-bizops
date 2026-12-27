@@ -108,10 +108,7 @@ class PluginLifecycleManager(IPluginLifecycleManager):
             "get_plugin_readiness_status",
         ]
         for method_name in required_methods:
-            if not (
-                hasattr(plugin_manager, method_name)
-                and callable(getattr(plugin_manager, method_name))
-            ):
+            if not (hasattr(plugin_manager, method_name) and callable(getattr(plugin_manager, method_name))):
                 raise TypeError(f"plugin_manager must have {method_name} method")
 
     def _handle_unready_plugins(
@@ -168,9 +165,7 @@ class PluginLifecycleManager(IPluginLifecycleManager):
                 severity="CRITICAL",
             ) from e
 
-    async def initialize_plugin_schemas(
-        self, plugin_manager: object, schema_manager: object
-    ) -> None:
+    async def initialize_plugin_schemas(self, plugin_manager: object, schema_manager: object) -> None:
         """Initialize schemas from all SchemaProvider plugins.
 
         Uses SchemaProvider protocol for detection.
@@ -195,34 +190,25 @@ class PluginLifecycleManager(IPluginLifecycleManager):
         if all_schemas:
             await typed_sm.initialize_schemas(all_schemas)
 
-    def discover_and_initialize_plugins(
-        self, plugin_manager: object, orchestrator_ref: object, config_manager: object | None = None
-    ) -> None:
+    def discover_and_initialize_plugins(self, plugin_manager: object, orchestrator_ref: object, config_manager: object | None = None) -> None:
         # Type narrowing for plugin_manager
         if not hasattr(plugin_manager, "discover_plugins"):
             raise TypeError("plugin_manager must have discover_plugins method")
         typed_pm = cast(PluginManagerProtocol, plugin_manager)
         if not callable(typed_pm.discover_plugins):
             raise TypeError("plugin_manager must have discover_plugins method")
-        if not hasattr(plugin_manager, "set_orchestrator_ref") or not callable(
-            typed_pm.set_orchestrator_ref
-        ):
+        if not hasattr(plugin_manager, "set_orchestrator_ref") or not callable(typed_pm.set_orchestrator_ref):
             raise TypeError("plugin_manager must have set_orchestrator_ref method")
 
-        # Mirror ServiceTransitionCoordinator: the 2026-05-31 incident showed
-        # that an uninitialized manager without this argument loads every entry
+        # The 2026-05-31 incident showed that an uninitialized manager without this argument loads every entry
         # point, including plugins outside the profile manifest.
         app_home = getattr(orchestrator_ref, "APP_HOME", None)
-        allowed_plugins = (
-            load_manifest_plugin_set(app_home) if app_home is not None else None
-        )
+        allowed_plugins = load_manifest_plugin_set(app_home) if app_home is not None else None
         typed_pm.discover_plugins(config_manager, allowed_plugins=allowed_plugins)
 
         typed_pm.set_orchestrator_ref(orchestrator_ref)
 
-    def configure_plugin_operational_config(
-        self, config: object, plugin_operational_config: dict[str, object]
-    ) -> None:
+    def configure_plugin_operational_config(self, config: object, plugin_operational_config: dict[str, object]) -> None:
         if plugin_operational_config:
             # Type narrowing for config
             if not hasattr(config, "update_plugin_cli_args"):
@@ -235,9 +221,7 @@ class PluginLifecycleManager(IPluginLifecycleManager):
             typed_config: dict[str, dict[str, object]] = {}
             for key, value in plugin_operational_config.items():
                 if not isinstance(value, dict):
-                    raise TypeError(
-                        f"plugin_operational_config[{key}] must be a dict, got {type(value)}"
-                    )
+                    raise TypeError(f"plugin_operational_config[{key}] must be a dict, got {type(value)}")
                 # After isinstance check, mypy knows value is dict
                 typed_config[key] = value
 

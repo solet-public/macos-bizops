@@ -430,18 +430,18 @@ def native_runtime(fixture: Any) -> tuple[Any, ...]:
     contexts = ExecutionContextManager()
     processor = ActionProcessor(plugins, state_service=state, action_factory=factory, orchestrator=orchestrator, process_registry=registry, execution_context_manager=contexts, discovery_service=discovery)
     poller = ActionQueuePoller(state, cast(Any, processor), graph, cast(Any, factory), blob_storage_service=cast(Any, object()), app_home=str(fixture.app_home), execution_context_manager=contexts)
-    surface = PlatformSurface(action_factory=factory, flow_manager=flow_manager, compilation_context_builder=CompilationContextBuilder(), bridge_manager=cast(Any, None), process_registry=registry, state_service=state)
+    surface = PlatformSurface(action_factory=factory, flow_manager=flow_manager, compilation_context_builder=CompilationContextBuilder(), bridge_manager=cast(Any, None), state_service=state)
     session = state.write_state("core", {"table": "sessions", "record": {"context_type": "registered-boundary-fixture"}})
     session_id = session["data"]["result"]["generated_id"]
     bridge = BridgeSessionState("registered-boundary-fixture", session_id)
-    return state, plugins, manager, orchestrator, poller, surface, bridge
+    return state, plugins, manager, orchestrator, poller, surface, bridge, registry
 
 
 async def registered_count_boundary(fixture: Any) -> None:
     """Drive the real bridge/factory/poller against an owned PostgreSQL leaf."""
-    state, plugins, manager, orchestrator, poller, surface, bridge = native_runtime(fixture)
-    first = surface._submit_process_call(bridge=bridge, process_key="service_interface::state_service::count", arguments={"namespace": "core", "data": {"table": "job", "filters": {}}}, reason="park the actual private aggregate", deliver_to_bridge=False)
-    second = surface._submit_process_call(bridge=bridge, process_key="service_interface::job_service::get_job", arguments={"job_id": orchestrator._registered_control_job_id}, reason="ordinary exact-id action while the effect is parked", deliver_to_bridge=False)
+    state, plugins, manager, orchestrator, poller, surface, bridge, registry = native_runtime(fixture)
+    first = surface.submission.submit_process_call(bridge=bridge, process_key="service_interface::state_service::count", arguments={"namespace": "core", "data": {"table": "job", "filters": {}}}, reason="park the actual private aggregate", deliver_to_bridge=False)
+    second = surface.submission.submit_process_call(bridge=bridge, process_key="service_interface::job_service::get_job", arguments={"job_id": orchestrator._registered_control_job_id}, reason="ordinary exact-id action while the effect is parked", deliver_to_bridge=False)
     entered, release = threading.Event(), threading.Event()
     at_leaf: list[dict[str, Any]] = []
     provider = fixture.plugin._get_provider()
@@ -478,7 +478,7 @@ async def registered_count_boundary(fixture: Any) -> None:
 
     await native_latest_lookup(manager, state, orchestrator, surface, bridge, poller, terminal["id"], first["action_id"])
     await native_sql_boundaries(provider, state, orchestrator, surface, bridge, poller)
-    await native_specialized_bodies(fixture, orchestrator, plugins, surface, bridge, poller)
+    await native_specialized_bodies(fixture, orchestrator, plugins, surface, bridge, poller, registry)
     await drained_registered_workers(manager)
     print("PASS real_bridge_factory_poller, persisted_receipt_before_leaf, ordinary_dispatch_while_parked")
 
@@ -507,7 +507,7 @@ async def native_latest_lookup(manager: AsyncJobManager, state: Any, orchestrato
         return receipt
 
     with patch.object(manager, "create_job", side_effect=concurrent_create):
-        latest = surface._submit_process_call(bridge=bridge, process_key="service_interface::job_service::get_latest_job", arguments={}, reason="lookup excludes its own admission and concurrent newer jobs", deliver_to_bridge=False)
+        latest = surface.submission.submit_process_call(bridge=bridge, process_key="service_interface::job_service::get_latest_job", arguments={}, reason="lookup excludes its own admission and concurrent newer jobs", deliver_to_bridge=False)
         await poller._poll_once()
     lookup = state.query_state("core", {"table": "job", "filters": {"provider_name": "job_service.get_latest_job"}, "limit": 1})["data"]["records"][0]
     answer = await terminal_job(orchestrator.service_manager.job_service, str(lookup["id"]))
@@ -529,8 +529,8 @@ async def native_sql_boundaries(provider: Any, state: Any, orchestrator: Any, su
             assert resume.wait(10)
             return execute(*args, **kwargs)
 
-        surface._submit_process_call(bridge=bridge, process_key=key, arguments={"sql_query": "SELECT 7 AS owned_value"}, reason="both SQL endpoints use the same owner", deliver_to_bridge=False)
-        ordinary = surface._submit_process_call(bridge=bridge, process_key="service_interface::job_service::get_job", arguments={"job_id": orchestrator._registered_control_job_id}, reason="ordinary action during SQL leaf", deliver_to_bridge=False)
+        surface.submission.submit_process_call(bridge=bridge, process_key=key, arguments={"sql_query": "SELECT 7 AS owned_value"}, reason="both SQL endpoints use the same owner", deliver_to_bridge=False)
+        ordinary = surface.submission.submit_process_call(bridge=bridge, process_key="service_interface::job_service::get_job", arguments={"job_id": orchestrator._registered_control_job_id}, reason="ordinary action during SQL leaf", deliver_to_bridge=False)
         with patch.object(provider, "execute_query", side_effect=parked_sql):
             task = asyncio.create_task(poller._poll_once())
             try:
@@ -546,9 +546,9 @@ async def native_sql_boundaries(provider: Any, state: Any, orchestrator: Any, su
         assert result["result"]["data"]["records"] == [[7]], "retain the original provider row-list shape"
 
 
-async def native_specialized_bodies(fixture: Any, orchestrator: Any, plugins: PluginManager, surface: Any, bridge: Any, poller: ActionQueuePoller) -> None:
+async def native_specialized_bodies(fixture: Any, orchestrator: Any, plugins: PluginManager, surface: Any, bridge: Any, poller: ActionQueuePoller, registry: Any) -> None:
     """Actual VERTEX, poll-executor, repair and manifest bodies, owned effect leaves."""
-    import ananta.services.lifecycle_management_service.service as lifecycle_module
+    import ananta.services.lifecycle_management_service.manifest_apply as manifest_apply_module
     from ananta.services.inference_service import InferenceService
     from ananta.services.inference_service.vertex_resolver import InferenceProviderResolver
     from ananta.services.lifecycle_management_service.service import LifecycleManagementService
@@ -570,8 +570,8 @@ async def native_specialized_bodies(fixture: Any, orchestrator: Any, plugins: Pl
             assert release.wait(10)
             return effect(*args, **kwargs)
 
-        surface._submit_process_call(bridge=bridge, process_key=key, arguments=arguments, reason="native specialized body", deliver_to_bridge=False)
-        ordinary = surface._submit_process_call(bridge=bridge, process_key="service_interface::job_service::get_job", arguments={"job_id": orchestrator._registered_control_job_id}, reason="ordinary progress during specialized effect", deliver_to_bridge=False)
+        surface.submission.submit_process_call(bridge=bridge, process_key=key, arguments=arguments, reason="native specialized body", deliver_to_bridge=False)
+        ordinary = surface.submission.submit_process_call(bridge=bridge, process_key="service_interface::job_service::get_job", arguments={"job_id": orchestrator._registered_control_job_id}, reason="ordinary progress during specialized effect", deliver_to_bridge=False)
         with patch.object(target, method, side_effect=parked):
             task = asyncio.create_task(poller._poll_once())
             try:
@@ -594,7 +594,7 @@ async def native_specialized_bodies(fixture: Any, orchestrator: Any, plugins: Pl
 
     events = SimpleNamespace(append_event=append)
     vertex = SessionInferenceProvider(bridge_id="owned-vertex", agent_instance_id="owned-vertex-instance", agent_id="fixture", session_label="owned vertex", bridge_manager=cast(Any, events))
-    messaging = SimpleNamespace(resolve_role_to_instance=lambda _role: "owned-vertex-instance", get_inference_provider=lambda _instance: vertex, was_inference_provider_bound=lambda _instance: True, get_autonomic_provider=lambda: vertex)
+    messaging = SimpleNamespace(session_inference=SimpleNamespace(resolve_role_to_instance=lambda _role: "owned-vertex-instance", get_inference_provider=lambda _instance: vertex, was_inference_provider_bound=lambda _instance: True))
     plugins.plugins["agent_messaging_plugin"] = cast(Any, messaging)
     inference: Any = InferenceService.__new__(InferenceService)
     inference._state_service = state
@@ -619,8 +619,7 @@ async def native_specialized_bodies(fixture: Any, orchestrator: Any, plugins: Pl
     repaired = await drive("service_interface::session_ledger_service::backfill_event_external_ids", {}, repository, "backfill_event_external_ids", repository.backfill_event_external_ids)
     assert repaired["result"]["events_stamped"] == 2
 
-    lifecycle: Any = LifecycleManagementService.__new__(LifecycleManagementService)
-    lifecycle._orchestrator = orchestrator
+    lifecycle = LifecycleManagementService(orchestrator)
     orchestrator.service_manager.lifecycle_management_service = lifecycle
     from ananta.core.orchestration.service_bindings import BindingSource, ServiceBinding, ServiceBindings, ServiceName
 
@@ -649,26 +648,26 @@ async def native_specialized_bodies(fixture: Any, orchestrator: Any, plugins: Pl
     async def later_deploy() -> None:
         # Arguments come from this exact registered declaration; the owner
         # contract double performs no release/router/host activity.
-        entry = surface._process_registry["processes"]["service_interface::local_self_deployment_service::rollback_release"]
+        entry = registry["processes"]["service_interface::local_self_deployment_service::rollback_release"]
         arguments: dict[str, object] = {}
         for name, parameter in entry["parameters"].items():
             if parameter.get("required"):
                 arguments[name] = {} if parameter["type"] == "object" else "owned-release"
-        submitted = surface._submit_process_call(bridge=bridge, process_key="service_interface::local_self_deployment_service::rollback_release", arguments=arguments, reason="cross-key deploy ordering", deliver_to_bridge=False)
+        submitted = surface.submission.submit_process_call(bridge=bridge, process_key="service_interface::local_self_deployment_service::rollback_release", arguments=arguments, reason="cross-key deploy ordering", deliver_to_bridge=False)
         later_actions.append(submitted["action_id"])
-        ordinary = surface._submit_process_call(bridge=bridge, process_key="service_interface::job_service::get_job", arguments={"job_id": orchestrator._registered_control_job_id}, reason="ordinary progress while deploy slot held", deliver_to_bridge=False)
+        ordinary = surface.submission.submit_process_call(bridge=bridge, process_key="service_interface::job_service::get_job", arguments={"job_id": orchestrator._registered_control_job_id}, reason="ordinary progress while deploy slot held", deliver_to_bridge=False)
         await poller._poll_once()
         row = state.query_state("core", {"table": "action_events", "filters": {"id": submitted["action_id"]}, "limit": 1})["data"]["records"][0]
         assert row["status"] == "queued" and later_effects == [], "a later deploy stays unclaimed through the owner outcome"
         ordinary_row = state.query_state("core", {"table": "action_events", "filters": {"id": ordinary["action_id"]}, "limit": 1})["data"]["records"][0]
         assert ordinary_row["status"] == "completed"
 
-    await drive("service_interface::lifecycle_management_service::apply_manifest", {"new_manifest": {"plugins": []}, "reason": "owned dry-run preflight", "dry_run": True}, lifecycle_module, "read_current_manifest_state", lifecycle_module.read_current_manifest_state, later_deploy)
-    assert poller._detached_deploy is not None
-    await asyncio.wait_for(asyncio.shield(poller._detached_deploy.task), 3)
+    await drive("service_interface::lifecycle_management_service::apply_manifest", {"new_manifest": {"plugins": []}, "reason": "owned dry-run preflight", "dry_run": True}, manifest_apply_module, "read_current_manifest_state", manifest_apply_module.read_current_manifest_state, later_deploy)
+    assert poller.deploys.detached_deploy is not None
+    await asyncio.wait_for(asyncio.shield(poller.deploys.detached_deploy.task), 3)
     await poller._poll_once()
-    assert poller._detached_deploy is not None
-    await asyncio.wait_for(asyncio.shield(poller._detached_deploy.task), 3)
+    assert poller.deploys.detached_deploy is not None
+    await asyncio.wait_for(asyncio.shield(poller.deploys.detached_deploy.task), 3)
     assert later_actions and later_effects == ["rollback_release"]
     print("PASS actual_VERTEX_forward, ledger_poll_executor_and_repair, manifest_read_preflight_before_return, no_live_effects")
 

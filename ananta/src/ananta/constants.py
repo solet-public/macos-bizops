@@ -59,11 +59,9 @@ CLI_ERROR_UNKNOWN_PARAMETER: Final[str] = "cli.unknown_parameter"
 
 DEFAULT_LOG_MAX_SIZE: Final[int] = 500 * 1024 * 1024  # 500 MB
 DEFAULT_LOG_BACKUP_COUNT: Final[int] = 5
-DEFAULT_LOG_RETENTION_DAYS: Final[int] = 7
+DEFAULT_LOG_RETENTION_DAYS: Final[int] = 30
 DEFAULT_LOG_LEVEL: Final[str] = "info"
-DEFAULT_LOG_FORMAT: Final[str] = (
-    "%(asctime)s - [%(name)s:%(filename)s:%(lineno)d] - %(levelname)s - %(message)s"
-)
+DEFAULT_LOG_FORMAT: Final[str] = "%(asctime)s - [%(name)s:%(filename)s:%(lineno)d] - %(levelname)s - %(message)s"
 FRAMEWORK_NAMESPACE: Final[str] = "core"
 FRAMEWORK_SCHEMA_TABLE: Final[str] = "schema_registry"
 FRAMEWORK_ACTION_EXECUTIONS_TABLE: Final[str] = "action_executions"
@@ -75,16 +73,14 @@ FRAMEWORK_ASYNC_JOBS_TABLE: Final[str] = "job"  # Now points to new unified job 
 NOTES_MAX_LENGTH: Final[int] = 512
 
 # ID Prefix Constants - authoritative source for generated IDs
-# These match the id_prefix values in core_schemas.py table definitions
+# These match the id_prefix values in the core_schema_*.py table definitions
 # Format: {prefix}-{timestamp_base36}{random_base36}
 ID_PREFIX_FLOW: Final[str] = "flow"
 ID_PREFIX_SESSION: Final[str] = "sess"
 
 # Known invalid ID values that should be normalized to None
 # These are strings that sometimes appear due to serialization bugs or placeholder leakage
-INVALID_ID_VALUES: Final[frozenset[str]] = frozenset(
-    {"", "None", "null", "undefined", "FLOW_ID", "SESSION_ID"}
-)
+INVALID_ID_VALUES: Final[frozenset[str]] = frozenset({"", "None", "null", "undefined", "FLOW_ID", "SESSION_ID"})
 
 # Runtime Context Variable Names (for template resolution)
 # CANONICAL FORM: All internal lookups use lowercase. Template placeholders (SESSION_ID)
@@ -144,9 +140,7 @@ def normalize_context_key(key: str) -> str:
 
 DEFAULT_LOG_OUTPUTS: Final[list[str]] = ["console", "file"]
 
-VALID_LOG_LEVELS: Final[frozenset[str]] = frozenset(
-    {"debug", "info", "warning", "error", "critical"}
-)
+VALID_LOG_LEVELS: Final[frozenset[str]] = frozenset({"debug", "info", "warning", "error", "critical"})
 
 VALID_LOG_OUTPUTS: Final[frozenset[str]] = frozenset({"console", "file"})
 

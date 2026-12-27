@@ -22,7 +22,7 @@
 #            without the DCS passthrough wrapper, tmux must swallow the OSC
 #            and the tag must NOT land; used by the smoke suite).
 role_b64=$(printf %s "$1" | base64)
-if [ -n "$TMUX" ] && [ "$2" != "--raw" ]; then
+if { [ -n "$TMUX" ] || [ -n "$TMUX_PANE" ]; } && [ "$2" != "--raw" ]; then
     printf '\033Ptmux;\033\033]1337;SetUserVar=role=%s\007\033\\' "$role_b64"
 else
     printf '\033]1337;SetUserVar=role=%s\007' "$role_b64"

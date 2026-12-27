@@ -4,7 +4,7 @@ Two tables in namespace ``core``:
 
 - ``core__agent_thread`` — per-thread state, owned by an originator
   (currently always an MCP bridge owned by ``agent_messaging_plugin``).
-- ``core__agent_message`` — append-only, cursor-addressable messages.
+- ``core__agent_message`` — cursor-addressable messages.
 
 Cursor allocation MUST be atomic (``UPDATE … RETURNING last_message_cursor``
 inside ``state_service.transactional()``); see workbench doc §7.
@@ -163,7 +163,7 @@ def get_agent_messaging_schema() -> SchemaDefinition:
 
     Tables:
     - ``agent_thread``: per-thread lifecycle, ownership, last-cursor counter
-    - ``agent_message``: cursor-addressable append-only messages
+    - ``agent_message``: cursor-addressable messages
     """
     thread = TableSchema(
         table_name=TABLE_AGENT_THREAD,
@@ -319,20 +319,19 @@ def get_agent_messaging_schema() -> SchemaDefinition:
         table_name=TABLE_AGENT_MESSAGE,
         id_prefix=ID_PREFIX_MESSAGE,
         description=(
-            "Append-only, cursor-addressable messages inside a thread. "
+            "Cursor-addressable messages inside a thread. "
             "Cursor is unique within a thread. "
             "EXCEPTION, ruled 2026-08-19 (GAU-06): event-type-scoped retention "
             "is permitted on MACHINE-GENERATED NOTICE THREADS, of which there "
             "is currently exactly one kind -- threads whose sender is the "
             "'system:rotation-notice' sentinel, where the writer hard-deletes "
-            "its own oldest rows past a bound. The append-only guarantee for "
-            "EVERY OTHER THREAD is unchanged: the exception is named, narrow "
-            "and sentinel-scoped, and no retention path can reach agent or "
-            "human coordination mail, because peer threads key on "
-            "(sender_bridge_id, peer_instance) and the pruner is only ever "
-            "handed the thread its own write just landed in. Cursors are "
-            "REMOVED by a prune, never renumbered, so a client holding a "
-            "pre-prune cursor still pages forward correctly."
+            "its own oldest rows past a bound. That pruner reaches no other "
+            "thread, because peer threads key on (sender_bridge_id, "
+            "peer_instance) and it is only ever handed the thread its own "
+            "write just landed in. Apart from it, delete_old_records removes "
+            "a message of any thread once it is proved read and older than 30 "
+            "days. Cursors are REMOVED by a delete, never renumbered, so a "
+            "client holding an older cursor still pages forward correctly."
         ),
         columns={
             "thread_id": ColumnDefinition(
@@ -517,7 +516,7 @@ def get_agent_role_message_schema() -> SchemaDefinition:
                 type=ColumnType.BOOLEAN,
                 not_null=True,
                 default=False,
-                description=("False until the current holder's transport emits the message; flipped true (idempotently) on delivery. The row persists (audit) — never delete-to-prune the undelivered set."),
+                description=("False until the current holder's transport emits the message; flipped true (idempotently) on delivery. delete_old_records removes an old row only once it is consumed."),
             ),
             "content": ColumnDefinition(
                 type=ColumnType.JSON,
@@ -636,6 +635,11 @@ def get_agent_role_message_schema() -> SchemaDefinition:
                 columns=["recipient_key", "important", "created_at", "id"],
             ),
             IndexDefinition(
+                # The newest-first role inbox page across both importance buckets.
+                name="idx_agent_role_message_page",
+                columns=["recipient_kind", "recipient_key", "created_at", "id"],
+            ),
+            IndexDefinition(
                 # The owed poll (list_undelivered_for): the equality prefix of
                 # its filter followed by its (created_at, id) order, so the
                 # page stops at its LIMIT however large the backlog. Plain, not
@@ -677,15 +681,15 @@ def get_agent_direct_wake_schema() -> SchemaDefinition:
     The row IS the deaf-wake census record: the pair (``emit_count``,
     ``consumed_at``) distinguishes never-drained (bridge dead), drained-but-deaf
     (Vector B), and consumed. Rows are terminal once ``consumed`` or
-    ``escalated`` but are NEVER deleted in v1 (audit; a retention sweep is a
-    shared follow-up). The standardizer auto-adds ``id`` (PK), ``external_id``
+    ``escalated``; delete_old_records removes one only with its message, once
+    that message is proved read and older than 30 days. The standardizer auto-adds ``id`` (PK), ``external_id``
     (UNIQUE — the insured ``message_id``), ``created_at`` / ``updated_at`` /
     ``is_deleted``.
     """
     direct_wake = TableSchema(
         table_name=TABLE_AGENT_DIRECT_WAKE,
         id_prefix=ID_PREFIX_DIRECT_WAKE,
-        description=("Direct-IMPORTANT-send outbox with consumption-gated re-emit. One row per IMPORTANT direct peer_send, idempotent on external_id=message_id; the (emit_count, consumed_at) pair is the deaf-wake census record. Threadless; never delete-to-prune."),
+        description=("Direct-IMPORTANT-send outbox with consumption-gated re-emit. One row per IMPORTANT direct peer_send, idempotent on external_id=message_id; the (emit_count, consumed_at) pair is the deaf-wake census record. Threadless; deleted only with its message, by delete_old_records."),
         columns={
             "message_id": ColumnDefinition(
                 type=ColumnType.TEXT,
@@ -856,7 +860,7 @@ def get_role_covered_mark_schema() -> SchemaDefinition:
     ``plugin::agent_messaging_plugin::peer_mark_role_covered`` (a
     registered-route-only, model-initiated attestation — see that verb's own
     docstring for the identity fence), read inline by
-    ``AgentMessagingService._query_role_page`` on every call. Monotonic:
+    ``RoleReading._query_role_page`` on every call. Monotonic:
     an attestation at or below the stored mark is a no-op.
     """
     role_covered_mark = TableSchema(

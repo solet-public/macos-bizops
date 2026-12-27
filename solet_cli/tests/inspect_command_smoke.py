@@ -39,6 +39,7 @@ import sys
 import tempfile
 import tomllib
 from pathlib import Path
+from typing import Any, cast
 
 _PACKAGE_ROOT = Path(
     os.environ.get(
@@ -61,7 +62,6 @@ _CHECKS = 0
 _CONTROLS = 0
 _MANAGER_PYPROJECT = Path(__file__).resolve().parents[1] / "pyproject.toml"
 _PROCESS_CHECK_ID = "inspect::process_input_projection_v1"
-_DEPENDENCY_CHECK_ID = "doctor::seat_rotation_dependency_closure_v1"
 _BINDING_CHECK_ID = "inspect::apply_manifest_binding_contract_v1"
 _SERVICE_BINDING_CHECK_ID = "inspect::registered_service_binding_coverage_v1"
 _FIXTURE_PROVIDER = "fixture_deployment_plugin"
@@ -80,14 +80,14 @@ _LOCAL_PROCESSES = (
 
 def _check(condition: object, label: str) -> None:
     global _CHECKS
-    _CHECKS += 1
+    _CHECKS += 1  # pyright: ignore[reportConstantRedefinition]
     if not condition:
         raise AssertionError(label)
 
 
 def _control(condition: object, label: str) -> None:
     global _CONTROLS
-    _CONTROLS += 1
+    _CONTROLS += 1  # pyright: ignore[reportConstantRedefinition]
     if not condition:
         raise AssertionError(label)
 
@@ -99,30 +99,13 @@ def _write_root_manifest(root: Path) -> None:
     )
 
 
-def _write_target(root: Path, *, helper_source: str | None = None) -> None:
+def _write_target(root: Path) -> None:
     root.mkdir(parents=True, exist_ok=True)
     _write_root_manifest(root)
     schema = root / "ananta/knowledge_base/processes/lifecycle_management_service"
     schema.mkdir(parents=True)
     (schema / "apply_manifest.json").write_text(
-        json.dumps(
-            {
-                "process_key": (
-                    "service_interface::lifecycle_management_service::apply_manifest"
-                )
-            }
-        ),
-        encoding="utf-8",
-    )
-    package = root / "plugins/agent_messaging_plugin"
-    source = package / "src/agent_messaging_plugin"
-    source.mkdir(parents=True)
-    (package / "pyproject.toml").write_text(
-        "[project]\nname = 'agent_messaging_plugin'\ndependencies = []\n",
-        encoding="utf-8",
-    )
-    (source / "seat_rotation_helper.py").write_text(
-        helper_source or "from __future__ import annotations\nimport iterm2\n",
+        json.dumps({"process_key": ("service_interface::lifecycle_management_service::apply_manifest")}),
         encoding="utf-8",
     )
     setup_flow = root / "plugins/github_midwife_plugin/knowledge_base"
@@ -133,9 +116,7 @@ def _write_target(root: Path, *, helper_source: str | None = None) -> None:
                 "probes": {
                     "embedding_request_succeeds": {
                         "name": "Embedding request succeeds",
-                        "probe_ref": (
-                            "service_interface::embedding_service.get_embedding_dimension"
-                        ),
+                        "probe_ref": ("service_interface::embedding_service.get_embedding_dimension"),
                         "runner": "platform_process",
                     }
                 }
@@ -149,12 +130,12 @@ def _write_target(root: Path, *, helper_source: str | None = None) -> None:
     solet_probe = venv_bin / "solet-bridge"
     solet_probe.write_text(
         "#!/bin/sh\n"
-        "printf '%s\\n' '{\"invocation_schema\":{\"type\":\"object\","
-        "\"required\":[\"process\",\"reason\",\"arguments\"],"
-        "\"additionalProperties\":false,\"properties\":{\"arguments\":{"
-        "\"type\":\"object\",\"required\":[],\"additionalProperties\":false,"
-        "\"properties\":{\"model\":{\"description\":\"Embedding model name\","
-        "\"type\":\"string\"}}}}}}'\n",
+        'printf \'%s\\n\' \'{"invocation_schema":{"type":"object",'
+        '"required":["process","reason","arguments"],'
+        '"additionalProperties":false,"properties":{"arguments":{'
+        '"type":"object","required":[],"additionalProperties":false,'
+        '"properties":{"model":{"description":"Embedding model name",'
+        '"type":"string"}}}}}}\'\n',
         encoding="utf-8",
     )
     solet_probe.chmod(0o755)
@@ -171,13 +152,10 @@ def _write_binding_coverage_inputs(
     config.mkdir(parents=True, exist_ok=True)
     selected = [_FIXTURE_PROVIDER] if provider_selected else []
     (config / "manifest.yaml").write_text(
-        "profile_name: fixture\nplugins:\n"
-        + "".join(f"- {plugin}\n" for plugin in selected),
+        "profile_name: fixture\nplugins:\n" + "".join(f"- {plugin}\n" for plugin in selected),
         encoding="utf-8",
     )
-    bindings = (
-        {_PRIMARY_SERVICE: _FIXTURE_PROVIDER} if provider_selected else {}
-    )
+    bindings = {_PRIMARY_SERVICE: _FIXTURE_PROVIDER} if provider_selected else {}
     if provider_selected and bound:
         bindings[_LOCAL_SERVICE] = _FIXTURE_PROVIDER
     (config / "service_bindings.json").write_text(
@@ -187,10 +165,7 @@ def _write_binding_coverage_inputs(
     plugin = root / "plugins" / _FIXTURE_PROVIDER
     plugin.mkdir(parents=True, exist_ok=True)
     (plugin / "plugin.yaml").write_text(
-        f"name: {_FIXTURE_PROVIDER}\n"
-        "implements:\n"
-        "  - interface: SelfDeploymentServiceInterface\n"
-        "  - interface: LocalSelfDeploymentServiceInterface\n",
+        f"name: {_FIXTURE_PROVIDER}\nimplements:\n  - interface: SelfDeploymentServiceInterface\n  - interface: LocalSelfDeploymentServiceInterface\n",
         encoding="utf-8",
     )
     process_root = root / "ananta/knowledge_base/processes" / _LOCAL_SERVICE
@@ -198,11 +173,7 @@ def _write_binding_coverage_inputs(
     for process_name in _LOCAL_PROCESSES:
         (process_root / f"{process_name}.json").write_text(
             json.dumps(
-                {
-                    "process_key": (
-                        f"service_interface::{_LOCAL_SERVICE}::{process_name}"
-                    )
-                },
+                {"process_key": (f"service_interface::{_LOCAL_SERVICE}::{process_name}")},
                 sort_keys=True,
             ),
             encoding="utf-8",
@@ -213,7 +184,6 @@ def _write_discrimination_target(
     root: Path,
     *,
     process_resolves: bool,
-    dependency_available: bool,
     receipt_complete: bool,
 ) -> None:
     root.mkdir(parents=True, exist_ok=True)
@@ -223,9 +193,7 @@ def _write_discrimination_target(
     (schema / "apply_manifest.json").write_text(
         json.dumps(
             {
-                "process_key": (
-                    "service_interface::lifecycle_management_service::apply_manifest"
-                ),
+                "process_key": ("service_interface::lifecycle_management_service::apply_manifest"),
                 "arguments": {
                     "type": "object",
                     "required": ["new_manifest"],
@@ -274,24 +242,9 @@ def _write_discrimination_target(
         ),
         encoding="utf-8",
     )
-    package = root / "plugins/agent_messaging_plugin"
-    source = package / "src/agent_messaging_plugin"
-    source.mkdir(parents=True)
-    (package / "pyproject.toml").write_text(
-        "[project]\nname = 'agent_messaging_plugin'\ndependencies = []\n",
-        encoding="utf-8",
-    )
-    (source / "seat_rotation_helper.py").write_text(
-        "try:\n    import iterm2\nexcept ModuleNotFoundError:\n    iterm2 = None\n",
-        encoding="utf-8",
-    )
     setup_flow = root / "plugins/github_midwife_plugin/knowledge_base"
     setup_flow.mkdir(parents=True)
-    process_ref = (
-        "service_interface::embedding_service.get_embedding_dimension"
-        if process_resolves
-        else "plugin::openai_embeddings_plugin.embed_text"
-    )
+    process_ref = "service_interface::embedding_service.get_embedding_dimension" if process_resolves else "plugin::openai_embeddings_plugin.embed_text"
     (setup_flow / "macos_setup_flow.json").write_text(
         json.dumps(
             {
@@ -309,22 +262,16 @@ def _write_discrimination_target(
     )
     venv_bin = root / ".venv/bin"
     venv_bin.mkdir(parents=True)
-    python_probe = venv_bin / "python3"
-    python_probe.write_text(
-        "#!/bin/sh\nexit " + ("0" if dependency_available else "1") + "\n",
-        encoding="utf-8",
-    )
-    python_probe.chmod(0o755)
     solet_probe = venv_bin / "solet-bridge"
     if process_resolves:
         solet_probe.write_text(
             "#!/bin/sh\n"
-            "printf '%s\\n' '{\"invocation_schema\":{\"type\":\"object\","
-            "\"required\":[\"process\",\"reason\",\"arguments\"],"
-            "\"additionalProperties\":false,\"properties\":{\"arguments\":{"
-            "\"type\":\"object\",\"required\":[],\"additionalProperties\":false,"
-            "\"properties\":{\"model\":{\"description\":\"Embedding model name\","
-            "\"type\":\"string\"}}}}}}'\n",
+            'printf \'%s\\n\' \'{"invocation_schema":{"type":"object",'
+            '"required":["process","reason","arguments"],'
+            '"additionalProperties":false,"properties":{"arguments":{'
+            '"type":"object","required":[],"additionalProperties":false,'
+            '"properties":{"model":{"description":"Embedding model name",'
+            '"type":"string"}}}}}}\'\n',
             encoding="utf-8",
         )
     else:
@@ -360,28 +307,13 @@ def _write_discrimination_target(
     _write_binding_coverage_inputs(root, provider_selected=True, bound=True)
 
 
-def _set_dependency_discriminator(root: Path, *, available: bool) -> None:
-    probe = root / ".venv/bin/python3"
-    probe.write_text(
-        "#!/bin/sh\nexit " + ("0" if available else "1") + "\n",
-        encoding="utf-8",
-    )
-    probe.chmod(0o755)
-
-
 def _set_process_discriminator(
     root: Path,
     *,
     state: str,
 ) -> None:
-    setup_contract = (
-        root / "plugins/github_midwife_plugin/knowledge_base/macos_setup_flow.json"
-    )
-    declared = (
-        "plugin::openai_embeddings_plugin.embed_text"
-        if state == "missing"
-        else "service_interface::embedding_service.get_embedding_dimension"
-    )
+    setup_contract = root / "plugins/github_midwife_plugin/knowledge_base/macos_setup_flow.json"
+    declared = "plugin::openai_embeddings_plugin.embed_text" if state == "missing" else "service_interface::embedding_service.get_embedding_dimension"
     setup_contract.write_text(
         json.dumps(
             {
@@ -480,8 +412,6 @@ def _set_service_binding_discriminator(root: Path, *, bound: bool) -> None:
 def _set_discriminator(root: Path, check_id: str, *, positive: bool) -> None:
     if check_id == _PROCESS_CHECK_ID:
         _set_process_discriminator(root, state="valid" if positive else "missing")
-    elif check_id == _DEPENDENCY_CHECK_ID:
-        _set_dependency_discriminator(root, available=positive)
     elif check_id == _BINDING_CHECK_ID:
         _set_receipt_discriminator(root, complete=positive)
     elif check_id == _SERVICE_BINDING_CHECK_ID:
@@ -493,17 +423,13 @@ def _set_discriminator(root: Path, check_id: str, *, positive: bool) -> None:
 def _independent_oracle(root: Path, check_id: str) -> bool:
     if check_id == _BINDING_CHECK_ID:
         return _receipt_oracle(root)
-    if check_id == _DEPENDENCY_CHECK_ID:
-        return _dependency_oracle(root)
     if check_id == _SERVICE_BINDING_CHECK_ID:
         return _service_binding_oracle(root)
     return _process_oracle(root)
 
 
 def _service_binding_oracle(root: Path) -> bool:
-    parsed = json.loads(
-        (root / "profile/config/service_bindings.json").read_text(encoding="utf-8")
-    )
+    parsed = json.loads((root / "profile/config/service_bindings.json").read_text(encoding="utf-8"))
     return isinstance(parsed, dict) and parsed.get(_LOCAL_SERVICE) == _FIXTURE_PROVIDER
 
 
@@ -512,11 +438,7 @@ def _receipt_oracle(root: Path) -> bool:
     if not receipt.is_file():
         return False
     parsed = json.loads(receipt.read_text(encoding="utf-8"))
-    completed = {
-        row.get("step_name")
-        for row in parsed.get("steps", [])
-        if isinstance(row, dict) and row.get("status") == "completed"
-    }
+    completed = {row.get("step_name") for row in parsed.get("steps", []) if isinstance(row, dict) and row.get("status") == "completed"}
     return parsed.get("solet_name") == root.name and completed == {
         "validate_name",
         "resolve_target",
@@ -527,23 +449,8 @@ def _receipt_oracle(root: Path) -> bool:
     }
 
 
-def _dependency_oracle(root: Path) -> bool:
-    completed = subprocess.run(
-        [str(root / ".venv/bin/python3"), "-I", "-c", "import iterm2"],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=5,
-    )
-    return completed.returncode == 0
-
-
 def _process_oracle(root: Path) -> bool:
-    setup = json.loads(
-        (
-            root / "plugins/github_midwife_plugin/knowledge_base/macos_setup_flow.json"
-        ).read_text(encoding="utf-8")
-    )
+    setup = json.loads((root / "plugins/github_midwife_plugin/knowledge_base/macos_setup_flow.json").read_text(encoding="utf-8"))
     declared = setup["probes"]["embedding_request_succeeds"]["probe_ref"]
     provider, function_name = declared.rsplit(".", maxsplit=1)
     completed = subprocess.run(
@@ -557,12 +464,7 @@ def _process_oracle(root: Path) -> bool:
         return False
     parsed = json.loads(completed.stdout)
     arguments = parsed["invocation_schema"]["properties"]["arguments"]
-    return (
-        arguments.get("type") == "object"
-        and arguments.get("required") == []
-        and arguments.get("additionalProperties") is False
-        and isinstance(arguments.get("properties"), dict)
-    )
+    return arguments.get("type") == "object" and arguments.get("required") == [] and arguments.get("additionalProperties") is False and isinstance(arguments.get("properties"), dict)
 
 
 def _run_inspect_argv(
@@ -590,10 +492,7 @@ def _run_inspect_argv(
         timeout=20,
     )
     if not completed.stdout:
-        raise AssertionError(
-            f"inspect argv emitted no JSON: exit={completed.returncode}, "
-            f"stderr={completed.stderr!r}"
-        )
+        raise AssertionError(f"inspect argv emitted no JSON: exit={completed.returncode}, stderr={completed.stderr!r}")
     parsed = json.loads(completed.stdout)
     if not isinstance(parsed, dict):
         raise AssertionError(f"inspect argv emitted non-object JSON: {parsed!r}")
@@ -607,7 +506,6 @@ def _check_apply_manifest_public_composition_controls() -> None:
         _write_discrimination_target(
             wrong_name_target,
             process_resolves=True,
-            dependency_available=True,
             receipt_complete=True,
         )
         positive = _run_inspect_argv(wrong_name_target)
@@ -617,15 +515,13 @@ def _check_apply_manifest_public_composition_controls() -> None:
         _control(
             _check_status(positive, _BINDING_CHECK_ID) == "verified"
             and _check_status(wrong_name, _BINDING_CHECK_ID) == "failed"
-            and wrong_row.get("reason_code")
-            == "apply_manifest_binding_contract_conflict"
+            and wrong_row.get("reason_code") == "apply_manifest_binding_contract_conflict"
             and isinstance(wrong_row.get("observed"), dict)
-            and wrong_row["observed"].get("target_receipt", {}).get("solet_name")
-            == "different-subject",
+            and wrong_row["observed"].get("target_receipt", {}).get("solet_name") == "different-subject",
             "public inspect rejects a completed receipt for a different subject identity",
         )
         _unrelated_row_controls(
-            (_PROCESS_CHECK_ID, _DEPENDENCY_CHECK_ID, _BINDING_CHECK_ID),
+            (_PROCESS_CHECK_ID, _BINDING_CHECK_ID),
             _BINDING_CHECK_ID,
             positive,
             wrong_name,
@@ -654,7 +550,6 @@ def _check_invalid_release_rule_public_control(root: Path) -> None:
     _write_discrimination_target(
         valid_receipt_target,
         process_resolves=True,
-        dependency_available=True,
         receipt_complete=True,
     )
     invalid_release = _run_inspect_argv(
@@ -663,20 +558,10 @@ def _check_invalid_release_rule_public_control(root: Path) -> None:
     )
     invalid_row = _check_row(invalid_release, _BINDING_CHECK_ID)
     invalid_observed = invalid_row.get("observed")
-    released_contract = (
-        invalid_observed.get("released_contract")
-        if isinstance(invalid_observed, dict)
-        else None
-    )
+    released_contract = invalid_observed.get("released_contract") if isinstance(invalid_observed, dict) else None
     _control(
-        _check_status(invalid_release, _BINDING_CHECK_ID) == "failed"
-        and isinstance(invalid_observed, dict)
-        and isinstance(released_contract, dict)
-        and released_contract.get("contract_valid") is False
-        and invalid_observed.get("target_receipt_valid") is True
-        and isinstance(invalid_observed.get("target_receipt"), dict),
-        "public inspect preserves valid receipt evidence beside an invalid released rule; "
-        f"observed={invalid_release!r}",
+        _check_status(invalid_release, _BINDING_CHECK_ID) == "failed" and isinstance(invalid_observed, dict) and isinstance(released_contract, dict) and released_contract.get("contract_valid") is False and invalid_observed.get("target_receipt_valid") is True and isinstance(invalid_observed.get("target_receipt"), dict),
+        f"public inspect preserves valid receipt evidence beside an invalid released rule; observed={invalid_release!r}",
     )
 
 
@@ -687,7 +572,6 @@ def _check_registered_service_binding_field_control() -> None:
         _write_discrimination_target(
             target,
             process_resolves=True,
-            dependency_available=True,
             receipt_complete=True,
         )
         positive = _run_inspect_argv(target)
@@ -695,38 +579,26 @@ def _check_registered_service_binding_field_control() -> None:
         negative = _run_inspect_argv(target)
         negative_row = _check_row(negative, _SERVICE_BINDING_CHECK_ID)
         observed = negative_row.get("observed")
-        unbound = (
-            observed.get("unbound_selected_provider_services")
-            if isinstance(observed, dict)
-            else None
-        )
-        expected_processes = [
-            f"service_interface::{_LOCAL_SERVICE}::{process_name}"
-            for process_name in _LOCAL_PROCESSES
-        ]
+        unbound = observed.get("unbound_selected_provider_services") if isinstance(observed, dict) else None
+        expected_processes = [f"service_interface::{_LOCAL_SERVICE}::{process_name}" for process_name in _LOCAL_PROCESSES]
         _control(
             _check_status(positive, _SERVICE_BINDING_CHECK_ID) == "verified"
             and _check_status(negative, _SERVICE_BINDING_CHECK_ID) == "failed"
-            and negative_row.get("reason_code")
-            == "registered_service_provider_unbound"
+            and negative_row.get("reason_code") == "registered_service_provider_unbound"
             and unbound
             == [
                 {
                     "service": _LOCAL_SERVICE,
                     "active_selected_providers": [_FIXTURE_PROVIDER],
                     "stranded_processes": expected_processes,
-                    "intent_classification": (
-                        "half_wired_provider_intent_indeterminate"
-                    ),
+                    "intent_classification": ("half_wired_provider_intent_indeterminate"),
                 }
             ],
-            "public inspect names the unbound service and all seven stranded processes; "
-            f"observed={negative_row!r}",
+            f"public inspect names the unbound service and all seven stranded processes; observed={negative_row!r}",
         )
         _unrelated_row_controls(
             (
                 _PROCESS_CHECK_ID,
-                _DEPENDENCY_CHECK_ID,
                 _BINDING_CHECK_ID,
                 _SERVICE_BINDING_CHECK_ID,
             ),
@@ -741,7 +613,6 @@ def _check_registered_service_binding_field_control() -> None:
         _write_discrimination_target(
             intentionally_absent,
             process_resolves=True,
-            dependency_available=True,
             receipt_complete=True,
         )
         _write_binding_coverage_inputs(
@@ -753,12 +624,8 @@ def _check_registered_service_binding_field_control() -> None:
         absent_row = _check_row(absent_payload, _SERVICE_BINDING_CHECK_ID)
         absent_observed = absent_row.get("observed")
         _control(
-            _check_status(absent_payload, _SERVICE_BINDING_CHECK_ID) == "verified"
-            and isinstance(absent_observed, dict)
-            and absent_observed.get("intent_declaration_supported") is False
-            and absent_observed.get("unbound_selected_provider_services") == [],
-            "registered processes without a selected provider are not misclassified as "
-            "a binding defect, and the absent intent declaration is explicit",
+            _check_status(absent_payload, _SERVICE_BINDING_CHECK_ID) == "verified" and isinstance(absent_observed, dict) and absent_observed.get("intent_declaration_supported") is False and absent_observed.get("unbound_selected_provider_services") == [],
+            "registered processes without a selected provider are not misclassified as a binding defect, and the absent intent declaration is explicit",
         )
 
 
@@ -815,7 +682,6 @@ def _directional_pair_controls(
     _write_discrimination_target(
         target,
         process_resolves=True,
-        dependency_available=True,
         receipt_complete=True,
     )
     positive_payload = _run_inspect_argv(target)
@@ -849,16 +715,14 @@ def _directional_pair_controls(
     )
     negative_row = _check_row(negative_payload, check_id)
     _landing_control(
-        negative_row.get("reason_code") is not None
-        and negative_row.get("repair_code") is not None,
+        negative_row.get("reason_code") is not None and negative_row.get("repair_code") is not None,
         f"{check_id} negative class retains actionable reason and repair codes",
         collect_red=collect_red,
     )
     _set_discriminator(target, check_id, positive=True)
     recovered_payload = _run_inspect_argv(target)
     _landing_control(
-        _check_status(recovered_payload, check_id) == "verified"
-        and _independent_oracle(target, check_id),
+        _check_status(recovered_payload, check_id) == "verified" and _independent_oracle(target, check_id),
         f"{check_id} negative-to-positive direction restores eligibility",
         collect_red=collect_red,
     )
@@ -877,7 +741,6 @@ def _check_frozen_discrimination_pairs() -> None:
     collect_red = os.environ.get("SOLET_MANAGER_COLLECT_RED") == "1"
     check_ids = (
         _PROCESS_CHECK_ID,
-        _DEPENDENCY_CHECK_ID,
         _BINDING_CHECK_ID,
         _SERVICE_BINDING_CHECK_ID,
     )
@@ -896,21 +759,18 @@ def _check_frozen_discrimination_pairs() -> None:
         _write_discrimination_target(
             schema_target,
             process_resolves=True,
-            dependency_available=True,
             receipt_complete=True,
         )
         _set_process_discriminator(schema_target, state="schema_mismatch")
         schema_payload = _run_inspect_argv(schema_target)
         _landing_control(
-            _check_status(schema_payload, _PROCESS_CHECK_ID) == "failed"
-            and not _independent_oracle(schema_target, _PROCESS_CHECK_ID),
+            _check_status(schema_payload, _PROCESS_CHECK_ID) == "failed" and not _independent_oracle(schema_target, _PROCESS_CHECK_ID),
             "process projection propagates a live-schema verifier mismatch",
             collect_red=collect_red,
         )
     _check(
         all(positive != negative for positive, negative in observed.values()),
-        "the same inspect argv discriminates every frozen positive/negative dimension; "
-        f"observed={observed!r}",
+        f"the same inspect argv discriminates every frozen positive/negative dimension; observed={observed!r}",
     )
 
 
@@ -948,7 +808,6 @@ def _check_active_probe_contract() -> None:
         _write_discrimination_target(
             active_target,
             process_resolves=True,
-            dependency_available=True,
             receipt_complete=True,
         )
         active_sentinel = root / "active-probe-ran"
@@ -959,9 +818,7 @@ def _check_active_probe_contract() -> None:
         )
         active_payload = _run_inspect_argv(active_target)
         active_data = active_payload.get("data")
-        active_contract = (
-            active_data.get("probe_contract") if isinstance(active_data, dict) else None
-        )
+        active_contract = active_data.get("probe_contract") if isinstance(active_data, dict) else None
         _control(
             active_sentinel.is_file()
             and "Active target inspection" in str(active_payload.get("message"))
@@ -969,15 +826,13 @@ def _check_active_probe_contract() -> None:
             and active_contract.get("mode") == "active"
             and active_contract.get("executes_target_binaries") is True
             and active_contract.get("target_mutation_prevention") == "not_enforced",
-            "active inspection executes the identity-valid target probe and truthfully warns "
-            f"that mutation prevention is not enforced; payload={active_payload!r}",
+            f"active inspection executes the identity-valid target probe and truthfully warns that mutation prevention is not enforced; payload={active_payload!r}",
         )
 
         symlink_target = root / "symlink-probe-target"
         _write_discrimination_target(
             symlink_target,
             process_resolves=True,
-            dependency_available=True,
             receipt_complete=True,
         )
         substituted_sentinel = root / "substituted-probe-ran"
@@ -993,11 +848,8 @@ def _check_active_probe_contract() -> None:
         refused_payload = _run_inspect_argv(symlink_target)
         refused_row = _check_row(refused_payload, _PROCESS_CHECK_ID)
         _control(
-            not substituted_sentinel.exists()
-            and refused_row.get("status") == "unknown"
-            and refused_row.get("reason_code") == "target_runtime_probe_unavailable",
-            "active inspection refuses a symlink-substituted target executable before it can "
-            f"mutate outside the target; row={refused_row!r}",
+            not substituted_sentinel.exists() and refused_row.get("status") == "unknown" and refused_row.get("reason_code") == "target_runtime_probe_unavailable",
+            f"active inspection refuses a symlink-substituted target executable before it can mutate outside the target; row={refused_row!r}",
         )
 
 
@@ -1016,7 +868,7 @@ def _check_mutation_controls() -> None:
         inspect_path = package / "inspect.py"
         source = inspect_path.read_text(encoding="utf-8")
         marker = "_PROBE_TIMEOUT_SECONDS: Final[float] = 10.0\n"
-        sentinel = '''
+        sentinel = """
 
 def inspect_process_input_projection(*args: object, **kwargs: object) -> DiagnosticCheck:
     return DiagnosticCheck(
@@ -1029,22 +881,18 @@ def inspect_process_input_projection(*args: object, **kwargs: object) -> Diagnos
         expected="fixed_sentinel",
         source="hermetic_mutation",
     )
-'''
+"""
         if source.count(marker) != 1:
             raise AssertionError("sentinel mutation marker is not unique")
         inspect_path.write_text(
             source.replace(marker, marker + sentinel, 1),
             encoding="utf-8",
         )
-        sentinel_result = _run_mutation_child(
-            {"SOLET_MANAGER_TEST_PACKAGE_ROOT": str(mutation_root)}
-        )
+        sentinel_result = _run_mutation_child({"SOLET_MANAGER_TEST_PACKAGE_ROOT": str(mutation_root)})
     sentinel_output = sentinel_result.stdout + sentinel_result.stderr
     _control(
-        sentinel_result.returncode != 0
-        and "live-schema verifier mismatch" in sentinel_output,
-        "replacing the process verifier result with a fixed sentinel makes the suite fail; "
-        f"exit={sentinel_result.returncode}, output={sentinel_output[-2000:]!r}",
+        sentinel_result.returncode != 0 and "live-schema verifier mismatch" in sentinel_output,
+        f"replacing the process verifier result with a fixed sentinel makes the suite fail; exit={sentinel_result.returncode}, output={sentinel_output[-2000:]!r}",
     )
 
 
@@ -1116,8 +964,7 @@ def _check_installed_wheel_release_metadata() -> None:
         )
         _check(
             installed_result.returncode == 0,
-            "built wheel installs into an external target; "
-            f"stderr={installed_result.stderr!r}",
+            f"built wheel installs into an external target; stderr={installed_result.stderr!r}",
         )
         environment = dict(os.environ)
         environment["PYTHONPATH"] = str(installed)
@@ -1146,18 +993,12 @@ def _check_installed_wheel_release_metadata() -> None:
         )
         _check(
             probed.returncode == 0,
-            "installed wheel resolves its packaged apply_manifest contract without the source "
-            f"tree; stderr={probed.stderr!r}",
+            f"installed wheel resolves its packaged apply_manifest contract without the source tree; stderr={probed.stderr!r}",
         )
         payload = json.loads(probed.stdout)
         _check(
-            isinstance(payload, dict)
-            and Path(str(payload.get("module"))).is_relative_to(installed)
-            and Path(str(payload.get("path"))).is_relative_to(installed)
-            and isinstance(payload.get("binding_rule"), dict)
-            and isinstance(payload.get("arguments"), dict),
-            "wheel proof reads module and released metadata from install root; "
-            f"payload={payload!r}",
+            isinstance(payload, dict) and Path(str(payload.get("module"))).is_relative_to(installed) and Path(str(payload.get("path"))).is_relative_to(installed) and isinstance(payload.get("binding_rule"), dict) and isinstance(payload.get("arguments"), dict),
+            f"wheel proof reads module and released metadata from install root; payload={payload!r}",
         )
 
 
@@ -1166,7 +1007,7 @@ def _check_populated_target() -> None:
         target = Path(raw) / "target"
         _write_target(target)
         result = inspect_target(target)
-    details = result.data
+    details = cast(dict[str, Any], result.data)
     checks = details["checks"]
     _check(result.kind == "existing_solet_inspection", "inspection has a typed result kind")
     _check(result.status == "incomplete", "missing target receipt remains incomplete")
@@ -1178,54 +1019,18 @@ def _check_populated_target() -> None:
         [row["path"] for row in details["artifacts"]]
         == [
             "ananta/knowledge_base/processes/lifecycle_management_service/apply_manifest.json",
-            "plugins/agent_messaging_plugin/pyproject.toml",
-            "plugins/agent_messaging_plugin/src/agent_messaging_plugin/seat_rotation_helper.py",
             "plugins/github_midwife_plugin/knowledge_base/macos_setup_flow.json",
         ],
         "artifact catalog exposes the complete declared path table",
     )
     _check(
-        all(
-            set(row) == {"path", "check", "reason_generalizes"}
-            for row in details["artifacts"]
-        ),
+        all(set(row) == {"path", "check", "reason_generalizes"} for row in details["artifacts"]),
         "each declared artifact exposes its check and seed-generalization reason",
     )
-    dependency = next(row for row in checks if row["check_id"].startswith("doctor::"))
-    _check(
-        dependency["status"] == "missing"
-        and dependency["repair_code"] == "repair_requires_declared_dependency_plan",
-        "undeclared imported dependency is a repairable packaging finding",
-    )
-    projection = next(
-        row for row in checks if row["check_id"] == "inspect::process_input_projection_v1"
-    )
+    projection = next(row for row in checks if row["check_id"] == "inspect::process_input_projection_v1")
     _check(
         projection["status"] == "verified" and projection["reason_code"] is None,
         "process projection resolves the target-declared live schema",
-    )
-
-
-def _check_guarded_dependency_is_indeterminate() -> None:
-    with tempfile.TemporaryDirectory() as raw:
-        target = Path(raw).resolve() / "target"
-        _write_target(
-            target,
-            helper_source=(
-                "try:\n"
-                "    import iterm2\n"
-                "except ModuleNotFoundError:\n"
-                "    iterm2 = None\n"
-            ),
-        )
-        result = inspect_target(target)
-    dependency = next(
-        row for row in result.data["checks"] if row["check_id"].startswith("doctor::")
-    )
-    _check(
-        dependency["status"] == "unknown"
-        and dependency["reason_code"] == "dependency_requirement_indeterminate",
-        "guarded import is indeterminate rather than a missing dependency",
     )
 
 
@@ -1234,12 +1039,16 @@ def _check_absent_artifacts() -> None:
         target = Path(raw) / "target"
         target.mkdir()
         result = inspect_target(target)
-    checks = result.data["checks"]
+    checks = cast(list[dict[str, Any]], result.data["checks"])
     not_applicable = [row for row in checks if row["status"] == "not_applicable"]
     _check(len(not_applicable) == 1, "absent selected artifacts become not applicable")
     _check(
         all("lacks declared inspection artifact" in row["summary"] for row in not_applicable),
         "not-applicable artifact summaries identify the absent target input",
+    )
+    _check(
+        [row["check_id"] for row in not_applicable] == ["inspect::declared_artifacts_v1"] and not_applicable[0]["observed"] == {"missing_artifacts": [row["path"] for row in cast(list[dict[str, str]], result.data["artifacts"])]},
+        "the not-applicable row names every absent declared artifact",
     )
     _check(result.status == "incomplete", "absent artifacts do not erase the blocked release check")
     _check(result.exit_code is ExitCode.HUMAN_ACTION, "blocked release proof remains nonzero")
@@ -1256,21 +1065,21 @@ def _check_invalid_target() -> None:
     _check(result.status == "incomplete", "missing target root is incomplete rather than a crash")
     _check(result.exit_code is ExitCode.HUMAN_ACTION, "missing target root has a nonzero exit")
     _check(
-        result.data["checks"][0]["reason_code"] == "target_root_unavailable",
+        cast(list[dict[str, Any]], result.data["checks"])[0]["reason_code"] == "target_root_unavailable",
         "missing target root is self-diagnosing",
     )
 
 
 def _check_not_applicable_closure() -> None:
     valid = DiagnosticCheck(
-        check_id="doctor::seat_rotation_dependency_closure_v1",
+        check_id="inspect::declared_artifacts_v1",
         status=DiagnosticStatus.NOT_APPLICABLE,
         summary="closed not-applicable fixture",
         reason_code=None,
         repair_code=None,
-        observed={"imported": False, "dependency": "iterm2"},
-        expected="iterm2",
-        source="static_python_source",
+        observed={"missing_artifacts": ["absent/artifact.json"]},
+        expected={"missing_artifacts": []},
+        source="declared_artifact_table",
     )
     rollup = roll_up_active_checks((valid,))
     _check(
@@ -1278,14 +1087,14 @@ def _check_not_applicable_closure() -> None:
         "closed not-applicable stays unverified",
     )
     malformed = DiagnosticCheck(
-        check_id="doctor::seat_rotation_dependency_closure_v1",
+        check_id="inspect::declared_artifacts_v1",
         status=DiagnosticStatus.NOT_APPLICABLE,
         summary="malformed target-artifact fixture",
         reason_code=None,
         repair_code=None,
-        observed={"imported": False, "dependency": "different"},
-        expected="iterm2",
-        source="static_python_source",
+        observed={"missing_artifacts": []},
+        expected={"missing_artifacts": []},
+        source="declared_artifact_table",
     )
     try:
         roll_up_active_checks((malformed,))
@@ -1303,7 +1112,6 @@ def main() -> int:
     _check_apply_manifest_public_composition_controls()
     _check_registered_service_binding_field_control()
     _check_populated_target()
-    _check_guarded_dependency_is_indeterminate()
     _check_absent_artifacts()
     _check_invalid_target()
     _check_not_applicable_closure()

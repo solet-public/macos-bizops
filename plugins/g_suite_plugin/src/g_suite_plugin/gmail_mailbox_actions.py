@@ -9,8 +9,9 @@ mailbox scope, see constants.GMAIL_FULL_MAILBOX_SCOPE).
 from __future__ import annotations
 
 import base64
-from pathlib import Path
 from typing import Any
+
+from ananta.file_locations.downloads import Download
 
 from .constants import BLOB_NAMESPACE
 from .gmail_actions import GmailIO, decode_b64url_bytes, shape_message
@@ -121,31 +122,15 @@ def _raw_upload_kwargs(params: dict[str, Any]) -> dict[str, Any]:
 
 
 def get_attachment(gmail: Any, params: dict[str, Any], io: GmailIO) -> dict[str, Any]:
-    """users.messages.attachments.get: bytes to a local path, or to blob storage by default."""
+    """users.messages.attachments.get: bytes to a file (``io.save``), or to blob storage on request."""
     message_id = require_str(params, "message_id")
     attachment_id = require_str(params, "attachment_id")
     response = gmail.users().messages().attachments().get(userId="me", messageId=message_id, id=attachment_id).execute()
     content = decode_b64url_bytes(as_str(response.get("data")))
-    result: dict[str, Any] = {"message_id": message_id, "attachment_id": attachment_id, "size": len(content)}
-    path = as_str(params.get("path"))
-    if path:
-        result["path"] = str(_write_local(Path(path), content, optional_bool(params, "overwrite") is True))
-        return result
     name = as_str(params.get("filename")) or f"gmail-attachment-{attachment_id[:16]}"
     mime = as_str(params.get("mime_type")) or "application/octet-stream"
-    result.update({"attachment_blob_key": io.blob_writer(content, name, mime), "namespace": BLOB_NAMESPACE, "name": name, "mime": mime})
-    return result
-
-
-def _write_local(target: Path, content: bytes, overwrite: bool) -> Path:
-    if not target.is_absolute():
-        raise ValueError(f"'path' must be absolute, got '{target}'")
-    if not target.parent.is_dir():
-        raise ValueError(f"'path' parent directory does not exist: {target.parent}")
-    if target.exists() and not overwrite:
-        raise ValueError(f"'{target}' already exists; pass overwrite=true to replace it")
-    target.write_bytes(content)
-    return target
+    saved = io.save(params, Download(content, name, "gmail_attachment"), lambda: {"attachment_blob_key": io.blob_writer(content, name, mime), "namespace": BLOB_NAMESPACE})
+    return {"message_id": message_id, "attachment_id": attachment_id, "size": len(content), "name": name, "mime": mime, **saved}
 
 
 # ---------------------------------------------------------------------------

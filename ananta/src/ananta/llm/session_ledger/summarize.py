@@ -133,7 +133,7 @@ class SessionLedgerSummarizeMixin(SessionLedgerRepositoryBase):
                 NAMESPACE,
                 {
                     "table": TABLE_SUMMARY,
-                    "record": cast(StateServiceProtocol, self._state).prepare_record(
+                    "record": cast(StateServiceProtocol, self._state).fields.prepare_record(
                         NAMESPACE,
                         TABLE_SUMMARY,
                         {
@@ -262,7 +262,7 @@ class SessionLedgerSummarizeMixin(SessionLedgerRepositoryBase):
             {"summary_state": SessionSummaryState.ERRORED.value},
             {"summary_state": None, "updated_at": now},
         )
-        result = self._state.set_key_value(namespace=NAMESPACE, key=_ERRORED_RESET_KEY, value=now.isoformat())
+        result = self._state.key_values.set_key_value(namespace=NAMESPACE, key=_ERRORED_RESET_KEY, value=now.isoformat())
         if result.get("action_status") != ActionStatus.COMPLETED.value:
             raise LedgerRepositoryError(f"errored summary reset: key write failed: {result.get('error')!r}")
         logger.info("errored summary reset: %d session(s) returned to pending", moved)
@@ -270,7 +270,7 @@ class SessionLedgerSummarizeMixin(SessionLedgerRepositoryBase):
 
     def _read_errored_reset_stamp(self) -> datetime | None:
         """When the errored sessions were last reset, or ``None`` when absent or unreadable."""
-        result = self._state.get_key_value(namespace=NAMESPACE, key=_ERRORED_RESET_KEY)
+        result = self._state.key_values.get_key_value(namespace=NAMESPACE, key=_ERRORED_RESET_KEY)
         if result.get("action_status") != ActionStatus.COMPLETED.value:
             raise LedgerRepositoryError(f"errored summary reset: key read failed: {result.get('error')!r}")
         data = result.get("data")

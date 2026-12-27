@@ -87,7 +87,8 @@ def observe_candidate(
             rows = [_file_tuple(p, p.relative_to(path).as_posix()) for p in sorted(path.glob(task_glob))]
             if not rows:
                 return None
-            version = {"path": relative_path, "snapshot": hashlib.sha256(json.dumps(rows, separators=(",", ":")).encode()).hexdigest()}
+            stable_rows = [(path_key, inode, size_bytes, modified_ns) for path_key, _, inode, size_bytes, modified_ns in rows]
+            version = {"path": relative_path, "snapshot": hashlib.sha256(json.dumps(stable_rows, separators=(",", ":")).encode()).hexdigest()}
             size = sum(row[3] for row in rows)
             mtime = max(row[4] for row in rows)
         return FilesystemCandidate(path, external_id, relative_path, version, size, mtime, task_glob, json_lines)
@@ -121,7 +122,7 @@ def _after(cursor: dict[str, object] | None) -> tuple[int, str] | None:
 
 
 def _is_completed(candidate: FilesystemCandidate, cursor: dict[str, object] | None) -> bool:
-    return cursor is not None and cursor.get(COMPLETED_VERSION_KEY) == candidate.version
+    return cursor is not None and _versions_equal(cursor.get(COMPLETED_VERSION_KEY), candidate.version)
 
 
 class FilesystemPollingMixin(PullingSourceMixin):
@@ -183,10 +184,12 @@ class FilesystemPollingMixin(PullingSourceMixin):
             stored = read_event_cursor(candidate.external_id)
             if _is_completed(candidate, stored):
                 progress.last_examined = candidate.pair
-            elif candidate.aggregate_bytes > OVERSIZED_SESSION_BYTES:
-                logger.info("ledger filesystem deferred id=%s path=%s bytes=%d", candidate.external_id, candidate.relative_path, candidate.aggregate_bytes)
+                continue
+            unread = _unread_bytes(candidate, stored)
+            if unread > OVERSIZED_SESSION_BYTES:
+                logger.info("ledger filesystem deferred id=%s path=%s unread_bytes=%d", candidate.external_id, candidate.relative_path, unread)
                 progress.deferred_count += 1
-                progress.deferred_bytes += candidate.aggregate_bytes
+                progress.deferred_bytes += unread
                 progress.last_examined = candidate.pair
             else:
                 # No post-yield progress side effect: A acknowledges this ref.
@@ -226,7 +229,7 @@ class FilesystemPollingMixin(PullingSourceMixin):
             return None
         candidate = ref.candidate
         current = observe_candidate(candidate.path, external_id=candidate.external_id, relative_path=candidate.relative_path, task_glob=candidate.task_glob, json_lines=candidate.json_lines)
-        if current is None or current.version != candidate.version:
+        if current is None or not _versions_equal(candidate.version, current.version):
             return None
         if candidate.json_lines and not _complete_physical_line(candidate.path):
             return None
@@ -239,31 +242,45 @@ class FilesystemPollingMixin(PullingSourceMixin):
         read_event_cursor: Callable[[str], dict[str, object] | None],
         threshold: int,
     ) -> OversizedSelection:
-        selected: FilesystemCandidate | None = None
         for candidate in sorted(self._poll_candidates(root_uri), key=lambda item: item.pair, reverse=True):
-            if _is_completed(candidate, read_event_cursor(candidate.external_id)):
-                continue
-            if candidate.aggregate_bytes <= threshold:
-                return OversizedSelection(regular_pending=True)
-            if selected is None:
-                selected = candidate
-        return OversizedSelection(candidate=self._selected_ref(root_uri, selected) if selected is not None else None)
+            stored = read_event_cursor(candidate.external_id)
+            if not _is_completed(candidate, stored) and _unread_bytes(candidate, stored) > threshold:
+                return OversizedSelection(candidate=self._selected_ref(root_uri, candidate))
+        return OversizedSelection()
 
 
-def _file_version(version: object) -> list[object] | None:
+def _unread_bytes(candidate: FilesystemCandidate, cursor: dict[str, object] | None) -> int:
+    if cursor is None:
+        return candidate.aggregate_bytes
+    base = cursor.get(COMPLETED_VERSION_KEY) or cursor.get(CONTINUATION_VERSION_KEY)
+    before = _file_version(base)
+    if before is not None and _append_continuation(base, candidate.version):
+        previous_size = before[2]
+        assert isinstance(previous_size, int)
+        return candidate.aggregate_bytes - previous_size
+    return candidate.aggregate_bytes
+
+
+def _file_version(version: object) -> tuple[object, object, object, object] | None:
     if not isinstance(version, dict):
         return None
     value = version.get("file")
     if isinstance(value, list) and len(value) == 5:
-        return value
+        path_key, _, inode, size, mtime = value
+        return path_key, inode, size, mtime
     return None
+
+
+def _versions_equal(old: object, current: dict[str, object]) -> bool:
+    file_version = _file_version(current)
+    return old == current if file_version is None else _file_version(old) == file_version
 
 
 def _append_continuation(old: object, new: object) -> bool:
     before, current = _file_version(old), _file_version(new)
-    if before is None or current is None or before[:3] != current[:3]:
+    if before is None or current is None or before[:2] != current[:2]:
         return False
-    old_size, new_size = before[3], current[3]
+    old_size, new_size = before[2], current[2]
     if not isinstance(old_size, int) or not isinstance(new_size, int):
         return False
     return new_size > old_size or current == before

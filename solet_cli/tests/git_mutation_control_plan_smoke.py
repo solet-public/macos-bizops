@@ -7,12 +7,15 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from solet_manager import host_platform  # noqa: E402
 from solet_manager.config import CreateConfig  # noqa: E402
 from solet_manager.contracts import ContractBundle  # noqa: E402
 from solet_manager.flow import build_setup_plan  # noqa: E402
 from solet_manager.models import JsonValue  # noqa: E402
 from solet_manager.release_lock import SeedLock  # noqa: E402
 
+# This module drives the LM Studio path, so it says this Mac has LM Studio.
+host_platform.lm_studio_cli_present = lambda home: True
 _CONTRACTS = Path(__file__).resolve().parents[2] / "plugins" / "github_midwife_plugin" / "knowledge_base"
 _checks = 0
 

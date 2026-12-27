@@ -901,7 +901,7 @@ def test_service_search_event_content() -> None:
         "[12] limit clamps to 50 before reaching the ANN",
     )
     _check(
-        envelope == {"results": []},
+        envelope["results"] == [],
         "[12] unjoinable hit yields an empty results envelope (not an error)",
     )
     service2, vec2, state2 = _make_service()
@@ -938,6 +938,134 @@ def test_service_embed_missing_clamp_and_fail_closed() -> None:
         _check(False, "[13] producer fails closed without bindings")
     except RuntimeError:
         _check(True, "[13] producer fails closed without bindings (RuntimeError)")
+
+
+def _check_walk_times(source: Any, start: str, later: str) -> None:
+    """A timeout keeps the last finished time through all continuation visits."""
+    from unittest.mock import Mock
+
+    from ananta.llm.session_ledger.importer import _write_discovery_checkpoint
+
+    importer = Mock()
+    previous: dict[str, object] = {"after": None, "read_through": start}
+    from ananta.llm.session_ledger.filesystem_poll import FilesystemPollingMixin
+    from ananta.llm.session_ledger.types import PollDiscoveryProgress
+
+    pulling = Mock()
+    pulling.completed_discovery_cursor = FilesystemPollingMixin.completed_discovery_cursor.__get__(pulling)
+    for index, after in enumerate((None, (1, "a"), (1, "b"), None)):
+        progress = PollDiscoveryProgress()
+        progress.last_examined = after
+        progress.exhausted = index == 3
+        _write_discovery_checkpoint(
+            importer,
+            source,
+            pulling,
+            previous,
+            progress,
+            None,
+            True,
+            later if index <= 1 else "2026-07-06T07:00:00+00:00",
+        )
+        previous = importer._repository.write_cursor.call_args.kwargs["cursor_payload"]
+        _check(
+            previous["read_through"] == (later if progress.exhausted else start),
+            "[22] only a finished walk advances to its first visit",
+        )
+
+    previous = {"state": "backfilling", "after": None}
+    for visit in (start, later):
+        progress = PollDiscoveryProgress()
+        progress.exhausted = True
+        progress.regular_pending = True
+        _write_discovery_checkpoint(importer, source, pulling, previous, progress, None, True, visit)
+        previous = importer._repository.write_cursor.call_args.kwargs["cursor_payload"]
+        _check(previous["read_through"] == visit, "[22] a failed session still lets each complete walk advance")
+
+
+def _check_import_query(state: StubStateService, table: str) -> None:
+    """Validate the import lookup with the state service parser."""
+    from ananta.services.state_service.ordered_query import parse_ordered_query
+
+    batch = next(call for call in state.query_ordered_calls if call.table == table)
+    parse_ordered_query({"table": batch.table, "filters": batch.filters, "order_by": batch.order_by, "limit": batch.limit})
+
+
+def test_searches_say_how_recent_the_history_is() -> None:
+    """Both searches name the time up to which messages can be found, also when they find nothing."""
+    service, vec, state = _make_service()
+    assert vec is not None
+    keys = {"last_import_at", "messages_waiting_for_index", "searchable_up_to", "note"}
+    never = service.search_event_content(query="q")["recency"]
+    _check(
+        set(never) == keys and never["searchable_up_to"] is None and "Nothing new" in never["note"],
+        "[22] nothing imported: the empty answer says so",
+    )
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from ananta.interfaces.llm_session_source_interface import PullingSourceMixin, PushedSourceMixin
+    from ananta.llm.session_ledger.schema import TABLE_IMPORT_BATCH
+    from ananta.llm.session_ledger.types import IngestSourceKind
+
+    kinds = IngestSourceKind
+    sources = [
+        SimpleNamespace(id=kind.value, source_kind=kind, root_uri="test")
+        for kind in (
+            kinds.AGENT_MESSAGING,
+            kinds.CODEX_LOCAL,
+            kinds.CHATGPT_EXPORT,
+            kinds.CLAUDE_AI_EXPORT,
+        )
+    ]
+    pulling = Mock(spec=PullingSourceMixin)
+    pushed = Mock(spec=PushedSourceMixin)
+    service._registry = Mock(get_by_kind=Mock(side_effect=lambda kind: pushed if kind == kinds.CLAUDE_AI_EXPORT else pulling))
+    repo = service._repository
+    repo.list_sources = Mock(return_value=sources)
+    repo.read_cursor = Mock(return_value=None)
+    start = "2026-07-06T05:00:00+00:00"
+    later = "2026-07-06T06:00:00+00:00"
+    state.add_query_response(TABLE_IMPORT_BATCH, [{"started_at": later}])
+    _check(
+        service.search_event_content(query="q")["recency"]["last_import_at"] is None,
+        "[22] a source has yet to finish",
+    )
+    _check_import_query(state, TABLE_IMPORT_BATCH)
+    _check_walk_times(sources[1], start, later)
+    repo.read_cursor.return_value = {"read_through": start}
+    state.add_query_response(TABLE_IMPORT_BATCH, [{"started_at": later}])
+    empty = service.search_event_content(query="q")["recency"]
+    _check("No past message can be found yet" in empty["note"], "[22] completed walks with no imports")
+    state.add_query_response(TABLE_IMPORT_BATCH, [{"started_at": later}])
+    state.add_query_response(TABLE_EVENT, [_event_row(row_id="evt_new", imported_at="2026-07-06T03:00:00")])
+    service._repository.set_event_embed_cursor("2026-07-06T02:00:00")
+    lagging = service.search_event_content(query="q")["recency"]
+    _check(
+        (lagging["messages_waiting_for_index"], lagging["searchable_up_to"], lagging["last_import_at"]) == (True, "2026-07-06T02:00:00+00:00", start) and lagging["searchable_up_to"] in lagging["note"],
+        "[22] messages wait for the index: the searchable time is the index's, not the import's",
+    )
+    repo.read_cursor.return_value = {"read_through": "2026-07-06T01:00:00+00:00"}
+    state.add_query_response(TABLE_IMPORT_BATCH, [{"started_at": later}])
+    state.add_query_response(TABLE_EVENT, [_event_row(row_id="evt_new", imported_at="2026-07-06T03:00:00")])
+    _check(
+        service.search_event_content(query="q")["recency"]["searchable_up_to"] == "2026-07-06T01:00:00+00:00",
+        "[22] a stalled walk limits even a newer index cursor",
+    )
+    repo.read_cursor.return_value = {"read_through": start}
+    service._repository.set_event_embed_cursor("2026-07-06T03:00:00")
+    state.add_query_response(TABLE_IMPORT_BATCH, [{"started_at": later}])
+    fresh = service.search_event_content(query="q")["recency"]
+    _check(
+        fresh["messages_waiting_for_index"] is False and fresh["searchable_up_to"] == fresh["last_import_at"],
+        "[22] an index that caught up: everything up to the last import can be found",
+    )
+    state.add_query_response(TABLE_IMPORT_BATCH, [{"started_at": later}])
+    sessions = service.search_sessions(query="q")
+    _check(
+        (sessions["results"], sessions["recency"]["searchable_up_to"]) == ([], start) and "summaries" in sessions["recency"]["note"],
+        "[22] an empty answer of the session search carries the same facts",
+    )
 
 
 # ─── coverage (LED-01 backfill frontier) ──────────────────────────────────
@@ -1042,6 +1170,7 @@ def main() -> int:
     test_repository_cursor_kv()
     test_repository_events_by_ids()
     test_service_search_event_content()
+    test_searches_say_how_recent_the_history_is()
     test_service_embed_missing_clamp_and_fail_closed()
     test_coverage_frontier_and_count()
     test_coverage_edges()

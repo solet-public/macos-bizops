@@ -21,8 +21,7 @@ Coverage:
 * ``external_id_override_without_unique_still_rejected`` — a raw-dict
   ``external_id`` override lacking ``UNIQUE`` still raises ``ValueError``
   through the live ``create_schema`` call path (``state_manager.py`` /
-  ``event_persistence_manager.py`` / ``service_manager.py`` /
-  ``discovery_service/service.py`` all reach this).
+  ``service_manager.py`` / ``discovery_service/service.py`` all reach this).
 * ``external_id_override_with_unique_still_accepted`` — the one value this
   path has always accepted (``UNIQUE`` present) is unaffected by 2a.
 
@@ -66,7 +65,7 @@ def _service() -> SchemaManagementService:
 def external_id_override_without_unique_still_rejected() -> None:
     print("external_id_override_without_unique_still_rejected:")
     service = _service()
-    schema = {"tables": {"thing": {"external_id": "TEXT"}}}
+    schema: dict[str, object] = {"tables": {"thing": {"external_id": "TEXT"}}}
     try:
         service.create_schema("pin_test_ns", schema)
     except ValueError as exc:
@@ -77,17 +76,14 @@ def external_id_override_without_unique_still_rejected() -> None:
     else:
         _check(
             False,
-            "expected ValueError for external_id override without UNIQUE — "
-            "did the Path-2 validator get relaxed without reading the "
-            "follow-on record? See the pointed comment in "
-            "schema_management_service.py.",
+            "expected ValueError for external_id override without UNIQUE — did the Path-2 validator get relaxed without reading the follow-on record? See the pointed comment in schema_management_service.py.",
         )
 
 
 def external_id_override_with_unique_still_accepted() -> None:
     print("external_id_override_with_unique_still_accepted:")
     service = _service()
-    schema = {"tables": {"thing": {"external_id": "TEXT UNIQUE NOT NULL"}}}
+    schema: dict[str, object] = {"tables": {"thing": {"external_id": "TEXT UNIQUE NOT NULL"}}}
     try:
         result = service.create_schema("pin_test_ns_2", schema)
     except ValueError as exc:

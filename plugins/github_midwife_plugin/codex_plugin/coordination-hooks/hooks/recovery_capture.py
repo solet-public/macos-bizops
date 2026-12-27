@@ -86,10 +86,10 @@ class Capture(RefCapture):
         if self.trigger not in {"turn_end", "session_end"} or last.get("fingerprint") != fingerprint:
             return None
         try:
-            _parts, prior, state = self.recovery.find(last["save_id"])
-            return (last["save_id"], prior) if state == "present" else None
-        except RecoveryError:
+            prior = self.recovery.read_manifest(("packets", self.folder_key, last["save_id"]))
+        except (OSError, ValueError, RecoveryError, store.CustodyStoreError):
             return None
+        return last["save_id"], prior
 
     def _metadata(self, binding: Json, previous: Json, fingerprint: str, packet_id: str, now: float) -> None:
         turns = previous.get("last_turn", {})
@@ -237,5 +237,5 @@ def non_git(recovery: Recovery, event: HookEvent, folder: Path, trigger: str) ->
         "advisories": ["non_git_journal_only"],
     }
     packet = recovery.publish(manifest, payloads)
-    recovery.log("save", packet.packet_id, folder_key=key, trigger=trigger, session_key=recovery.session_key(event))
+    recovery.log("save", packet.packet_id, folder_key=key, trigger=trigger, session_key=recovery.session_key(event), copied_payloads=packet.copied_payloads)
     return packet.packet_id, manifest

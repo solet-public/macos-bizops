@@ -26,6 +26,41 @@ import working_tree_recovery as recovery  # noqa: E402 - standalone sibling modu
 Json = dict[str, Any]
 CANARY = b"C4_IGNORED_GITIGNORE_CANARY_6e34d91b"
 SECRET = b"C4_IGNORED_ENV_CANARY_1f8bf6be"
+# The fixture's own temporary folder; child processes inherit it.
+SANDBOX = "RECOVERY_TEST_SANDBOX"
+
+
+def _require_sandboxed(store: Path) -> None:
+    """End the run before a store outside the test's folder is read or written.
+
+    An exit, not an exception: the hook's handle() turns every exception into a
+    notice, and the test would go on.
+    """
+    base = os.environ.get(SANDBOX, "")
+    if base and store.resolve().is_relative_to(Path(base).resolve()):
+        return
+    os.write(2, f"recovery smoke would open a store outside its temporary folder: {store}\n".encode())
+    os._exit(70)
+
+
+def _guard_stores() -> None:
+    """Every store root passes one of these two before it is used."""
+    metadata = sys.modules["recovery_metadata"]
+    root_unsafe, default_root = metadata._root_unsafe, metadata._default_root
+
+    def guarded_unsafe(candidate: Path, cwd: Path, deadline: float) -> bool:
+        _require_sandboxed(candidate)
+        return root_unsafe(candidate, cwd, deadline)
+
+    def guarded_default() -> Path:
+        root = default_root()
+        _require_sandboxed(root)
+        return root
+
+    metadata._root_unsafe, metadata._default_root = guarded_unsafe, guarded_default
+
+
+_guard_stores()
 
 
 def git(folder: Path, *arguments: str, check: bool = True) -> bytes:
@@ -50,6 +85,7 @@ def layout(folder: Path) -> dict[str, tuple[int, bytes | str]]:
 
 class Fixture:
     def __init__(self, root: Path) -> None:
+        os.environ[SANDBOX] = str(root)
         self.root, self.repo, self.store, self.rules = root, root / "repo", root / "store", root / "rules"
         self.repo.mkdir()
         self.store.mkdir(mode=0o700)

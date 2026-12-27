@@ -5,7 +5,6 @@ Provides flow management and status tracking operations.
 
 import logging
 from datetime import UTC, datetime
-from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 from ananta.core.domain.constants import (
@@ -19,6 +18,7 @@ from ananta.core.services.call_context import CallContext
 from ananta.interfaces.state_service_protocol import StateServiceProtocol
 
 if TYPE_CHECKING:
+    from ananta.core.actions.action_history_prune import PruneStore
     from ananta.services.flow_service.action_history_archive_run import ArchiveStore
 
 logger = logging.getLogger(__name__)
@@ -89,30 +89,15 @@ class FlowService:
         call_context: CallContext | None = None,
     ) -> dict[str, object]:
         """Preview or remove receipt-verified closed-flow history as an operator."""
-        from ananta.core.actions.action_history_archive import live_flow_digest, receipt_for
-        from ananta.core.actions.action_history_prune import BATCH_FLOWS, run
-        from ananta.core.actions.action_history_retention import select_flows
-        from ananta.services.flow_service.action_history_archive_run import _Datetimes, archive_root
+        from ananta.services.flow_service.action_history_archive_run import archive_root, prune_batch
 
         if call_context is None or not call_context.is_operator_principal:
             raise PermissionError("prune_archived_action_history requires an operator/operator-equivalent principal")
         if not self.app_home:
             raise RuntimeError("prune_archived_action_history has no archive root; ServiceManager must supply APP_HOME")
         now = datetime.now(UTC).replace(tzinfo=None)
-        state = self.state_service
-        root = archive_root(self.app_home)
-        select_page = partial(select_flows, _Datetimes(cast("ArchiveStore", state)), now=now, page_size=BATCH_FLOWS)
-        return run(
-            state,
-            partial(receipt_for, root),
-            partial(live_flow_digest, state),
-            select_page,
-            now=now,
-            month=month,
-            confirm=confirm,
-            budget_seconds=budget_seconds,
-            after=after,
-        )
+        state = cast("PruneStore", self.state_service)
+        return prune_batch(state, archive_root(self.app_home), month=month, confirm=confirm, budget_seconds=budget_seconds, after=after, now=now)
 
     def create_flow(
         self,

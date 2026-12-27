@@ -48,7 +48,7 @@ class AllPluginStandardFields(unittest.TestCase):
     def test_real_plugin_union_prefix_and_prepared_standard_fields(self) -> None:
         state = state_service.StateService()
         manager = schema_manager.SchemaManager(state, RecordingLifecycle())
-        state.set_schema_manager(manager)
+        state.fields.set_schema_manager(manager)
         definitions = real_schemas()
         expected: dict[str, set[str]] = defaultdict(set)
         declarations: dict[str, int] = defaultdict(int)
@@ -68,9 +68,9 @@ class AllPluginStandardFields(unittest.TestCase):
             for name, table in registered.tables.items():
                 with self.subTest(namespace=namespace, table=name):
                     self.assertTrue(table.id_prefix, "declared_id_prefix")
-                    self.assertEqual(state._get_table_id_prefix(namespace, name), table.id_prefix, "registry_id_prefix")
+                    self.assertEqual(state.fields._get_table_id_prefix(namespace, name), table.id_prefix, "registry_id_prefix")
                     representative: dict[str, object] = {}
-                    record = state.prepare_record(namespace, name, representative)
+                    record = state.fields.prepare_record(namespace, name, representative)
                     self.assertEqual(representative, {}, "input_unchanged")
                     self.assertTrue(str(record["id"]).startswith(str(table.id_prefix) + "-"), "generated_id_prefix")
                     for column in ("id", "namespace", "name", "created_by", "updated_by"):
@@ -79,8 +79,8 @@ class AllPluginStandardFields(unittest.TestCase):
                         if table.columns[column].not_null:
                             self.assertIsNotNone(record.get(column), f"not_null_standard:{column}")
                     explicit: dict[str, object] = {"id": "explicit-id", "name": "business-name", "created_by": "author", "updated_by": "updater"}
-                    self.assertEqual(state.prepare_record(namespace, name, explicit)["id"], "explicit-id", "explicit_id_preserved")
-                    self.assertEqual(state.prepare_record(namespace, name, explicit)["name"], "business-name", "explicit_name_preserved")
+                    self.assertEqual(state.fields.prepare_record(namespace, name, explicit)["id"], "explicit-id", "explicit_id_preserved")
+                    self.assertEqual(state.fields.prepare_record(namespace, name, explicit)["name"], "business-name", "explicit_name_preserved")
                     tables += 1
         print(f"REAL_SCHEMA_COVERAGE namespaces={len(expected)} tables={tables}", flush=True)
 

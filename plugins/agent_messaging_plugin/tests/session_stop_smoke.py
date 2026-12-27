@@ -84,6 +84,7 @@ def _insert(state: StateManagementInterface, agent_instance_id: str, *, asker: s
             label=label,
             session_origin="registered",
             host="operator",
+            agent_runtime="claude_code",
         ),
     )
     state.update_state(

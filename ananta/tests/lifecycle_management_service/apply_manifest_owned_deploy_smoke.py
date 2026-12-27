@@ -19,6 +19,7 @@ Run:
 
 from __future__ import annotations
 
+import inspect
 import os
 import signal
 import subprocess
@@ -49,6 +50,9 @@ from ananta.core.config.environment_config import EnvironmentConfig  # noqa: E40
 from ananta.interfaces.lifecycle_result_types import (  # noqa: E402
     RestartResult,
     RestartStatus,
+)
+from ananta.services.lifecycle_management_service.interfaces.public import (  # noqa: E402
+    LifecycleManagementAPI,
 )
 from ananta.services.lifecycle_management_service.service import (  # noqa: E402
     LifecycleManagementService,
@@ -181,7 +185,18 @@ class _InterruptingPlugin:
         raise KeyboardInterrupt
 
 
-_Plugin = _HoldingDeploymentPlugin | _CloudStylePlugin | _NestedAdmittingPlugin | _InterruptingPlugin
+class _KeywordRecordingPlugin:
+    """A binding that records the keywords each restart was called with."""
+
+    def __init__(self) -> None:
+        self.keywords: list[dict[str, object]] = []
+
+    def restart_with_manifest(self, **kwargs: object) -> RestartResult:
+        self.keywords.append(kwargs)
+        return _queued(str(kwargs["reason"]), str(kwargs["expected_etag"]), len(self.keywords))
+
+
+_Plugin = _HoldingDeploymentPlugin | _CloudStylePlugin | _NestedAdmittingPlugin | _InterruptingPlugin | _KeywordRecordingPlugin
 
 
 class _FakeOrchestratorRef:
@@ -316,6 +331,31 @@ def test_error_releases(app_home: Path) -> None:
     assert _contend() == "acquired", "an exception through the commit left the lock held"
 
 
+def test_allow_dirty_is_handed_on_only_when_true(app_home: Path) -> None:
+    """The bound plugin gets ``allow_dirty`` only when the caller said yes."""
+    _seed_app_home(app_home)
+    plugin = _KeywordRecordingPlugin()
+    service = _service(app_home, plugin)
+    assert _apply(service, "plain")["data"]["status"] == "applied"
+    said_yes = service.apply_manifest(
+        new_manifest={"plugins": [FIXTURE_PLUGIN_NAME], "service_bindings": {}},
+        reason="owned-deploy-smoke allow-dirty",
+        allow_dirty=True,
+    )
+    assert said_yes["data"]["status"] == "applied", said_yes
+    assert "allow_dirty" not in plugin.keywords[0], plugin.keywords[0]
+    assert plugin.keywords[1].get("allow_dirty") is True, plugin.keywords[1]
+
+
+def test_declared_parameters_match_signature(_app_home: Path) -> None:
+    """``apply_manifest`` declares exactly the arguments it takes."""
+    metadata = LifecycleManagementAPI.apply_manifest._service_interface_metadata  # type: ignore[attr-defined]
+    signature = inspect.signature(LifecycleManagementAPI.apply_manifest)
+    assert set(metadata.parameters) == set(signature.parameters) - {"self"}, sorted(metadata.parameters)
+    assert signature.parameters["allow_dirty"].default is False
+    assert metadata.parameters["allow_dirty"].default is False
+
+
 _CRASH_CHILD = """
 import sys, time
 sys.path.insert(0, sys.argv[1])
@@ -357,6 +397,8 @@ _TESTS: tuple[Callable[[Path], None], ...] = (
     test_nested_delegate_joins,
     test_error_releases,
     test_crash_releases,
+    test_allow_dirty_is_handed_on_only_when_true,
+    test_declared_parameters_match_signature,
 )
 
 

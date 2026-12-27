@@ -13,11 +13,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .accepted_turn_record import AcceptedTurnRecordMixin, launch_time, record_launch
+from .accepted_turn_record import launch_time, record_launch
 from .codex_app_client import _CodexAppServerClient, _RpcError
 from .codex_common import (
     _CODEX_AGENT_ID,
     _TOML_BARE_KEY_RE,
+    CodexRuntimeMixin,
     _codex_config_overrides,
     _codex_home,
     _coordination_plugin_enabled,
@@ -27,6 +28,7 @@ from .codex_common import (
     _read_codex_config,
     _refuse_claude_provider_overlay,
     _toml_string,
+    codex_runtime_capabilities,
 )
 from .headless_adapter import (
     _pid_alive,
@@ -36,6 +38,7 @@ from .headless_adapter import (
 from .host_end_notice import notify_on_exit
 from .session_workspace import resolve_workspace
 from .solet_cli import WakeCliResolver
+from .tmux_launch_fault import fault_text
 
 
 @dataclass(slots=True)
@@ -55,13 +58,13 @@ def _binary_remedies(codex_bin: str) -> list[str]:
     if codex_bin and os.access(codex_bin, os.X_OK):
         return []
     return [
-        f"no executable 'codex' binary found at {codex_bin!r} — install Codex or pass codex_bin explicitly.",
+        "no executable 'codex' binary found at the configured codex_bin — install Codex or pass codex_bin explicitly.",
     ]
 
 
 _CODE_MODE_HOST_NAME = "codex-code-mode-host"
 _CODE_MODE_HOST_PROBE_SECONDS = 5.0
-_CODE_MODE_HOST_INDIRECTION = "re-apply the symlink indirection — mv {host} {host}.real && ln -s {host}.real {host} — so the exec resolves through a path that carries no deny record."
+_CODE_MODE_HOST_INDIRECTION = "re-apply the symlink indirection — move codex-code-mode-host to codex-code-mode-host.real and link the old name to it — so the exec resolves through a path that carries no deny record."
 
 
 def _code_mode_host_path(codex_bin: str) -> Path | None:
@@ -104,7 +107,7 @@ def _code_mode_host_remedies(
         if not host.is_symlink():
             return []
         return [
-            f"{host} is a dangling symlink, so every code-mode Codex turn will fail to spawn its host — restore the helper it points at, or reinstall the Codex cask.",
+            "the codex-code-mode-host beside codex_bin is a dangling symlink, so every code-mode Codex turn will fail to spawn its host — restore the helper it points at, or reinstall the Codex cask.",
         ]
     try:
         run_fn(
@@ -115,11 +118,11 @@ def _code_mode_host_remedies(
         )
     except subprocess.TimeoutExpired:
         return [
-            f"{host} did not return within {probe_seconds:g}s — the platform denies exec of that exact path string, which wedges every code-mode Codex turn from birth; " + _CODE_MODE_HOST_INDIRECTION.format(host=host),
+            f"the codex-code-mode-host beside codex_bin did not return within {probe_seconds:g}s — the platform denies exec of that exact path string, which wedges every code-mode Codex turn from birth; " + _CODE_MODE_HOST_INDIRECTION,
         ]
     except OSError as exc:
         return [
-            f"{host} could not be executed ({exc}); " + _CODE_MODE_HOST_INDIRECTION.format(host=host),
+            f"the codex-code-mode-host beside codex_bin could not be executed ({fault_text(exc)}); " + _CODE_MODE_HOST_INDIRECTION,
         ]
     return []
 
@@ -177,7 +180,7 @@ def _codex_config_remedies(
     remedies = _binary_remedies(codex_bin) + _code_mode_host_remedies(codex_bin, probe_seconds=code_mode_probe_seconds) + _solet_name_remedies(solet_name) + _transport_remedies(transport)
     if not config_path.is_file():
         remedies.append(
-            f"Codex config is missing at {config_path}; managed Codex spawns require an installed/enabled coordination-hooks plugin.",
+            "Codex config is missing (config.toml in the Codex home); managed Codex spawns require an installed/enabled coordination-hooks plugin.",
         )
         return remedies
     return remedies + _installed_config_remedies(
@@ -188,7 +191,7 @@ def _codex_config_remedies(
     )
 
 
-class CodexAppServerHostDriver(AcceptedTurnRecordMixin):
+class CodexAppServerHostDriver(CodexRuntimeMixin):
     """The ``("codex", "headless")`` persistent app-server driver."""
 
     def __init__(
@@ -267,6 +270,7 @@ class CodexAppServerHostDriver(AcceptedTurnRecordMixin):
             "topology": "subprocess",
             "inspectable_via": ["codex_thread", "transcript"],
             "driver_channel": "app-server-json-rpc",
+            **codex_runtime_capabilities(),
         }
 
     def spawn(self, spec: Mapping[str, object]) -> str:
@@ -294,7 +298,7 @@ class CodexAppServerHostDriver(AcceptedTurnRecordMixin):
         launched_at = launch_time()
         self._start_client(client)
         host_ref = str(client.pid)
-        record_launch(identity.agent_instance_id, host_ref, "codex", cwd, launched_at)
+        record_launch(identity.agent_instance_id, host_ref, cwd, launched_at)
         watcher = self._watcher_for_transport(client, env, transport, cwd)
         with self._lock:
             self._processes[host_ref] = _TrackedCodexProcess(client=client, watcher=watcher)
@@ -362,7 +366,7 @@ class CodexAppServerHostDriver(AcceptedTurnRecordMixin):
             client.start()
         except (OSError, _RpcError, queue.Empty, ValueError) as exc:
             client.close(self._grace_seconds)
-            raise HostCannotSpawnError(f"Codex app-server boot failed: {exc}") from exc
+            raise HostCannotSpawnError(f"Codex app-server boot failed: {fault_text(exc)}") from exc
 
     def _watcher_for_transport(
         self,
@@ -422,7 +426,7 @@ class CodexAppServerHostDriver(AcceptedTurnRecordMixin):
                 start_new_session=True,
             )
         except OSError as exc:
-            raise HostCannotSpawnError(f"Codex watch sidecar boot failed: {exc}") from exc
+            raise HostCannotSpawnError(f"Codex watch sidecar boot failed: {fault_text(exc)}") from exc
         self._drain_watcher_pipe(watcher.stdout)
         self._drain_watcher_pipe(watcher.stderr)
         return watcher

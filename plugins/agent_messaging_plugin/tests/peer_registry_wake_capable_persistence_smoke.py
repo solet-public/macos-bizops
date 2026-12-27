@@ -91,11 +91,7 @@ def test_wake_capable_false_persists_through_register_and_resolve() -> None:
     )
 
     resolved = registry.resolve("codex", instance)
-    assert resolved.wake_capable is False, (
-        "registered wake_capable=False but resolve() read back "
-        f"{resolved.wake_capable!r} -- the flag was dropped between "
-        "register()'s insert and _binding_from_row()'s read"
-    )
+    assert resolved.wake_capable is False, f"registered wake_capable=False but resolve() read back {resolved.wake_capable!r} -- the flag was dropped between register()'s insert and _binding_from_row()'s read"
     print("  codex registration: wake_capable=False survived register()+resolve()")
 
 
@@ -115,9 +111,7 @@ def test_wake_capable_true_persists_through_register_and_resolve() -> None:
     )
 
     resolved = registry.resolve("claude_code", instance)
-    assert resolved.wake_capable is True, (
-        f"registered wake_capable=True but resolve() read back {resolved.wake_capable!r}"
-    )
+    assert resolved.wake_capable is True, f"registered wake_capable=True but resolve() read back {resolved.wake_capable!r}"
     print("  claude_code registration: wake_capable=True survived register()+resolve()")
 
 
@@ -141,18 +135,16 @@ def test_wake_capable_survives_restart() -> None:
 
     registry_after = PeerRegistry(bindings_store=store)
     resolved = registry_after.resolve("codex", instance)
-    assert resolved.wake_capable is False, (
-        f"wake_capable=False did not survive a registry rebuild over the same "
-        f"store, got {resolved.wake_capable!r}"
-    )
+    assert resolved.wake_capable is False, f"wake_capable=False did not survive a registry rebuild over the same store, got {resolved.wake_capable!r}"
     print("  post-restart: stored wake_capable=False survived")
 
 
 def test_wake_capable_reasserted_on_reregister_not_preserved_on_default() -> None:
     """Unlike ``session_label``, ``wake_capable`` has no preserve-on-empty
     semantics (a bool has no "empty" state) -- every register() call must
-    re-declare it and the new value must win outright, per the design
-    comment in ``forwarder.py``: "nothing here survives implicitly"."""
+    re-declare it and the new value must win outright.
+    ``BridgeIdentity.register_identity`` sends the value on each registration.
+    """
     store = _fresh_store()
     registry = PeerRegistry(bindings_store=store)
     instance = "agi-codex-flap-001"
@@ -178,10 +170,7 @@ def test_wake_capable_reasserted_on_reregister_not_preserved_on_default() -> Non
         ),
     )
     resolved = registry.resolve("codex", instance)
-    assert resolved.wake_capable is True, (
-        f"re-register with wake_capable=True must overwrite the prior False, "
-        f"got {resolved.wake_capable!r}"
-    )
+    assert resolved.wake_capable is True, f"re-register with wake_capable=True must overwrite the prior False, got {resolved.wake_capable!r}"
     print("  re-register: wake_capable is re-asserted, not sticky")
 
 

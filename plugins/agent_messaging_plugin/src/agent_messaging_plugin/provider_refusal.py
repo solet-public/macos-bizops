@@ -24,7 +24,7 @@ class RefusedProvider:
     source_key: str
     reset: datetime
     advisory: str | None
-    runtime: str = AGENT_RUNTIME_CLAUDE_CODE
+    runtime: str
     provider: str = "anthropic"
     window: str = _WINDOW
 
@@ -67,7 +67,8 @@ def classify_claude_record(record: object, now: datetime) -> RefusedProvider | I
     source_key = row.get("uuid")
     if not isinstance(source_key, str) or not source_key.strip():
         return IgnoredRefusal("record_key_unavailable")
-    return RefusedProvider(source_key, reset, "reset_passed" if reset <= now else None)
+    # This module reads Claude transcripts only, so its refusal is always Claude's.
+    return RefusedProvider(source_key, reset, "reset_passed" if reset <= now else None, AGENT_RUNTIME_CLAUDE_CODE)
 
 
 def _final_line(path: Path) -> bytes:

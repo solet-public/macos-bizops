@@ -1,25 +1,12 @@
 """Vault Service Public API.
 
-AI-discoverable secure credential storage operations with @service_interface_process decorators.
-All methods in this interface are indexed for process discovery.
+Decorated operations are offered through the process registry. Runtime
+``use``, ``metadata``, ``retrieve``, ``store``, ``rotate`` and the external
+Keychain reader are internal caller-bound methods.
 
-Discoverability Policy (Task #47, 2026-05-24):
-- EVERY method declares ``is_discoverable=True`` explicitly. The base decorator
-  default for ``@service_interface_process`` is ``is_discoverable=False`` (service
-  methods are presumed internal); vault operations are agent-callable end-to-end
-  (operator stores/rotates secrets and manages OAuth clients), so the
-  per-method flag overrides the default. Plaintext retrieval is absent.
-- Adding a new method without ``is_discoverable=True`` will SILENTLY exclude it
-  from ``process_search`` and the agent will not be able to find it. Always set
-  the flag explicitly when authoring a new vault operation.
-- Runtime ``use``, typed ``metadata`` and the external Keychain reader are
-  internal caller-bound methods.
-  The transitional runtime ``retrieve`` method is also internal; none is a
-  session-callable process in this API.
-- Selected host/credential/crypto registrations return an owned job receipt;
-  their public terminal outcome is read by exact id from job_service.get_job.
-  Exists/store/rotate/export_encrypted retain synchronous bridge-consumer results. Secret
-  operands remain in volatile worker closures, never in job payloads.
+Selected host, credential and crypto operations return an owned job receipt.
+Read the public terminal outcome by exact id through job_service.get_job.
+Exists and export_encrypted return synchronous bridge results.
 
 Security Model:
 - Two-tier key management: passphrase -> KEK -> Master Key
@@ -123,58 +110,6 @@ class VaultServiceAPI(ABC):
 
     Access via: service_interface::vault_service::{method_name}
     """
-
-    @service_interface_process(
-        name="store",
-        is_discoverable=True,
-        provider="vault_service",
-        parameters={
-            "key": ParameterMetadata(
-                description="Unique identifier for the secret (e.g., 'api_keys/openai')",
-                required=True,
-                type=ParameterType.STRING,
-            ),
-            "value": ParameterMetadata(
-                description="The secret value (will be encrypted)",
-                required=True,
-                type=ParameterType.STRING,
-            ),
-            "tags": ParameterMetadata(
-                description="Optional tags for organization (e.g., ['api', 'production'])",
-                required=False,
-                type=ParameterType.LIST,
-                default=[],
-            ),
-            "metadata": ParameterMetadata(
-                description="Optional metadata (NOT encrypted - do not put secrets here)",
-                required=False,
-                type=ParameterType.OBJECT,
-                default={},
-            ),
-        },
-        return_value_schema=ReturnValueSchema(
-            description="Store confirmation with key (never value)",
-            type=ParameterType.OBJECT,
-            properties={
-                "key": ParameterMetadata(type=ParameterType.STRING, description="The secret key that was stored"),
-                "message": ParameterMetadata(type=ParameterType.STRING, description="Confirmation message"),
-            },
-        ),
-        error_processor_customizations=MergeErrorProcessorCustomizations(),
-        requires_call_context=True,
-    )
-    @abstractmethod
-    def store(
-        self,
-        key: str,
-        value: str,
-        tags: builtins.list[str] | None = None,
-        metadata: dict[str, str] | None = None,
-        *,
-        call_context: CallContext | None = None,
-    ) -> ActionResult:
-        """Store secret (encrypted). Returns key confirmation, never value."""
-        pass
 
     @service_interface_process(
         name="delete",
@@ -350,37 +285,6 @@ class VaultServiceAPI(ABC):
         orchestrators that need to seed tokens into a solet without
         the bytes touching any caller-reachable surface.
         """
-        pass
-
-    @service_interface_process(
-        name="rotate",
-        is_discoverable=True,
-        provider="vault_service",
-        parameters={
-            "key": ParameterMetadata(description="The secret identifier", required=True, type=ParameterType.STRING),
-            "new_value": ParameterMetadata(description="New secret value", required=True, type=ParameterType.STRING),
-        },
-        return_value_schema=ReturnValueSchema(
-            description="Rotation confirmation with new version",
-            type=ParameterType.OBJECT,
-            properties={
-                "key": ParameterMetadata(type=ParameterType.STRING, description="The secret key"),
-                "version": ParameterMetadata(type=ParameterType.INTEGER, description="New version number"),
-                "message": ParameterMetadata(type=ParameterType.STRING, description="Confirmation message"),
-            },
-        ),
-        error_processor_customizations=MergeErrorProcessorCustomizations(),
-        requires_call_context=True,
-    )
-    @abstractmethod
-    def rotate(
-        self,
-        key: str,
-        new_value: str,
-        *,
-        call_context: CallContext | None = None,
-    ) -> ActionResult:
-        """Update secret value. Increments version."""
         pass
 
     @service_interface_process(
@@ -751,9 +655,7 @@ class VaultServiceAPI(ABC):
         name="unlock",
         is_discoverable=True,
         provider="vault_service",
-        parameters={
-            "passphrase": ParameterMetadata(description="Vault passphrase", required=True, type=ParameterType.STRING),
-        },
+        parameters={},
         return_value_schema=registered_job_return_schema(
             ReturnValueSchema(
                 description="Unlock result",
@@ -771,11 +673,10 @@ class VaultServiceAPI(ABC):
     @abstractmethod
     def unlock(
         self,
-        passphrase: str,
         *,
         call_context: CallContext | None = None,
     ) -> ActionResult:
-        """Unlock vault with passphrase."""
+        """Unlock using the vault’s configured source."""
         pass
 
     @service_interface_process(
@@ -1011,16 +912,16 @@ class VaultServiceAPI(ABC):
             ),
         },
         return_value_schema=ReturnValueSchema(
-            description=("OAuth client registration result; client_secret is returned ONCE and never recoverable afterwards. Every client minted via this process is automatically operator_approved=True — the MCP OAuth transport refuses to issue tokens for clients without that flag."),
+            description="OAuth client registration result with the key of the credential stored in the solet's vault. The client is operator-approved.",
             type=ParameterType.OBJECT,
             properties={
                 "client_id": ParameterMetadata(
                     type=ParameterType.STRING,
                     description="Public OAuth client identifier",
                 ),
-                "client_secret": ParameterMetadata(
+                "client_secret_vault_key": ParameterMetadata(
                     type=ParameterType.STRING,
-                    description="Cleartext client secret (returned once)",
+                    description="Key of the credential in the solet's vault",
                 ),
                 "client_name": ParameterMetadata(
                     type=ParameterType.STRING,
@@ -1102,7 +1003,7 @@ class VaultServiceAPI(ABC):
         *,
         call_context: CallContext | None = None,
     ) -> ActionResult:
-        """Revoke a previously-registered OAuth client; idempotent."""
+        """Revoke a previously registered OAuth client and remove its vault credential; idempotent."""
         pass
 
     @service_interface_process(
@@ -1195,57 +1096,12 @@ class VaultServiceAPI(ABC):
     # ─────────────────────────────────────────────────────────────────────────
 
     @service_interface_process(
-        name="vault_init",
-        is_discoverable=True,
-        provider="vault_service",
-        parameters={
-            "passphrase": ParameterMetadata(
-                description="Operator passphrase for wrapping the master key",
-                required=True,
-                type=ParameterType.STRING,
-            ),
-        },
-        return_value_schema=registered_job_return_schema(
-            ReturnValueSchema(
-                description="Initialization result",
-                type=ParameterType.OBJECT,
-                properties={
-                    "message": ParameterMetadata(
-                        type=ParameterType.STRING,
-                        description="Status message",
-                    ),
-                    "wrapped_key_path": ParameterMetadata(
-                        type=ParameterType.STRING,
-                        description="Path to the persisted wrapped master key",
-                    ),
-                },
-            )
-        ),
-        error_processor_customizations=MergeErrorProcessorCustomizations(),
-        is_async=True,
-        requires_call_context=True,
-    )
-    @abstractmethod
-    def vault_init(
-        self,
-        passphrase: str,
-        *,
-        call_context: CallContext | None = None,
-    ) -> ActionResult:
-        """Initialize the vault by generating + wrapping the master key.
-
-        Operator-only. One-time per vault. Required before any
-        store / retrieve / unlock call.
-        """
-        pass
-
-    @service_interface_process(
         name="vault_create_recovery",
         is_discoverable=True,
         provider="vault_service",
         parameters={
-            "recovery_passphrase": ParameterMetadata(
-                description=("Operator passphrase that wraps a second copy of the master key. Record this independently from the primary passphrase."),
+            "recovery_passphrase_file": ParameterMetadata(
+                description="Absolute path to a private file containing the recovery passphrase.",
                 required=True,
                 type=ParameterType.STRING,
             ),
@@ -1273,7 +1129,7 @@ class VaultServiceAPI(ABC):
     @abstractmethod
     def vault_create_recovery(
         self,
-        recovery_passphrase: str,
+        recovery_passphrase_file: str,
         *,
         call_context: CallContext | None = None,
     ) -> ActionResult:
@@ -1288,13 +1144,8 @@ class VaultServiceAPI(ABC):
         is_discoverable=True,
         provider="vault_service",
         parameters={
-            "old_passphrase": ParameterMetadata(
-                description="Current vault passphrase",
-                required=True,
-                type=ParameterType.STRING,
-            ),
-            "new_passphrase": ParameterMetadata(
-                description="New vault passphrase",
+            "new_passphrase_file": ParameterMetadata(
+                description="Absolute path to a private file containing the new passphrase.",
                 required=True,
                 type=ParameterType.STRING,
             ),
@@ -1318,8 +1169,7 @@ class VaultServiceAPI(ABC):
     @abstractmethod
     def vault_rotate_passphrase(
         self,
-        old_passphrase: str,
-        new_passphrase: str,
+        new_passphrase_file: str,
         *,
         call_context: CallContext | None = None,
     ) -> ActionResult:

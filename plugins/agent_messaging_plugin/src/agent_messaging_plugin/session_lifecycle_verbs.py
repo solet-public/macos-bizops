@@ -18,14 +18,10 @@ the driver channel"). All three share ``_resolve_driver_channel`` for the
 ``unsupported_on_host`` refusal (hosts with no driver channel, e.g.
 ``host='operator'``) — a config/mechanism gap, never a silent degradation.
 
-The platform sweep that marks ``overdue`` and fires/delivers ``deadline``
-``session_dependency`` edges lives in ``session_sweep.py`` (an ``on_tick``
-rider, not a verb) — this module provides the primitives it calls
+The platform sweep lives in ``session_sweep.py`` (an ``on_tick`` rider, not a
+verb) — this module provides the primitives it calls
 (``transition_lifecycle_state``, the managed_session reads).
-``terminate_session`` owns firing + best-effort delivering
-``session_terminal`` edges (guarded, once — 2026-08-04, drive-on-delivery
-lane fix slice); ``retire_session`` composes ``terminate_session`` and no
-longer fires them itself — the sweep does not duplicate either.
+``retire_session`` composes ``terminate_session``.
 """
 
 from __future__ import annotations
@@ -48,6 +44,7 @@ from .model_capability_store import CatalogError
 from .model_cell_enablement import decision as cell_decision
 from .model_cell_enablement import read_policy as read_cell_policy
 from .model_cell_enablement import rule_words
+from .runtime_capabilities import TURN_END_WORK_REPORT_CAPABILITY
 from .schema import (
     LIFECYCLE_RETIRED,
     LIFECYCLE_SPAWNING,
@@ -60,14 +57,15 @@ from .schema import (
 )
 from .session_end_reason import FAILED, end_reason_of
 from .session_hosts import (
-    DEFAULT_AGENT_RUNTIME,
     QUALIFICATION_HOST,
     AcceptedTurnRecordingHost,
     AgentRuntimeNotSupportedError,
+    DriverChannelSendError,
     HostCannotSpawnError,
     HostMechanismMissingError,
     HostNotDeclaredError,
     resolve_host_driver,
+    runtime_capability,
 )
 from .session_input_state import NEEDS_INPUT_SINCE, needs_input_of
 from .session_lifecycle_store import (
@@ -96,6 +94,7 @@ from .session_role_claim_store import (
     read_session_role_claim,
 )
 from .spawn_provider_env import provider_env_host_spec, refuse_unapplied_provider_env
+from .tmux_launch_fault import fault_text
 from .verb_errors import VerbError
 
 if TYPE_CHECKING:
@@ -134,7 +133,7 @@ class SpawnSessionRequest:
     # Exact peer-registry agent_id vocabulary.  Kept orthogonal to ``host``:
     # claude_code/codex select the worker runtime; headless/tmux/operator
     # select the hosting topology.
-    agent_runtime: str = DEFAULT_AGENT_RUNTIME
+    agent_runtime: str
     model: str = ""
     effort: str = ""
     # The caller's existing directory, used verbatim as the host's working
@@ -178,6 +177,7 @@ class SpawnSessionRequest:
     # stated choice, recorded on the ledger row and logged loudly.
     degraded_hooks_acknowledged: bool = False
     supplier_workspace: Path | None = None
+    ends_when_done: bool = False
 
 
 _VISIBLE_HOSTS: Final[frozenset[str]] = frozenset({SESSION_HOST_TMUX})
@@ -279,7 +279,7 @@ def _decide_model_cell(state: StateManagementInterface, req: SpawnSessionRequest
             return "cell_unknown", [f"model_cell_unknown: {cell_key} is not in the model capability catalog, so no cell rule decides it; the session starts."]
         policy = read_cell_policy(state)
     except (CatalogError, StateOperationError) as exc:
-        return "policy_unread", [f"model_cell_policy_unreadable: {exc}; the session starts."]
+        return "policy_unread", [f"model_cell_policy_unreadable: {fault_text(exc)}; the session starts."]
     enabled, provenance = cell_decision(policy, rows[0])
     if enabled:
         return provenance, []
@@ -341,7 +341,7 @@ def _check_room(state: StateManagementInterface, req: SpawnSessionRequest, now: 
     try:
         answer, rows = _read_room_and_rows(state, candidate, now)
     except (session_limits.LimitError, CatalogError, StateOperationError) as exc:
-        return "unread", [f"session_limits_unreadable: {exc}; the session starts."]
+        return "unread", [f"session_limits_unreadable: {fault_text(exc)}; the session starts."]
     if answer.room:
         asker_change_signal.clear_refusal(req.asker)
         return list(answer.applied), []
@@ -428,7 +428,7 @@ def validate_spawn_fields(req: SpawnSessionRequest) -> tuple[HostDriver, str]:
     if not req.workspace or not workspace.is_absolute() or not workspace.is_dir():
         raise VerbError(
             "generic_workspace_invalid",
-            f"workspace must be the absolute path of an existing directory; got {req.workspace!r}.",
+            "workspace must be the absolute path of an existing directory.",
         )
     return _resolve_spawn_host(req)
 
@@ -441,7 +441,7 @@ def find_started_session(state: StateManagementInterface, req: SpawnSessionReque
     return next(iter(rows), None)
 
 
-def started_session_result(row: Mapping[str, Any]) -> dict[str, Any]:
+def started_session_result(row: Mapping[str, Any], *, ends_when_done: bool = False) -> dict[str, Any]:
     """Report the existing row, including any recorded first-turn receipt."""
     return {
         "agent_instance_id": row["agent_instance_id"],
@@ -455,10 +455,16 @@ def started_session_result(row: Mapping[str, Any]) -> dict[str, Any]:
         "asker": row.get("asker"),
         "kind": row.get("kind"),
         "workspace": row.get("workspace"),
-        "advisories": [],
+        "advisories": _job_done_advisories(ends_when_done, str(row.get("agent_runtime") or "")),
         "admitted_by": row.get("admitted_by", {}),
         "already_started": True,
     }
+
+
+def _job_done_advisories(requested: bool, runtime: str) -> list[str]:
+    if requested and runtime_capability(runtime, TURN_END_WORK_REPORT_CAPABILITY) is not True:
+        return [f"ends_when_done has no effect for {runtime.capitalize() or 'this runtime'} because its Stop hook does not report background tasks or scheduled work."]
+    return []
 
 
 def _host_spawn_spec(req: SpawnSessionRequest, agent_instance_id: str, local_name: str, resolved_host: str) -> dict[str, object]:
@@ -474,6 +480,7 @@ def _host_spawn_spec(req: SpawnSessionRequest, agent_instance_id: str, local_nam
         "allow_askuserquestion": req.allow_askuserquestion,
         "agent_runtime": req.agent_runtime,
         "degraded_hooks_acknowledged": req.degraded_hooks_acknowledged,
+        "ends_when_done": req.ends_when_done,
         **provider_env_host_spec(req),
     }
     # The qualification host is a bounded watch process with no CLI, so it takes
@@ -543,6 +550,7 @@ def managed_session_spec(req: SpawnSessionRequest, admission: StartAdmission) ->
         spawned_by_instance_id=req.spawned_by_instance_id,
         local_name=admission.local_name,
         degraded_hooks_acknowledged=req.degraded_hooks_acknowledged,
+        ends_when_done=req.ends_when_done,
         visibility=req.visibility,
         model=req.model,
         effort=req.effort,
@@ -559,7 +567,7 @@ def managed_session_spec(req: SpawnSessionRequest, admission: StartAdmission) ->
 
 def _started_repeat(state: StateManagementInterface, req: SpawnSessionRequest) -> dict[str, Any] | None:
     started = find_started_session(state, req)
-    return None if started is None else started_session_result(started)
+    return None if started is None else started_session_result(started, ends_when_done=req.ends_when_done)
 
 
 def spawn_session(state: StateManagementInterface, req: SpawnSessionRequest) -> dict[str, Any]:
@@ -602,7 +610,7 @@ def launch_admitted(state: StateManagementInterface, req: SpawnSessionRequest, a
         "asker": req.asker,
         "kind": req.kind,
         "workspace": req.workspace,
-        "advisories": admission.advisories,
+        "advisories": [*admission.advisories, *_job_done_advisories(req.ends_when_done, req.agent_runtime)],
         "admitted_by": admission.admitted_by,
         "already_started": False,
     }
@@ -687,8 +695,11 @@ def _send_first_turn(
         delivered = True
     except VerbError as exc:
         error = f"{exc.code}: {exc.message}"
+    except DriverChannelSendError as exc:
+        # A driver words this refusal from fixed words, so its sentence is kept.
+        error = f"{type(exc).__name__}: {exc}"
     except Exception as exc:  # noqa: BLE001 — visibility, never a spawn-blocking fault
-        error = str(exc)
+        error = fault_text(exc)
     if not delivered:
         # Ordering-ruling guard (b): a failed first-turn delivery must be
         # VISIBLE (logged + surfaced in the spawn result), never silent —
@@ -745,6 +756,7 @@ _PUBLIC_SESSION_FIELDS: Final = frozenset(
         "hook_absence_checked_at",
         "hook_absence_warned_at",
         "degraded_hooks_acknowledged",
+        "ends_when_done",
         "lifecycle_state",
         "last_transition_at",
         "registration_overdue_at",
@@ -845,7 +857,6 @@ from .session_lifecycle_control import (  # noqa: E402, F401
     DRIVE_NOT_MANAGED,
     REPORT_BY_SOURCE_EXPLICIT_SELF_REPORT,  # pyright: ignore[reportUnusedImport]
     REPORT_BY_SOURCE_OBSERVED_SPAWNING,  # pyright: ignore[reportUnusedImport]
-    ArmSessionDependencyRequest,  # pyright: ignore[reportUnusedImport]
     DeliveryDrive,
     DriveOnDeliveryOutcome,
     _probe_host_liveness,
@@ -857,7 +868,6 @@ from .session_lifecycle_control import (  # noqa: E402, F401
     _send_driver_text,  # pyright: ignore[reportUnusedImport]
     _terminate_host,  # pyright: ignore[reportUnusedImport]
     _write_explicit_status_source,  # pyright: ignore[reportUnusedImport]
-    arm_session_dependency,  # pyright: ignore[reportUnusedImport]
     clear_session,
     compact_session,
     dispatch_event_age_seconds,  # pyright: ignore[reportUnusedImport]

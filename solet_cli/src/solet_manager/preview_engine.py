@@ -113,9 +113,7 @@ def preview_create(
         decision_source,
         decision_sources,
     )
-    transaction, _mismatch = load_transaction_for_operation_reconciliation(
-        paths.transaction_path(config.name)
-    )
+    transaction, _mismatch = load_transaction_for_operation_reconciliation(paths.transaction_path(config.name))
     if transaction is not None:
         return _resume_preview(
             paths=paths,
@@ -177,11 +175,7 @@ def _resume_preview(
         )
         decisions = cast(dict[str, JsonValue], plan.answers["decisions"])
         deferred = active_discovered_decision_ids(bundle, decisions)
-        unresolved_static = tuple(
-            decision_id
-            for decision_id in plan.unresolved_decisions
-            if decision_id not in deferred
-        )
+        unresolved_static = tuple(decision_id for decision_id in plan.unresolved_decisions if decision_id not in deferred)
         return acquisition_preview(
             config=config,
             seed=transaction.seed,
@@ -230,21 +224,12 @@ def _new_preview(
         if _is_empty_directory(config.target):
             quoted_target = shlex.quote(str(config.target))
             raise StateConflictError(
-                "new create expected a target path that does not exist; found "
-                f"an empty directory at {config.target}",
-                repair=(
-                    f"Run `rmdir -- {quoted_target}`, then rerun the same create "
-                    "command; or choose a target path that does not exist."
-                ),
+                f"new create expected a target path that does not exist; found an empty directory at {config.target}",
+                repair=(f"Run `rmdir -- {quoted_target}`, then rerun the same create command; or choose a target path that does not exist."),
             )
         raise StateConflictError(
-            "new create expected a target path that does not exist; found an "
-            f"existing non-empty or non-directory path at {config.target}",
-            repair=(
-                "Choose a target path that does not exist. To classify this path "
-                f"without running its code, run `solet-manager inspect --target "
-                f"{shlex.quote(str(config.target))} --channel stable`."
-            ),
+            f"new create expected a target path that does not exist; found an existing non-empty or non-directory path at {config.target}",
+            repair=(f"Choose a target path that does not exist. To classify this path without running its code, run `solet-manager inspect --target {shlex.quote(str(config.target))} --channel stable`."),
         )
     seed = load_seed_lock(seed_lock_path)
     bundle = ContractBundle.load(
@@ -263,11 +248,7 @@ def _new_preview(
     )
     decisions = cast(dict[str, JsonValue], plan.answers["decisions"])
     deferred = active_discovered_decision_ids(bundle, decisions)
-    unresolved_static = tuple(
-        decision_id
-        for decision_id in plan.unresolved_decisions
-        if decision_id not in deferred
-    )
+    unresolved_static = tuple(decision_id for decision_id in plan.unresolved_decisions if decision_id not in deferred)
     return acquisition_preview(
         config=config,
         seed=seed,
@@ -315,11 +296,7 @@ def acquisition_preview(
         "condition_or_evidence_ref": "target_absent",
     }
     resolved_config = config.to_public_dict()
-    resolved_config["decisions"] = {
-        decision_id: value
-        for decision_id, value in config.decisions.items()
-        if decision_id not in deferred_decisions
-    }
+    resolved_config["decisions"] = {decision_id: value for decision_id, value in config.decisions.items() if decision_id not in deferred_decisions}
     fingerprint = canonical_sha256(
         {
             "flow_id": flow_id,
@@ -330,9 +307,7 @@ def acquisition_preview(
             "target": str(config.target),
             "resolved_config": resolved_config,
             "manager_actions": [action],
-            "permission_preflight": permission_preflight_fingerprint_content(
-                permission_preflight
-            ),
+            "permission_preflight": permission_preflight_fingerprint_content(permission_preflight),
         }
     )
     blocking = bool(unresolved_decisions)
@@ -354,13 +329,7 @@ def acquisition_preview(
         message=f'Create Solet "{config.name}" at {config.target}',
         exit_code=ExitCode.HUMAN_ACTION if blocking else ExitCode.OK,
         error_kind="decisions_required" if blocking else None,
-        repair=(
-            "Add these exact [decisions] keys: "
-            + ", ".join(unresolved_decisions)
-            + "; or use interactive selection."
-            if blocking
-            else None
-        ),
+        repair=("Add these exact [decisions] keys: " + ", ".join(unresolved_decisions) + "; or use interactive selection." if blocking else None),
         data=data,
     )
 
@@ -420,9 +389,7 @@ def setup_preview(
     decision_source: str,
     decision_sources: dict[str, str] | None,
 ) -> CommandResult:
-    transaction, mismatch = _load_setup_transaction_for_operation_reconciliation(
-        paths, config, bundle
-    )
+    transaction, mismatch = _load_setup_transaction_for_operation_reconciliation(paths, config, bundle)
     initial = PreviewRound(
         transaction=transaction,
         answers=transaction.answers,
@@ -485,9 +452,7 @@ def _load_setup_transaction(  # pyright: ignore[reportUnusedFunction]
 ) -> Transaction:
     """Load the ordinary strict preview transaction compatibility surface."""
 
-    transaction, _mismatch = _load_setup_transaction_for_operation_reconciliation(
-        paths, config, bundle
-    )
+    transaction, _mismatch = _load_setup_transaction_for_operation_reconciliation(paths, config, bundle)
     if _mismatch is not None:
         raise _mismatch
     return transaction
@@ -498,9 +463,7 @@ def _load_setup_transaction_for_operation_reconciliation(
     config: CreateConfig,
     bundle: ContractBundle,
 ) -> tuple[Transaction, OperationAttemptMismatch | None]:
-    transaction, mismatch = load_transaction_for_operation_reconciliation(
-        paths.transaction_path(config.name)
-    )
+    transaction, mismatch = load_transaction_for_operation_reconciliation(paths.transaction_path(config.name))
     if transaction is None:
         raise StateConflictError("materialized target lacks its manager transaction")
     try:
@@ -570,14 +533,10 @@ def _evaluate_frontier(
         seed=durable.seed,
         journal_path=paths.transaction_path(config.name),
         prospective_consents=True,
-        decision_selections=(
-            config.decisions if decision_selections is None else decision_selections
-        ),
+        decision_selections=(config.decisions if decision_selections is None else decision_selections),
         recorded_answers=previous.answers,
         decision_source=decision_source,
-        decision_sources=(
-            config.decision_sources if decision_sources is None else decision_sources
-        ),
+        decision_sources=(config.decision_sources if decision_sources is None else decision_sources),
         resolution_stage_ids=set(frontier),
         operation_stage_ids=set(frontier),
     )
@@ -595,14 +554,12 @@ def _evaluate_frontier(
         previous.transaction,
         plan.answers,
     )
-    discovered, decision_errors, decision_observations = (
-        discover_and_qualify_decisions(
-            bundle=bundle,
-            transaction=durable,
-            plan=plan,
-            registry=registry,
-            eligible_decision_ids=eligible_discovery_ids,
-        )
+    discovered, decision_errors, decision_observations = discover_and_qualify_decisions(
+        bundle=bundle,
+        transaction=durable,
+        plan=plan,
+        registry=registry,
+        eligible_decision_ids=eligible_discovery_ids,
     )
     decision_prompts = order_decision_prompts(
         bundle,
@@ -859,22 +816,13 @@ def _frontier_is_blocked(
     decision_errors: list[JsonValue],
     entry_failures: list[BoundaryFailure],
 ) -> bool:
-    return bool(
-        plan.unresolved_decisions
-        or plan.unresolved_consents
-        or decision_errors
-        or entry_failures
-    )
+    return bool(plan.unresolved_decisions or plan.unresolved_consents or decision_errors or entry_failures)
 
 
 def _terminal_boundary_failures(
     failures: list[BoundaryFailure],
 ) -> list[BoundaryFailure]:
-    return [
-        failure
-        for failure in failures
-        if not failure.remediation_operation_ids
-    ]
+    return [failure for failure in failures if not failure.remediation_operation_ids]
 
 
 def _probe_operations(
@@ -983,10 +931,7 @@ def _scheduled_peer_remediates_block(
             if observed is None:
                 observed = _observe_remediation_probe(transaction, bundle, registry, peer, probe_id)
                 observations[probe_id] = observed
-            if (
-                observed.checkpoint_status is CheckpointStatus.BLOCKED
-                and observed.error_kind == result.error_kind
-            ):
+            if observed.checkpoint_status is CheckpointStatus.BLOCKED and observed.error_kind == result.error_kind:
                 return True
     return False
 
@@ -1030,11 +975,7 @@ def _operation_probe_blocks(
         CheckpointStatus.FAILED,
     }:
         return True
-    return bool(
-        requires_confirmation
-        and result.checkpoint_status is not CheckpointStatus.VERIFIED
-        and not result.planned_actions
-    )
+    return bool(requires_confirmation and result.checkpoint_status is not CheckpointStatus.VERIFIED and not result.planned_actions)
 
 
 def _empty_frontier_plan(
@@ -1068,10 +1009,7 @@ def _render_setup_preview(
     probes = _manager_probe_observations(registry, config, plan)
     probes["stage_boundaries"] = evaluated.stage_observations
     probes["discovered_decisions"] = evaluated.decision_observations
-    probes["operation_results"] = {
-        operation_id: canonical_stage_probe_observation(result)
-        for operation_id, result in sorted(evaluated.operation_results.items())
-    }
+    probes["operation_results"] = {operation_id: canonical_stage_probe_observation(result) for operation_id, result in sorted(evaluated.operation_results.items())}
     planned_actions = canonical_planned_actions(evaluated.operation_results)
     consent_states = _consent_states(bundle, plan)
     permission_preflight = render_permission_preflight(
@@ -1084,13 +1022,17 @@ def _render_setup_preview(
         evaluated.decision_errors,
         evaluated.unresolved_actions,
         consent_states,
-        completed=(not evaluated.frontier and all(
-            status in {
-                CheckpointStatus.VERIFIED,
-                CheckpointStatus.NOT_APPLICABLE,
-            }
-            for status in evaluated.transaction.stages.values()
-        )),
+        completed=(
+            not evaluated.frontier
+            and all(
+                status
+                in {
+                    CheckpointStatus.VERIFIED,
+                    CheckpointStatus.NOT_APPLICABLE,
+                }
+                for status in evaluated.transaction.stages.values()
+            )
+        ),
     )
     fingerprint = approval_fingerprint(
         bundle=bundle,
@@ -1133,9 +1075,7 @@ def _manager_probe_observations(
         "target_state": "present" if config.target.exists() else "absent",
         "registry_state": "managed" if record is not None else "vacant",
         "long_lived_python": str(resolve_long_lived_python() or "unavailable"),
-        "planned_operation_ids": [
-            operation.operation_id for operation in plan.operations
-        ],
+        "planned_operation_ids": [operation.operation_id for operation in plan.operations],
     }
 
 
@@ -1146,13 +1086,7 @@ def _consent_states(
     raw = plan.answers.get("consents")
     if not isinstance(raw, dict):
         raise StateConflictError("normalized consent answers are not an object")
-    current_ids = {
-        consent_id
-        for operation in plan.operations
-        for consent_id in _string_refs(
-            bundle.operations[operation.operation_id].get("consent_refs")
-        )
-    }
+    current_ids = {consent_id for operation in plan.operations for consent_id in _string_refs(bundle.operations[operation.operation_id].get("consent_refs"))}
     return {key: value for key, value in raw.items() if key in current_ids}
 
 
@@ -1171,14 +1105,7 @@ def _preview_is_blocked(
     consent_states: dict[str, JsonValue],
     completed: bool = False,
 ) -> bool:
-    return bool(
-        plan.unresolved_decisions
-        or plan.unresolved_consents
-        or decision_errors
-        or unresolved_actions
-        or any(value is not True for value in consent_states.values())
-        or (not plan.operations and not completed)
-    )
+    return bool(plan.unresolved_decisions or plan.unresolved_consents or decision_errors or unresolved_actions or any(value is not True for value in consent_states.values()) or (not plan.operations and not completed))
 
 
 def _setup_preview_data(
@@ -1195,36 +1122,50 @@ def _setup_preview_data(
     return cast(
         dict[str, JsonValue],
         {
-        "name": config.name,
-        "target": str(config.target),
-        "source": transaction.seed.identity_dict(),
-        "flow_contract_digest": bundle.contract_digest,
-        "autostart": config.autostart,
-        "frontier": list(evaluated.frontier),
-        "operations": [operation.to_dict() for operation in plan.operations],
-        "manager_actions": [],
-        "planned_actions": planned_actions,
-        "consents": render_consents(bundle, plan, planned_actions),
-        "decisions": render_decisions(bundle, plan),
-        "unresolved_decisions": list(plan.unresolved_decisions),
-        "unresolved_consents": list(plan.unresolved_consents),
-        "unresolved_actions": sorted(set(evaluated.unresolved_actions)),
-        "decision_prompts": evaluated.decision_prompts,
-        "decision_errors": evaluated.decision_errors,
-        "probe_observations": probes,
-        "stage_probe_statuses": stage_probe_status_dict(evaluated.transaction),
-        "stage_statuses": {
-            stage_id: status.value
-            for stage_id, status in evaluated.transaction.stages.items()
-        },
-        "adapter_probe_statuses": {
-            operation_id: result.checkpoint_status.value
-            for operation_id, result in sorted(evaluated.operation_results.items())
-        },
-        "permission_preflight": permission_preflight,
-        "dry_run_writes": 0,
+            "name": config.name,
+            "target": str(config.target),
+            "source": transaction.seed.identity_dict(),
+            "flow_contract_digest": bundle.contract_digest,
+            "autostart": config.autostart,
+            "frontier": list(evaluated.frontier),
+            "operations": [operation.to_dict() for operation in plan.operations],
+            "manager_actions": [],
+            "planned_actions": planned_actions,
+            "consents": render_consents(bundle, plan, planned_actions),
+            "decisions": render_decisions(bundle, plan),
+            "unresolved_decisions": list(plan.unresolved_decisions),
+            "unresolved_consents": list(plan.unresolved_consents),
+            "unresolved_actions": sorted(set(evaluated.unresolved_actions)),
+            "decision_prompts": evaluated.decision_prompts,
+            "decision_errors": evaluated.decision_errors,
+            "probe_observations": probes,
+            "stage_probe_statuses": stage_probe_status_dict(evaluated.transaction),
+            "stage_statuses": {stage_id: status.value for stage_id, status in evaluated.transaction.stages.items()},
+            "adapter_probe_errors": {operation_id: result.error_kind for operation_id, result in sorted(evaluated.operation_results.items()) if result.error_kind},
+            "adapter_probe_statuses": {operation_id: result.checkpoint_status.value for operation_id, result in sorted(evaluated.operation_results.items())},
+            "permission_preflight": permission_preflight,
+            "dry_run_writes": 0,
             "normalized_answers": plan.answers,
         },
+    )
+
+
+def _postgres_question(evaluated: PreviewRound, data: dict[str, JsonValue]) -> CommandResult | None:
+    """The result for a server only the person can get setup into."""
+    question = next((item.repair for item in evaluated.operation_results.values() if item.error_kind == "postgres_choice_required"), None)
+    if question is None:
+        return None
+    # The adapter's sentence names which state the Mac is in; its first sentence heads the result.
+    found = question.partition(". ")[0]
+    next_step = question.partition(". ")[2]
+    return CommandResult(
+        kind="create_preview",
+        status="awaiting_user",
+        message=f"{found}.",
+        exit_code=ExitCode.HUMAN_ACTION,
+        error_kind="postgres_choice_required",
+        repair=next_step,
+        data=data,
     )
 
 
@@ -1239,6 +1180,9 @@ def _setup_preview_result(
     verified = not evaluated.frontier and evaluated.transaction.status.value == "verified"
     decision_required = _decision_is_required(plan, evaluated.decision_errors)
     keys = _required_decision_keys(plan, evaluated.decision_errors)
+    question = _postgres_question(evaluated, data)
+    if question is not None:
+        return question
     return CommandResult(
         kind="create_preview",
         status="verified" if verified else "awaiting_user" if blocking else "preview_ready",
@@ -1249,13 +1193,7 @@ def _setup_preview_result(
             evaluated.operation_results,
         ),
         exit_code=(ExitCode.OK if verified or not blocking else ExitCode.HUMAN_ACTION),
-        error_kind=(
-            "decisions_required"
-            if decision_required
-            else "setup_preview_unresolved"
-            if blocking
-            else None
-        ),
+        error_kind=("decisions_required" if decision_required else "setup_preview_unresolved" if blocking else None),
         repair=_preview_repair(
             decision_required,
             blocking,
@@ -1278,10 +1216,7 @@ def _decision_is_required(
         "candidate_set_empty",
         "decision_qualification_failed",
     }
-    return bool(plan.unresolved_decisions) or any(
-        isinstance(item, dict) and item.get("error_kind") in blocking_error_kinds
-        for item in errors
-    )
+    return bool(plan.unresolved_decisions) or any(isinstance(item, dict) and item.get("error_kind") in blocking_error_kinds for item in errors)
 
 
 def _required_decision_keys(
@@ -1291,11 +1226,7 @@ def _required_decision_keys(
     return sorted(
         {
             *plan.unresolved_decisions,
-            *(
-                str(item["id"])
-                for item in errors
-                if isinstance(item, dict) and isinstance(item.get("id"), str)
-            ),
+            *(str(item["id"]) for item in errors if isinstance(item, dict) and isinstance(item.get("id"), str)),
         }
     )
 
@@ -1312,12 +1243,7 @@ def _preview_repair(
     if unavailable_ids:
         return _adapter_missing_repair(unavailable_ids, errors)
     if _decision_error_ids(errors, "decision_qualification_failed"):
-        return (
-            "No repair is available by adding a decision value: zero candidates "
-            "passed qualification. Correct the failures listed in "
-            "data.decision_errors so every required qualification probe returns "
-            "verified for at least one candidate, then rerun preview."
-        )
+        return "No repair is available by adding a decision value: zero candidates passed qualification. Correct the failures listed in data.decision_errors so every required qualification probe returns verified for at least one candidate, then rerun preview."
     if _decision_error_ids(errors, "candidate_set_empty"):
         return _candidate_set_empty_repair(errors)
     if decision_required:
@@ -1333,10 +1259,7 @@ def _unresolved_action_repair(
     unresolved_actions: list[str],
     operation_results: dict[str, OperationResult],
 ) -> str:
-    return " ".join(
-        _named_action_reason(operation_id, operation_results.get(operation_id))
-        for operation_id in sorted(set(unresolved_actions))
-    )
+    return " ".join(_named_action_reason(operation_id, operation_results.get(operation_id)) for operation_id in sorted(set(unresolved_actions)))
 
 
 def _named_action_reason(operation_id: str, result: OperationResult | None) -> str:
@@ -1352,30 +1275,16 @@ def _named_action_reason(operation_id: str, result: OperationResult | None) -> s
 def _adapter_missing_repair(ids: list[str], errors: list[JsonValue]) -> str:
     decisions = ", ".join(repr(item) for item in ids)
     for error in errors:
-        if (
-            isinstance(error, dict)
-            and error.get("error_kind") == "adapter_missing"
-            and isinstance(error.get("repair"), str)
-        ):
+        if isinstance(error, dict) and error.get("error_kind") == "adapter_missing" and isinstance(error.get("repair"), str):
             return f"Required discovery adapter for {decisions} is unavailable. {error['repair']}"
-    return (
-        f"Required discovery adapter for {decisions} is unavailable. "
-        "Repair the target-local adapter, then rerun preview."
-    )
+    return f"Required discovery adapter for {decisions} is unavailable. Repair the target-local adapter, then rerun preview."
 
 
 def _candidate_set_empty_repair(errors: list[JsonValue]) -> str:
     for error in errors:
-        if (
-            isinstance(error, dict)
-            and error.get("error_kind") == "candidate_set_empty"
-            and isinstance(error.get("repair"), str)
-        ):
+        if isinstance(error, dict) and error.get("error_kind") == "candidate_set_empty" and isinstance(error.get("repair"), str):
             return str(error["repair"])
-    return (
-        "No repair is available by adding a decision value: discovery returned "
-        "zero candidates. Make a required candidate available, then rerun preview."
-    )
+    return "No repair is available by adding a decision value: discovery returned zero candidates. Make a required candidate available, then rerun preview."
 
 
 def _preview_message(
@@ -1394,33 +1303,15 @@ def _preview_message(
     )
     if qualification_ids:
         decisions = ", ".join(repr(item) for item in qualification_ids)
-        return (
-            f"Required decision {decisions} expected at least one permitted "
-            "candidate after qualification; found zero. No decision value can be "
-            "supplied until at least one candidate passes every required "
-            "qualification probe."
-        )
+        return f"Required decision {decisions} expected at least one permitted candidate after qualification; found zero. No decision value can be supplied until at least one candidate passes every required qualification probe."
     empty_ids = _decision_error_ids(errors, "candidate_set_empty")
     if empty_ids:
         decisions = ", ".join(repr(item) for item in empty_ids)
-        return (
-            f"Required decision {decisions} expected discovery to return at least "
-            "one candidate; found zero. No decision value can be supplied until "
-            "the declared provider returns a candidate."
-        )
+        return f"Required decision {decisions} expected discovery to return at least one candidate; found zero. No decision value can be supplied until the declared provider returns a candidate."
     if unresolved_actions:
-        return (
-            f'Solet "{config.name}" setup is blocked: '
-            + _unresolved_action_repair(unresolved_actions, operation_results)
-        )
+        return f'Solet "{config.name}" setup is blocked: ' + _unresolved_action_repair(unresolved_actions, operation_results)
     return f'Resume Solet "{config.name}" at {config.target}'
 
 
 def _decision_error_ids(errors: list[JsonValue], error_kind: str) -> list[str]:
-    return sorted(
-        str(item["id"])
-        for item in errors
-        if isinstance(item, dict)
-        and item.get("error_kind") == error_kind
-        and isinstance(item.get("id"), str)
-    )
+    return sorted(str(item["id"]) for item in errors if isinstance(item, dict) and item.get("error_kind") == error_kind and isinstance(item.get("id"), str))

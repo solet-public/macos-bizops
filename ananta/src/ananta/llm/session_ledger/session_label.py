@@ -123,7 +123,7 @@ class SessionLabelMaintenance:
                 result["status"] = "conflict"
                 return result
             clear_id = _new_id(ID_PREFIX_SESSION_LABEL_CLEAR)
-            receipt = cast(StateServiceProtocol, self._state).prepare_record(
+            receipt = cast(StateServiceProtocol, self._state).fields.prepare_record(
                 NAMESPACE,
                 TABLE_SESSION_LABEL_CLEAR,
                 {

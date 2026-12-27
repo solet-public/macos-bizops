@@ -39,6 +39,7 @@ from .state_io import (
     atomic_replace_bytes,
     atomic_write_json,
     ensure_private_directory,
+    instance_lock,
     load_json_object,
 )
 from .transaction import (
@@ -225,6 +226,11 @@ class ContractReconciliationManager:
 
 
 def recover_contract_reconciliation(paths: ManagerPaths, name: str) -> bool:
+    with instance_lock(paths.registry_lock_path):
+        return _recover_contract_reconciliation(paths, name)
+
+
+def _recover_contract_reconciliation(paths: ManagerPaths, name: str) -> bool:
     """Recover a nonterminal receipt to authenticated before-images or finish it."""
 
     receipt_path = _receipt_path(paths, name)

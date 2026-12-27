@@ -20,7 +20,6 @@ from .existing_solet_diagnostics import (
     DiagnosticCheck,
     DiagnosticStatus,
     inspect_declared_platform_probe_ref,
-    inspect_declared_python_dependency,
     inspect_process_input_projection,
     roll_up_active_checks,
 )
@@ -32,7 +31,6 @@ class InspectionCheck(StrEnum):
     """The lower-level diagnostic selected for a declared target artifact."""
 
     APPLY_MANIFEST_BINDING = "apply_manifest_binding"
-    DECLARED_PYTHON_DEPENDENCY = "declared_python_dependency"
     PROCESS_INPUT_PROJECTION = "process_input_projection"
 
 
@@ -54,48 +52,17 @@ class InspectionArtifact:
 
 _ARTIFACTS: Final[tuple[InspectionArtifact, ...]] = (
     InspectionArtifact(
-        relative_path=PurePosixPath(
-            "ananta/knowledge_base/processes/lifecycle_management_service/"
-            "apply_manifest.json"
-        ),
+        relative_path=PurePosixPath("ananta/knowledge_base/processes/lifecycle_management_service/apply_manifest.json"),
         check=InspectionCheck.APPLY_MANIFEST_BINDING,
-        reason_generalizes=(
-            "The seed manifest copies the platform knowledge-base tree, so this "
-            "published lifecycle process contract is present in every seed-built Solet."
-        ),
+        reason_generalizes=("The seed manifest copies the platform knowledge-base tree, so this published lifecycle process contract is present in every seed-built Solet."),
     ),
     InspectionArtifact(
-        relative_path=PurePosixPath("plugins/agent_messaging_plugin/pyproject.toml"),
-        check=InspectionCheck.DECLARED_PYTHON_DEPENDENCY,
-        reason_generalizes=(
-            "Every seed profile selects agent_messaging_plugin, and seed assembly archives "
-            "the selected plugin subtree including its package metadata."
-        ),
-    ),
-    InspectionArtifact(
-        relative_path=PurePosixPath(
-            "plugins/agent_messaging_plugin/src/agent_messaging_plugin/"
-            "seat_rotation_helper.py"
-        ),
-        check=InspectionCheck.DECLARED_PYTHON_DEPENDENCY,
-        reason_generalizes=(
-            "Every seed profile selects agent_messaging_plugin, and its selected subtree "
-            "ships runtime source under src rather than the excluded tools directory."
-        ),
-    ),
-    InspectionArtifact(
-        relative_path=PurePosixPath(
-            "plugins/github_midwife_plugin/knowledge_base/macos_setup_flow.json"
-        ),
+        relative_path=PurePosixPath("plugins/github_midwife_plugin/knowledge_base/macos_setup_flow.json"),
         check=InspectionCheck.PROCESS_INPUT_PROJECTION,
-        reason_generalizes=(
-            "Every macOS seed publishes the setup probe declarations that the Manager "
-            "must reconcile with that target's live process registry."
-        ),
+        reason_generalizes=("Every macOS seed publishes the setup probe declarations that the Manager must reconcile with that target's live process registry."),
     ),
 )
 
-_DEPENDENCY: Final[str] = "iterm2"
 _PROJECTION_BLOCKER_REPAIR: Final[str] = "repair_refused_product_schema_owner"
 _PROJECTION_PROBE_NAME: Final[str] = "Embedding request succeeds"
 _PROJECTION_PUBLIC_INPUTS: Final[dict[str, object]] = {}
@@ -105,9 +72,7 @@ _PROBE_TIMEOUT_SECONDS: Final[float] = 10.0
 def inspect_target(target: Path) -> CommandResult:
     """Inspect static artifacts and invoke identity-validated target-local probes."""
     resolved_target = target.expanduser().resolve(strict=False)
-    catalog: list[JsonValue] = [
-        cast(JsonValue, artifact.to_dict()) for artifact in _ARTIFACTS
-    ]
+    catalog: list[JsonValue] = [cast(JsonValue, artifact.to_dict()) for artifact in _ARTIFACTS]
     if not resolved_target.is_dir():
         checks = (_target_root_check(resolved_target),)
     else:
@@ -117,7 +82,6 @@ def inspect_target(target: Path) -> CommandResult:
             if missing
             else (
                 _apply_manifest_binding_check(resolved_target),
-                _declared_dependency_check(resolved_target),
                 _process_projection_check(resolved_target),
                 _registered_service_binding_coverage_check(resolved_target),
             )
@@ -136,29 +100,18 @@ def inspect_target(target: Path) -> CommandResult:
         "probe_contract": {
             "mode": "active",
             "executes_target_binaries": True,
-            "executable_identity_validation": (
-                "absolute nonsymlink target and nonsymlink contained executable chain"
-            ),
+            "executable_identity_validation": ("absolute nonsymlink target and nonsymlink contained executable chain"),
             "target_mutation_prevention": "not_enforced",
-            "side_effect_warning": (
-                "Identity-validated target-local probes may still have side effects."
-            ),
+            "side_effect_warning": ("Identity-validated target-local probes may still have side effects."),
         },
     }
     return CommandResult(
         kind="existing_solet_inspection",
         status=rollup.status,
-        message=(
-            "Active target inspection completed. Identity-validated target-local probes may "
-            "have side effects."
-        ),
+        message=("Active target inspection completed. Identity-validated target-local probes may have side effects."),
         exit_code=rollup.exit_code,
         error_kind=(None if rollup.status == "verified" else "inspection_incomplete"),
-        repair=(
-            None
-            if rollup.status == "verified"
-            else "Review each diagnostic finding and its repair code before changing the target."
-        ),
+        repair=(None if rollup.status == "verified" else "Review each diagnostic finding and its repair code before changing the target."),
         data=data,
     )
 
@@ -206,10 +159,7 @@ def _registered_service_binding_coverage_check(target: Path) -> DiagnosticCheck:
                 "service_bindings_path": str(bindings_path),
                 "process_root": str(process_root),
                 "error": str(exc),
-                "next_action": (
-                    "Restore the target manifest, service bindings, and process contracts, "
-                    "then retry active inspection."
-                ),
+                "next_action": ("Restore the target manifest, service bindings, and process contracts, then retry active inspection."),
             },
             expected="readable target-local manifest, bindings, and process contracts",
             source="target_manifest_bindings_and_process_contracts",
@@ -264,17 +214,11 @@ def _registered_service_binding_coverage_check(target: Path) -> DiagnosticCheck:
         ),
     }
     if unbound:
-        evidence["next_action"] = (
-            "Bind each named service to one of its selected providers, or extend the "
-            "profile format with an explicit intentionally-unbound declaration."
-        )
+        evidence["next_action"] = "Bind each named service to one of its selected providers, or extend the profile format with an explicit intentionally-unbound declaration."
         return DiagnosticCheck(
             check_id=check_id,
             status=DiagnosticStatus.FAILED,
-            summary=(
-                "Selected provider plugins expose registered service processes that the "
-                "target has not bound."
-            ),
+            summary=("Selected provider plugins expose registered service processes that the target has not bound."),
             reason_code="registered_service_provider_unbound",
             repair_code=repair_code,
             observed=evidence,
@@ -319,10 +263,7 @@ def _selected_plugins(path: Path) -> tuple[str, ...]:
 
 def _service_bindings(path: Path) -> dict[str, str]:
     loaded: object = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(loaded, dict) or not all(
-        isinstance(key, str) and isinstance(value, str)
-        for key, value in loaded.items()
-    ):
+    if not isinstance(loaded, dict) or not all(isinstance(key, str) and isinstance(value, str) for key, value in loaded.items()):
         raise ValueError("service_bindings.json must map service names to plugin names")
     return cast(dict[str, str], loaded)
 
@@ -372,10 +313,7 @@ def _selected_provider_services(
             service_name = _service_name_from_interface(match.group(1))
             providers.setdefault(service_name, []).append(plugin_name)
     return (
-        {
-            service: tuple(sorted(set(plugin_names)))
-            for service, plugin_names in providers.items()
-        },
+        {service: tuple(sorted(set(plugin_names))) for service, plugin_names in providers.items()},
         gaps,
     )
 
@@ -388,9 +326,7 @@ def _service_name_from_interface(interface_name: str) -> str:
 
 
 def _released_apply_manifest_contract() -> dict[str, object]:
-    resource = resources.files("solet_manager").joinpath(
-        "released_metadata/apply_manifest.json"
-    )
+    resource = resources.files("solet_manager").joinpath("released_metadata/apply_manifest.json")
     try:
         loaded: object = json.loads(resource.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
@@ -400,59 +336,22 @@ def _released_apply_manifest_contract() -> dict[str, object]:
     return cast(dict[str, object], loaded)
 
 
-def _declared_dependency_check(target: Path) -> DiagnosticCheck:
-    artifacts = _artifacts_for(InspectionCheck.DECLARED_PYTHON_DEPENDENCY)
-    metadata = _artifact_path(target, artifacts[0])
-    source = _artifact_path(target, artifacts[1])
-    completed = _run_target_probe(
-        target,
-        executable=PurePosixPath(".venv/bin/python3"),
-        arguments=("-I", "-c", f"import {_DEPENDENCY}"),
-    )
-    availability_evidence: JsonValue = (
-        {
-            "probe": f".venv/bin/python3 -I -c import {_DEPENDENCY}",
-            "exit_code": completed.returncode,
-            "stderr": completed.stderr.strip()[-2_000:],
-        }
-        if completed is not None
-        else {
-            "probe": f".venv/bin/python3 -I -c import {_DEPENDENCY}",
-            "result": "unavailable_or_timed_out",
-        }
-    )
-    return inspect_declared_python_dependency(
-        metadata,
-        source,
-        dependency=_DEPENDENCY,
-        target_available=(None if completed is None else completed.returncode == 0),
-        availability_evidence=availability_evidence,
-    )
-
-
 def _missing_artifacts(target: Path) -> tuple[str, ...]:
-    return tuple(
-        artifact.relative_path.as_posix()
-        for artifact in _ARTIFACTS
-        if _is_absent(_artifact_path(target, artifact))
-    )
+    return tuple(artifact.relative_path.as_posix() for artifact in _ARTIFACTS if _is_absent(_artifact_path(target, artifact)))
 
 
 def _not_applicable_artifact_check(missing: tuple[str, ...]) -> DiagnosticCheck:
     if not missing:
         raise ValueError("not-applicable artifact check requires a missing artifact")
     return DiagnosticCheck(
-        check_id="doctor::seat_rotation_dependency_closure_v1",
+        check_id="inspect::declared_artifacts_v1",
         status=DiagnosticStatus.NOT_APPLICABLE,
-        summary=(
-            "The selected target lacks declared inspection artifact(s): "
-            f"{', '.join(missing)}."
-        ),
+        summary=(f"The selected target lacks declared inspection artifact(s): {', '.join(missing)}."),
         reason_code=None,
         repair_code=None,
-        observed={"imported": False, "dependency": _DEPENDENCY},
-        expected=_DEPENDENCY,
-        source="static_python_source",
+        observed={"missing_artifacts": list(missing)},
+        expected={"missing_artifacts": []},
+        source="declared_artifact_table",
     )
 
 
@@ -496,9 +395,7 @@ def _process_projection_check(target: Path) -> DiagnosticCheck:
                 "registry_process_key": registry_key,
                 "registry_exit_code": completed.returncode,
                 "registry_stderr": completed.stderr.strip(),
-                "next_action": (
-                    "Publish a callable setup probe_ref and activate the provider that owns it."
-                ),
+                "next_action": ("Publish a callable setup probe_ref and activate the provider that owns it."),
             },
             expected={
                 "declared_probe_ref": declared,
@@ -526,12 +423,7 @@ def _process_projection_check(target: Path) -> DiagnosticCheck:
     return DiagnosticCheck(
         check_id=projection.check_id,
         status=projection.status,
-        summary=(
-            "The target's declared setup process resolves and its invocation schema "
-            "accepts the release-owned public-input projection."
-            if projection.status is DiagnosticStatus.VERIFIED
-            else projection.summary
-        ),
+        summary=("The target's declared setup process resolves and its invocation schema accepts the release-owned public-input projection." if projection.status is DiagnosticStatus.VERIFIED else projection.summary),
         reason_code=projection.reason_code,
         repair_code=projection.repair_code,
         observed={
@@ -539,11 +431,7 @@ def _process_projection_check(target: Path) -> DiagnosticCheck:
             "registry_process_key": registry_key,
             "registry_exit_code": completed.returncode,
             "projection": projection.observed,
-            "next_action": (
-                None
-                if projection.status is DiagnosticStatus.VERIFIED
-                else "Align the declared probe's invocation schema with released Manager inputs."
-            ),
+            "next_action": (None if projection.status is DiagnosticStatus.VERIFIED else "Align the declared probe's invocation schema with released Manager inputs."),
         },
         expected={
             "registry_exit_code": 0,
@@ -588,10 +476,7 @@ def _validated_probe_executable(target: Path, executable: PurePosixPath) -> Path
         resolved_path = path.resolve(strict=True)
     except OSError:
         return None
-    parents = tuple(
-        target.joinpath(*executable.parts[:index])
-        for index in range(1, len(executable.parts))
-    )
+    parents = tuple(target.joinpath(*executable.parts[:index]) for index in range(1, len(executable.parts)))
     if not _probe_target_identity_valid(target):
         return None
     if not _probe_path_identity_valid(
@@ -615,13 +500,7 @@ def _probe_path_identity_valid(
     resolved_target: Path,
     resolved_path: Path,
 ) -> bool:
-    return (
-        path.is_file()
-        and not path.is_symlink()
-        and not any(parent.is_symlink() for parent in parents)
-        and resolved_path.is_relative_to(resolved_target)
-        and os.access(path, os.X_OK)
-    )
+    return path.is_file() and not path.is_symlink() and not any(parent.is_symlink() for parent in parents) and resolved_path.is_relative_to(resolved_target) and os.access(path, os.X_OK)
 
 
 def _registry_process_key(declared_probe_ref: str) -> str:

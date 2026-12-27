@@ -1,0 +1,2 @@
+# A refused kickstart (EPERM) passes only over our own running router service; launchctl is a fake. Offline.
+plugins/macos_self_deployment_plugin/tests/blue_green_router/install_router_kickstart_smoke.py

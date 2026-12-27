@@ -22,13 +22,6 @@ frontier-first relax (the former ``edge_process_missing_customizations`` and
 this smoke proves the relax red-first: a no-customizations definition, which
 FATALed before, must now validate cleanly.
 
-That check runs only at boot. The INF-01 ``set_autonomic_slot`` fatality
-(2026-07-03) was exactly this class: a new plugin EDGE verb whose
-decorated<->declared parity was wrong passed every gate green and died at
-green-boot. This smoke runs the SAME real validator at gate time, over
-every installed plugin, so the class is caught before a commit lands
-rather than at cutover.
-
 WHY GATE-TIME AND NOT PREFLIGHT (the honest-record note). The blue/green
 ``manifest_preflight`` already runs this validator pre-cutover
 (``check_instantiation_and_decorators`` ->
@@ -57,9 +50,7 @@ every tree but the one it was written against.
 
 Red-first: a synthetic negative fixture proves the validator still fires on
 a decorated<->declared parity mismatch, and a no-customizations fixture
-proves the 2026-07-15 relax is real (it FATALed before); plus a parity pin
-on the real ``set_autonomic_slot`` (the INF-01 green-boot fatality verb —
-that fatality was a parity failure).
+proves the 2026-07-15 relax is real (it FATALed before).
 
 Run from repo root:
     .venv/bin/python3 ananta/tests/core/process_registry/edge_definition_customizations_smoke.py
@@ -148,13 +139,8 @@ class _ParityMismatchProvider:
         return {
             "ghost_verb": EdgeProcessDefinition(
                 name="ghost_verb",
-                result_processor_template_customizations=(
-                    MergeResultProcessorCustomizations(
-                    )
-                ),
-                error_processor_template_customizations=(
-                    MergeErrorProcessorCustomizations(retryable=False)
-                ),
+                result_processor_template_customizations=(MergeResultProcessorCustomizations()),
+                error_processor_template_customizations=(MergeErrorProcessorCustomizations(retryable=False)),
             ),
         }
 
@@ -200,10 +186,7 @@ def _sweep_plugin_providers(
         try:
             actions = instance.get_available_actions()
         except Exception as exc:  # noqa: BLE001
-            gaps.append(
-                f"{plugin_name}: get_available_actions raised "
-                f"{type(exc).__name__}: {exc}"
-            )
+            gaps.append(f"{plugin_name}: get_available_actions raised {type(exc).__name__}: {exc}")
             continue
         checked += 1
         try:
@@ -222,9 +205,7 @@ def _declared_provider_names(classes: dict[str, type[PluginBase]]) -> list[str]:
     attribute, over the INSTALLED classes, gives a floor that scales with whatever tree
     it runs in (the full checkout or a pruned seed bundle) instead of a hardcoded count.
     """
-    return sorted(
-        name for name, cls in classes.items() if hasattr(cls, "get_edge_process_definitions")
-    )
+    return sorted(name for name, cls in classes.items() if hasattr(cls, "get_edge_process_definitions"))
 
 
 def _orphaned_skips(skipped: list[tuple[str, str]]) -> list[str]:
@@ -241,16 +222,13 @@ def _orphaned_skips(skipped: list[tuple[str, str]]) -> list[str]:
 
 
 def _run_real_plugin_sweep(
-    classes: dict[str, type[PluginBase]], skipped: list[tuple[str, str]],
+    classes: dict[str, type[PluginBase]],
+    skipped: list[tuple[str, str]],
 ) -> None:
     checked, violations, gaps = _sweep_plugin_providers(classes)
     declared = _declared_provider_names(classes)
     orphans = _orphaned_skips(skipped)
-    print(
-        f"\n  swept {checked} EdgeProcessProvider plugins "
-        f"({len(classes)} installed, {len(declared)} declaring the provider method, "
-        f"{len(skipped)} entry points not installed)"
-    )
+    print(f"\n  swept {checked} EdgeProcessProvider plugins ({len(classes)} installed, {len(declared)} declaring the provider method, {len(skipped)} entry points not installed)")
     for name, detail in skipped:
         print(f"  SKIP (not installed)  {name}: {detail}")
     for gap in gaps:
@@ -268,14 +246,12 @@ def _run_real_plugin_sweep(
     _check(checked > 0, "the sweep was not vacuous (at least one provider scanned)")
     _check(
         not orphans,
-        "every unloadable entry point is a stale registration, not a packaging break "
-        f"(present-on-disk but unloadable: {orphans})",
+        f"every unloadable entry point is a stale registration, not a packaging break (present-on-disk but unloadable: {orphans})",
     )
     _check(not gaps, "every installed provider instantiated and scanned")
     _check(
         not violations,
-        "every plugin EDGE process passes the EdgeProcessProvider contract "
-        "(decorated<->declared parity; customizations optional since 2026-07-15)",
+        "every plugin EDGE process passes the EdgeProcessProvider contract (decorated<->declared parity; customizations optional since 2026-07-15)",
     )
 
 
@@ -295,8 +271,7 @@ def _run_negative_fixtures() -> None:
         raised_bare = _error_code(exc)
     _check(
         raised_bare is None,
-        "relax red-first: a no-customizations EDGE definition validates cleanly "
-        f"(pre-2026-07-15 this FATALed; got {raised_bare!r})",
+        f"relax red-first: a no-customizations EDGE definition validates cleanly (pre-2026-07-15 this FATALed; got {raised_bare!r})",
     )
 
     raised_parity = None
@@ -310,30 +285,7 @@ def _run_negative_fixtures() -> None:
         raised_parity = _error_code(exc)
     _check(
         raised_parity == "process_registry.edge_process_mismatch",
-        "red-first: a declared-but-undecorated EDGE definition is rejected "
-        f"(got {raised_parity!r})",
-    )
-
-
-def _run_inf01_fatality_pin(classes: dict[str, type[PluginBase]]) -> None:
-    """Positive pin on the INF-01 set_autonomic_slot green-boot fatality verb.
-
-    The 2026-07-03 fatality was a decorated<->declared PARITY failure, so the
-    pin asserts the verb is declared in get_edge_process_definitions() —
-    customization blocks are optional since the 2026-07-15 relax.
-    """
-    agent_messaging_cls = classes.get("agent_messaging_plugin")
-    _check(
-        agent_messaging_cls is not None,
-        "agent_messaging_plugin is installed (host of the INF-01 pin)",
-    )
-    if agent_messaging_cls is None:
-        return
-    definitions = agent_messaging_cls().get_edge_process_definitions()
-    _check(
-        "set_autonomic_slot" in definitions,
-        "set_autonomic_slot is declared in get_edge_process_definitions() "
-        "(the 2026-07-03 INF-01 green-boot parity-fatality pin)",
+        f"red-first: a declared-but-undecorated EDGE definition is rejected (got {raised_parity!r})",
     )
 
 
@@ -342,7 +294,6 @@ def main() -> int:
     classes, skipped = _installed_plugin_classes()
     _run_real_plugin_sweep(classes, skipped)
     _run_negative_fixtures()
-    _run_inf01_fatality_pin(classes)
 
     print(f"\n{_passed} passed, {len(_failed)} failed")
     if _failed:

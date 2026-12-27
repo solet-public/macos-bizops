@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Launch admission, truthful stage failures, restart ownership, and shutdown."""
+"""Launch admission, truthful stage failures, and shutdown."""
 
 from __future__ import annotations
 
@@ -17,15 +17,11 @@ for path in (ROOT / "ananta/src", ROOT / "plugins/agent_messaging_plugin/src", R
 
 from async_job_fixture_support import JobState  # noqa: E402
 from session_launch_fixture_support import (  # noqa: E402
-    blocked_restart_owner,
     dispatch,
     effect_patch,
     finish_fixture,
-    owned_restart_request_failure,
+    parameters,
     plugin_fixture,
-    restart_busy_handoff,
-    restart_request_failure,
-    terminal_statuses,
 )
 from session_launch_owner_probe_support import (  # noqa: E402
     _error_code,
@@ -36,7 +32,6 @@ from session_launch_owner_probe_support import (  # noqa: E402
     own_start_token_read_once,
 )
 
-from agent_messaging_plugin.session_launch_jobs import run_reserved_restart  # noqa: E402
 from agent_messaging_plugin.session_launch_store import release_launch, reserve_launch  # noqa: E402
 
 
@@ -88,99 +83,6 @@ def request_and_outcome_failure() -> None:
     finish_fixture(plugin)
     finish_fixture(other)
     print("PASS request_failure_releases, terminal_failure_retains_owner_across_restart_and_colors")
-
-
-def restart_and_delivery_failure() -> None:
-    state = JobState()
-    plugin = plugin_fixture(state)
-    manager = plugin._try_acquire_async_job_manager()
-    receipt = manager.create_job("agent_messaging_plugin", "restart_session", {"notes": "fixture restart"})
-    job_id = receipt["data"]["job_id"]
-    calls: list[str] = []
-
-    def restart(_request: dict[str, object]) -> dict[str, object]:
-        assert state.rows["session_launch_reservation"][0]["job_id"] == job_id
-        busy = dispatch("spawn_session", plugin)
-        assert busy["error"]["code"] == "launch_busy"
-        run_reserved_restart(manager, cast(Any, state), job_id, lambda _request: calls.append("duplicate") or {})
-        assert manager.get_job(job_id)["data"]["job"]["status"] == "processing"
-        calls.append("restart")
-        return {"new_agent_instance_id": "agi-restarted"}
-
-    run_reserved_restart(manager, cast(Any, state), job_id, restart)
-    run_reserved_restart(manager, cast(Any, state), job_id, lambda _request: calls.append("stale duplicate") or {})
-    assert calls == ["restart"] and len(state.rows["job"]) == 1
-    assert state.rows["session_launch_reservation"] == []
-    reserve_launch(cast(Any, state), "existing-owner", "existing-job")
-    second = manager.create_job("agent_messaging_plugin", "restart_session", {"notes": "busy restart"})["data"]["job_id"]
-    before = deepcopy(state.rows)
-    run_reserved_restart(manager, cast(Any, state), second, restart)
-    assert calls == ["restart"] and state.rows == before
-    release_launch(cast(Any, state), "existing-owner", os.getpid())
-    with effect_patch("spawn_session", plugin, lambda *_args, **_kwargs: {"agent_instance_id": "agi-final"}), patch.object(manager, "_route_completion_to_role", side_effect=RuntimeError("push failed")):
-        plugin._try_acquire_async_job_manager = lambda: manager
-        receipt = dispatch("spawn_session", plugin)
-        plugin._launch_jobs.future.result(timeout=5)
-    assert manager.get_job(receipt["data"]["job_id"])["data"]["job"]["status"] == "completed"
-    assert state.rows["session_launch_reservation"] == []
-    plugin._launch_jobs.stop()
-    assert dispatch("spawn_session", plugin)["action_status"] != "completed"
-    finish_fixture(plugin)
-    print("PASS restart_uses_existing_job, restart_busy_keeps_job_untouched, delivery_failure_releases_committed_owner, stopped_admission")
-
-
-def duplicate_restart_request_failure(failure: str) -> None:
-    """Drive both colors through the real entry point, keeping the owner active."""
-    state = JobState()
-    owner, duplicate = plugin_fixture(state), plugin_fixture(state)
-    manager = owner._try_acquire_async_job_manager()
-    duplicate_manager = duplicate._try_acquire_async_job_manager()
-    request: dict[str, object] = {"notes": "two-color restart request fixture"}
-    job_id = manager.create_job("agent_messaging_plugin", "restart_session", request)["data"]["job_id"]
-    stale_selection = deepcopy(state.rows["job"][0])
-    result: dict[str, object] = {"new_agent_instance_id": "agi-rightful-restart", "role_name": "Fixture-Worker"}
-    with blocked_restart_owner(owner, manager, state, stale_selection, request, result) as effects, patch.object(duplicate, "_run_restart_session_operation", side_effect=AssertionError("duplicate_restart_effect")):
-        try:
-            before = deepcopy(state.rows)
-            with (
-                patch.object(duplicate_manager, "get_job_payload", side_effect=lambda *_args: restart_request_failure(failure)) as request_read,
-                patch.object(duplicate_manager, "update_job", wraps=duplicate_manager.update_job) as job_write,
-                patch.object(state, "delete_records", wraps=state.delete_records) as reservation_release,
-            ):
-                duplicate._process_choreography_job(stale_selection, duplicate_manager, state)
-                check = "request_read_failure" if failure == "transient" else f"{failure}_request"
-                assert state.rows["job"][0]["status"] == "processing", f"duplicate_restart_{check}_must_not_terminalize_active_owner"
-                assert state.rows == before, f"duplicate_restart_{failure}_preserves_owner_payload_and_reservation"
-                request_read.assert_not_called()
-                job_write.assert_not_called()
-                reservation_release.assert_not_called()
-        finally:
-            finish_fixture(duplicate)
-    assert effects == ["rightful"] and len(state.rows["job"]) == 1
-    assert manager.get_job(job_id)["data"]["job"]["status"] == "completed"
-    assert manager.get_job_payload(job_id, "result")["data"]["payload"] == result
-    assert state.rows["session_launch_reservation"] == []
-    assert terminal_statuses(state) == ["completed"]
-    before = deepcopy(state.rows)
-    with patch.object(duplicate_manager, "get_job_payload", side_effect=lambda *_args: restart_request_failure(failure)) as request_read, patch.object(duplicate_manager, "update_job", wraps=duplicate_manager.update_job) as job_write:
-        duplicate._process_choreography_job(stale_selection, duplicate_manager, state)
-        request_read.assert_not_called()
-        job_write.assert_not_called()
-    assert state.rows == before and effects == ["rightful"]
-    print(f"PASS duplicate_restart_{failure}_preserves_active_owner_and_exactly_one_completion")
-
-
-def restart_busy_handoff_preserves_new_owner() -> None:
-    observed = restart_busy_handoff()
-    assert observed["status_after_rejection"] == "processing", "stale_launch_busy_outcome_must_not_terminalize_new_restart_owner"
-    assert observed["owner_unchanged"], "rejected_restart_preserves_job_payload_and_reservation"
-    assert observed["losing_writes_and_releases"] == (0, 0)
-    assert observed["effects"] == ["rightful"]
-    completed = {"status": "completed", "outcomes": ["completed"], "result": observed["expected_result"]}
-    assert observed["final"] == completed
-    assert observed["releases"] == [completed], "restart_commits_once_before_owner_release"
-    assert observed["reservations"] == []
-    print("PASS stale_launch_busy_outcome_must_not_terminalize_new_restart_owner")
 
 
 def _exited_pid() -> int:
@@ -261,11 +163,23 @@ def release_refuses_reused_owner_pid() -> None:
     print("PASS release_refuses_reused_owner_pid")
 
 
+def unregistered_runtime_host_pair_refused_before_any_job() -> None:
+    """codex on the qualification host is a pair no driver serves: refused by name, with no job and no reservation."""
+    state = JobState()
+    plugin = plugin_fixture(state)
+    calls: list[str] = []
+    with effect_patch("spawn_session", plugin, lambda *_args, **_kwargs: calls.append("host") or {}):
+        refused = dispatch("spawn_session", plugin, {**parameters("spawn_session"), "agent_runtime": "codex"})
+    assert refused["action_status"] != "completed" and "host_mechanism_missing" in str(refused) and "codex" in str(refused), refused
+    assert calls == []
+    assert state.rows.get("job", []) == [] and state.rows.get("session_launch_reservation", []) == [], state.rows
+    print("PASS unregistered_runtime_host_pair_refused_before_any_job")
+
+
 def main() -> None:
+    unregistered_runtime_host_pair_refused_before_any_job()
     worker_admission_failure()
     request_and_outcome_failure()
-    restart_and_delivery_failure()
-    restart_busy_handoff_preserves_new_owner()
     orphan_owner_released_on_next_launch()
     terminal_owner_released_with_advisory()
     live_owner_still_refuses_launch()
@@ -274,9 +188,6 @@ def main() -> None:
     null_pid_terminal_owner_released()
     own_start_token_read_once()
     conflict_probes_owner_once()
-    for failure in ("transient", "malformed", "exception"):
-        duplicate_restart_request_failure(failure)
-        owned_restart_request_failure(failure)
 
 
 if __name__ == "__main__":

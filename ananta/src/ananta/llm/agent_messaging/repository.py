@@ -5,9 +5,8 @@ no service-resolution logic.  All of that lives in the service.
 
 All persistence goes through the state-management interface — reads via
 ``query_state`` / ``query_ordered``; writes via ``write_state`` /
-``update_state`` (incl. the ``status = ANY`` compare-and-set) /
-``increment_and_return`` (the atomic cursor allocator) plus the typed-txn ops
-inside ``state_service.transactional()`` for the multi-statement
+``update_state`` / ``increment_and_return`` (the atomic cursor allocator,
+incl. the ``status = ANY`` gate) plus the typed-txn ops inside ``state_service.transactional()`` for the multi-statement
 ``append_message``. No raw SQL strings remain (SQL-lockdown W1–W5 complete).
 """
 
@@ -72,17 +71,12 @@ class NewMessage:
 class ThreadStatusUpdate:
     """Optional thread-status mutation to bundle with a message append.
 
-    All fields are applied atomically with the cursor allocation and
-    message insert, so the post-mutation state is observable as soon as
-    the transaction commits.
+    It is applied atomically with the cursor allocation and message insert,
+    so the post-mutation state is observable as soon as the transaction
+    commits.
     """
 
     status: ThreadStatus | None = None
-    active_action_id: str | None = None
-    active_flow_id: str | None = None
-    backend_session_id: str | None = None
-    clear_active_action: bool = False
-    set_closed_at: bool = False
 
 
 def _peer_message_filters(
@@ -306,11 +300,11 @@ class AgentMessagingRepository:
         # query_ordered implicitly excludes is_deleted=1 (the raw SQL did not) —
         # a no-op today (core__agent_message has no soft-delete write path,
         # grep-confirmed), matching the R2 thread-read reconciliation. STILL a
-        # no-op after GAU-06 (2026-08-19) added the ONLY delete path this table
-        # has: rotation self-notice retention hard-deletes (soft_delete=False),
-        # so it removes rows outright rather than parking them behind the flag
+        # no-op with the delete paths this table has: rotation self-notice
+        # retention and delete_old_records both hard-delete (soft_delete=False),
+        # so they remove rows outright rather than parking them behind the flag
         # this filter would have to skip. See the table's own description in
-        # schema.py for the scope of that exception. The
+        # schema.py for what each may remove. The
         # migration smoke pins this exclusion so a future message-soft-delete
         # path can't silently drop peer-inbox rows undetected.
         filters = _peer_message_filters(silent_only, since_created_at)
@@ -458,88 +452,6 @@ class AgentMessagingRepository:
             )
         return fetched
 
-    def update_thread(
-        self,
-        thread_id: str,
-        update: ThreadStatusUpdate,
-    ) -> AgentThreadRow:
-        """Apply a status/active-action mutation; return the updated row."""
-        # W2 (SQL-lockdown): autocommit update_state off the shared dict-builder.
-        # An empty update (all-None) skips the write — the raw path's
-        # no-assignments early-return; the get_thread re-read is the existence
-        # gate (a 0-row update on a missing thread surfaces as not-found, exactly
-        # as the raw txn path did).
-        updates = self._build_thread_updates(update)
-        if updates:
-            _require_success(
-                self._state.update_state(
-                    _NAMESPACE,
-                    {"table": TABLE_AGENT_THREAD, "filters": {"id": thread_id}},
-                    updates,
-                ),
-                "update_thread",
-            )
-        fetched = self.get_thread(thread_id)
-        if fetched is None:
-            raise RepositoryError(
-                f"update_thread: thread {thread_id} not found",
-            )
-        return fetched
-
-    def conditional_update_thread(
-        self,
-        thread_id: str,
-        update: ThreadStatusUpdate,
-        *,
-        require_status_in: Sequence[ThreadStatus],
-    ) -> AgentThreadRow:
-        """Apply ``update`` only if the thread's current status is allowed.
-
-        W3 (SQL-lockdown): a single atomic ``update_state`` compare-and-set
-        fuses the status gate into the WHERE (``id`` AND ``status = ANY(allowed)``),
-        replacing the ``SELECT … FOR UPDATE`` + apply. The one statement is
-        atomic exactly where the lock-then-apply was, so a concurrent transition
-        (e.g. OPEN -> QUEUED) cannot slip between check and write — required for
-        ``close_thread`` to refuse closing a thread that raced into
-        QUEUED/RUNNING. A 0-row result means the precondition was unmet at CAS
-        time (status not allowed) OR the thread is gone: the conditional did NOT
-        apply either way, so we re-read only to raise the precise cause (a status
-        that flips back to allowed after the miss is irrelevant — it still did
-        not apply).
-        """
-        updates = self._build_thread_updates(update)
-        if not updates:
-            raise RepositoryError(
-                "conditional_update_thread requires a non-empty update",
-            )
-        affected = _rows_affected(
-            self._state.update_state(
-                _NAMESPACE,
-                {
-                    "table": TABLE_AGENT_THREAD,
-                    "filters": {
-                        "id": thread_id,
-                        "status": [str(s) for s in require_status_in],
-                    },
-                },
-                updates,
-            ),
-            "conditional_update_thread",
-        )
-        if affected == 0:
-            observed = self._current_status_or_none(thread_id)
-            if observed is None:
-                raise RepositoryError(f"thread {thread_id} not found")
-            raise RepositoryError(
-                f"thread {thread_id} precondition not met (status {observed.value!r}; required one of {[s.value for s in require_status_in]}); not applied",
-            )
-        fetched = self.get_thread(thread_id)
-        if fetched is None:
-            raise RepositoryError(
-                f"conditional_update_thread: thread {thread_id} not found",
-            )
-        return fetched
-
     # ------------------------------------------------------------------
     # Atomic cursor allocation + message append
     # ------------------------------------------------------------------
@@ -565,7 +477,7 @@ class AgentMessagingRepository:
         message_id = _new_id(ID_PREFIX_MESSAGE)
 
         with self._state.transactional() as txn:
-            cursor = self._allocate_cursor(txn, thread_id, require_status_in)
+            cursor = _allocate_cursor(txn, thread_id, require_status_in)
             self._insert_message(
                 txn,
                 message_id=message_id,
@@ -575,7 +487,7 @@ class AgentMessagingRepository:
                 created_at=now,
             )
             if update is not None:
-                thread_updates = self._build_thread_updates(update)
+                thread_updates = _build_thread_updates(update)
                 if thread_updates:
                     txn.update_state(
                         _NAMESPACE,
@@ -597,44 +509,6 @@ class AgentMessagingRepository:
             artifacts=message.artifacts,
             metadata=dict(message.metadata),
         )
-
-    def merge_message_metadata(
-        self,
-        message_id: str,
-        patch: dict[str, object],
-    ) -> None:
-        """Shallow-merge ``patch`` into ``core__agent_message.metadata``.
-
-        Used by ``execute_turn`` to stamp the assembled prompt onto
-        the originator message after assembly so it appears in
-        ``agent_messages`` output (workbench doc §13).  Postgres'
-        ``jsonb_set`` would lose any keys not in the patch; this
-        helper does the read-modify-write under a transaction so
-        existing keys (e.g. ``timeout_seconds``) are preserved.
-
-        W5 (SQL-lockdown): the typed-txn ops replace the raw SELECT/UPDATE — the
-        merged dict serializes to JSONB without a caller ``::jsonb`` cast. The
-        read is non-locking, matching the original (its ``fetch_one`` had no
-        ``FOR UPDATE``); the single transaction still makes the merge atomic.
-        """
-        if not patch:
-            return
-        with self._state.transactional() as txn:
-            rows = txn.query_state(
-                _NAMESPACE,
-                {"table": TABLE_AGENT_MESSAGE, "filters": {"id": message_id}},
-            )
-            if not rows:
-                raise RepositoryError(
-                    f"merge_message_metadata: message {message_id} not found",
-                )
-            current = _coerce_json_dict(rows[0].get("metadata"))
-            current.update(patch)
-            txn.update_state(
-                _NAMESPACE,
-                {"table": TABLE_AGENT_MESSAGE, "filters": {"id": message_id}},
-                {"metadata": current},
-            )
 
     # ------------------------------------------------------------------
     # Message reads
@@ -664,75 +538,9 @@ class AgentMessagingRepository:
         records = _records(result)
         return [_row_to_message(r) for r in records]
 
-    def recent_messages(
-        self,
-        thread_id: str,
-        *,
-        limit: int,
-    ) -> list[AgentMessageRow]:
-        """Return the last ``limit`` messages, newest-first.
-
-        Phase-0 migration (SQL-lockdown): uncapped ``query_state`` +
-        Python numeric sort (the ledger Gap-C sidestep), NOT
-        ``query_ordered`` — a caller requests ``limit=128`` and
-        ``query_ordered`` caps at 100, which would silently truncate.
-        cursor is per-thread-unique so the int-keyed DESC sort is
-        total + collation-free; is_deleted exclusion is a no-op.
-        See playbook §9(2).
-        """
-        result = self._state.query_state(
-            _NAMESPACE,
-            {"table": TABLE_AGENT_MESSAGE, "filters": {"thread_id": thread_id}},
-        )
-        records = _records(result)
-        records.sort(key=lambda r: int(cast(int, r["cursor"])), reverse=True)
-        return [_row_to_message(r) for r in records[: max(0, limit)]]
-
     # ------------------------------------------------------------------
     # Internals
     # ------------------------------------------------------------------
-
-    def _allocate_cursor(
-        self,
-        txn: StateTransaction,
-        thread_id: str,
-        require_status_in: Sequence[ThreadStatus] | None,
-    ) -> int:
-        """Atomically allocate the next cursor, fusing the optional status gate.
-
-        ``increment_and_return`` compiles to ``UPDATE … SET last_message_cursor =
-        last_message_cursor + 1 WHERE id = %s [AND status = ANY(%s)] RETURNING
-        last_message_cursor``, taking a row lock held to commit. The ``=ANY``
-        list filter folds ``require_status_in`` into the WHERE so the status
-        check + the increment + the lock are ONE atomic statement — replacing the
-        ``SELECT … FOR UPDATE`` + ``UPDATE … RETURNING`` pair. A 0-row match
-        (thread missing, or status not allowed when gated) makes
-        ``increment_and_return`` raise; we surface it as the ``RepositoryError``
-        callers expect. On a status miss the WHERE excludes the row, so no cursor
-        is consumed (no gap in the sequence). ``updated_at`` is trigger-maintained
-        (``increment_and_return`` does not touch it).
-        """
-        filters: dict[str, object] = {"id": thread_id}
-        if require_status_in is not None:
-            filters["status"] = [str(s) for s in require_status_in]
-        try:
-            return txn.increment_and_return(
-                _NAMESPACE,
-                {
-                    "table": TABLE_AGENT_THREAD,
-                    "filters": filters,
-                    "column": "last_message_cursor",
-                    "by": 1,
-                },
-            )
-        except RuntimeError as exc:
-            if require_status_in is None:
-                raise RepositoryError(
-                    f"append_message: thread {thread_id} not found",
-                ) from exc
-            raise RepositoryError(
-                f"append_message: thread {thread_id} not found or status not in {[s.value for s in require_status_in]}",
-            ) from exc
 
     def _insert_message(
         self,
@@ -756,7 +564,7 @@ class AgentMessagingRepository:
             _NAMESPACE,
             {
                 "table": TABLE_AGENT_MESSAGE,
-                "record": cast(StateServiceProtocol, self._state).prepare_record(
+                "record": cast(StateServiceProtocol, self._state).fields.prepare_record(
                     _NAMESPACE,
                     TABLE_AGENT_MESSAGE,
                     {
@@ -779,51 +587,60 @@ class AgentMessagingRepository:
             },
         )
 
-    def _current_status_or_none(self, thread_id: str) -> ThreadStatus | None:
-        """Read a thread's current status; ``None`` if the row is absent.
 
-        Used only to disambiguate a 0-row conditional CAS (status-not-allowed vs
-        not-found) for the error message — informational, so non-locking.
-        """
-        records = _records(
-            self._state.query_state(
-                _NAMESPACE,
-                {"table": TABLE_AGENT_THREAD, "filters": {"id": thread_id}},
-            ),
+def _allocate_cursor(
+    txn: StateTransaction,
+    thread_id: str,
+    require_status_in: Sequence[ThreadStatus] | None,
+) -> int:
+    """Atomically allocate the next cursor, fusing the optional status gate.
+
+    ``increment_and_return`` compiles to ``UPDATE … SET last_message_cursor =
+    last_message_cursor + 1 WHERE id = %s [AND status = ANY(%s)] RETURNING
+    last_message_cursor``, taking a row lock held to commit. The ``=ANY``
+    list filter folds ``require_status_in`` into the WHERE so the status
+    check + the increment + the lock are ONE atomic statement — replacing the
+    ``SELECT … FOR UPDATE`` + ``UPDATE … RETURNING`` pair. A 0-row match
+    (thread missing, or status not allowed when gated) makes
+    ``increment_and_return`` raise; we surface it as the ``RepositoryError``
+    callers expect. On a status miss the WHERE excludes the row, so no cursor
+    is consumed (no gap in the sequence). ``updated_at`` is trigger-maintained
+    (``increment_and_return`` does not touch it).
+    """
+    filters: dict[str, object] = {"id": thread_id}
+    if require_status_in is not None:
+        filters["status"] = [str(s) for s in require_status_in]
+    try:
+        return txn.increment_and_return(
+            _NAMESPACE,
+            {
+                "table": TABLE_AGENT_THREAD,
+                "filters": filters,
+                "column": "last_message_cursor",
+                "by": 1,
+            },
         )
-        if not records:
-            return None
-        return ThreadStatus(str(records[0]["status"]))
+    except RuntimeError as exc:
+        if require_status_in is None:
+            raise RepositoryError(
+                f"append_message: thread {thread_id} not found",
+            ) from exc
+        raise RepositoryError(
+            f"append_message: thread {thread_id} not found or status not in {[s.value for s in require_status_in]}",
+        ) from exc
 
-    def _build_thread_updates(
-        self,
-        update: ThreadStatusUpdate,
-    ) -> dict[str, object]:
-        """Project a ThreadStatusUpdate to an ``update_state`` column dict.
 
-        The single column-dict builder for thread mutations, shared by
-        ``update_thread`` (autocommit ``update_state``), ``conditional_update_thread``
-        (the ``status = ANY`` CAS), and ``append_message`` (typed-txn
-        ``update_state``). ``updated_at`` is deliberately absent — the
-        BEFORE-UPDATE trigger maintains it; ``closed_at`` is normalized to naive
-        UTC (the F1 write seam) because the autocommit value serializer keeps an
-        aware datetime's offset rather than normalizing it.
-        """
-        updates: dict[str, object] = {}
-        if update.status is not None:
-            updates["status"] = str(update.status)
-        if update.active_action_id is not None:
-            updates["active_action_id"] = update.active_action_id
-        if update.active_flow_id is not None:
-            updates["active_flow_id"] = update.active_flow_id
-        if update.backend_session_id is not None:
-            updates["backend_session_id"] = update.backend_session_id
-        if update.clear_active_action:
-            updates["active_action_id"] = None
-            updates["active_flow_id"] = None
-        if update.set_closed_at:
-            updates["closed_at"] = _naive_utc(self._clock())
-        return updates
+def _build_thread_updates(update: ThreadStatusUpdate) -> dict[str, object]:
+    """Project a ThreadStatusUpdate to an ``update_state`` column dict.
+
+    ``append_message`` applies it with a typed-txn ``update_state``.
+    ``updated_at`` is deliberately absent — the BEFORE-UPDATE trigger maintains
+    it.
+    """
+    updates: dict[str, object] = {}
+    if update.status is not None:
+        updates["status"] = str(update.status)
+    return updates
 
 
 # ---------------------------------------------------------------------------
@@ -848,39 +665,6 @@ def _require_success(action_result: object, op: str) -> dict[str, object]:
         )
     data = action_result.get("data")
     return data if isinstance(data, dict) else {}
-
-
-def _rows_affected(action_result: object, op: str) -> int:
-    """Rows-affected from a migrated ``update_state`` — the compare-and-set signal.
-
-    ``data.result.updated`` (NESTED under ``result``). RAISES on an absent /
-    non-int / bool value — a completed-but-empty envelope must NOT coerce to 0,
-    which would read a failed write as a legit CAS miss; a real int 0 IS a legit
-    miss (the precondition was unmet, as the conditional CAS relies on).
-    """
-    data = _require_success(action_result, op)
-    inner = data.get("result")
-    if not isinstance(inner, dict):
-        raise RepositoryError(
-            f"state-service {op}: result envelope missing 'result' dict",
-        )
-    updated = inner.get("updated")
-    if isinstance(updated, bool) or not isinstance(updated, int):
-        raise RepositoryError(
-            f"state-service {op}: 'updated' is not an int: {updated!r}",
-        )
-    return updated
-
-
-def _naive_utc(value: datetime) -> datetime:
-    """Normalize a (possibly tz-aware) datetime to naive UTC (the F1 write seam).
-
-    The autocommit value serializer ISO-formats a datetime KEEPING any offset; a
-    TIMESTAMP (no-tz) column then applies the session tz to that offset. Binding
-    naive UTC at the write boundary makes the stored wall-clock UTC regardless of
-    session tz (parallels the raw txn path's ``_strip_tz_from_params``).
-    """
-    return value.astimezone(UTC).replace(tzinfo=None)
 
 
 def _records(action_result: object) -> list[dict[str, object]]:

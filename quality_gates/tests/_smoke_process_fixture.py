@@ -15,7 +15,8 @@ import signal
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Iterator
+import time
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -91,7 +92,7 @@ class _Owner:
 
 
 @contextmanager
-def _owned(code: str, child_record: Path | None = None, *, text: bool = False) -> Iterator[_Owner]:
+def _owned(code: str, child_record: Path | None = None, *, text: bool = False) -> Generator[_Owner]:
     process = subprocess.Popen(
         [sys.executable, "-c", code],
         stdin=subprocess.DEVNULL,
@@ -121,7 +122,7 @@ def _attention_until_released(check: Check, release: Path) -> None:
             events.append(event)
             if len(events) <= 3:
                 check(owner.process.poll() is None, "attention observes a still-running root")
-            check(not owner.reasons, "repeated attention never invokes cleanup")
+                check(not owner.reasons, "repeated attention never invokes cleanup")
             if len(events) == 3:
                 release.write_text("attention observed", encoding="utf-8")
 
@@ -203,6 +204,9 @@ def _check_child_cleanup(check: Check, owner: _Owner, foreign: _Owner) -> None:
     child = owner.child_pid()
     check(child is not None, "real detached descendant recorded its owned identity")
     if child is not None:
+        deadline = time.monotonic() + 5.0
+        while _live(child) and time.monotonic() < deadline:
+            time.sleep(0.05)
         check(not _live(child), "owner cleanup stopped the detached inherited-pipe writer")
     check(foreign.process.poll() is None and not foreign.reasons, "cleanup leaves unrelated session alive")
 

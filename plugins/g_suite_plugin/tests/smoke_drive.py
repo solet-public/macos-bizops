@@ -16,7 +16,7 @@ Exercises:
   8. upload_file — both/neither of blob_key+path raises ValueError
   9. create_folder — folder mime type + optional parent passthrough
   10. share_file — permission body shape; invalid role rejected
-  11. export_media_to_blob / resolve_export_mime — shared helper contract
+  11. save_export / resolve_export_mime — shared helper contract
 
 Run:
     SOLET_NAME=<name> .venv/bin/python3 plugins/g_suite_plugin/tests/smoke_drive.py
@@ -33,17 +33,19 @@ from unittest.mock import MagicMock
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "plugins" / "g_suite_plugin" / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from g_suite_plugin.drive_actions import (  # noqa: E402
     create_folder,
     download_file,
-    export_media_to_blob,
     list_files,
     resolve_export_mime,
+    save_export,
     share_file,
     upload_file,
 )
 from g_suite_plugin.gmail_actions import OutgoingAttachment  # noqa: E402
+from gsuite_fakes import blob_saver  # noqa: E402
 
 _passed = 0
 _failed: list[str] = []
@@ -76,10 +78,8 @@ def test_list_files_shape() -> None:
     drive = _fake_drive(
         list_value={
             "files": [
-                {"id": "f1", "name": "a.pdf", "mimeType": "application/pdf",
-                 "modifiedTime": "2026-07-01T00:00:00Z", "size": "1024"},
-                {"id": "f2", "name": "b.png", "mimeType": "image/png",
-                 "modifiedTime": "2026-07-02T00:00:00Z", "size": None},
+                {"id": "f1", "name": "a.pdf", "mimeType": "application/pdf", "modifiedTime": "2026-07-01T00:00:00Z", "size": "1024"},
+                {"id": "f2", "name": "b.png", "mimeType": "image/png", "modifiedTime": "2026-07-02T00:00:00Z", "size": None},
             ]
         }
     )
@@ -167,7 +167,7 @@ def test_download_writes_blob() -> None:
         captured["mime"] = mime_type
         return "bl-download-1"
 
-    result = download_file(drive, {"id": "f1"}, writer)
+    result = download_file(drive, {"id": "f1"}, writer, blob_saver)
     _assert("returns file_blob_key", result["file_blob_key"] == "bl-download-1")
     _assert("returns name", result["name"] == "report.pdf")
     _assert("blob writer got the bytes", captured.get("content") == b"%PDF-1.7 bytes")
@@ -175,12 +175,10 @@ def test_download_writes_blob() -> None:
 
 
 def test_download_rejects_native_doc() -> None:
-    drive = _fake_drive(
-        get_value={"name": "Plan", "mimeType": "application/vnd.google-apps.document"}
-    )
+    drive = _fake_drive(get_value={"name": "Plan", "mimeType": "application/vnd.google-apps.document"})
     raised = ""
     try:
-        download_file(drive, {"id": "g1"}, _unused_writer)
+        download_file(drive, {"id": "g1"}, _unused_writer, blob_saver)
     except ValueError as exc:
         raised = str(exc)
     _assert("native doc rejected", "export verb" in raised)
@@ -191,7 +189,7 @@ def test_download_requires_id() -> None:
     drive = _fake_drive()
     raised = False
     try:
-        download_file(drive, {}, _unused_writer)
+        download_file(drive, {}, _unused_writer, blob_saver)
     except ValueError:
         raised = True
     _assert("missing id raises ValueError", raised)
@@ -287,7 +285,7 @@ def test_share_file_rejects_invalid_role() -> None:
     _assert("permissions.create not called for invalid role", not drive.permissions.return_value.create.called)
 
 
-def test_export_media_to_blob() -> None:
+def test_save_export() -> None:
     drive = MagicMock()
     drive.files.return_value.export_media.return_value.execute.return_value = b"exported bytes"
     captured: dict[str, Any] = {}
@@ -297,19 +295,19 @@ def test_export_media_to_blob() -> None:
         captured["filename"] = filename
         return "bl-export-1"
 
-    blob_key = export_media_to_blob(drive, "doc1", "application/pdf", "doc1.pdf", writer)
-    _assert("returns blob key", blob_key == "bl-export-1")
+    result = save_export(drive, {}, ("doc1", "application/pdf", "doc1.pdf"), "docs_export", "doc_blob_key", writer, blob_saver)
+    _assert("returns blob key", result["doc_blob_key"] == "bl-export-1")
     _assert("writer received export bytes", captured.get("content") == b"exported bytes")
     kwargs = drive.files.return_value.export_media.call_args.kwargs
     _assert("mimeType passed to export_media", kwargs.get("mimeType") == "application/pdf")
 
 
-def test_export_media_to_blob_rejects_non_bytes() -> None:
+def test_save_export_rejects_non_bytes() -> None:
     drive = MagicMock()
     drive.files.return_value.export_media.return_value.execute.return_value = "oops"
     raised = False
     try:
-        export_media_to_blob(drive, "doc1", "application/pdf", "doc1.pdf", _unused_writer)
+        save_export(drive, {}, ("doc1", "application/pdf", "doc1.pdf"), "docs_export", "doc_blob_key", _unused_writer, blob_saver)
     except ValueError:
         raised = True
     _assert("non-bytes export raises ValueError", raised)
@@ -403,8 +401,8 @@ def main() -> int:
     test_create_folder_requires_name()
     test_share_file()
     test_share_file_rejects_invalid_role()
-    test_export_media_to_blob()
-    test_export_media_to_blob_rejects_non_bytes()
+    test_save_export()
+    test_save_export_rejects_non_bytes()
     test_resolve_export_mime()
     test_store_blob_resolves_service_at_point_of_use()
     test_store_blob_unavailable_error_is_self_describing()

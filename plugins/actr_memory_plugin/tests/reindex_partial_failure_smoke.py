@@ -28,9 +28,12 @@ ROOT = Path(__file__).resolve().parents[3]
 for source in ("ananta/src", "plugins/actr_memory_plugin/src"):
     sys.path.insert(0, str(ROOT / source))
 
-from actr_memory_plugin import backend  # noqa: E402
+from actr_memory_plugin import records, transfer, vector_upkeep  # noqa: E402
+from actr_memory_plugin.backend import ACTRMemoryBackend  # noqa: E402
+from actr_memory_plugin.embedder import MemoryEmbedder  # noqa: E402
 from ananta.error_handling import FrameworkError  # noqa: E402
 from ananta.interfaces.embedding_service_interface import TokenBudget  # noqa: E402
+from ananta.services.memory_service.schema import NAMESPACE  # noqa: E402
 
 BUDGET_WORDS = 40
 DIMENSION = 256
@@ -41,19 +44,16 @@ OK = "completed"
 
 
 class ReindexTests(unittest.TestCase):
-    def make_backend(self) -> backend.ACTRMemoryBackend:
-        service = backend.ACTRMemoryBackend.__new__(backend.ACTRMemoryBackend)
-        service.actr_enabled = True
-        service.embedding_service = Mock()
-        service.embedding_service.input_token_budget.return_value = TokenBudget(2048, len)
-        service.vector_service = Mock()
-        return service
+    def make_backend(self) -> vector_upkeep.VectorUpkeep:
+        embedding_service = Mock()
+        embedding_service.input_token_budget.return_value = TokenBudget(2048, len)
+        return vector_upkeep.VectorUpkeep(None, Mock(), True, MemoryEmbedder(embedding_service))
 
     def test_oversize_memory_is_indexed_in_budgeted_segments_without_truncation(self) -> None:
         service = self.make_backend()
         text = "x" * 3074
         rows = [{"id": "large", "content": text}, {"id": "fit", "content": "fits"}]
-        with patch.object(service, "_find_orphaned_memories", return_value=rows), patch.object(service, "_generate_embedding", return_value=[1.0]) as generate, patch.object(service, "_replace_memory_vectors") as replace:
+        with patch.object(service, "_find_orphaned_memories", return_value=rows), patch.object(MemoryEmbedder, "generate_embedding", return_value=[1.0]) as generate, patch.object(service, "_replace_memory_vectors") as replace:
             result = service.reindex_orphaned_vectors()
         self.assertEqual(result["data"], {"reindex_count": 2, "failed_records": []})
         sent = [call.args[0] for call in generate.call_args_list]
@@ -73,9 +73,9 @@ class ReindexTests(unittest.TestCase):
                 error = RuntimeError("injected " + stage)
                 with (
                     patch.object(service, "_find_orphaned_memories", return_value=rows),
-                    patch.object(service, "_generate_embedding", side_effect=[error, [1.0]] if stage == "generate" else [[1.0], [1.0]]),
+                    patch.object(MemoryEmbedder, "generate_embedding", side_effect=[error, [1.0]] if stage == "generate" else [[1.0], [1.0]]),
                     patch.object(service, "_replace_memory_vectors", side_effect=[error, None] if stage == "store" else None),
-                    self.assertLogs(backend.logger, level="ERROR"),
+                    self.assertLogs(vector_upkeep.logger, level="ERROR"),
                 ):
                     data = service.reindex_orphaned_vectors()["data"]
                 self.assertEqual(data["reindex_count"], 1)
@@ -86,8 +86,8 @@ class ReindexTests(unittest.TestCase):
         service = self.make_backend()
         with (
             patch.object(service, "_find_orphaned_memories", return_value=[{"id": "bad", "content": "bad"}]) as find,
-            patch.object(service, "_generate_embedding", side_effect=RuntimeError("injected")),
-            self.assertLogs(backend.logger, level="ERROR"),
+            patch.object(MemoryEmbedder, "generate_embedding", side_effect=RuntimeError("injected")),
+            self.assertLogs(vector_upkeep.logger, level="ERROR"),
             self.assertRaises(FrameworkError),
         ):
             service._rebuild_all_vectors()
@@ -95,7 +95,7 @@ class ReindexTests(unittest.TestCase):
 
     def test_success_keeps_count_and_empty_reports(self) -> None:
         service = self.make_backend()
-        with patch.object(service, "_find_orphaned_memories", return_value=[{"id": "fit", "content": "fits"}]), patch.object(service, "_generate_embedding", return_value=[1.0]), patch.object(service, "_replace_memory_vectors"):
+        with patch.object(service, "_find_orphaned_memories", return_value=[{"id": "fit", "content": "fits"}]), patch.object(MemoryEmbedder, "generate_embedding", return_value=[1.0]), patch.object(service, "_replace_memory_vectors"):
             self.assertEqual(
                 service.reindex_orphaned_vectors()["data"],
                 {
@@ -183,26 +183,23 @@ class SegmentationTests(unittest.TestCase):
         self.memories: dict[str, dict[str, Any]] = {}
         self.embedder = FakeEmbedder()
         self.vectors = FakeVectors()
-        service = backend.ACTRMemoryBackend.__new__(backend.ACTRMemoryBackend)
-        service.actr_enabled = True
-        service.embedding_service = self.embedder
-        service.vector_service = self.vectors
-        service.state_service = Mock()
-        service.state_service.read_state.side_effect = self.read_candidate_memories
-        self.service = service
+        state_service = Mock()
+        state_service.read_state.side_effect = self.read_candidate_memories
+        self.service = ACTRMemoryBackend(state_service, self.vectors, self.embedder)
         patches = (
-            patch.object(backend, "get_all_memories", side_effect=lambda *_a, **_k: list(self.memories.values())),
-            patch.object(backend, "get_memory", side_effect=lambda _state, memory_id: self.memories.get(memory_id)),
-            patch.object(backend, "save_memory", side_effect=lambda _state, memory: memory["id"]),
-            patch.object(backend, "delete_memory_records", side_effect=lambda _state, ids: len(ids)),
-            patch.object(backend, "find_memories_by_tag", side_effect=lambda _state, _tag: list(self.memories.values())),
+            patch.object(vector_upkeep, "get_all_memories", side_effect=lambda *_a, **_k: list(self.memories.values())),
+            patch.object(records, "get_memory", side_effect=lambda _state, memory_id: self.memories.get(memory_id)),
+            patch.object(records, "save_memory", side_effect=lambda _state, memory: memory["id"]),
+            patch.object(transfer, "save_memory", side_effect=lambda _state, memory: memory["id"]),
+            patch.object(records, "delete_memory_records", side_effect=lambda _state, ids: len(ids)),
+            patch.object(records, "find_memories_by_tag", side_effect=lambda _state, _tag, *, status: list(self.memories.values())),
         )
         for each in patches:
             each.start()
             self.addCleanup(each.stop)
 
     def read_candidate_memories(self, namespace: str, query: dict[str, Any]) -> dict[str, Any]:
-        self.assertEqual(namespace, backend.NAMESPACE)
+        self.assertEqual(namespace, NAMESPACE)
         self.assertEqual(query["table"], "memory")
         ids = query["filters"]["id"]
         self.assertIsInstance(ids, list)
@@ -214,7 +211,7 @@ class SegmentationTests(unittest.TestCase):
         self.memories[memory_id] = _memory(memory_id, content)
 
     def reindex(self) -> dict[str, Any]:
-        data: dict[str, Any] = self.service.reindex_orphaned_vectors()["data"]
+        data: dict[str, Any] = self.service.vector_upkeep.reindex_orphaned_vectors()["data"]
         return data
 
     def seed_segments(self, memory_id: str, count: int) -> None:
@@ -244,8 +241,8 @@ class SegmentationTests(unittest.TestCase):
         self.add("mem-short", SHORT_TEXT)
         self.reindex()
         embedded = len(self.embedder.inputs)
-        self.assertEqual(self.service._find_orphaned_memories(), [])
-        self.assertEqual(self.service.reindex_orphaned_vectors()["data"]["message"], "No orphaned memories")
+        self.assertEqual(self.service.vector_upkeep._find_orphaned_memories(), [])
+        self.assertEqual(self.service.vector_upkeep.reindex_orphaned_vectors()["data"]["message"], "No orphaned memories")
         self.assertEqual(len(self.embedder.inputs), embedded)
 
     def test_a_memory_missing_any_one_segment_is_reported_and_repaired(self) -> None:
@@ -254,30 +251,30 @@ class SegmentationTests(unittest.TestCase):
         for lost in ("mem-big:2", "mem-big:3", "mem-big"):
             with self.subTest(lost=lost):
                 del self.vectors.rows[lost]
-                self.assertEqual([row["id"] for row in self.service._find_orphaned_memories()], ["mem-big"])
+                self.assertEqual([row["id"] for row in self.service.vector_upkeep._find_orphaned_memories()], ["mem-big"])
                 data = self.reindex()
                 self.assertEqual(data["failed_records"], [])
                 self.assertEqual(self.vectors.ids(), ["mem-big", "mem-big:1", "mem-big:2", "mem-big:3"])
-                self.assertEqual(self.service._find_orphaned_memories(), [])
+                self.assertEqual(self.service.vector_upkeep._find_orphaned_memories(), [])
 
     def test_search_by_tail_text_returns_the_memory_once(self) -> None:
         self.add("mem-big", BIG_TEXT)
         self.add("mem-short", SHORT_TEXT)
         self.reindex()
-        tail = [m["id"] for m in self.service.recall("w125 w126 w127", top_k=5, score_by_similarity=True)["memories"]]
+        tail = [m["id"] for m in self.service.recall.recall("w125 w126 w127", top_k=5, score_by_similarity=True)["memories"]]
         self.assertEqual(tail[0], "mem-big", "text from the tail finds the memory first")
         self.assertEqual(tail.count("mem-big"), 1)
-        shared = [m["id"] for m in self.service.recall("common", top_k=5, score_by_similarity=True)["memories"]]
+        shared = [m["id"] for m in self.service.recall.recall("common", top_k=5, score_by_similarity=True)["memories"]]
         segment_hits = [hit for hit in self.vectors.last_hits if hit == "mem-big" or hit.startswith("mem-big:")]
         self.assertGreater(len(segment_hits), 1, "the query matched several segments of the same memory")
         self.assertEqual(shared.count("mem-big"), 1, "several segment hits come back as one result")
 
     def test_every_delete_path_removes_every_segment_and_only_that_memorys(self) -> None:
         for name, call in (
-            ("forget", lambda: self.service.forget("mem-big")),
-            ("delete_memory", lambda: self.service.delete_memory("mem-big")),
-            ("delete_memories_by_ids", lambda: self.service.delete_memories_by_ids(["mem-big"])),
-            ("delete_memories_by_tag", lambda: self.service.delete_memories_by_tag("slot")),
+            ("forget", lambda: self.service.records.forget("mem-big")),
+            ("delete_memory", lambda: self.service.records.delete_memory("mem-big")),
+            ("delete_memories_by_ids", lambda: self.service.records.delete_memories_by_ids(["mem-big"])),
+            ("delete_memories_by_tag", lambda: self.service.records.delete_memories_by_tag("slot")),
         ):
             with self.subTest(path=name):
                 self.memories = {"mem-big": _memory("mem-big", BIG_TEXT)}
@@ -293,10 +290,10 @@ class SegmentationTests(unittest.TestCase):
         self.seed_segments("mem-big", 4)
         with patch.object(self.vectors, "find_missing_external_ids", return_value={"action_status": "error", "data": None, "error": "lookup down"}):
             with self.assertRaises(FrameworkError) as raised, self.assertLogs("actr_memory_plugin.vector_segments", level="ERROR"):
-                self.service.delete_memory("mem-big")
-            with patch.object(backend.logger, "warning") as warned, self.assertLogs("actr_memory_plugin.vector_segments", level="ERROR"):
-                with patch.object(self.service, "remember", return_value={"memory_id": "mem-new"}):
-                    self.service.upsert_memory_by_tag("replacement", "slot")
+                self.service.records.delete_memory("mem-big")
+            with patch.object(vector_upkeep.logger, "warning") as warned, self.assertLogs("actr_memory_plugin.vector_segments", level="ERROR"):
+                with patch.object(self.service.records, "remember", return_value={"memory_id": "mem-new"}):
+                    self.service.records.upsert_memory_by_tag("replacement", "slot")
         self.assertIn("lookup down", str(raised.exception))
         self.assertTrue(warned.called, "upsert keeps its policy: a failed old-vector delete is a warning, not an abort")
         self.assertEqual(self.vectors.ids(), ["mem-big", "mem-big:1", "mem-big:2", "mem-big:3"], "nothing is deleted when the segments cannot be listed")
@@ -304,21 +301,21 @@ class SegmentationTests(unittest.TestCase):
     def test_upsert_by_tag_removes_every_segment_of_the_replaced_memory(self) -> None:
         self.memories = {"mem-big": _memory("mem-big", BIG_TEXT)}
         self.seed_segments("mem-big", 4)
-        with patch.object(self.service, "remember", return_value={"memory_id": "mem-new"}):
-            self.service.upsert_memory_by_tag("replacement", "slot")
+        with patch.object(self.service.records, "remember", return_value={"memory_id": "mem-new"}):
+            self.service.records.upsert_memory_by_tag("replacement", "slot")
         self.assertEqual(self.vectors.ids(), [])
 
     def test_rebuild_after_a_namespace_clear_terminates_with_a_segmented_memory(self) -> None:
         self.add("mem-big", BIG_TEXT)
         self.add("mem-short", SHORT_TEXT)
-        self.assertEqual(self.service._rebuild_all_vectors(), 2)
+        self.assertEqual(self.service.vector_upkeep._rebuild_all_vectors(), 2)
         self.assertEqual(self.vectors.ids(), ["mem-big", "mem-big:1", "mem-big:2", "mem-big:3", "mem-short"])
 
     def test_import_stores_an_oversize_memory_in_segments(self) -> None:
-        self.assertTrue(self.service._import_single_memory(_memory("mem-big", BIG_TEXT)))
+        self.assertTrue(self.service.transfer._import_single_memory(_memory("mem-big", BIG_TEXT)))
         self.assertEqual(self.vectors.ids(), ["mem-big", "mem-big:1", "mem-big:2", "mem-big:3"])
 
 
 if __name__ == "__main__":
-    print("reindex module:", backend.__file__, flush=True)
+    print("reindex module:", vector_upkeep.__file__, flush=True)
     unittest.main(verbosity=2)

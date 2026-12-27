@@ -1,0 +1,2 @@
+# A worker under a policy that allows only plugin hooks starts with the hooks plugin, or is refused by name.
+plugins/agent_messaging_plugin/tests/worker_hook_plugin_smoke.py

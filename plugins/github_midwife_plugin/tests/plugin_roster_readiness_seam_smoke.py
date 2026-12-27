@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Real ``list_plugins`` rows through the real roster doctor (iss_4b22fdeb, iss_7f4ce644).
 
-The producer is ``LifecycleManagementService._build_plugin_row`` over real
+The producer is ``PluginRoster._build_plugin_row`` over real
 ``PluginBase`` readiness transitions; the consumer is the doctor's roster
 parser. No hand-written row stands between them, so a field the producer emits
 and the consumer ignores (or rejects) fails here.
@@ -17,6 +17,7 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "ananta" / "src"))
@@ -27,6 +28,7 @@ from ananta.services.lifecycle_management_service.service import (  # noqa: E402
     LifecycleManagementService,
 )
 from github_midwife_plugin.installation_plugin_doctor import _observed_plugins  # noqa: E402
+from github_midwife_plugin.setup_adapter_contract import JsonValue  # noqa: E402
 
 UNAVAILABLE = "Apple Foundation Models unavailable: DEVICE_NOT_ELIGIBLE"
 TORN = "Core AI compiled cache invalid after purge and recompile: canary killed by signal 5"
@@ -69,8 +71,10 @@ class ReadinessTransitions(unittest.TestCase):
 class RosterSeam(unittest.TestCase):
     def test_producer_rows_reach_the_doctor_with_names_reasons_and_warnings(self) -> None:
         healthy, degraded, torn, dormant = (
-            _Fixture("healthy_plugin"), _Fixture("apple_like_plugin"),
-            _Fixture("coreai_like_plugin"), _Fixture("dormant_plugin"),
+            _Fixture("healthy_plugin"),
+            _Fixture("apple_like_plugin"),
+            _Fixture("coreai_like_plugin"),
+            _Fixture("dormant_plugin"),
         )
         healthy.set_ready()
         degraded.set_ready(warning=UNAVAILABLE)
@@ -82,20 +86,23 @@ class RosterSeam(unittest.TestCase):
         self.assertNotIn("warning", rows["healthy_plugin"])
         self.assertEqual(rows["coreai_like_plugin"]["last_error"], TORN)
 
-        observed = _observed_plugins(list(rows.values()))
+        observed = _observed_plugins(cast(JsonValue, list(rows.values())))
         assert observed is not None
         self.assertEqual(observed.actual, set(rows))
-        self.assertEqual(observed.unready, {
-            f"coreai_like_plugin: error: {TORN}",
-            "dormant_plugin: uninitialized: no last_error reported",
-        })
+        self.assertEqual(
+            observed.unready,
+            {
+                f"coreai_like_plugin: error: {TORN}",
+                "dormant_plugin: uninitialized: no last_error reported",
+            },
+        )
         self.assertEqual(observed.warnings, {f"apple_like_plugin: {UNAVAILABLE}"})
 
     def test_all_ready_roster_with_one_degraded_plugin_has_no_unready(self) -> None:
         healthy, degraded = _Fixture("healthy_plugin"), _Fixture("apple_like_plugin")
         healthy.set_ready()
         degraded.set_ready(warning=UNAVAILABLE)
-        observed = _observed_plugins(list(_roster(healthy, degraded)))
+        observed = _observed_plugins(cast(JsonValue, list(_roster(healthy, degraded))))
         assert observed is not None
         self.assertEqual(observed.unready, set())
         self.assertEqual(observed.warnings, {f"apple_like_plugin: {UNAVAILABLE}"})

@@ -27,7 +27,7 @@ from g_suite_plugin.oauth.service_factory import GoogleServiceFactory  # noqa: E
 from g_suite_plugin.plugin import GSuitePlugin  # noqa: E402
 from g_suite_plugin.workspace_actions import execute_method, request_arguments  # noqa: E402
 from g_suite_plugin.workspace_registry import WORKSPACE_METHODS, discovery_document, parameter_schemas, process_parameters  # noqa: E402
-from gsuite_fakes import connect_accounts  # noqa: E402
+from gsuite_fakes import blob_saver, connect_accounts  # noqa: E402
 
 
 class RecordingHttp:
@@ -70,7 +70,7 @@ def required_params(verb: str) -> dict[str, Any]:
 class WorkspaceTranscriptTests(unittest.TestCase):
     def setUp(self) -> None:
         self.blobs: list[tuple[bytes, str, str]] = []
-        self.io = GmailIO(attachment_loader=lambda key: OutgoingAttachment("test.txt", "text/plain", b"contents"), blob_writer=self.store_blob)
+        self.io = GmailIO(attachment_loader=lambda key: OutgoingAttachment("test.txt", "text/plain", b"contents"), blob_writer=self.store_blob, save=blob_saver)
 
     def store_blob(self, content: bytes, filename: str, mime: str) -> str:
         self.blobs.append((content, filename, mime))

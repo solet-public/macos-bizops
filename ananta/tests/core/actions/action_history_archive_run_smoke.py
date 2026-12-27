@@ -336,9 +336,9 @@ def test_v7_operator_arguments_and_root_come_before_any_read() -> None:
 
 
 def test_v8_registration_declaration_and_return_shape() -> None:
-    from ananta.core.actions.action_processor import _REGISTERED_JOB_OPERATIONS
+    from ananta.core.actions.registered_operations import REGISTERED_JOB_OPERATIONS
 
-    assert "archive_closed_action_history" in _REGISTERED_JOB_OPERATIONS["flow_service"]
+    assert "archive_closed_action_history" in REGISTERED_JOB_OPERATIONS["flow_service"]
     public = importlib.import_module("ananta.services.flow_service.interfaces.public")
     metadata = public.FlowServiceAPI.archive_closed_action_history._service_interface_metadata
     assert metadata.is_async and metadata.requires_call_context and metadata.processor_policy_category.name == "EDGE", metadata

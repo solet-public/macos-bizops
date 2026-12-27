@@ -6,14 +6,8 @@ This plugin wraps the memory_service interface, providing:
 - CLI access via entry points
 """
 
-import asyncio
 import datetime
 import logging
-import threading
-from collections import deque
-from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor
-from contextvars import copy_context
 from datetime import UTC
 from typing import Any, ClassVar, cast
 
@@ -79,86 +73,6 @@ _ACTR_STRENGTH_FLOW_ID = "flow-actr-strength-recompute"
 _ACTR_STRENGTH_SESSION_ID = "sess-actr-strength-recompute"
 _ACTR_CONSOLIDATION_FLOW_ID = "flow-actr-consolidation"
 _ACTR_CONSOLIDATION_SESSION_ID = "sess-actr-consolidation"
-
-
-# A single running operation and FIFO async turn reservations preserve ordering.
-# Waiting callers never occupy an executor worker or its submission queue.
-# The process owns this pool across plugin stop/restart; Python retires it at exit.
-_F5_WORKERS = 1
-_F5_PENDING_BOUND = 1
-_F5_EXECUTOR = ThreadPoolExecutor(max_workers=_F5_WORKERS, thread_name_prefix="actr_memory-f5")
-_F5_SUBMISSION_LOCK = threading.RLock()
-_f5_in_flight: Future[object] | None = None
-_f5_turn: Future[None] | None = None
-_f5_waiters: deque[Future[None]] = deque()
-logging.getLogger(__name__).info("F5 executor actr_memory-f5: workers=%s pending=%s", _F5_WORKERS, _F5_PENDING_BOUND)
-
-
-def _release_f5_turn(turn: Future[None]) -> None:
-    global _f5_turn
-    with _F5_SUBMISSION_LOCK:
-        if _f5_turn is not turn:
-            return
-        if _f5_waiters:
-            next_turn = _f5_waiters.popleft()
-            _f5_turn = next_turn
-            next_turn.set_result(None)
-        else:
-            _f5_turn = None
-
-
-def _cancel_f5_waiter(turn: Future[None]) -> None:
-    with _F5_SUBMISSION_LOCK:
-        if _f5_turn is turn:
-            _release_f5_turn(turn)
-        elif turn in _f5_waiters:
-            _f5_waiters.remove(turn)
-            turn.cancel()
-
-
-def _complete_f5_operation(turn: Future[None], done: Future[object]) -> None:
-    global _f5_in_flight
-    with _F5_SUBMISSION_LOCK:
-        if _f5_in_flight is done:
-            _f5_in_flight = None
-        _release_f5_turn(turn)
-
-
-def _report_f5_late_failure(done: Future[object]) -> None:
-    error = done.exception()
-    if error is not None:
-        logging.getLogger(__name__).error("F5 operation failed after its waiter cancelled: %s", error)
-
-
-async def _run_f5_blocking[T](operation: Callable[[], T]) -> T:
-    """Reserve FIFO order before waiting; cancellation retains active ownership."""
-    global _f5_in_flight, _f5_turn
-    turn = Future[None]()
-    with _F5_SUBMISSION_LOCK:
-        if _f5_turn is None:
-            _f5_turn = turn
-            turn.set_result(None)
-        else:
-            _f5_waiters.append(turn)
-    try:
-        await asyncio.shield(asyncio.gather(asyncio.wrap_future(turn), return_exceptions=True))
-    except asyncio.CancelledError:
-        _cancel_f5_waiter(turn)
-        raise
-    try:
-        with _F5_SUBMISSION_LOCK:
-            future = _F5_EXECUTOR.submit(copy_context().run, operation)
-            _f5_in_flight = cast(Future[object], future)
-    except BaseException:
-        _release_f5_turn(turn)
-        raise
-    future.add_done_callback(lambda done: _complete_f5_operation(turn, cast(Future[object], done)))
-    try:
-        await asyncio.shield(asyncio.gather(asyncio.wrap_future(future), return_exceptions=True))
-    except asyncio.CancelledError:
-        future.add_done_callback(lambda done: _report_f5_late_failure(cast(Future[object], done)))
-        raise
-    return future.result()
 
 
 class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
@@ -228,7 +142,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
         if self.config_provider is not None:
             self.config_provider = ConfigProvider(self.name, self._operator_config)
         if self._backend is not None:
-            self._backend._export_allowed_roots = self._resolve_export_allowed_roots()
+            self._backend.transfer.export_allowed_roots = self._resolve_export_allowed_roots()
 
     def get_default_config(self) -> dict[str, Any]:
         """Return default configuration."""
@@ -312,7 +226,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
         # JOS-02 F3 boot invariant: a pre-JOS-02 focus row (no session_id) is
         # invisible to session-filtered reads yet blocks re-pinning its memory
         # platform-wide — fail readiness LOUD with the migration pointer.
-        self._backend.assert_no_unscoped_focus_rows()
+        self._backend.focus.assert_no_unscoped_focus_rows()
 
         # Request scheduling_service (optional - for scheduled maintenance tasks)
         self._scheduling_service = self.orchestrator_ref.get_service("scheduling_service")
@@ -483,7 +397,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
         session_id = params.get("session_id")
 
         service = self._get_backend()
-        result = service.remember(
+        result = service.records.remember(
             content=content,
             tags=tags,
             source_file=source_file,
@@ -576,7 +490,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
             exclude_tags = [_KNOWLEDGE_OFFICIAL_TAG]
 
         service = self._get_backend()
-        result = service.recall(
+        result = service.recall.recall(
             query=query,
             top_k=top_k,
             memory_type=memory_type,
@@ -634,7 +548,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
         memory_id = params.get("memory_id", "")
 
         service = self._get_backend()
-        result = service.forget(memory_id=memory_id)
+        result = service.records.forget(memory_id=memory_id)
 
         if "error" in result:
             return self._build_response(
@@ -685,7 +599,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
         memory_id = params.get("memory_id", "")
 
         service = self._get_backend()
-        result = service.reinforce(memory_id=memory_id)
+        result = service.records.reinforce(memory_id=memory_id)
 
         if "error" in result:
             return self._build_response(
@@ -739,7 +653,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
         memory_id = params.get("memory_id", "")
 
         service = self._get_backend()
-        result = service.focus(
+        result = service.focus.focus(
             memory_id=memory_id,
             session_id=_acting_session_id(params, state),
         )
@@ -791,7 +705,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
         memory_id = params.get("memory_id", "")
 
         service = self._get_backend()
-        result = service.unfocus(
+        result = service.focus.unfocus(
             memory_id=memory_id,
             session_id=_acting_session_id(params, state),
         )
@@ -835,7 +749,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
     ) -> dict[str, Any]:
         """Return the acting session's focused memories with full content."""
         service = self._get_backend()
-        memories = service.get_focused(
+        memories = service.focus.get_focused(
             session_id=_acting_session_id(params, state),
         )
 
@@ -889,7 +803,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
         content = params.get("content")
 
         service = self._get_backend()
-        result = service.memorize(memory_id=memory_id, content=content)
+        result = service.memorization.memorize(memory_id=memory_id, content=content)
 
         if "error" in result:
             return self._build_response(
@@ -938,7 +852,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
         memory_id = params.get("memory_id", "")
 
         service = self._get_backend()
-        result = service.stop_memorizing(memory_id=memory_id)
+        result = service.memorization.stop_memorizing(memory_id=memory_id)
 
         if "error" in result:
             return self._build_response(
@@ -988,7 +902,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
         include_completed = params.get("include_completed", False)
 
         service = self._get_backend()
-        result = service.list_memorizing(include_completed=include_completed)
+        result = service.memorization.list_memorizing(include_completed=include_completed)
 
         if "error" in result:
             return self._build_response(
@@ -1095,7 +1009,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
         dry_run = params.get("dry_run", False)
 
         service = self._get_backend()
-        result = service.consolidate(dry_run=dry_run)
+        result = service.consolidation.consolidate(dry_run=dry_run)
 
         if "error" in result:
             return self._build_response(
@@ -1136,7 +1050,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
     ) -> dict[str, Any]:
         """Recompute all memory strengths."""
         service = self._get_backend()
-        result = service.recompute_strengths()
+        result = service.records.recompute_strengths()
 
         if "error" in result:
             return self._build_response(
@@ -1178,7 +1092,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
         """Process memorization queue."""
         del params, state  # Unused - no parameters for this action
         service = self._get_backend()
-        result = service.process_memorization_queue()
+        result = service.memorization.process_memorization_queue()
 
         if "error" in result:
             return self._build_response(
@@ -1227,7 +1141,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
         """Get memory statistics - action handler."""
         del params, state  # Unused - no parameters for this action
         service = self._get_backend()
-        result = service.memory_stats()
+        result = service.reports.memory_stats()
 
         return self._build_response(ActionStatus.COMPLETED.value, result)
 
@@ -1285,7 +1199,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
         """List memories."""
         del state  # Unused - state not needed for listing
         service = self._get_backend()
-        result = service.list_memories(
+        result = service.records.list_memories(
             memory_type=params.get("memory_type"),
             status=params.get("status", "active"),
             tag=params.get("tag"),
@@ -1352,7 +1266,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
         include_archived = params.get("include_archived", False)
 
         service = self._get_backend()
-        result = service.export_memories(
+        result = service.transfer.export_memories(
             file_path=file_path,
             include_archived=include_archived,
         )
@@ -1583,7 +1497,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
                 created_schedules.append("strength_recompute")
 
                 # Consolidation (weekly). Semantic equivalence verified: the
-                # wrapper calls `self._backend.consolidate(dry_run=dry_run)`,
+                # wrapper calls `self._backend.consolidation.consolidate(dry_run=dry_run)`,
                 # the same code path as the discoverable
                 # `service_interface::memory_service::consolidate` verb (both
                 # rely on the backend's `EPISODIC_CONSOLIDATION_THRESHOLD=-1.5`
@@ -1715,7 +1629,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
                 message="Memory service backend not initialized",
                 error_code="memory.backend_unavailable",
             )
-        result = self._backend.remember(
+        result = self._backend.records.remember(
             content=content,
             tags=tags or [],
             source_file=source_file,
@@ -1744,7 +1658,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
                 message="Memory service backend not initialized",
                 error_code="memory.backend_unavailable",
             )
-        result = self._backend.recall(
+        result = self._backend.recall.recall(
             query=query,
             top_k=top_k,
             memory_type=memory_type,
@@ -1766,7 +1680,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
                 message="Memory service backend not initialized",
                 error_code="memory.backend_unavailable",
             )
-        result = self._backend.forget(memory_id=memory_id)
+        result = self._backend.records.forget(memory_id=memory_id)
         return result
 
     def reinforce(self, memory_id: str) -> dict[str, Any]:
@@ -1779,7 +1693,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
                 message="Memory service backend not initialized",
                 error_code="memory.backend_unavailable",
             )
-        result = self._backend.reinforce(memory_id=memory_id)
+        result = self._backend.records.reinforce(memory_id=memory_id)
         return result
 
     def memorize(
@@ -1796,7 +1710,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
                 message="Memory service backend not initialized",
                 error_code="memory.backend_unavailable",
             )
-        result = self._backend.memorize(memory_id=memory_id, content=content)
+        result = self._backend.memorization.memorize(memory_id=memory_id, content=content)
         return result
 
     def list_memories(
@@ -1816,7 +1730,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
                 message="Memory service backend not initialized",
                 error_code="memory.backend_unavailable",
             )
-        result = self._backend.list_memories(memory_type=memory_type, status=status, tag=tag, sort_by=sort_by, limit=limit)
+        result = self._backend.records.list_memories(memory_type=memory_type, status=status, tag=tag, sort_by=sort_by, limit=limit)
         return result
 
     def consolidate(
@@ -1834,7 +1748,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
                 message="Memory service backend not initialized",
                 error_code="memory.backend_unavailable",
             )
-        result = self._backend.consolidate(strength_threshold=strength_threshold, min_age_days=min_age_days, dry_run=dry_run)
+        result = self._backend.consolidation.consolidate(strength_threshold=strength_threshold, min_age_days=min_age_days, dry_run=dry_run)
         return result
 
     def consolidate_cron(self, dry_run: bool = False) -> dict[str, Any]:
@@ -1853,7 +1767,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
                 message="Memory service backend not initialized",
                 error_code="memory.backend_unavailable",
             )
-        return self._backend.consolidate(dry_run=dry_run)
+        return self._backend.consolidation.consolidate(dry_run=dry_run)
 
     def export_memories(
         self,
@@ -1871,7 +1785,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
                 message="Memory service backend not initialized",
                 error_code="memory.backend_unavailable",
             )
-        result = self._backend.export_memories(
+        result = self._backend.transfer.export_memories(
             file_path=file_path,
             include_archived=include_archived,
             include_embeddings=include_embeddings,
@@ -1889,7 +1803,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
                 message="Memory service backend not initialized",
                 error_code="memory.backend_unavailable",
             )
-        return self._backend.memory_stats()
+        return self._backend.reports.memory_stats()
 
     def corpus_counts(self) -> dict[str, Any]:
         """Return bounded scalar counts from the ACT-R memory backend."""
@@ -1898,7 +1812,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
                 message="Memory service backend not initialized",
                 error_code="memory.backend_unavailable",
             )
-        return self._backend.corpus_counts()
+        return self._backend.reports.corpus_counts()
 
     def purge_memories(self, confirm: bool = False) -> dict[str, Any]:
         """Permanently delete all memories - interface method.
@@ -1910,7 +1824,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
                 message="Memory service backend not initialized",
                 error_code="memory.backend_unavailable",
             )
-        return self._backend.purge_memories(confirm=confirm)
+        return self._backend.purge.purge_memories(confirm=confirm)
 
     def get_recent_memory(
         self,
@@ -1928,7 +1842,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
                 message="Memory service backend not initialized",
                 error_code="memory.backend_unavailable",
             )
-        result = self._backend.get_recent_memory(
+        result = self._backend.session_events.get_recent_memory(
             session_id=session_id,
             max_events=max_events,
             max_age_hours=max_age_hours,
@@ -1946,7 +1860,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
                 message="Memory service backend not initialized",
                 error_code="memory.backend_unavailable",
             )
-        result = self._backend.get_session_event_stats(session_id=session_id)
+        result = self._backend.session_events.get_session_event_stats(session_id=session_id)
         return result
 
     def learn(
@@ -1966,7 +1880,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
                 message="Memory service backend not initialized",
                 error_code="memory.backend_unavailable",
             )
-        result = self._backend.learn(path=path, pattern=pattern, recursive=recursive, memorize=memorize, tags=tags)
+        result = self._backend.ingestion.learn(path=path, pattern=pattern, recursive=recursive, memorize=memorize, tags=tags)
         return result
 
     def ingest_session(
@@ -1984,7 +1898,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
                 message="Memory service backend not initialized",
                 error_code="memory.backend_unavailable",
             )
-        result = self._backend.ingest_session(transcript=transcript, session_id=session_id, chunk_by_turns=chunk_by_turns)
+        result = self._backend.ingestion.ingest_session(transcript=transcript, session_id=session_id, chunk_by_turns=chunk_by_turns)
         return result
 
     def memorize_by_tag(self, tag: str) -> dict[str, Any]:
@@ -1997,7 +1911,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
                 message="Memory service backend not initialized",
                 error_code="memory.backend_unavailable",
             )
-        result = self._backend.memorize_by_tag(tag=tag)
+        result = self._backend.memorization.memorize_by_tag(tag=tag)
         return result
 
     def stop_memorizing(self, memory_id: str) -> dict[str, Any]:
@@ -2010,7 +1924,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
                 message="Memory service backend not initialized",
                 error_code="memory.backend_unavailable",
             )
-        result = self._backend.stop_memorizing(memory_id=memory_id)
+        result = self._backend.memorization.stop_memorizing(memory_id=memory_id)
         return result
 
     def list_memorizing(self, include_completed: bool = False) -> dict[str, Any]:
@@ -2023,7 +1937,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
                 message="Memory service backend not initialized",
                 error_code="memory.backend_unavailable",
             )
-        result = self._backend.list_memorizing(include_completed=include_completed)
+        result = self._backend.memorization.list_memorizing(include_completed=include_completed)
         return result
 
     def process_memorization_queue(self) -> dict[str, Any]:
@@ -2036,7 +1950,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
                 message="Memory service backend not initialized",
                 error_code="memory.backend_unavailable",
             )
-        result = self._backend.process_memorization_queue()
+        result = self._backend.memorization.process_memorization_queue()
         return result
 
     def process_memorization_queue_cron(self) -> dict[str, Any]:
@@ -2056,7 +1970,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
                 message="Memory service backend not initialized",
                 error_code="memory.backend_unavailable",
             )
-        return self._backend.process_memorization_queue()
+        return self._backend.memorization.process_memorization_queue()
 
     def recompute_strengths(self) -> dict[str, Any]:
         """Recalculate activation strength for all active memories - interface method.
@@ -2068,7 +1982,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
                 message="Memory service backend not initialized",
                 error_code="memory.backend_unavailable",
             )
-        result = self._backend.recompute_strengths()
+        result = self._backend.records.recompute_strengths()
         return result
 
     def recompute_strengths_cron(self) -> dict[str, Any]:
@@ -2088,7 +2002,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
                 message="Memory service backend not initialized",
                 error_code="memory.backend_unavailable",
             )
-        return self._backend.recompute_strengths()
+        return self._backend.records.recompute_strengths()
 
     def import_memories(
         self,
@@ -2104,7 +2018,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
                 message="Memory service backend not initialized",
                 error_code="memory.backend_unavailable",
             )
-        result = self._backend.import_memories(file_path=file_path, regenerate_embeddings=regenerate_embeddings)
+        result = self._backend.transfer.import_memories(file_path=file_path, regenerate_embeddings=regenerate_embeddings)
         return result
 
     def cleanup_orphaned_vectors(self, dry_run: bool = False, confirm: bool = False) -> dict[str, Any]:
@@ -2117,7 +2031,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
                 message="Memory service backend not initialized",
                 error_code="memory.backend_unavailable",
             )
-        result = self._backend.cleanup_orphaned_vectors(dry_run=dry_run, confirm=confirm)
+        result = self._backend.vector_upkeep.cleanup_orphaned_vectors(dry_run=dry_run, confirm=confirm)
         return result
 
     def populate_memory_vectors(self, dry_run: bool = True, max_memories: int = 100) -> dict[str, Any]:
@@ -2130,7 +2044,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
                 message="Memory service backend not initialized",
                 error_code="memory.backend_unavailable",
             )
-        result = self._backend.populate_memory_vectors(dry_run=dry_run, max_memories=max_memories)
+        result = self._backend.vector_upkeep.populate_memory_vectors(dry_run=dry_run, max_memories=max_memories)
         return result
 
     def store_interaction(
@@ -2144,7 +2058,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
     ) -> dict[str, Any]:
         """Store a short-term interaction event - interface method."""
         backend = self._get_backend()
-        return backend.store_interaction(
+        return backend.session_events.store_interaction(
             session_id=session_id,
             source_namespace=source_namespace,
             event_type=event_type,
@@ -2166,7 +2080,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
         dispatch contract requires a dict return.
         """
         backend = self._get_backend()
-        events = backend.get_recent_memory_structured(
+        events = backend.session_events.get_recent_memory_structured(
             session_id=session_id,
             max_events=max_events,
             max_age_hours=max_age_hours,
@@ -2177,12 +2091,12 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
     def delete_memories_by_tag(self, tag: str) -> dict[str, Any]:
         """Delete all memories with a specific tag - interface method."""
         backend = self._get_backend()
-        return backend.delete_memories_by_tag(tag=tag)
+        return backend.records.delete_memories_by_tag(tag=tag)
 
     def delete_memories_by_ids(self, ids: list[str]) -> dict[str, Any]:
         """Hard-delete specific memories by id, with embeddings - interface method."""
         backend = self._get_backend()
-        return backend.delete_memories_by_ids(ids=ids)
+        return backend.records.delete_memories_by_ids(ids=ids)
 
     def get_memories_by_tag(
         self,
@@ -2191,7 +2105,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
     ) -> dict[str, Any]:
         """Get all memories with a specific tag - interface method."""
         backend = self._get_backend()
-        return backend.get_memories_by_tag(tag=tag, include_archived=include_archived)
+        return backend.records.get_memories_by_tag(tag=tag, include_archived=include_archived)
 
     def upsert_memory_by_tag(
         self,
@@ -2202,12 +2116,12 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
     ) -> dict[str, Any]:
         """Replace-by-tag: store new content, then delete previous memories - interface method."""
         backend = self._get_backend()
-        return backend.upsert_memory_by_tag(content=content, tag=tag, tags=tags, session_id=session_id)
+        return backend.records.upsert_memory_by_tag(content=content, tag=tag, tags=tags, session_id=session_id)
 
     def reindex_orphaned_vectors(self) -> dict[str, Any]:
         """Attempt to relink orphaned vectors to memories - interface method."""
         backend = self._get_backend()
-        return backend.reindex_orphaned_vectors()
+        return backend.vector_upkeep.reindex_orphaned_vectors()
 
     def audit_pinned_notes(
         self,
@@ -2216,7 +2130,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
     ) -> dict[str, Any]:
         """Audit pinned notes for review - interface method."""
         backend = self._get_backend()
-        return backend.audit_pinned_notes(
+        return backend.reports.audit_pinned_notes(
             include_completed=include_completed,
             strength_threshold=strength_threshold,
         )
@@ -2228,7 +2142,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
     ) -> dict[str, Any]:
         """Review blocked intents for potential unblocking - interface method."""
         backend = self._get_backend()
-        return backend.review_blocked_intents(
+        return backend.reports.review_blocked_intents(
             min_age_days=min_age_days,
             strength_threshold=strength_threshold,
         )
@@ -2236,17 +2150,17 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
     def focus(self, memory_id: str, *, session_id: str) -> dict[str, Any]:
         """Pin a memory to the acting session's focus buffer - interface method."""
         backend = self._get_backend()
-        return backend.focus(memory_id=memory_id, session_id=session_id)
+        return backend.focus.focus(memory_id=memory_id, session_id=session_id)
 
     def unfocus(self, memory_id: str, *, session_id: str) -> dict[str, Any]:
         """Remove a memory from the acting session's focus buffer - interface method."""
         backend = self._get_backend()
-        return backend.unfocus(memory_id=memory_id, session_id=session_id)
+        return backend.focus.unfocus(memory_id=memory_id, session_id=session_id)
 
     def unfocus_all_for_session(self, *, session_id: str) -> dict[str, Any]:
         """Release every pin held by one session - interface method (JOS-02 R1)."""
         backend = self._get_backend()
-        return backend.unfocus_all_for_session(session_id=session_id)
+        return backend.focus.unfocus_all_for_session(session_id=session_id)
 
     def get_focused(self, *, session_id: str) -> dict[str, Any]:
         """Return the acting session's focused memories - interface method.
@@ -2256,7 +2170,7 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
         (JOS-02); the per-session capacity valve is the backend's MAX_FOCUSED.
         """
         backend = self._get_backend()
-        memories = backend.get_focused(session_id=session_id)
+        memories = backend.focus.get_focused(session_id=session_id)
         return {"memories": memories, "count": len(memories)}
 
     def store_compaction_summary(
@@ -2268,260 +2182,9 @@ class ACTRMemoryPlugin(ServicePlugin, MemoryServiceInterface):
     ) -> dict[str, Any]:
         """Store a compaction summary from context management - interface method."""
         backend = self._get_backend()
-        return backend.store_compaction_summary(
+        return backend.records.store_compaction_summary(
             context_id=context_id,
             summary=summary,
             compacted_event_count=compacted_event_count,
             session_id=session_id,
-        )
-
-    # ─────────────────────────────────────────────────────────────────────────
-    # ASYNC WRAPPERS - Explicit signatures (no *args/**kwargs per v58)
-    # ─────────────────────────────────────────────────────────────────────────
-
-    async def remember_async(
-        self,
-        content: str,
-        tags: list[str] | None = None,
-        source_file: str | None = None,
-        session_id: str | None = None,
-    ) -> dict[str, Any]:
-        return await _run_f5_blocking(lambda: self.remember(content=content, tags=tags, source_file=source_file, session_id=session_id))
-
-    async def recall_async(
-        self,
-        query: str,
-        top_k: int = 5,
-        memory_type: str = "all",
-        include_archived: bool = False,
-        tags: list[str] | None = None,
-        exclude_ids: list[str] | None = None,
-        score_by_similarity: bool = False,
-    ) -> dict[str, Any]:
-        return await _run_f5_blocking(
-            lambda: self.recall(
-                query=query,
-                top_k=top_k,
-                memory_type=memory_type,
-                include_archived=include_archived,
-                tags=tags,
-                exclude_ids=exclude_ids,
-                score_by_similarity=score_by_similarity,
-            )
-        )
-
-    async def forget_async(self, memory_id: str) -> dict[str, Any]:
-        return await _run_f5_blocking(lambda: self.forget(memory_id=memory_id))
-
-    async def reinforce_async(self, memory_id: str) -> dict[str, Any]:
-        return await _run_f5_blocking(lambda: self.reinforce(memory_id=memory_id))
-
-    async def memorize_async(
-        self,
-        memory_id: str | None = None,
-        content: str | None = None,
-    ) -> dict[str, Any]:
-        return await _run_f5_blocking(lambda: self.memorize(memory_id=memory_id, content=content))
-
-    async def stop_memorizing_async(self, memory_id: str) -> dict[str, Any]:
-        return await _run_f5_blocking(lambda: self.stop_memorizing(memory_id=memory_id))
-
-    async def list_memorizing_async(self, include_completed: bool = False) -> dict[str, Any]:
-        return await _run_f5_blocking(lambda: self.list_memorizing(include_completed=include_completed))
-
-    async def learn_async(
-        self,
-        path: str,
-        pattern: str = "*.md",
-        recursive: bool = True,
-        memorize: bool = False,
-        tags: list[str] | None = None,
-    ) -> dict[str, Any]:
-        return await _run_f5_blocking(lambda: self.learn(path=path, pattern=pattern, recursive=recursive, memorize=memorize, tags=tags))
-
-    async def consolidate_async(
-        self,
-        strength_threshold: float = -1.5,
-        min_age_days: int = 7,
-        dry_run: bool = False,
-    ) -> dict[str, Any]:
-        return await _run_f5_blocking(lambda: self.consolidate(strength_threshold=strength_threshold, min_age_days=min_age_days, dry_run=dry_run))
-
-    async def recompute_strengths_async(self) -> dict[str, Any]:
-        return await _run_f5_blocking(lambda: self.recompute_strengths())
-
-    async def process_memorization_queue_async(self) -> dict[str, Any]:
-        return await _run_f5_blocking(lambda: self.process_memorization_queue())
-
-    async def list_memories_async(
-        self,
-        memory_type: str | None = None,
-        status: str = "active",
-        tag: str | None = None,
-        sort_by: str = "strength",
-        limit: int = 20,
-    ) -> dict[str, Any]:
-        return await _run_f5_blocking(lambda: self.list_memories(memory_type=memory_type, status=status, tag=tag, sort_by=sort_by, limit=limit))
-
-    async def export_memories_async(
-        self,
-        file_path: str | None = None,
-        include_archived: bool = False,
-        include_embeddings: bool = False,
-        tags: list[str] | None = None,
-    ) -> dict[str, Any]:
-        return await _run_f5_blocking(
-            lambda: self.export_memories(
-                file_path=file_path,
-                include_archived=include_archived,
-                include_embeddings=include_embeddings,
-                tags=tags,
-            )
-        )
-
-    async def import_memories_async(
-        self,
-        file_path: str,
-        regenerate_embeddings: bool = True,
-    ) -> dict[str, Any]:
-        return await _run_f5_blocking(lambda: self.import_memories(file_path=file_path, regenerate_embeddings=regenerate_embeddings))
-
-    async def cleanup_orphaned_vectors_async(self, dry_run: bool = False, confirm: bool = False) -> dict[str, Any]:
-        return await _run_f5_blocking(lambda: self.cleanup_orphaned_vectors(dry_run=dry_run, confirm=confirm))
-
-    async def populate_memory_vectors_async(self, dry_run: bool = True, max_memories: int = 100) -> dict[str, Any]:
-        return await _run_f5_blocking(lambda: self.populate_memory_vectors(dry_run=dry_run, max_memories=max_memories))
-
-    async def get_recent_memory_async(
-        self,
-        session_id: str | None = None,
-        max_events: int = 20,
-        max_age_hours: int | None = None,
-        namespace_filter: str | None = None,
-    ) -> dict[str, Any]:
-        return await _run_f5_blocking(lambda: self.get_recent_memory(session_id=session_id, max_events=max_events, max_age_hours=max_age_hours, namespace_filter=namespace_filter))
-
-    async def get_session_event_stats_async(self, session_id: str) -> dict[str, Any]:
-        return await _run_f5_blocking(lambda: self.get_session_event_stats(session_id=session_id))
-
-    async def ingest_session_async(
-        self,
-        transcript: str,
-        session_id: str | None = None,
-        chunk_by_turns: bool = True,
-    ) -> dict[str, Any]:
-        return await _run_f5_blocking(lambda: self.ingest_session(transcript=transcript, session_id=session_id, chunk_by_turns=chunk_by_turns))
-
-    async def memorize_by_tag_async(self, tag: str) -> dict[str, Any]:
-        return await _run_f5_blocking(lambda: self.memorize_by_tag(tag=tag))
-
-    async def memory_stats_async(self) -> dict[str, Any]:
-        return await _run_f5_blocking(lambda: self.memory_stats())
-
-    async def setup_schedules_async(
-        self,
-        params: dict[str, Any],
-        state: dict[str, Any],
-    ) -> dict[str, Any]:
-        return await _run_f5_blocking(lambda: self.setup_schedules(params=params, state=state))
-
-    async def store_interaction_async(
-        self,
-        session_id: str,
-        source_namespace: str,
-        event_type: str,
-        content: str,
-        metadata: dict[str, Any] | None = None,
-        timestamp: str | None = None,
-    ) -> dict[str, Any]:
-        return await _run_f5_blocking(
-            lambda: self.store_interaction(
-                session_id=session_id,
-                source_namespace=source_namespace,
-                event_type=event_type,
-                content=content,
-                metadata=metadata,
-                timestamp=timestamp,
-            )
-        )
-
-    async def get_recent_memory_structured_async(
-        self,
-        session_id: str | None = None,
-        max_events: int = 20,
-        max_age_hours: int | None = None,
-        namespace_filter: str | None = None,
-    ) -> dict[str, Any]:
-        return await _run_f5_blocking(
-            lambda: self.get_recent_memory_structured(
-                session_id=session_id,
-                max_events=max_events,
-                max_age_hours=max_age_hours,
-                namespace_filter=namespace_filter,
-            )
-        )
-
-    async def delete_memories_by_tag_async(self, tag: str) -> dict[str, Any]:
-        return await _run_f5_blocking(lambda: self.delete_memories_by_tag(tag=tag))
-
-    async def delete_memories_by_ids_async(self, ids: list[str]) -> dict[str, Any]:
-        return await _run_f5_blocking(lambda: self.delete_memories_by_ids(ids=ids))
-
-    async def get_memories_by_tag_async(
-        self,
-        tag: str,
-        include_archived: bool = False,
-    ) -> dict[str, Any]:
-        return await _run_f5_blocking(lambda: self.get_memories_by_tag(tag=tag, include_archived=include_archived))
-
-    async def upsert_memory_by_tag_async(
-        self,
-        content: str,
-        tag: str,
-        tags: list[str] | None = None,
-        session_id: str | None = None,
-    ) -> dict[str, Any]:
-        return await _run_f5_blocking(lambda: self.upsert_memory_by_tag(content=content, tag=tag, tags=tags, session_id=session_id))
-
-    async def reindex_orphaned_vectors_async(self) -> dict[str, Any]:
-        return await _run_f5_blocking(lambda: self.reindex_orphaned_vectors())
-
-    async def audit_pinned_notes_async(
-        self,
-        include_completed: bool = False,
-        strength_threshold: float | None = None,
-    ) -> dict[str, Any]:
-        return await _run_f5_blocking(
-            lambda: self.audit_pinned_notes(
-                include_completed=include_completed,
-                strength_threshold=strength_threshold,
-            )
-        )
-
-    async def review_blocked_intents_async(
-        self,
-        min_age_days: int = 7,
-        strength_threshold: float = -1.0,
-    ) -> dict[str, Any]:
-        return await _run_f5_blocking(
-            lambda: self.review_blocked_intents(
-                min_age_days=min_age_days,
-                strength_threshold=strength_threshold,
-            )
-        )
-
-    async def store_compaction_summary_async(
-        self,
-        context_id: str,
-        summary: str,
-        compacted_event_count: int,
-        session_id: str | None = None,
-    ) -> dict[str, Any]:
-        return await _run_f5_blocking(
-            lambda: self.store_compaction_summary(
-                context_id=context_id,
-                summary=summary,
-                compacted_event_count=compacted_event_count,
-                session_id=session_id,
-            )
         )

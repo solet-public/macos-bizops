@@ -56,20 +56,12 @@ from types import ModuleType
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
-_DECLARED_SOURCE_ROOTS = tuple(
-    Path(entry).resolve()
-    for entry in os.environ.get("PYTHONPATH", "").split(os.pathsep)
-    if entry
-)
+_DECLARED_SOURCE_ROOTS = tuple(Path(entry).resolve() for entry in os.environ.get("PYTHONPATH", "").split(os.pathsep) if entry)
 _WORKTREE_SOURCE_ROOTS = (
     REPO_ROOT / "ananta" / "src",
     REPO_ROOT / "plugins" / "default_scheduling_plugin" / "src",
 )
-_NORMALIZED_SYS_PATH = {
-    Path(entry).resolve()
-    for entry in sys.path
-    if entry
-}
+_NORMALIZED_SYS_PATH = {Path(entry).resolve() for entry in sys.path if entry}
 # Keep the interpreter's declared PYTHONPATH roots first; mutation runs rely on
 # those roots taking precedence over this smoke's worktree fallback sources.
 for _source_root in reversed(_WORKTREE_SOURCE_ROOTS):
@@ -84,14 +76,20 @@ def _first_source_root(package: str) -> Path | None:
             return source_root.resolve()
     return None
 
+
+from ananta.core.actions.action_attachments import ActionAttachments  # noqa: E402
+from ananta.core.actions.action_completion import ActionCompletion  # noqa: E402
 from ananta.core.actions.action_event_resolution import (  # noqa: E402
     ActionEventResolutionError,
     fail_action_event,
 )
-from ananta.core.actions.action_queue_poller import (  # noqa: E402
-    ActionQueuePoller,
-    QueuedAction,
-)
+from ananta.core.actions.action_execution import ActionExecution  # noqa: E402
+from ananta.core.actions.action_failure import ActionFailure  # noqa: E402
+from ananta.core.actions.action_queue_poller import ActionQueuePoller  # noqa: E402
+from ananta.core.actions.action_queue_types import QueuedAction  # noqa: E402
+from ananta.core.actions.action_records import ActionRecords  # noqa: E402
+from ananta.core.actions.action_status_writes import ActionStatusWrites  # noqa: E402
+from ananta.core.actions.flow_error_routing import FlowErrorRouting  # noqa: E402
 from ananta.core.actions.orphan_reaper import EVIDENCE_FLOOR_CREATED_AT  # noqa: E402
 from ananta.core.domain.enums import ProcessorPolicyCategory  # noqa: E402
 from ananta.core.domain.types import ActionResult  # noqa: E402
@@ -108,11 +106,7 @@ def _load_real_result_helpers() -> Any:
     ``{action_status, data: {namespace, result: {updated}}}``. Loaded by path so
     the plugin package's ``__init__`` (psycopg, pools) is never imported.
     """
-    path = (
-        REPO_ROOT
-        / "plugins/postgres_state_management_plugin/src/postgres_state_management_plugin"
-        / "result_helpers.py"
-    )
+    path = REPO_ROOT / "plugins/postgres_state_management_plugin/src/postgres_state_management_plugin" / "result_helpers.py"
     spec = importlib.util.spec_from_file_location("_pg_result_helpers", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -149,9 +143,7 @@ def test_imported_module_identity() -> None:
         module_file = Path(module.__file__).resolve() if module and module.__file__ else None
         expected_package_root = source_root / package if source_root is not None else None
         _check(
-            module_file is not None
-            and expected_package_root is not None
-            and module_file.is_relative_to(expected_package_root),
+            module_file is not None and expected_package_root is not None and module_file.is_relative_to(expected_package_root),
             f"{module_name} resolves under {expected_package_root} ({module_file})",
         )
 
@@ -187,7 +179,10 @@ class _Store:
         return _RESULTS.create_success_result({"records": found})
 
     def update_state(
-        self, namespace: str, query: dict[str, object], updates: dict[str, object],
+        self,
+        namespace: str,
+        query: dict[str, object],
+        updates: dict[str, object],
     ) -> ActionResult:
         assert namespace == "core" and query["table"] == "action_events"
         if self.flip_before_update is not None:
@@ -209,12 +204,21 @@ _EVIDENCE = EVIDENCE_FLOOR_CREATED_AT - timedelta(days=3)
 
 def _rows() -> list[dict[str, Any]]:
     return [
-        {"id": "ae-proc", "status": "processing", "created_at": _RECENT,
-         "process_key": "service_interface::knowledge_service::audit_retrieval_corpus"},
+        {
+            "id": "ae-proc",
+            "status": "processing",
+            "created_at": _RECENT,
+            "process_key": "service_interface::knowledge_service::audit_retrieval_corpus",
+        },
         {"id": "ae-queued", "status": "queued", "created_at": _RECENT, "process_key": "p::q"},
         {"id": "ae-done", "status": "completed", "created_at": _RECENT, "process_key": "p::d"},
-        {"id": "ae-2m3q4msgmiekh", "status": "processing", "created_at": _EVIDENCE,
-         "process_key": "plugin::agent_messaging_plugin::deliver_result", "parameters": "x" * 64},
+        {
+            "id": "ae-2m3q4msgmiekh",
+            "status": "processing",
+            "created_at": _EVIDENCE,
+            "process_key": "plugin::agent_messaging_plugin::deliver_result",
+            "parameters": "x" * 64,
+        },
     ]
 
 
@@ -234,8 +238,7 @@ def test_accept_paths() -> None:
     _check(result["previous_status"] == "processing", f"reports previous status ({result})")
     _check(store.rows["ae-proc"]["status"] == "failed", "processing row is now failed")
     _check(
-        store.rows["ae-proc"]["error_message"]
-        == "failed by fail_action_event (was processing): requeue loop, iss_30fb08fd",
+        store.rows["ae-proc"]["error_message"] == "failed by fail_action_event (was processing): requeue loop, iss_30fb08fd",
         f"error_message carries the stripped reason ({store.rows['ae-proc']['error_message']!r})",
     )
     queued = fail_action_event(store, action_id="ae-queued", reason="never run this")
@@ -257,7 +260,10 @@ def test_refuse_paths() -> None:
     _refused(store, "ae-done", "x", "not queued or processing", "a completed row is refused")
     _refused(store, "ae-nope", "x", "not found above the evidence floor", "a missing row is refused")
     _refused(
-        store, "ae-2m3q4msgmiekh", "x", "preserved incident-evidence row",
+        store,
+        "ae-2m3q4msgmiekh",
+        "x",
+        "preserved incident-evidence row",
         "a preserved evidence row is refused (read as not found)",
     )
     _check(store.rows["ae-proc"]["status"] == "processing", "a refused call wrote nothing")
@@ -294,9 +300,7 @@ def test_plugin_wiring() -> None:
         "fail_action_event" in plugin.get_edge_process_definitions(),
         "an EdgeProcessDefinition is declared for it",
     )
-    json_path = (
-        REPO_ROOT / "plugins/default_scheduling_plugin/knowledge_base/processes/fail_action_event.json"
-    )
+    json_path = REPO_ROOT / "plugins/default_scheduling_plugin/knowledge_base/processes/fail_action_event.json"
     doc = json.loads(json_path.read_text(encoding="utf-8"))
     _check(
         doc.get("process_key") == "plugin::default_scheduling_plugin::fail_action_event",
@@ -312,8 +316,7 @@ def test_plugin_wiring() -> None:
     )
     bad = plugin.fail_action_event(params={"action_id": "ae-done", "reason": "x"}, state={})
     _check(
-        bad.get("action_status") == ActionStatus.ERROR.value
-        and "not queued or processing" in str(bad.get("error", {}).get("message")),
+        bad.get("action_status") == ActionStatus.ERROR.value and "not queued or processing" in str(bad.get("error", {}).get("message")),
         f"a refusal is an ERROR response with the reason ({bad})",
     )
 
@@ -322,25 +325,34 @@ def test_poller_failed_write_is_guarded() -> None:
     print("\n[4] N1: the poller's failure write is guarded on the row's expected status")
     store = _Store(_rows())
     poller = ActionQueuePoller.__new__(ActionQueuePoller)
+    poller.execution = object.__new__(ActionExecution)
+    poller.execution.attachments = object.__new__(ActionAttachments)
+    poller.status_writes = object.__new__(ActionStatusWrites)
+    poller.status_writes.records = object.__new__(ActionRecords)
     poller.state_service = store  # type: ignore[assignment]
+    poller.status_writes.state_service = poller.state_service
+    poller.status_writes.records.state_service = poller.state_service
     # A late failure from an OLD process for a row already resolved here.
     fail_action_event(store, action_id="ae-proc", reason="orphaned by a SIGKILL")
-    poller._update_action_status_to_failed("ae-proc", "late failure from the old colour")  # pyright: ignore[reportPrivateUsage]
+    poller.status_writes.update_action_status_to_failed("ae-proc", "late failure from the old colour")  # pyright: ignore[reportPrivateUsage]
     _check(
         store.rows["ae-proc"]["error_message"].startswith("failed by fail_action_event"),
         "a late failure expecting processing leaves a row fail_action_event failed",
     )
     # This process's own completed-then-failed path expects 'completed' (R1).
-    poller._update_action_status_to_failed(  # pyright: ignore[reportPrivateUsage]
-        "ae-done", "result processing raised", expected_status=ActionStatus.COMPLETED,
+    poller.status_writes.update_action_status_to_failed(  # pyright: ignore[reportPrivateUsage]
+        "ae-done",
+        "result processing raised",
+        expected_status=ActionStatus.COMPLETED,
     )
     _check(
-        store.rows["ae-done"]["status"] == "failed"
-        and store.rows["ae-done"]["error_message"] == "result processing raised",
+        store.rows["ae-done"]["status"] == "failed" and store.rows["ae-done"]["error_message"] == "result processing raised",
         "a failure expecting completed fails the row this process completed",
     )
-    poller._update_action_status_to_failed(  # pyright: ignore[reportPrivateUsage]
-        "ae-queued", "oversized", expected_status=ActionStatus.QUEUED,
+    poller.status_writes.update_action_status_to_failed(  # pyright: ignore[reportPrivateUsage]
+        "ae-queued",
+        "oversized",
+        expected_status=ActionStatus.QUEUED,
     )
     _check(
         store.rows["ae-queued"]["status"] == "failed",
@@ -348,9 +360,7 @@ def test_poller_failed_write_is_guarded() -> None:
     )
 
 
-_OVER_BOUND = (
-    "Action payload refused at enqueue: 19.0 MiB over the 16.0 MiB bound"
-)
+_OVER_BOUND = "Action payload refused at enqueue: 19.0 MiB over the 16.0 MiB bound"
 
 
 class _SuccessProcessor:
@@ -367,29 +377,56 @@ def test_completed_then_failed_ends_failed() -> None:
     print("\n[5] R1: the REAL _process_action fails a row it completed when result processing raises")
     store = _Store(_rows())
     store.rows["ae-live"] = {
-        "id": "ae-live", "status": "processing", "created_at": _RECENT,
+        "id": "ae-live",
+        "status": "processing",
+        "created_at": _RECENT,
         "process_key": "plugin::agent_messaging_plugin::deliver_result",
     }
     poller = ActionQueuePoller.__new__(ActionQueuePoller)
+    poller.execution = object.__new__(ActionExecution)
+    poller.execution.attachments = object.__new__(ActionAttachments)
+    poller.execution.completion = object.__new__(ActionCompletion)
+    poller.execution.flow_errors = object.__new__(FlowErrorRouting)
+    poller.failure = object.__new__(ActionFailure)
+    poller.status_writes = object.__new__(ActionStatusWrites)
+    poller.status_writes.records = object.__new__(ActionRecords)
+    poller.execution.failure = poller.failure
+    poller.execution.completion.status_writes = poller.status_writes
+    poller.execution.completion.records = poller.status_writes.records
+    poller.execution.completion.attachments = poller.execution.attachments
+    poller.execution.completion.failure = poller.failure
+    poller.execution.completion.flow_errors = poller.execution.flow_errors
+    poller.failure.status_writes = poller.status_writes
+    poller.failure.records = poller.status_writes.records
+    poller.failure.flow_errors = poller.execution.flow_errors
+    poller.execution.flow_errors.records = poller.status_writes.records
+    poller.execution.flow_errors.status_writes = poller.status_writes
     poller.state_service = store  # type: ignore[assignment]
-    poller.action_processor = _SuccessProcessor()  # type: ignore[assignment]
+    poller.execution.completion.state_service = poller.state_service
+    poller.execution.flow_errors.state_service = poller.state_service
+    poller.status_writes.state_service = poller.state_service
+    poller.status_writes.records.state_service = poller.state_service
+    poller.execution.action_processor = _SuccessProcessor()  # type: ignore[assignment]
     # Only the seams around the path under test are replaced: the status
     # writes, _process_action's branch logic and _mark_action_completed's
     # step ordering are the shipped code.
-    poller._is_terminated_flow_sibling = lambda _a: False  # type: ignore[method-assign]
-    poller._prepare_action_for_execution = lambda _a: True  # type: ignore[method-assign]
-    poller._resolve_io_context = lambda _a: None  # type: ignore[method-assign]
-    poller._requires_main_thread = lambda _k: True  # type: ignore[method-assign]
-    poller._read_stale_error_message = lambda _i: None  # type: ignore[method-assign]
+    poller.execution.flow_errors.is_terminated_flow_sibling = lambda _a: False  # type: ignore[method-assign]
+    poller.execution._prepare_action_for_execution = lambda _a: True  # type: ignore[method-assign]
+    poller.execution.attachments.resolve_io_context = lambda _a: None  # type: ignore[method-assign]
+    poller.execution._requires_main_thread = lambda _k: True  # type: ignore[method-assign]
+    poller.status_writes._read_stale_error_message = lambda _i: None  # type: ignore[method-assign]
     # Step 2 of _mark_action_completed (after the status write) raises, as the
     # live over-bound bridge delivery did (ae-2ppdpjk823r7d, 2026-09-27).
-    poller._retrieve_action_details = _raise_over_bound  # type: ignore[method-assign,assignment]
-    poller._retrieve_failed_action_details = lambda _i: None  # type: ignore[method-assign]
+    poller.status_writes.records.retrieve_action_details = _raise_over_bound  # type: ignore[method-assign,assignment]
+    poller.status_writes.records.retrieve_failed_action_details = lambda _i: None  # type: ignore[method-assign]
     action = QueuedAction(
-        id="ae-live", process_key="plugin::agent_messaging_plugin::deliver_result",
-        parameters="{}", notes="", created_at="",
+        id="ae-live",
+        process_key="plugin::agent_messaging_plugin::deliver_result",
+        parameters="{}",
+        notes="",
+        created_at="",
     )
-    asyncio.run(poller._process_action(action))  # pyright: ignore[reportPrivateUsage]
+    asyncio.run(poller.execution.process_action(action))  # pyright: ignore[reportPrivateUsage]
     row = store.rows["ae-live"]
     _check(row["status"] == "failed", f"the row ends failed, not completed ({row['status']!r})")
     _check(

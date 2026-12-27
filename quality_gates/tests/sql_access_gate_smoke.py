@@ -188,7 +188,7 @@ def test_allowlist_match_and_fp_convention() -> None:
     miss_cat = gate.Finding(gate.CAT_DRIVER, "ananta/src/ananta/core/orchestration/service_manager.py", 333, "import psycopg")
     miss_line = gate.Finding(gate.CAT_SQL_CALL, "ananta/src/ananta/core/orchestration/service_manager.py", 999, ".execute_sql()")
     m_fp = allow.match(fp)
-    check("suffix + exact-line match (StateServiceAdapter FP)", m_fp is not None)
+    check("suffix + exact-line match (permanent FP)", m_fp is not None)
     check("permanent entry flagged is_permanent", m_fp is not None and m_fp.is_permanent)
     check("'*' wildcard matches any line", allow.match(star) is not None)
     check("category mismatch → no match", allow.match(miss_cat) is None)

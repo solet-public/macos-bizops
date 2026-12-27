@@ -1,0 +1,18 @@
+{
+  "process_key": "plugin::jira_plugin::issue_properties",
+  "display_name": "Jira: Issue Properties",
+  "description": "Store a value on an issue (an entity property), and read, list or delete it. Holds four operations of the vendor group Issue properties; the bulk operations are not here. Store a small value on a Jira issue as an entity property, and read, list or delete it. setIssueProperty takes path issueIdOrKey and propertyKey and the value in body (an object) or, for a value that is no object, in body_json as JSON text such as \"true\"; a call without a value is refused. A value is at most 32768 characters. getIssuePropertyKeys lists the keys of an issue. Returns job_id/status queued; completion includes site, HTTP status and native response. Examples (arguments of this verb; add site for a site other than the default): Example: {\"operation\": \"setIssueProperty\", \"path\": {\"issueIdOrKey\": \"DEMO-12\", \"propertyKey\": \"review.state\"}, \"body\": {\"approved\": true}} Example: {\"operation\": \"setIssueProperty\", \"path\": {\"issueIdOrKey\": \"DEMO-12\", \"propertyKey\": \"review.done\"}, \"body_json\": \"true\"} Example: {\"operation\": \"getIssueProperty\", \"path\": {\"issueIdOrKey\": \"DEMO-12\", \"propertyKey\": \"review.state\"}} Example: {\"operation\": \"getIssuePropertyKeys\", \"path\": {\"issueIdOrKey\": \"DEMO-12\"}} Example: {\"operation\": \"deleteIssueProperty\", \"path\": {\"issueIdOrKey\": \"DEMO-12\", \"propertyKey\": \"review.state\"}}",
+  "embedding_description": "Keep a little machine-readable state on a Jira issue: set an entity property to an object or a bare JSON value, read it back, list the property keys of an issue, or delete one. Use it to remember, on the ticket itself, data that does not belong in a field or a comment.",
+  "result_processor_customizations": {
+    "action_label": "Jira issue_properties queued",
+    "result_type": "jira_issue_properties_result",
+    "result_description": "Queued job_id/status and site; completion includes site, operation, status, response and next_query.",
+    "presentation_guidance": "Queued does not prove the vendor applied a write. Report vendor results and errors."
+  },
+  "error_processor_customizations": {
+    "action_context": "Jira issue_properties operation",
+    "error_interpretation": "jira.invalid_params for invalid vendor shapes; auth_failed/permission_denied/not_found/conflict/rate_limited for vendor status; unknown_site for missing binding.",
+    "recovery_guidance": "Verify site and vendor permissions, correct fields and honor Retry-After. Do not retry mutations without checking their result.",
+    "retryable": false
+  }
+}

@@ -128,16 +128,27 @@ folder or in your coding tool's own worktree (Claude Code `--worktree`, Codex
 `--worktree`). Worktrees still share one stash list and one set of branches,
 so a stash made in one worktree can be popped from another.
 
-Whichever session runs git, stop for explicit operator confirmation before:
+Whichever session runs git, measure what would be lost before:
 
 - `git push --force` or `git push -f`;
 - `git reset --hard`;
 - `git clean -fd`;
 - rebasing a shared branch;
 - deleting a branch with `git branch -d` or `git branch -D`;
-- bypassing hooks with `--no-verify`; or
 - discarding path contents with `git checkout -- <path>` or
-  `git restore <path>`.
+  `git restore <path>`;
+- removing a worktree with `--force`; or
+- dropping a stash.
+
+When every changed, untracked or ignored file it touches has the same content
+in a commit on a branch that is kept (or is a cache that a tool makes again),
+and every commit it drops stays reachable from one, nothing is lost: run the
+exact command on explicit paths and record the measurement. When something
+would be lost that exists nowhere else, or published history would be
+rewritten, a person decides. The person's words count wherever they were
+given; the session that received them passes them on word for word, with its
+name and the time. Bypassing hooks with `--no-verify` skips the checks, so a
+person decides that too.
 
 Branches and stashes remain recovery artifacts and are not deleted as part of
 normal landing or cleanup. A repository's own git procedure may add stricter

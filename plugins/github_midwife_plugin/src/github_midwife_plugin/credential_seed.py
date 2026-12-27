@@ -7,7 +7,7 @@ pre-existing raw password to derive from — this GENERATES one.
 
 Per build spec §6.1 / design doc §6.5 rider, this constructs
 `macos_vault_plugin.keychain.SystemKeychain` DIRECTLY rather than calling
-`service_interface::vault_service::store` on a booted runtime — normal
+`service_interface::vault_service::store_from_file` on a booted runtime — normal
 state-plugin startup is itself waiting on this exact credential, so a
 post-boot process call would deadlock the bootstrap phase. Only Layer 1
 (in-venv, pre-first-boot) can do this; Layer 0 stays stdlib and never
@@ -91,7 +91,8 @@ NOT proof of isolation (it means the scram gate or the seed is broken); the
 classifier distinguishes the two so a scram regression can't masquerade as
 isolation. This probe reads ONLY the newborn's own Keychain namespace,
 runs in the newborn's own venv, and is verb-mode only (a fresh-machine
-first solet has no sibling to be isolated from).
+first solet has no sibling to be isolated from). A sibling recorded on
+another port is on another server: an advisory, no probe.
 
 Key-shape verified against the live reader (2026-07-09): the state
 plugin's boot-time credential read
@@ -112,7 +113,9 @@ role name (== SOLET_NAME) at import.
 from __future__ import annotations
 
 import getpass
+import json
 import os
+import pwd
 import secrets
 import shutil
 import subprocess
@@ -123,10 +126,7 @@ from pathlib import Path
 from macos_vault_plugin.keychain import PerCredentialKeychain, SystemKeychain
 
 from .constants import is_valid_solet_name
-
-
-class CredentialSeedError(RuntimeError):
-    """Raised when the scram DB-password seed cannot complete safely."""
+from .server_record import CredentialSeedError, recorded_port, server_record
 
 
 def _require_solet_name() -> str:
@@ -144,17 +144,10 @@ def _require_solet_name() -> str:
     """
     solet = os.environ.get("SOLET_NAME", "").strip()
     if not solet:
-        raise CredentialSeedError(
-            "SOLET_NAME env var is required to resolve the per-solet "
-            "Keychain service name and Postgres role identity."
-        )
+        raise CredentialSeedError("SOLET_NAME env var is required to resolve the per-solet Keychain service name and Postgres role identity.")
     if not is_valid_solet_name(solet):
         raise CredentialSeedError(
-            f"SOLET_NAME {solet!r} is not a valid solet name -- it "
-            "must be a lowercase letter followed by 1-62 chars from [a-z0-9_-]. "
-            "This name is interpolated into admin `ALTER ROLE`/catalog SQL as the "
-            "role identity; names with quotes, semicolons, spaces, or a leading "
-            "hyphen are refused before any Postgres call."
+            f"SOLET_NAME {solet!r} is not a valid solet name -- it must be a lowercase letter followed by 1-62 chars from [a-z0-9_-]. This name is interpolated into admin `ALTER ROLE`/catalog SQL as the role identity; names with quotes, semicolons, spaces, or a leading hyphen are refused before any Postgres call."
         )
     return solet
 
@@ -192,9 +185,9 @@ _ADMIN_DB = "postgres"
 # hardcoded operator identity here would break the newborn's in-venv credential
 # seed on any non-operator machine, and diverge from the role Layer 0 created.
 _ADMIN_ROLE = getpass.getuser()
+_ADMIN_PROBE_ARGUMENTS = ("-d", _ADMIN_DB, "-w", "-tAc", "SELECT rolsuper FROM pg_roles WHERE rolname=current_user")
 _PW_TOKEN_BYTES = 32
 _PSQL_TIMEOUT_S = 15
-_POSTGRES_FORMULA = "postgresql@17"
 _HOMEBREW_CANDIDATES = (
     "/opt/homebrew/bin/brew",
     "/usr/local/bin/brew",
@@ -222,51 +215,123 @@ def _resolve_brew_executable() -> str:
             continue
         if completed.returncode == 0:
             return candidate
-    raise CredentialSeedError(
-        "PostgreSQL 17 psql could not be resolved: Homebrew executable could "
-        "not be found. Repair the approved PostgreSQL 17 setup, then re-run genesis."
-    )
+    raise CredentialSeedError("Homebrew psql could not be resolved: Homebrew executable could not be found. Repair the approved PostgreSQL setup, then re-run genesis.")
+
+
+def _brew_clients(brew: str) -> dict[str, Path]:
+    listing = subprocess.run([brew, "list", "--formula"], capture_output=True, text=True, timeout=_PSQL_TIMEOUT_S)
+    clients: dict[str, Path] = {}
+    for formula in listing.stdout.splitlines():
+        if formula != "postgresql" and not (formula.startswith("postgresql@") and formula[11:].isdecimal()):
+            continue
+        result = subprocess.run([brew, "--prefix", formula], capture_output=True, text=True, timeout=_PSQL_TIMEOUT_S)
+        client = Path(result.stdout.strip()) / "bin" / "psql"
+        if not result.returncode and client.is_absolute() and client.is_file() and os.access(client, os.X_OK):
+            clients[formula] = client
+    return clients
+
+
+def _matching_client(clients: dict[str, Path], formula: str, client: Path, major: int) -> str:
+    if major < 17:
+        raise CredentialSeedError("Carry the database to PostgreSQL 17 or newer before genesis.")
+    return str(client)
+
+
+def _current_record() -> dict[str, object] | None:
+    return server_record(_require_solet_name()) if os.environ.get("SOLET_NAME") else None
+
+
+def _server_login() -> str | None:
+    """The administrator the person named; a server setup installed has none."""
+    record = _current_record()
+    return str(record["admin"]) if record and record["kind"] == "existing" else None
+
+
+def _postgres_env() -> dict[str, str]:
+    """Endpoint only for role probes. The admin login belongs only to maintenance calls."""
+    kept = {key: value for key, value in os.environ.items() if key not in ("PGHOSTADDR", "PGSERVICE", "PGPASSWORD", "PGUSER")}
+    record = _current_record()
+    return {**kept, "PGHOST": "localhost", "PGPORT": str(record["port"]) if record else "5432"}
+
+
+def _admin_env() -> dict[str, str]:
+    import base64
+
+    env = _postgres_env()
+    login = _server_login()
+    if login:
+        result = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", f"{_require_solet_name()}.postgres_server_login", "-a", "password", "-w"], capture_output=True, text=True, timeout=_PSQL_TIMEOUT_S)
+        if result.returncode:
+            raise CredentialSeedError("Cannot read the PostgreSQL login from Keychain. Run setup again.")
+        env.update(PGUSER=login, PGPASSWORD=base64.b64decode(result.stdout.strip(), validate=True).decode())
+    return env
+
+
+def _available_clients() -> dict[str, Path]:
+    """Keep in sync with bootstrap_adapter.postgres_compatibility.listener_tools.
+
+    The newborn venv cannot import the bootstrap adapter. A client path
+    supplies no proof of which version is serving the database.
+    """
+    clients: dict[str, Path] = {}
+    found = shutil.which("psql")
+    if found:
+        clients["path"] = Path(found)
+    for root in ("/Library/PostgreSQL", "/Applications/Postgres.app/Contents/Versions", "/opt/homebrew/opt", "/usr/local/opt"):
+        for client in sorted(Path(root).glob("*/bin/psql"), reverse=True):
+            if client.is_file() and os.access(client, os.X_OK):
+                clients[str(client)] = client
+    try:
+        clients.update(_brew_clients(_resolve_brew_executable()))
+    except CredentialSeedError:
+        if not clients:
+            raise CredentialSeedError("Install PostgreSQL client tools and put psql on PATH before genesis.") from None
+    return clients
 
 
 def _resolve_psql_binary() -> str:
-    """Resolve the declared PostgreSQL 17 client without a PATH fallback.
+    """The server's answer identifies the cluster version."""
+    clients = _available_clients()
+    for formula, client in clients.items():
+        try:
+            env = _admin_env()
+            probe = subprocess.run(
+                [str(client), "-U", _admin_role(str(client)), "-X", "-w", "-h", "localhost", "-p", env["PGPORT"], "-d", "postgres", "-Atc", "SHOW server_version_num"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=_PSQL_TIMEOUT_S,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if not probe.returncode and probe.stdout.strip().isdecimal():
+            return _matching_client(clients, formula, client, int(probe.stdout.strip()) // 10000)
+    raise CredentialSeedError("Check that the PostgreSQL server holding this solet's data is running and accepts the setup login. Run setup again before retrying genesis.")
 
-    The setup adapter verifies the Homebrew-managed ``postgresql@17`` formula
-    by resolving its authoritative ``brew --prefix`` and invoking binaries
-    under that prefix.  Genesis runs after that verified prerequisite, but its
-    subprocess environment need not include the keg-only ``bin`` directory.
-    Resolve the same formula here rather than guessing a Homebrew prefix or
-    silently falling back to a possibly unrelated PATH binary.
-    """
-    brew = _resolve_brew_executable()
-    try:
-        prefix_result = subprocess.run(  # noqa: S603
-            [brew, "--prefix", _POSTGRES_FORMULA],
-            capture_output=True,
-            text=True,
-            timeout=_PSQL_TIMEOUT_S,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise CredentialSeedError(
-            "PostgreSQL 17 psql could not be resolved: `brew --prefix "
-            "postgresql@17` could not run. Repair the approved PostgreSQL 17 "
-            "setup, then re-run genesis."
-        ) from exc
-    if prefix_result.returncode != 0:
-        raise CredentialSeedError(
-            "PostgreSQL 17 psql could not be resolved: `brew --prefix "
-            "postgresql@17` failed. Repair the approved PostgreSQL 17 setup, "
-            "then re-run genesis."
-        )
-    prefix = Path(prefix_result.stdout.strip())
-    psql = prefix / "bin" / "psql"
-    if not prefix.is_absolute() or not psql.is_file() or not os.access(psql, os.X_OK):
-        raise CredentialSeedError(
-            "PostgreSQL 17 psql could not be resolved: the configured "
-            "Homebrew prefix does not contain an executable `bin/psql`. Repair "
-            "the approved PostgreSQL 17 setup, then re-run genesis."
-        )
-    return str(psql)
+
+def _admin_role(psql: str) -> str:
+    """Use the same administrator as the bootstrap adapter."""
+    login = _server_login()
+    if login:
+        return login
+    account = pwd.getpwuid(os.geteuid()).pw_name
+    candidates = tuple(dict.fromkeys((_ADMIN_ROLE, account, _ADMIN_ROLE.partition("@")[0], account.partition("@")[0])))
+    if len(candidates) == 1:
+        return _ADMIN_ROLE
+    for role in candidates:
+        try:
+            result = subprocess.run(  # noqa: S603
+                [psql, "-U", role, *_ADMIN_PROBE_ARGUMENTS],
+                env=_admin_env(),
+                capture_output=True,
+                text=True,
+                timeout=_PSQL_TIMEOUT_S,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if result.returncode == 0 and result.stdout.strip() == "t":
+            return role
+    return _ADMIN_ROLE
 
 
 def _default_alter_role_password(pw: str) -> None:
@@ -282,10 +347,15 @@ def _default_alter_role_password(pw: str) -> None:
     passed as a `-c` argv string -- argv is visible to `ps`, stdin is not.
     """
     escaped = pw.replace("'", "''")
-    sql = f'ALTER ROLE "{_ROLE_NAME}" PASSWORD \'{escaped}\';\n'
+    sql = f"ALTER ROLE \"{_ROLE_NAME}\" PASSWORD '{escaped}';\n"
+    psql = _resolve_psql_binary()
     result = subprocess.run(  # noqa: S603
-        [_resolve_psql_binary(), "-U", _ADMIN_ROLE, "-d", _ADMIN_DB, "-v", "ON_ERROR_STOP=1", "-q"],
-        input=sql, text=True, capture_output=True, timeout=_PSQL_TIMEOUT_S,
+        [psql, "-U", _admin_role(psql), "-d", _ADMIN_DB, "-v", "ON_ERROR_STOP=1", "-q"],
+        env=_admin_env(),
+        input=sql,
+        text=True,
+        capture_output=True,
+        timeout=_PSQL_TIMEOUT_S,
     )
     if result.returncode != 0:
         # Codex must-fix (2026-07-09): psql failure stderr can echo the SQL
@@ -294,12 +364,7 @@ def _default_alter_role_password(pw: str) -> None:
         # a generic exit-code diagnostic is enough to point an operator at
         # the Postgres server log, without risking a secret landing in an
         # exception string that a caller might log or print.
-        raise CredentialSeedError(
-            f"ALTER ROLE {_ROLE_NAME!r} failed (psql exit {result.returncode}); "
-            "see the Postgres server log for detail (stderr deliberately "
-            "omitted here -- it can echo the failed SQL, which embeds the "
-            "password literal)."
-        )
+        raise CredentialSeedError(f"ALTER ROLE {_ROLE_NAME!r} failed (psql exit {result.returncode}); see the Postgres server log for detail (stderr deliberately omitted here -- it can echo the failed SQL, which embeds the password literal).")
 
 
 def _default_role_authenticates(pw: str) -> bool:
@@ -318,17 +383,19 @@ def _default_role_authenticates(pw: str) -> bool:
     The password travels via the `PGPASSWORD` environment variable, not
     argv -- `ps` does not show a process's environment by default.
     """
-    env = os.environ.copy()
+    env = _postgres_env()
     env["PGPASSWORD"] = pw
     result = subprocess.run(  # noqa: S603
-        [_resolve_psql_binary(), "-U", _ROLE_NAME, "-d", _require_solet_name(),
-         "-v", "ON_ERROR_STOP=1", "-q", "-c", "SELECT 1;"],
-        capture_output=True, text=True, timeout=_PSQL_TIMEOUT_S, env=env,
+        [_resolve_psql_binary(), "-U", _ROLE_NAME, "-d", _require_solet_name(), "-v", "ON_ERROR_STOP=1", "-q", "-c", "SELECT 1;"],
+        capture_output=True,
+        text=True,
+        timeout=_PSQL_TIMEOUT_S,
+        env=env,
     )
     return result.returncode == 0
 
 
-def _default_role_exists() -> bool:
+def _default_role_exists(*, require_database: bool = False) -> bool:
     """Assume-and-verify probe (Architect R5, 2026-07-12): does this
     solet's own role exist? Wizard step 1's `createuser "<name>"`
     creates it BEFORE this in-venv seed ever runs, so an absent role means
@@ -338,32 +405,31 @@ def _default_role_exists() -> bool:
     trust-superuser admin role.
 
     FAILS on execution error (OSError / timeout / nonzero exit): the caller
-    only reaches this probe on the fresh-seed path, and a transient probe
+    checks the database too for existing credentials, and a transient probe
     failure must not be read as "role absent" and route into a fresh seed
     that would then hit the same raw ALTER error this probe exists to
     front-run.
     """
+    psql = _resolve_psql_binary()
+    query = f"SELECT 1 FROM pg_roles WHERE rolname='{_ROLE_NAME}'"
+    if require_database:
+        query += f" AND EXISTS (SELECT 1 FROM pg_database WHERE datname='{_ROLE_NAME}')"
     try:
         result = subprocess.run(  # noqa: S603
-            [_resolve_psql_binary(), "-U", _ADMIN_ROLE, "-d", _ADMIN_DB, "-tAc",
-             f"SELECT 1 FROM pg_roles WHERE rolname='{_ROLE_NAME}'"],
-            capture_output=True, text=True, timeout=_PSQL_TIMEOUT_S,
+            [psql, "-U", _admin_role(psql), "-d", _ADMIN_DB, "-tAc", query],
+            env=_admin_env(),
+            capture_output=True,
+            text=True,
+            timeout=_PSQL_TIMEOUT_S,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise CredentialSeedError(
-            f"role-existence probe for {_ROLE_NAME!r} could not be executed: {exc}"
-        ) from exc
+        raise CredentialSeedError(f"role-existence probe for {_ROLE_NAME!r} could not be executed: {exc}") from exc
     if result.returncode != 0:
-        raise CredentialSeedError(
-            f"role-existence probe for {_ROLE_NAME!r} failed (psql exit "
-            f"{result.returncode}); see the Postgres server log for detail."
-        )
+        raise CredentialSeedError(f"role-existence probe for {_ROLE_NAME!r} failed (psql exit {result.returncode}); see the Postgres server log for detail.")
     return result.stdout.strip() == "1"
 
 
-def _store_and_verify(
-    kc: PerCredentialKeychain, plugin: str, credential: str, value: bytes
-) -> None:
+def _store_and_verify(kc: PerCredentialKeychain, plugin: str, credential: str, value: bytes) -> None:
     """Store one credential and round-trip verify it before returning.
 
     The substrate does the RFC-2397 encode; a round-trip read confirms the
@@ -374,10 +440,7 @@ def _store_and_verify(
     kc.store_credential(plugin, credential, value)
     verify = kc.retrieve_credential(plugin, credential)
     if verify != value:
-        raise CredentialSeedError(
-            f"{plugin}/{credential}: round-trip verification failed after "
-            "store_credential -- refusing to proceed with an unverified credential."
-        )
+        raise CredentialSeedError(f"{plugin}/{credential}: round-trip verification failed after store_credential -- refusing to proceed with an unverified credential.")
 
 
 def _backfill_pgvector_key(kc: PerCredentialKeychain, value: bytes) -> None:
@@ -418,14 +481,15 @@ def _should_skip_seeding(
     if kc.exists_credential(_STATE_PLUGIN, _CREDENTIAL):
         stored = kc.retrieve_credential(_STATE_PLUGIN, _CREDENTIAL)
         if stored is None:
-            raise CredentialSeedError(
-                f"{_STATE_PLUGIN}/{_CREDENTIAL}: exists_credential reported True "
-                "but retrieve_credential returned None -- inconsistent Keychain state."
-            )
+            raise CredentialSeedError(f"{_STATE_PLUGIN}/{_CREDENTIAL}: exists_credential reported True but retrieve_credential returned None -- inconsistent Keychain state.")
         # Stored pw is stale relative to the live role -- rotate BOTH keys
         # below, never leaving the Keychain entries and the role password
         # diverged.
         if not probe_fn(stored.decode("utf-8")):
+            if not role_exists_fn():
+                raise CredentialSeedError(
+                    f"Saved credentials exist but the role or database for {_ROLE_NAME!r} is missing. Check that this is the original PostgreSQL server before retrying. If the data is gone for good, run security delete-generic-password -s {_ROLE_NAME}.postgres_state_management_plugin -a db_password, then run setup again."
+                )
             return False
         # Role already authenticates with the stored pw -> idempotent skip,
         # but first complete the two-keys invariant if the pgvector key is
@@ -442,15 +506,68 @@ def _should_skip_seeding(
             "not performed. Create this solet's role/database first (see "
             "plugins/github_midwife_plugin/knowledge_base/01_hydration_runbook.md "
             f"'wizard step 1': `createuser -U <admin> \"{_ROLE_NAME}\"` + "
-            f"`createdb -U <admin> -O \"{_ROLE_NAME}\" \"{_ROLE_NAME}\"` + pgvector "
+            f'`createdb -U <admin> -O "{_ROLE_NAME}" "{_ROLE_NAME}"` + pgvector '
             "extension + REVOKE + scram hba), then re-run."
         )
     # Role present, own key absent -- this solet is seeding it fresh.
     return False
 
 
+def _profile_settings(root: Path) -> dict[str, object] | None:
+    """The newborn venv has no adapter package, so this reads the clone's own profile."""
+    config = root / "profile/config/plugins/postgres_state_management_plugin.json"
+    try:
+        settings = json.loads(config.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        raise CredentialSeedError("Cannot read PostgreSQL configuration.") from None
+    if not isinstance(settings, dict):
+        raise CredentialSeedError("Invalid PostgreSQL configuration.")
+    return settings
+
+
+def _identity(settings: dict[str, object], name: str) -> tuple[str, str, str]:
+    database = settings.get("database", name)
+    user = settings.get("user", "ananta_user")
+    host = settings.get("host", "localhost")
+    values = tuple(value for value in (database, user, host) if isinstance(value, str) and value.strip() and "\x00" not in value)
+    # psql reads a database holding "=" or "://" as a connection string.
+    if len(values) != 3 or "=" in values[0] or "://" in values[0]:
+        raise CredentialSeedError("Invalid PostgreSQL identity.")
+    return values[0], values[1], values[2]
+
+
+def profile_identity(root: Path, name: str) -> tuple[str, str]:
+    """The database and login the runtime of the clone at `root` uses."""
+    settings = _profile_settings(root)
+    if settings is None:
+        return name, name
+    database, user, _host = _identity(settings, name)
+    return database, user
+
+
+def _check_seed_profile(root: Path, name: str) -> None:
+    settings = _profile_settings(root)
+    if settings is None:
+        return
+    database, user, host = _identity(settings, name)
+    port = _seed_port(settings.get("port", 5432))
+    if (database, user, host, port) != (name, name, "localhost", recorded_port(name) or 5432):
+        raise CredentialSeedError(f"This solet uses database {database} with login {user} at {host}:{port}. Setup leaves it alone.")
+
+
+def _seed_port(port: object) -> int:
+    if isinstance(port, str) and port.isdecimal() and len(port) <= 5:
+        port = int(port)
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise CredentialSeedError("Invalid PostgreSQL port.")
+    return port
+
+
 def seed_db_password(
     *,
+    clone_root: Path | None = None,
     keychain: PerCredentialKeychain | None = None,
     alter_role_password: Callable[[str], None] | None = None,
     role_authenticates: Callable[[str], bool] | None = None,
@@ -467,12 +584,18 @@ def seed_db_password(
     Raises `CredentialSeedError` (before any mutation) when the own-namespace
     entry is absent AND the role does not exist (wizard step 1 not run).
     """
-    _require_solet_name()
+    name = _require_solet_name()
+    root = clone_root or Path(sys.prefix).parent
+    _check_seed_profile(root, name)
 
     kc = keychain if keychain is not None else SystemKeychain()
     alter_fn = alter_role_password if alter_role_password is not None else _default_alter_role_password
     probe_fn = role_authenticates if role_authenticates is not None else _default_role_authenticates
-    exists_fn = role_exists if role_exists is not None else _default_role_exists
+
+    def exists_fn() -> bool:
+        if role_exists is not None:
+            return role_exists()
+        return _default_role_exists(require_database=kc.exists_credential(_STATE_PLUGIN, _CREDENTIAL))
 
     if _should_skip_seeding(kc, probe_fn, exists_fn):
         return
@@ -488,14 +611,11 @@ def seed_db_password(
     _store_and_verify(kc, _STATE_PLUGIN, _CREDENTIAL, pw_bytes)
     _store_and_verify(kc, _PGVECTOR_PLUGIN, _PGVECTOR_CREDENTIAL, pw_bytes)
 
+    _check_seed_profile(root, name)
     alter_fn(pw)
 
     if not probe_fn(pw):
-        raise CredentialSeedError(
-            f"{_STATE_PLUGIN}/{_CREDENTIAL}: ALTER ROLE reported success but the "
-            "role does not authenticate with the new password -- refusing to "
-            "proceed with an inconsistent credential."
-        )
+        raise CredentialSeedError(f"{_STATE_PLUGIN}/{_CREDENTIAL}: ALTER ROLE reported success but the role does not authenticate with the new password -- refusing to proceed with an inconsistent credential.")
 
 
 def _default_sibling_connect_probe(sibling_db: str, pw: str) -> subprocess.CompletedProcess[str]:
@@ -507,12 +627,14 @@ def _default_sibling_connect_probe(sibling_db: str, pw: str) -> subprocess.Compl
     distinguishes the CONNECT-privilege denial (proper isolation) from an
     auth failure or a success.
     """
-    env = os.environ.copy()
+    env = _postgres_env()
     env["PGPASSWORD"] = pw
     return subprocess.run(  # noqa: S603
-        [_resolve_psql_binary(), "-U", _ROLE_NAME, "-d", sibling_db, "-v", "ON_ERROR_STOP=1",
-         "-tAc", "SELECT 1"],
-        capture_output=True, text=True, timeout=_PSQL_TIMEOUT_S, env=env,
+        [_resolve_psql_binary(), "-U", _ROLE_NAME, "-d", sibling_db, "-v", "ON_ERROR_STOP=1", "-tAc", "SELECT 1"],
+        capture_output=True,
+        text=True,
+        timeout=_PSQL_TIMEOUT_S,
+        env=env,
     )
 
 
@@ -536,29 +658,25 @@ def _assert_role_cannot_reach_db(
       * `password authentication failed` -> INCONCLUSIVE: the auth gate or the
         seed is broken, so this probe cannot confirm the CONNECT boundary.
       * any other failure -> unexpected; refuse to claim isolation.
+
+    A sibling recorded on another port lives on another server, where this role
+    does not exist: that is said as an advisory and nothing is probed.
     """
+    own_port = recorded_port(_require_solet_name()) or 5432
+    sibling_port = recorded_port(sibling_db) or 5432
+    if own_port != sibling_port:
+        print(f"ADVISORY: isolation from {sibling_db!r} not probed: it is on port {sibling_port}, this solet is on port {own_port}.", file=sys.stderr)
+        return
     probe = connect if connect is not None else _default_sibling_connect_probe
     result = probe(sibling_db, pw)
     if result.returncode == 0:
-        raise CredentialSeedError(
-            f"ISOLATION BREACH: role {_ROLE_NAME!r} CONNECTED to sibling database "
-            f"{sibling_db!r} with its own password -- `REVOKE CONNECT, TEMP ON "
-            f"DATABASE \"{sibling_db}\" FROM PUBLIC` (R4) is not in effect."
-        )
+        raise CredentialSeedError(f'ISOLATION BREACH: role {_ROLE_NAME!r} CONNECTED to sibling database {sibling_db!r} with its own password -- `REVOKE CONNECT, TEMP ON DATABASE "{sibling_db}" FROM PUBLIC` (R4) is not in effect.')
     stderr = (result.stderr or "").lower()
     if "permission denied for database" in stderr:
         return
     if "password authentication failed" in stderr:
-        raise CredentialSeedError(
-            f"isolation probe INCONCLUSIVE for {sibling_db!r}: role {_ROLE_NAME!r} "
-            "hit a password-authentication failure, NOT a CONNECT-privilege denial "
-            "-- the scram gate or the seed is broken, so isolation cannot be "
-            "confirmed (a scram regression must not read as isolation)."
-        )
-    raise CredentialSeedError(
-        f"isolation probe for {sibling_db!r} got an unexpected psql failure "
-        f"(exit {result.returncode}); expected `permission denied for database`."
-    )
+        raise CredentialSeedError(f"isolation probe INCONCLUSIVE for {sibling_db!r}: role {_ROLE_NAME!r} hit a password-authentication failure, NOT a CONNECT-privilege denial -- the scram gate or the seed is broken, so isolation cannot be confirmed (a scram regression must not read as isolation).")
+    raise CredentialSeedError(f"isolation probe for {sibling_db!r} got an unexpected psql failure (exit {result.returncode}); expected `permission denied for database`.")
 
 
 def _run_seed(sibling_db: str | None) -> int:
@@ -573,10 +691,7 @@ def _run_seed(sibling_db: str | None) -> int:
             kc = SystemKeychain()
             pw = kc.retrieve_credential(_STATE_PLUGIN, _CREDENTIAL)
             if pw is None:
-                raise CredentialSeedError(
-                    f"{_STATE_PLUGIN}/{_CREDENTIAL} absent immediately after seed -- "
-                    "cannot run the isolation self-proof."
-                )
+                raise CredentialSeedError(f"{_STATE_PLUGIN}/{_CREDENTIAL} absent immediately after seed -- cannot run the isolation self-proof.")
             _assert_role_cannot_reach_db(sibling_db, pw.decode("utf-8"))
     except CredentialSeedError as exc:
         print(f"FATAL: {exc}", file=sys.stderr)
@@ -599,8 +714,7 @@ if __name__ == "__main__":
     is_seed, sibling = _parse_seed_argv(sys.argv[1:])
     if not is_seed:
         print(
-            f"usage: python -m github_midwife_plugin.credential_seed {_SEED_FLAG} "
-            f"[{_ISOLATION_FLAG} <sibling-db>]",
+            f"usage: python -m github_midwife_plugin.credential_seed {_SEED_FLAG} [{_ISOLATION_FLAG} <sibling-db>]",
             file=sys.stderr,
         )
         sys.exit(2)

@@ -15,16 +15,27 @@ are pure Python (no platform plumbing, no I/O, no @platform_process).
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from typing import Any
 
-from .records import OAUTH_ALLOWED_GRANT_TYPES
+from .records import OAUTH_ALLOWED_GRANT_TYPES, OAUTH_CLIENT_ID_HEX_BYTES, OAUTH_CLIENT_ID_PREFIX
 
 # Default per-client grant set when the caller does not specify one.
 # Matches the claude.ai connector shape: browser OAuth flow + silent
 # token renewal. Operator-created machine clients pass
 # ``["client_credentials"]`` explicitly.
 DEFAULT_OAUTH_GRANT_TYPES: list[str] = ["authorization_code", "refresh_token"]
+
+
+def oauth_client_secret_key(solet_name: str, client_id: str) -> str:
+    """Name the managed vault entry shared by registration and revocation."""
+    return f"{solet_name}.oauth_clients.{client_id}"
+
+
+def is_minted_oauth_client_id(client_id: str) -> bool:
+    """Limit vault cleanup to accounts named for a registry-generated identifier."""
+    return re.fullmatch(rf"{OAUTH_CLIENT_ID_PREFIX}[0-9a-f]{{{2 * OAUTH_CLIENT_ID_HEX_BYTES}}}", client_id) is not None
 
 
 class OauthGrantValidationError(ValueError):
@@ -61,8 +72,7 @@ def normalize_oauth_grant_types(raw: object | None) -> list[str]:
     invalid = [g for g in grants if g not in OAUTH_ALLOWED_GRANT_TYPES]
     if invalid:
         raise OauthGrantValidationError(
-            f"grant_types contains values outside the allowlist: "
-            f"{invalid}. Allowed: {sorted(OAUTH_ALLOWED_GRANT_TYPES)}",
+            f"grant_types contains values outside the allowlist: {invalid}. Allowed: {sorted(OAUTH_ALLOWED_GRANT_TYPES)}",
         )
     if not grants:
         raise OauthGrantValidationError(
@@ -85,7 +95,8 @@ def _list_of_strings_or_empty(raw: object) -> list[str]:
 
 
 def project_oauth_client_metadata(
-    client_id: str, row: Mapping[str, object],
+    client_id: str,
+    row: Mapping[str, object],
 ) -> dict[str, Any]:
     """Project a stored OAuth-client row to the public-metadata shape.
 

@@ -11,7 +11,6 @@ import logging
 import os
 import shutil
 from collections.abc import Callable
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal
 
@@ -34,7 +33,6 @@ from .kb_indexing import (
     classify_source_type,
     collect_files,
     delete_kb_chunks,
-    delete_kb_chunks_for_file,
     index_changed_files,
     index_files,
     is_source_stale,
@@ -821,15 +819,11 @@ def install_kb(
     install from the chunks already stored. ``control`` paces it and stops it
     at shutdown. The default re-indexes the whole KB as described below.
 
-    Per D4 (operator-locked 2026-06-21): old-chunk cleanup routes through the
-    owning service — ``memory_service.delete_memories_by_tag('knowledge:<kb>')``
-    (deletes the chunk-memories AND their embeddings, vector-first) — best-effort
-    OUTSIDE the install-record transaction (no cross-service atomicity; chunks are
-    a regenerable index). The install-record DELETE/INSERT stays in
-    ``state_service.transactional()``. ``index_files`` (new-chunk writes via
-    memory_service.remember) also runs outside the transaction; the narrow orphan
-    window (mid-indexing process death) is bounded by operator-fired
-    install/update invocations and swept by the ``purge_orphaned_chunks`` verb.
+    Chunk writes and cleanup run through the owning memory service outside
+    the install-record transaction. An installed KB keeps its existing chunks
+    until the replacement chunks are ready. The install-record DELETE/INSERT
+    runs in one ``state_service.transactional()`` block. A failed embedding can
+    leave new chunks outside that record, swept by ``purge_orphaned_chunks``.
     """
     kb_dir = kb_root / name
 
@@ -852,14 +846,13 @@ def install_kb(
     existing = get_install_record(name, state_service)
     refresh = _refresh_changed_files(kb_dir, name, manifest, memory_service, budget=budget, control=control) if incremental else None
     if refresh is None:
-        memory_ids, chunk_count = _reindex_whole_kb(kb_dir, name, manifest, existing, state_service, memory_service, budget=budget)
-        existing = None
+        memory_ids, chunk_count = _reindex_whole_kb(kb_dir, name, manifest, existing, memory_service, budget=budget)
     else:
         memory_ids, chunk_count = refresh.memory_ids, refresh.chunk_count
 
     is_git = source_type == "git"
     record = {
-        "id": state_service.generate_id(prefix="kin-"),
+        "id": state_service.fields.generate_id(prefix="kin-"),
         "namespace": PLUGIN_NAME,
         "name": name,
         "source": url if is_git else None,
@@ -875,8 +868,7 @@ def install_kb(
         "is_active": 1,
         "indexed_at": now_iso(),
     }
-    # An incremental refresh keeps the old record until here, so the record is
-    # replaced in one transaction.
+    # Readers see the old or new install record throughout a reinstall.
     with state_service.transactional() as txn:
         if existing:
             _delete_install_record(name, txn)
@@ -884,7 +876,7 @@ def install_kb(
             namespace=PLUGIN_NAME,
             data={
                 "table": TABLE_KNOWLEDGE_INSTALL,
-                "record": state_service.prepare_record(PLUGIN_NAME, TABLE_KNOWLEDGE_INSTALL, record),
+                "record": state_service.fields.prepare_record(PLUGIN_NAME, TABLE_KNOWLEDGE_INSTALL, record),
             },
         )
 
@@ -903,23 +895,20 @@ def _reindex_whole_kb(
     name: str,
     manifest: Any,
     existing: dict[str, Any] | None,
-    state_service: Any,
     memory_service: Any,
     *,
     budget: TokenBudget | None,
 ) -> tuple[list[str], int]:
-    """Drop the KB's chunks and install record, then index every file (the full install)."""
+    """Index every file before retiring the previously stored chunks."""
+    old_ids: list[str] = []
     if existing:
-        memory_service.delete_memories_by_tag(kb_id_tag(name))
-        with state_service.transactional() as txn:
-            _delete_install_record(name, txn)
-    # On partial-index failure the new chunks (tagged knowledge:official, with no
-    # active install record yet — the old record was already deleted above and the
-    # new one is not inserted until install_kb writes it) are orphans swept by the
-    # operator-fired purge_orphaned_chunks verb: the relinquished-atomicity window
-    # this slice already relies on (D4). The exception propagates loud; no inline
-    # cleanup.
-    return index_files(kb_dir, name, manifest, memory_service, budget=budget)
+        stored = memory_service.get_memories_by_tag(tag=kb_id_tag(name), include_archived=True)
+        old_ids = [str(memory["id"]) for memory in stored.get("memories", []) if isinstance(memory, dict) and memory.get("id")]
+    # If embedding fails, the old chunks and record are still usable. Any
+    # unreferenced new chunks are swept by purge_orphaned_chunks.
+    memory_ids, chunk_count = index_files(kb_dir, name, manifest, memory_service, budget=budget)
+    delete_kb_chunks(old_ids, memory_service)
+    return memory_ids, chunk_count
 
 
 def _refresh_changed_files(
@@ -1016,21 +1005,6 @@ def uninstall_kb(
     }
 
 
-def detect_local_changes(
-    kb_dir: Path,
-    record: dict[str, Any],
-    manifest: Any,
-) -> list[Path]:
-    """Detect locally-modified files by comparing mtime to indexed_at."""
-    indexed_at = record.get("indexed_at", "")
-    changed: list[Path] = []
-    for f in collect_files(kb_dir, manifest):
-        mtime = datetime.fromtimestamp(f.stat().st_mtime, tz=UTC).isoformat()
-        if mtime > indexed_at:
-            changed.append(f)
-    return changed
-
-
 def update_kb(
     name: str,
     state_service: Any,
@@ -1039,24 +1013,19 @@ def update_kb(
     *,
     budget: TokenBudget | None,
 ) -> dict[str, Any]:
-    """Pull upstream changes (git) or reindex changed files (local).
+    """Pull upstream changes (git), then refresh the KB's changed, new and removed files.
 
-    Per W5.P §3.1.B + the 2026-06-21 SQL-lockdown cohort: the per-file
-    chunk-delete now flows through the OWNING ``memory_service`` verb
-    (``delete_kb_chunks_for_file`` → ``delete_memories_by_ids``; no
-    foreign-namespace SQL), so only the final install-record UPDATE runs inside
-    a ``state_service.transactional()`` block. ``index_files`` runs OUTSIDE the
-    transaction (existing memory_service.remember path). Cross-service atomicity
-    between the chunk-delete and the record UPDATE is RELINQUISHED (a service
-    call cannot join the state transaction); the narrow orphan window is a
-    regenerable index, swept via the operator-fired ``purge_orphaned_chunks`` verb.
+    Chunk replacement goes through the owning ``memory_service`` and runs outside
+    the install-record transaction, so the two are not atomic; an orphan is a
+    regenerable index, swept by ``purge_orphaned_chunks``.
 
     SERIALIZATION: the bound provider encloses the whole operation in its
-    reentrant activity guard. Registered jobs share one existing serial owner
-    worker; synchronous Thinking/service calls and startup hydration enter the
-    same provider guard and retain final results. Nested provider composition
-    stays on the calling thread. Chunk replacement and its install-record write
-    therefore remain together even after the registered action returns a job.
+    reentrant activity guard. Registered jobs for guarded operations share one
+    serial worker; synchronous service calls and startup hydration take the
+    same guard and retain final results. Nested provider calls stay on the
+    calling thread. Chunk replacement and the install-record write stay
+    serialized against other guarded operations after the action returns a
+    job. Indexed search has its own worker and reads without the guard.
     This is a local provider-instance guarantee, not a cross-process lock.
     """
     record = get_install_record(name, state_service)
@@ -1064,6 +1033,8 @@ def update_kb(
         raise FileNotFoundError(f"Knowledge base '{name}' not found in install records")
 
     kb_dir = Path(record["resolved_path"])
+    if not kb_dir.exists():
+        raise FileNotFoundError(f"Knowledge base directory not found: {kb_dir}")
     source_type = record["source_type"]
     manifest = resolve_manifest(kb_dir, name, None)
 
@@ -1073,24 +1044,8 @@ def update_kb(
         if isinstance(result, dict):
             result["name"] = name
             return result
-        changed_files = result
-    else:
-        changed_files = detect_local_changes(kb_dir, record, manifest)
 
-    if not changed_files:
-        return {"status": "success", "name": name, "files_changed": 0}
-
-    old_memory_ids = parse_memory_ids(record.get("memory_ids", []))
-
-    for cf in changed_files:
-        relative = str(cf.relative_to(kb_dir))
-        deleted = delete_kb_chunks_for_file(name, relative, memory_service)
-        old_memory_ids = [mid for mid in old_memory_ids if mid not in deleted]
-
-    added_ids, _ = index_files(kb_dir, name, manifest, memory_service, changed_files, budget=budget)
-    new_memory_ids = old_memory_ids + added_ids
-
-    now = now_iso()
+    refresh = _refresh_changed_files(kb_dir, name, manifest, memory_service, budget=budget)
     last_commit = git_head_sha(kb_dir) if source_type == "git" else None
 
     with state_service.transactional() as txn:
@@ -1098,14 +1053,14 @@ def update_kb(
             namespace=PLUGIN_NAME,
             query={"table": TABLE_KNOWLEDGE_INSTALL, "filters": {"name": name}},
             updates={
-                "memory_ids": new_memory_ids,
-                "chunk_count": len(new_memory_ids),
-                "indexed_at": now,
+                "memory_ids": refresh.memory_ids,
+                "chunk_count": refresh.chunk_count,
+                "indexed_at": now_iso(),
                 "last_indexed_commit": last_commit,
             },
         )
 
-    return {"status": "success", "name": name, "files_changed": len(changed_files)}
+    return {"status": "success", "name": name, "files_changed": refresh.files_indexed} | _refresh_summary(refresh)
 
 
 def list_installed_kbs(

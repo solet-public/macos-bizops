@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
 
@@ -19,6 +19,7 @@ from .installation_doctor import (
     blocked,
     truncated_solet_call_output,
 )
+from .llama_cpp_setup import LlamaRole, load_registry
 from .setup_adapter_contract import AdapterRequest, JsonObject, JsonValue, evidence, result
 from .setup_adapter_runtime import CommandOutcome, Runtime, read_json_object, resolve_executable
 from .setup_plugin_operations import (
@@ -299,6 +300,9 @@ _ROSTER_POLL_SECONDS = 5.0
 _TRANSIENT_PLUGIN = "default_inference_plugin"
 _TRANSIENT_ERROR = "after router registration"
 _LIST_PLUGINS_KEY = "service_interface::lifecycle_management_service::list_plugins"
+# curl gives up a stalled transfer after 120 s and launchd restarts the service 60 s later, so a
+# shorter pause in the model file's growth is a retry, not a stop.
+_FETCH_STALL_SECONDS = 180
 
 
 def _transient_inference_start(unready: set[str]) -> bool:
@@ -331,15 +335,42 @@ def _wait_for_roster(
     sleep: Callable[[float], None],
 ) -> _RosterObservation | JsonObject:
     """Observe the roster; observe again, until the budget is spent, only while the inference plugin is still starting."""
+    registry = load_registry()
+    role = registry.roles["summaries"]
+    present: int | None = None
+    grew_at: float | None = None
     deadline = monotonic() + max(0, request.timeout_seconds - _ROSTER_WAIT_MARGIN_SECONDS)
     while True:
         observed = _roster_observation(request, runtime)
         if not isinstance(observed, _RosterObservation):
             return observed
-        remaining = deadline - monotonic()
+        now = monotonic()
+        size = _model_bytes(role, runtime.home)
+        if present is not None and size > present:
+            grew_at = now
+        present = size
+        remaining = deadline - now
         if remaining <= 0 or not _transient_inference_start(observed.unready):
+            downloading = grew_at is not None and now - grew_at <= _FETCH_STALL_SECONDS
+            if downloading and _waits_for_server(observed.unready, role.base_url(registry.host)):
+                return replace(observed, downloading=_download_notice(role, runtime.home, size))
             return observed
         sleep(min(_ROSTER_POLL_SECONDS, remaining))
+
+
+def _model_bytes(role: LlamaRole, home: Path) -> int:
+    """Bytes of the model on disk, whole or ``.partial``; stat only."""
+    model = role.model.path(home)
+    candidates = (model, model.with_name(f"{model.name}.partial"))
+    return max((path.stat().st_size for path in candidates if path.is_file()), default=0)
+
+
+def _waits_for_server(unready: set[str], base_url: str) -> bool:
+    return _transient_inference_start(unready) and all(base_url in line for line in unready)
+
+
+def _download_notice(role: LlamaRole, home: Path, present: int) -> str:
+    return f"The model {role.model.path(home)} is still downloading ({present} of {role.model.size_bytes} bytes). {_TRANSIENT_PLUGIN} becomes ready by itself when it has arrived."
 
 
 def plugin_roster(
@@ -359,6 +390,15 @@ def plugin_roster(
     observed = _wait_for_roster(request, runtime, monotonic, sleep)
     if not isinstance(observed, _RosterObservation):
         return observed
+    if observed.downloading is not None and observed.actual == desired:
+        return result(
+            request,
+            status="verified",
+            error_kind=None,
+            retry_safe=True,
+            evidence_items=_roster_evidence(observed, desired, True),
+            repair=observed.downloading,
+        )
     exact = observed.actual == desired and not observed.unready
     error_kind = "plugin_roster_unready" if observed.unready else "plugin_roster_mismatch"
     return result(
@@ -379,7 +419,17 @@ def _roster_evidence(observed: _RosterObservation, desired: set[str], exact: boo
     unready = sorted(observed.unready)
     items = [
         _evidence("plugin_roster", exact, _ROSTER_SOURCE, sorted(observed.actual), sorted(desired)),
-        _evidence("plugin_roster_unready", not unready, _ROSTER_SOURCE, unready, []),
+        evidence(
+            evidence_id="warning",
+            kind="readiness",
+            status="warning",
+            summary="the summaries model is still downloading",
+            observed=unready,
+            expected=[],
+            source=_ROSTER_SOURCE,
+        )
+        if exact and unready
+        else _evidence("plugin_roster_unready", not unready, _ROSTER_SOURCE, unready, []),
     ]
     if observed.warnings:
         items.append(
@@ -419,6 +469,7 @@ class _RosterObservation:
     actual: set[str]
     unready: set[str]
     warnings: set[str]
+    downloading: str | None = None
 
 
 @dataclass(frozen=True)

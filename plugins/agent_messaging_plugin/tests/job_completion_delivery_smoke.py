@@ -8,7 +8,7 @@ possible, and the verb that performs it.
 
 Sections, each naming the mutation that reds it:
 
-  1. STAMP (A2). `_build_process_call_trigger_data` writes
+  1. STAMP (A2). `ProcessSubmission.build_process_call_trigger_data` writes
      `completion_route_role` when — and only when — a durable role actually
      resolved. Absent means unaddressable; "" would be a destination that
      resolves to nothing. (Mutation: stamp it unconditionally -> the roleless
@@ -58,11 +58,12 @@ from ananta.core.state.job_completion_reach import (  # noqa: E402
     REACH_ROLE_INBOX_DELIVERED,
 )
 
+from agent_messaging_plugin import peer_delivery  # noqa: E402
 from agent_messaging_plugin import plugin as plugin_module  # noqa: E402
-from agent_messaging_plugin.platform_surface import (  # noqa: E402
+from agent_messaging_plugin.process_submission import (  # noqa: E402
     COMPLETION_ROUTE_ROLE_KEY,
     CallerAttribution,
-    PlatformSurface,
+    ProcessSubmission,  # noqa: E402
 )
 
 _ROLE = "lane-w-recipient"
@@ -79,7 +80,7 @@ def _check(condition: bool, message: str) -> None:
 
 
 class _FakeBridge:
-    """The bridge shape `_build_process_call_trigger_data` reads."""
+    """The bridge shape `ProcessSubmission.build_process_call_trigger_data` reads."""
 
     bridge_id = "agc-smoke"
     session_id = "ses-smoke"
@@ -89,7 +90,7 @@ class _FakeBridge:
 
 
 def _trigger_for(role: str) -> dict[str, object]:
-    return PlatformSurface._build_process_call_trigger_data(
+    return ProcessSubmission.build_process_call_trigger_data(
         bridge=_FakeBridge(),  # type: ignore[arg-type]
         process_key="plugin::g_suite_plugin::sheets_create_from_files",
         reason="smoke",
@@ -131,7 +132,7 @@ def test_stamp_is_written_only_when_a_role_resolved() -> None:
 def test_envelope_carries_what_the_recipient_needs() -> None:
     """Section 2: names route, content binds."""
     print("\ntest_envelope_carries_what_the_recipient_needs")
-    text = plugin_module._format_job_completion_message(
+    text = peer_delivery._format_job_completion_message(
         job_id=_JOB,
         provider_name="g_suite_plugin.sheets_create_from_files",
         status="completed",
@@ -145,7 +146,7 @@ def test_envelope_carries_what_the_recipient_needs() -> None:
         "the message embeds the payload — no second lookup required",
     )
 
-    err = plugin_module._format_job_completion_message(
+    err = peer_delivery._format_job_completion_message(
         job_id=_JOB,
         provider_name="",
         status="error",
@@ -158,7 +159,7 @@ def test_truncation_discloses_itself() -> None:
     """Section 3: a clipped payload must never read as a complete one."""
     print("\ntest_truncation_discloses_itself")
     big = {"rows": ["x" * 200 for _ in range(60)]}
-    text = plugin_module._format_job_completion_message(
+    text = peer_delivery._format_job_completion_message(
         job_id=_JOB,
         provider_name="p.v",
         status="completed",

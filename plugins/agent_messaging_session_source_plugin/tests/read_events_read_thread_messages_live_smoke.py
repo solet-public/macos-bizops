@@ -57,7 +57,8 @@ from typing import Any, LiteralString, cast
 REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 sys.path.insert(
-    0, str(REPO_ROOT / "plugins" / "postgres_state_management_plugin" / "src"),
+    0,
+    str(REPO_ROOT / "plugins" / "postgres_state_management_plugin" / "src"),
 )
 sys.path.insert(
     0,
@@ -107,31 +108,54 @@ _THREAD_ID = "agt-_rd01"
 # and re-emit the boundary row (caught here when first-draft ids used 'm').
 _SEED: tuple[dict[str, Any], ...] = (
     {
-        "id": "agm_00000001", "cursor": 1, "role": "originator", "kind": "message",
-        "content": [{"type": "text", "text": "hello"}], "error": None,
+        "id": "agm_00000001",
+        "cursor": 1,
+        "role": "originator",
+        "kind": "message",
+        "content": [{"type": "text", "text": "hello"}],
+        "error": None,
         "action_id": None,
         "metadata": {"sender_session_label": "Claude-A", "sender_agent_instance_id": "agi-aaa"},
     },
     {
-        "id": "agm_00000002", "cursor": 2, "role": "agent", "kind": "message",
-        "content": [{"type": "text", "text": "hi back"}], "error": None,
+        "id": "agm_00000002",
+        "cursor": 2,
+        "role": "agent",
+        "kind": "message",
+        "content": [{"type": "text", "text": "hi back"}],
+        "error": None,
         "action_id": "ae-_x2",
         "metadata": {"sender_session_label": "Codex", "sender_agent_instance_id": "agi-bbb"},
     },
     {
-        "id": "agm_00000003", "cursor": 3, "role": "system", "kind": "error",
-        "content": [], "error": {"code": "boom", "message": "kaboom"},
-        "action_id": None, "metadata": {},
+        "id": "agm_00000003",
+        "cursor": 3,
+        "role": "system",
+        "kind": "error",
+        "content": [],
+        "error": {"code": "boom", "message": "kaboom"},
+        "action_id": None,
+        "metadata": {},
     },
     {
-        "id": "agm_00000004", "cursor": 4, "role": "agent", "kind": "result",
-        "content": [{"type": "text", "text": "tool output"}], "error": None,
-        "action_id": "ae-_r4", "metadata": {},
+        "id": "agm_00000004",
+        "cursor": 4,
+        "role": "agent",
+        "kind": "result",
+        "content": [{"type": "text", "text": "tool output"}],
+        "error": None,
+        "action_id": "ae-_r4",
+        "metadata": {},
     },
     {
-        "id": "agm_00000005", "cursor": 5, "role": "agent", "kind": "message",
-        "content": [{"type": "text", "text": "last"}], "error": None,
-        "action_id": None, "metadata": {},
+        "id": "agm_00000005",
+        "cursor": 5,
+        "role": "agent",
+        "kind": "message",
+        "content": [{"type": "text", "text": "last"}],
+        "error": None,
+        "action_id": None,
+        "metadata": {},
     },
 )
 _ALL_CURSORS = [1, 2, 3, 4, 5]
@@ -147,10 +171,7 @@ def _check(condition: object, label: str) -> None:
         print(f"  FAIL  {label}")
 
 
-_PROFILE_PG_CONFIG = (
-    REPO_ROOT / "profile" / "config" / "plugins"
-    / "postgres_state_management_plugin.json"
-)
+_PROFILE_PG_CONFIG = REPO_ROOT / "profile" / "config" / "plugins" / "postgres_state_management_plugin.json"
 
 
 def _load_pg_config(schema_name: str) -> PostgresConfig:
@@ -189,13 +210,9 @@ class _LiveStateAdapter:
 def _create_tables(provider: PostgresProvider) -> None:
     schema = SchemaStandardizer().standardize_schema(get_agent_messaging_schema())
     schema_name = provider.config.schema_name
-    ops = [
-        op
-        for table in schema.tables.values()
-        for op in emit_create_table_ops(NAMESPACE, table, schema_name)
-    ]
+    ops = [op for table in schema.tables.values() for op in emit_create_table_ops(NAMESPACE, table, schema_name)]
     with provider.get_transactional_connection() as conn, conn.cursor() as cur:
-        provider.apply_schema_change_ops(cur, schema, ops)
+        provider.tables.apply_schema_change_ops(cur, schema, ops)
 
 
 def _seed_messages(provider: PostgresProvider, schema: str) -> None:
@@ -207,16 +224,19 @@ def _seed_messages(provider: PostgresProvider, schema: str) -> None:
             cur.execute(
                 cast(
                     LiteralString,
-                    f'INSERT INTO "{schema}"."{_MESSAGE_TABLE}" '
-                    "(id, namespace, thread_id, cursor, role, kind, content, error, "
-                    "action_id, metadata, is_deleted) "
-                    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,0)",
+                    f'INSERT INTO "{schema}"."{_MESSAGE_TABLE}" (id, namespace, thread_id, cursor, role, kind, content, error, action_id, metadata, is_deleted) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,0)',
                 ),
                 (
-                    row["id"], NAMESPACE, _THREAD_ID, row["cursor"], row["role"], row["kind"],
+                    row["id"],
+                    NAMESPACE,
+                    _THREAD_ID,
+                    row["cursor"],
+                    row["role"],
+                    row["kind"],
                     Json(row["content"]),
                     Json(row["error"]) if row["error"] is not None else None,
-                    row["action_id"], Json(row["metadata"]),
+                    row["action_id"],
+                    Json(row["metadata"]),
                 ),
             )
 
@@ -249,7 +269,8 @@ def _ref() -> ExternalSessionRef:
 
 
 def _read_cursors(
-    source: AgentMessagingSessionSourcePlugin, payload: dict[str, object] | None,
+    source: AgentMessagingSessionSourcePlugin,
+    payload: dict[str, object] | None,
 ) -> list[int]:
     return [int(cast(int, e.payload["cursor"])) for e in source.read_events(_ROOT, _ref(), payload)]
 
@@ -271,7 +292,8 @@ def test_field_mapping(source: AgentMessagingSessionSourcePlugin) -> None:
     # AND that content is a re-serialized list[dict] (TextPart→{type,text}), not
     # TextPart objects — exactly the list-shaped 'content' normalize() consumes.
     _check(
-        first.payload == {
+        first.payload
+        == {
             "thread_id": _THREAD_ID,
             "cursor": 1,
             "role": "originator",
@@ -329,8 +351,7 @@ def test_actor_snapshot_metadata(source: AgentMessagingSessionSourcePlugin) -> N
     raws = list(source.read_events(_ROOT, _ref(), None))
     meta = cast(dict[str, object], raws[0].payload["metadata"])
     _check(
-        meta.get("sender_session_label") == "Claude-A"
-        and meta.get("sender_agent_instance_id") == "agi-aaa",
+        meta.get("sender_session_label") == "Claude-A" and meta.get("sender_agent_instance_id") == "agi-aaa",
         f"per-event metadata surfaced for the actor snapshot; got {meta}",
     )
 

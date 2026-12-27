@@ -1,0 +1,2 @@
+# A plugin can end a start before the database is touched. Offline.
+ananta/tests/core/orchestration/start_before_database_smoke.py

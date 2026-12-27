@@ -40,7 +40,7 @@ from ananta.services.vault_service.retrieved_value import (  # noqa: E402
     retrieved_value,
 )
 
-from agent_messaging_plugin.plugin import (  # noqa: E402
+from agent_messaging_plugin.streamable_server import (  # noqa: E402
     _BEARER_HMAC_KEY_VAULT_NAME,
     HMAC_KEY_BYTE_LENGTH,
     _load_or_create_bearer_hmac_key,
@@ -71,7 +71,7 @@ class _FakeVault:
 
     def retrieve(self, key: str) -> dict[str, Any]:
         if key in self._store:
-            # Mirrors macos_vault_plugin.plugin.MacosVaultPlugin._success()
+            # Mirrors macos_vault_plugin.secret_encoding.success()
             # composed with ._retrieve_impl()'s hit branch exactly.
             return {
                 "action_status": "completed",

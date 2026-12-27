@@ -37,11 +37,15 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 from ananta.core.actions.action_path_liveness import ACTION_PATH_LIVENESS
+from ananta.core.config.config_manager import deletion_hold_reason
 from ananta.core.runtime.loop_invariant import handler_entry_snapshot, record_handler_entry
 from ananta.core.runtime.loop_lag import LOOP_LAG
 from ananta.llm.agent_messaging.models import (
     PeerInboxRequest,
     TextPart,
+)
+from ananta.llm.agent_messaging.role_rows import (
+    role_message_external_id,
 )
 from ananta.llm.agent_messaging.schema import (
     META_KEY_DELIVERY_EXTERNAL_ID,
@@ -50,7 +54,6 @@ from ananta.llm.agent_messaging.schema import (
 )
 from ananta.llm.agent_messaging.service import (
     AgentMessagingError,
-    role_message_external_id,
 )
 from ananta.llm.agent_messaging.state_results import StateOperationError
 from fastapi import Body, FastAPI, Request
@@ -59,6 +62,7 @@ from pydantic import BaseModel, Field
 
 from ._role_refresh_evidence import RoleRefreshEvidence, capture_role_refresh_evidence
 from .asker_change_signal import ChangeToken, asker_change_signal, is_asker_name
+from .bridge_failures import ERR_PROCESS_NOT_ALLOWED, BridgeError
 from .bridge_lifecycle import run_full_bridge_cleanup
 from .bridge_sessions import (
     BridgeNotFoundError,
@@ -69,14 +73,10 @@ from .bridge_sessions import (
 )
 from .delivery_drive import drive_queue_snapshot
 from .operator_codex_registration import (
-    OperatorClaudeRegistration,
-    OperatorCodexRegistration,
     OperatorHostProbe,
     OperatorHostQualificationError,
-    claude_operator_tmux_host_ref,
+    OperatorRegistration,
     prepare_operator_host_probe,
-    register_operator_claude_host,
-    register_operator_codex_host,
 )
 from .peer_direct_reads import (
     PEER_HOLDS_ROLE_PROCESS_KEY,
@@ -110,7 +110,7 @@ from .peer_registry import (
     PeerSessionAmbiguousError,
     PeerUnreachableError,
 )
-from .platform_surface import ERR_PROCESS_NOT_ALLOWED, BridgeError, PlatformSurface
+from .platform_surface import PlatformSurface
 from .retired_role_registry import (
     RetiredRoleRegistryError,
     RoleRetiredError,
@@ -134,7 +134,7 @@ from .role_claim import (
 )
 from .sender_provenance import SENDER_PRINCIPAL_KIND_STDIO_AGENT
 from .session_end import end_reported_session
-from .session_hosts import OPERATOR_HOST
+from .session_hosts import OPERATOR_HOST, operator_registration_type
 from .session_lifecycle_store import (
     BRIDGE_CLOSE_DIRECTED_BY,
     ManagedSessionSpec,
@@ -256,7 +256,8 @@ class PeerRegisterBody(BaseModel):
     # row's host_ref so the solet can later ask whether that process still exists.
     harness_pid: int | None = None
     # S1 (agent_session_id splice): the STABLE per-logical-session key the client
-    # already sends (mcp_bridge/__main__.py + forwarder.py). The model previously
+    # sends through BridgeConnection on open and through BridgeIdentity and
+    # BridgeCalls on register. The model previously
     # DROPPED it silently; it is now stored on the BridgeBinding and drives the
     # reconnect state-table self-refresh (S2). Empty when the launcher did not
     # export AGENT_SESSION_ID -> self-refresh disabled (S1.5 loud log).
@@ -368,8 +369,6 @@ def register_routes(
     post_registration_status: Callable[[], dict[str, Any] | None] | None = None,
     inference_provider_register: Callable[..., None] | None = None,
     inference_provider_clear: Callable[[str], int] | None = None,
-    autonomic_on_register: Callable[..., str] | None = None,
-    autonomic_on_close: Callable[[str], str] | None = None,
 ) -> None:
     """Attach every ``/api/v1/bridge/*`` route onto ``app``.
 
@@ -409,7 +408,6 @@ def register_routes(
         long_poll_timeout_s=long_poll_timeout_s,
         state_service=state_service,
         inference_provider_clear=inference_provider_clear,
-        autonomic_on_close=autonomic_on_close,
     )
     _register_platform_surface_routes(
         app,
@@ -430,7 +428,6 @@ def register_routes(
         agent_messaging_service=agent_messaging_service,
         state_service=state_service,
         inference_provider_register=inference_provider_register,
-        autonomic_on_register=autonomic_on_register,
         re_emit_window_s=re_emit_window_s,
         re_emit_cap=re_emit_cap,
     )
@@ -472,6 +469,8 @@ def register_routes(
                 # iss_ab680764: queued + running delivery drives against their
                 # cap — in-process counters, same no-lock/no-I/O rule as above.
                 "delivery_drives": drive_queue_snapshot(),
+                # Why nothing is deleted for good, or null; read once at the start.
+                "deletion_held": deletion_hold_reason(),
             },
             status_code=200,
         )
@@ -491,7 +490,6 @@ def _register_bridge_lifecycle_routes(
     long_poll_timeout_s: int,
     state_service: Any | None = None,
     inference_provider_clear: Callable[[str], int] | None = None,
-    autonomic_on_close: Callable[[str], str] | None = None,
 ) -> None:
     @app.post(f"{API_PREFIX}/open")
     async def open_bridge(
@@ -534,9 +532,8 @@ def _register_bridge_lifecycle_routes(
     ) -> JSONResponse:
         # REL-09: the SAME full cleanup the idle sweeper runs — sidecar
         # clear + tombstone (D-IF7, pre-unregister so list_by_bridge sees
-        # the bindings), the sys:autonomic Trigger-2 hook (INF-01 §D.9,
-        # pre-unregister for the same reason), then the registry
-        # unregister. Runs BEFORE bridge close so a concurrent peer_send
+        # the bindings), then registry unregister. Runs BEFORE bridge close
+        # so a concurrent peer_send
         # racing the close cannot resolve to a dead bridge; without the
         # unregister, open/close cycles accumulate zombie bindings and
         # peer_send eventually hits peer_ambiguous.
@@ -550,13 +547,12 @@ def _register_bridge_lifecycle_routes(
             run_full_bridge_cleanup(
                 bridge_id,
                 inference_provider_clear=inference_provider_clear,
-                autonomic_on_close=autonomic_on_close,
                 unregister=peer_registry.unregister,
             )
             bridge_manager.close(bridge_id, reason="explicit_close", client_reported_reason=client_reason)
             _end_operator_records(state_service, harness_closed)
 
-        # iss_5cf6184d: the cleanup is DB work (sidecar, autonomic, unregister).
+        # iss_5cf6184d: the cleanup is DB work (sidecar and unregister).
         await run_bridge_work(_close_blocking)
         return JSONResponse(content={"status": "closed"}, status_code=200)
 
@@ -835,26 +831,31 @@ class _InboxQuery:
     since_cursor: str | None
 
 
-def _implicit_claude_enrichment(body: PeerRegisterBody) -> bool:
-    """A Claude registration with no declared host gets its host discovered."""
-    return not body.operator_tmux_host and body.agent_id.strip() == "claude_code"
+def _discovering_registration(body: PeerRegisterBody) -> type[OperatorRegistration] | None:
+    """The registration that looks up an undeclared host for this peer, when its runtime has one."""
+    if body.operator_tmux_host:
+        return None
+    registration = operator_registration_type(body.agent_id.strip())
+    return registration if registration is not None and registration.discovers_host else None
 
 
-def _probe_claude_host_ref(body: PeerRegisterBody) -> str:
-    """The label-only tmux probe for an implicit Claude host, or ``""``.
+def _probe_discovered_host_ref(body: PeerRegisterBody) -> str:
+    """The label-only tmux probe for an undeclared host, or ``""``.
 
     Depends on nothing but the request body, so ``peer/register`` runs it
     before taking ``PEER_REGISTRATION_LOCK`` (iss_7009ad9a): a slow tmux
     server no longer stalls unrelated registrations. A failed probe keeps the
     ordinary registration, as before.
     """
-    if not _implicit_claude_enrichment(body):
+    registration = _discovering_registration(body)
+    if registration is None:
         return ""
     try:
-        return claude_operator_tmux_host_ref(body.session_label)
+        return registration.discover_host_ref(body.session_label)
     except OperatorHostQualificationError as exc:
         logger.warning(
-            "peer/register: Claude operator-host discovery failed; continuing ordinary registration (agi=%s): %s",
+            "peer/register: %s operator-host discovery failed; continuing ordinary registration (agi=%s): %s",
+            registration.display_name,
             body.agent_instance_id.strip(),
             exc,
         )
@@ -944,6 +945,8 @@ def _managed_session_registration_backfill(
                 report_by_seconds=0,
                 directed_by="registration",
                 session_origin="registered",
+                # The registering session's own peer kind is its runtime.
+                agent_runtime=agent_id,
                 # The effective label is what peer_registry accepted for this
                 # registration.  An empty label is legitimate, but cannot be
                 # an honest local identity, so retain the unique registering
@@ -1250,13 +1253,13 @@ def _operator_registration_request(
     body: PeerRegisterBody,
     probed: str,
     session_id: str,
-) -> OperatorCodexRegistration | OperatorClaudeRegistration | None:
+) -> OperatorRegistration | None:
     """Build the same declaration before observation and after session resolution."""
     agent_id = body.agent_id.strip()
     host = body.operator_tmux_host or probed
     if not host:
         return None
-    request_type = {"codex": OperatorCodexRegistration, "claude_code": OperatorClaudeRegistration}.get(agent_id)
+    request_type = operator_registration_type(agent_id)
     if request_type is None:
         return None
     return request_type(
@@ -1281,29 +1284,30 @@ def _register_operator_hosts(
     session_id: str,
     prepared: OperatorHostProbe | None,
     state_service: Any,
-) -> tuple[dict[str, str], dict[str, str]] | JSONResponse:
-    """Validate observed OS facts and write state only under registration lock."""
-    codex: dict[str, str] = {}
-    claude: dict[str, str] = {}
+) -> dict[str, dict[str, str]] | JSONResponse:
+    """Validate observed OS facts and write state only under registration lock.
+
+    Answers the qualification under its registration's response key; empty when
+    nothing was qualified.
+    """
     if not (body.operator_tmux_host or probed):
-        return codex, claude
+        return {}
     try:
         request = _operator_registration_request(body, probed, session_id)
-        if isinstance(request, OperatorCodexRegistration):
-            codex = register_operator_codex_host(state_service, request, prepared=prepared)
-        elif isinstance(request, OperatorClaudeRegistration):
-            claude = register_operator_claude_host(state_service, request, prepared=prepared)
-        else:
-            raise OperatorHostQualificationError("operator tmux host is supported only for Codex or Claude")
+        if request is None:
+            raise OperatorHostQualificationError(f"operator tmux host is not supported for runtime {body.agent_id.strip()!r}: its operator driver offers no registration")
+        return {request.response_key: request.register(state_service, prepared=prepared)}
     except (OperatorHostQualificationError, StateOperationError) as exc:
-        if not _implicit_claude_enrichment(body):
+        discovering = _discovering_registration(body)
+        if discovering is None:
             return _validation_error("operator_host_unqualified", str(exc))
         logger.warning(
-            "peer/register: Claude operator-host qualification failed; continuing ordinary registration (agi=%s): %s",
+            "peer/register: %s operator-host qualification failed; continuing ordinary registration (agi=%s): %s",
+            discovering.display_name,
             body.agent_instance_id.strip(),
             exc,
         )
-    return codex, claude
+    return {}
 
 
 def _register_inference_sidecar(
@@ -1326,29 +1330,6 @@ def _register_inference_sidecar(
             )
 
 
-def _register_autonomic(
-    callback: Callable[..., str] | None,
-    body: PeerRegisterBody,
-    bridge_id: str,
-    agent_instance_id: str,
-    agent_id: str,
-    session_id: str,
-    label: str,
-) -> str:
-    if callback is None:
-        return "disabled"
-    try:
-        return callback(agent_id=agent_id, agent_instance_id=agent_instance_id, agent_session_id=session_id, session_label=label, provides_inference=body.provides_inference)
-    except Exception:  # noqa: BLE001 — lifecycle policy never blocks a registration
-        logger.warning(
-            "autonomic_on_register raised for bridge %s agi=%s; registration kept",
-            bridge_id,
-            agent_instance_id,
-            exc_info=True,
-        )
-        return "error"
-
-
 def _register_peer_routes(
     app: FastAPI,
     *,
@@ -1357,14 +1338,13 @@ def _register_peer_routes(
     agent_messaging_service: Any,
     state_service: Any | None = None,
     inference_provider_register: Callable[..., None] | None = None,
-    autonomic_on_register: Callable[..., str] | None = None,
     re_emit_window_s: float = 300.0,
     re_emit_cap: int = 3,
 ) -> None:
     def _peer_register_blocking(
         bridge_id: str,
         body: PeerRegisterBody,
-        probed_claude_host_ref: str,
+        probed_host_ref: str,
         prepared_host: OperatorHostProbe | None,
     ) -> JSONResponse:
         bridge = bridge_manager.get(bridge_id)
@@ -1436,14 +1416,13 @@ def _register_peer_routes(
             effective_agent_session_id = ""
         hosts = _register_operator_hosts(
             body,
-            probed_claude_host_ref,
+            probed_host_ref,
             effective_agent_session_id,
             prepared_host,
             state_service,
         )
         if isinstance(hosts, JSONResponse):
             return hosts
-        operator_host, operator_claude_host = hosts
         # Import here to avoid a circular import at module load time;
         # models is pulled in via TYPE_CHECKING for the type hints.
         from .models import BridgeBinding  # noqa: PLC0415
@@ -1528,21 +1507,6 @@ def _register_peer_routes(
             agent_instance_id=agent_instance_id,
             self_refresh=self_refresh_action,
         )
-        # INF-01 Trigger-1 (§D.9): fill a vacant / dead-holder sys:autonomic
-        # slot with the just-registered session. Runs AFTER the sidecar
-        # populate (a provider must exist for the claim to serve) and AFTER
-        # the S2 self-refresh (a reconnecting holder re-points its binding
-        # first, so it reads back as live-held → no-op). Best-effort: the
-        # registration response never fails on lifecycle policy.
-        autonomic_action = _register_autonomic(
-            autonomic_on_register,
-            body,
-            bridge_id,
-            agent_instance_id,
-            agent_id,
-            effective_agent_session_id,
-            effective_label,
-        )
         return JSONResponse(
             content={
                 "agent_id": agent_id,
@@ -1552,10 +1516,9 @@ def _register_peer_routes(
                 "parent_pid": body.parent_pid,
                 "bridge_id": bridge_id,
                 "status": "registered",
-                "operator_codex_host": operator_host,
-                "operator_claude_host": operator_claude_host,
+                "operator_codex_host": hosts.get("operator_codex_host", {}),
+                "operator_claude_host": hosts.get("operator_claude_host", {}),
                 "self_refresh": self_refresh_action,
-                "autonomic": autonomic_action,
                 "session_role_held": session_role_held,
                 # Named so the registering peer can SEE the downgrade rather
                 # than infer it from an unexpectedly empty agent_session_id.
@@ -1569,16 +1532,13 @@ def _register_peer_routes(
         bridge_id: str,
         body: PeerRegisterBody,
     ) -> JSONResponse:
-        # iss_87aa81c4: the body runs tmux/ps host probes and can fire an
-        # autonomic claim's handover notice — off the loop, serialized against
-        # every other request-path registry write (iss_59a7f833). The
-        # label discovery and request-local OS observations run BEFORE the
-        # lock; effective-session validation and every registry/state write
-        # remain serialized. Handover drives are only scheduled under it.
+        # Host probes and registry writes run off the event loop (iss_87aa81c4).
+        # Discover labels and observe the host before taking the lock, then
+        # serialize effective-session validation and writes (iss_59a7f833).
         record_handler_entry("route::agent_messaging_plugin::peer_register_route", "route")
 
         def _serialized() -> JSONResponse:
-            probed = _probe_claude_host_ref(body)
+            probed = _probe_discovered_host_ref(body)
             prepared = _prepare_registration_host(body, probed)
             with PEER_REGISTRATION_LOCK:
                 return _peer_register_blocking(bridge_id, body, probed, prepared)
@@ -1802,7 +1762,7 @@ def _register_peer_routes(
         agent_instance_id = sender_binding.agent_instance_id
         limit = max(1, min(body.limit, 100))
         try:
-            rows = agent_messaging_service.list_undelivered_for_instance(
+            rows = agent_messaging_service.role_delivery.list_undelivered_for_instance(
                 agent_instance_id=agent_instance_id,
                 limit=limit,
                 re_emit_window_s=re_emit_window_s,
@@ -1852,7 +1812,7 @@ def _register_peer_routes(
                 "this bridge has not registered an agent_id; POST /peer/register first",
             )
         try:
-            flagged = agent_messaging_service.mark_delivered_for_instance(
+            flagged = agent_messaging_service.role_delivery.mark_delivered_for_instance(
                 external_id=body.external_id,
                 recipient_key=body.recipient_key,
                 agent_instance_id=sender_binding.agent_instance_id,
@@ -2593,7 +2553,7 @@ def _consume_watcher_acked_events(
             continue
         external_id = str(event.meta.get(META_KEY_DELIVERY_EXTERNAL_ID) or "")
         if external_id:
-            agent_messaging_service.mark_role_consumed_on_ack(
+            agent_messaging_service.role_delivery.mark_role_consumed_on_ack(
                 external_id=external_id,
             )
 
@@ -2615,7 +2575,7 @@ def _consume_watcher_inbox_page(
     """
     for entry in page.role_entries:
         role_name = str(entry.thread_id).removeprefix(ROLE_THREAD_PREFIX)
-        agent_messaging_service.mark_role_consumed_on_ack(
+        agent_messaging_service.role_delivery.mark_role_consumed_on_ack(
             external_id=role_message_external_id(
                 RECIPIENT_KIND_ROLE,
                 role_name,

@@ -13,10 +13,12 @@ reply as a blob instead of a parsed response.
 
 from __future__ import annotations
 
+import mimetypes
 import re
 from collections.abc import Callable
 from typing import Any
 
+from ananta.file_locations.downloads import Download
 from googleapiclient.discovery import key2param
 from googleapiclient.http import MediaInMemoryUpload
 
@@ -144,8 +146,10 @@ def _result(response: Any, method: dict[str, Any], params: dict[str, Any], io: G
         return {"file_blob_key": key, "mime_type": raw_mime, "size": len(response), "method": method["id"]}
     if isinstance(response, bytes):
         mime = str(params.get("mimeType") or "application/octet-stream")
-        key = io.blob_writer(response, str(params.get("fileId") or "download"), mime)
-        return {"file_blob_key": key, "mime_type": mime, "size": len(response)}
+        file_id = str(params.get("fileId") or "download")
+        download = Download(response, f"{file_id}{mimetypes.guess_extension(mime) or ''}", "drive_file")
+        saved = io.save(params, download, lambda: {"file_blob_key": io.blob_writer(response, file_id, mime)})
+        return {"mime_type": mime, "size": len(response), **saved}
     return {"response": response, "method": method["id"]}
 
 

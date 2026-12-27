@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import urllib.error
 import urllib.request
 from collections.abc import Callable
@@ -11,6 +10,7 @@ from pathlib import Path
 from typing import cast
 
 from .existing_solet_diagnostics import DiagnosticCheck, DiagnosticStatus
+from .host_platform import lm_studio_cli_present
 from .launch_topology import parse_plist
 from .models import JsonValue
 
@@ -73,11 +73,14 @@ def _model_states(rows: JsonValue) -> dict[str, str] | None:
 def _check(name: str, observed: bool | None, source: Path | str) -> DiagnosticCheck:
     status = DiagnosticStatus.UNKNOWN if observed is None else DiagnosticStatus.VERIFIED if observed else DiagnosticStatus.FAILED
     return DiagnosticCheck(
-        check_id=f"inspect::lm_studio_{name}", status=status,
+        check_id=f"inspect::lm_studio_{name}",
+        status=status,
         summary=f"LM Studio {name.replace('_', ' ')}: {status.value}",
         reason_code=None if observed else f"lm_studio_{name}_unknown" if observed is None else f"lm_studio_{name}_unavailable",
         repair_code=None if observed else "resume_incomplete_setup_or_restore_named_host_condition",
-        observed=observed, expected=True, source=str(source),
+        observed=observed,
+        expected=True,
+        source=str(source),
     )
 
 
@@ -119,7 +122,7 @@ def inspect_lm_studio(target: Path, *, home: Path | None = None, model_reader: M
     settings = _read_object(config)
     models = (model_reader or _models)()
     checks = [
-        _check("cli", cli.is_file() and not cli.is_symlink() and os.access(cli, os.X_OK), cli),
+        _check("cli", lm_studio_cli_present(home), cli),
         _check("jit_disabled", None if settings is None else settings.get("justInTimeModelLoading") is False, config),
         _check("server", None if models is None else True, "http://127.0.0.1:1234/api/v0/models"),
         _check("login_agent_definition", _login_valid(home), home / "Library/LaunchAgents" / f"{_LABEL}.plist"),
@@ -127,8 +130,10 @@ def inspect_lm_studio(target: Path, *, home: Path | None = None, model_reader: M
     for role in roles:
         identifier, relative, size = _ARTIFACTS[role]
         artifact = home / ".lmstudio/models" / relative
-        checks.extend((
-            _check(f"{role}_artifact", _artifact_valid(artifact, size), artifact),
-            _check(f"{role}_loaded", None if models is None else models.get(identifier) == "loaded", "http://127.0.0.1:1234/api/v0/models"),
-        ))
+        checks.extend(
+            (
+                _check(f"{role}_artifact", _artifact_valid(artifact, size), artifact),
+                _check(f"{role}_loaded", None if models is None else models.get(identifier) == "loaded", "http://127.0.0.1:1234/api/v0/models"),
+            )
+        )
     return tuple(checks)

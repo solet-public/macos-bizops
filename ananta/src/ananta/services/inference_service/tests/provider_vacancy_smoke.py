@@ -1,31 +1,5 @@
 #!/usr/bin/env python3
-"""INF-03 provider-vacancy smoke — providerless boot is a first-class state.
-
-The guarantees this file enforces (INF-03, operator-ruled 2026-07-03):
-
-1. ``InferenceService`` CONSTRUCTS with no bound provider and no
-   ``ANANTA_INFERENCE_PROVIDER`` env override — the declared-VACANT state.
-   The old constructor ``ValueError`` was the single boot-time enforcement
-   of the mandatory binding (the reason ``mock_inference_plugin`` existed);
-   if it ever returns, THIS SMOKE FAILS and the cloud profile is
-   un-bootable without the mock hack again.
-2. Any provider-touching operation on a VACANT service raises the TYPED
-   vacancy error (stable token ``inference_service_vacant``) — never
-   ``get_plugin(None)``, never silence.
-3. Vertex turns on a VACANT service still route through the resolver:
-   an untagged flow with a vacant ``sys:autonomic`` slot lands in the
-   durable deferred queue exactly as with a bound provider (the INF-01
-   flip is provider-independent).
-4. The structural fault edge (slot unconfirmable) — which falls to the
-   LOCAL default on a provider-ful box (§D.3 safe floor) — raises the
-   typed vacancy error on a VACANT box: loud, never a silent turn loss.
-5. Bound-name and env-override construction behave exactly as before.
-
-Offline: fake plugin-manager / plugin / state collaborators, no live solet.
-
-Run from repo root:
-    .venv/bin/python3 ananta/src/ananta/services/inference_service/tests/provider_vacancy_smoke.py
-"""
+"""Provider vacancy, vertex routing and boot behavior smoke."""
 
 from __future__ import annotations
 
@@ -36,8 +10,6 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[5]
 sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
-
-from _deferred_vertex_queue_fake import query_ordered_rows  # noqa: E402
 
 from ananta.error_handling import FrameworkError  # noqa: E402
 from ananta.services.inference_service import (  # noqa: E402
@@ -74,7 +46,7 @@ class _FakeVertexProvider:
         self.error_calls += 1
         return {
             "action_status": "completed",
-            "data": {"delivered_to_vertex": "live-autonomic-holder"},
+            "data": {"delivered_to_vertex": "live-instance"},
             "actions": [],
             "error": None,
             "timestamp": "",
@@ -89,33 +61,23 @@ class _FakeVertexProvider:
 
 
 class _FakePlugin:
-    """The messaging-plugin subset the resolver touches on the autonomic path."""
+    """Expose the live session provider and the role binding."""
 
-    def __init__(
-        self,
-        *,
-        raise_autonomic: bool = False,
-        autonomic_provider: _FakeVertexProvider | None = None,
-    ) -> None:
-        self._raise_autonomic = raise_autonomic
-        self._autonomic_provider = autonomic_provider
+    def __init__(self, provider: _FakeVertexProvider | None = None) -> None:
+        self._provider = provider
+
+    @property
+    def session_inference(self) -> _FakePlugin:
+        return self
 
     def resolve_role_to_instance(self, role: str) -> str | None:
-        del role
-        return None
+        return "live-instance" if role == "live-role" else None
 
-    def get_inference_provider(self, agent_instance_id: str) -> object | None:
-        del agent_instance_id
-        return None
+    def get_inference_provider(self, agent_instance_id: str) -> _FakeVertexProvider | None:
+        return self._provider if agent_instance_id == "live-instance" else None
 
     def was_inference_provider_bound(self, agent_instance_id: str) -> bool:
-        del agent_instance_id
-        return False
-
-    def get_autonomic_provider(self) -> object | None:
-        if self._raise_autonomic:
-            raise RuntimeError("simulated sys:autonomic lookup fault")
-        return self._autonomic_provider
+        return self.get_inference_provider(agent_instance_id) is not None
 
 
 class _FakePluginManager:
@@ -129,11 +91,11 @@ class _FakePluginManager:
 
 
 class _FakeState:
-    """Flows read + an in-memory durable deferred-vertex table."""
+    """Read the flow tags and record any attempted state mutation."""
 
     def __init__(self, trigger_by_flow: dict[str, object]) -> None:
         self._trigger_by_flow = trigger_by_flow
-        self.deferred_rows: list[dict[str, object]] = []
+        self.writes: list[dict[str, object]] = []
 
     def read_state(
         self,
@@ -148,34 +110,12 @@ class _FakeState:
             return {"data": {"records": []}}
         return {"data": {"records": [{"trigger_data": self._trigger_by_flow[flow_id]}]}}
 
-    def upsert_state(self, namespace: str, data: dict[str, object]) -> dict[str, object]:
-        del namespace
-        record = data.get("record")
-        conflict = data.get("conflict_columns")
-        if not isinstance(record, dict) or not isinstance(conflict, list):
-            return {"action_status": "failed", "data": {}}
-        self.deferred_rows = [row for row in self.deferred_rows if not all(row.get(col) == record.get(col) for col in conflict)]
-        self.deferred_rows.append(
-            {
-                **record,
-                "is_deleted": 0,
-                "created_at": f"2026-09-15T00:00:00.{len(self.deferred_rows):06d}+00:00",
-                "id": f"deferred-{len(self.deferred_rows)}",
-            }
-        )
-        return {"action_status": "completed", "data": {"result": {"upserted": 1}}}
+    def write_state(self, namespace: str, data: dict[str, object]) -> dict[str, object]:
+        self.writes.append(data)
+        return {"action_status": "completed", "data": {}}
 
-    def query_state(self, namespace: str, filters: dict[str, object]) -> dict[str, object]:
-        del namespace
-        inner = filters.get("filters")
-        want = inner if isinstance(inner, dict) else {}
-        rows = [dict(row) for row in self.deferred_rows if all(row.get(key) == value for key, value in want.items())]
-        return {"action_status": "completed", "data": {"records": rows}}
-
-    def query_ordered(self, namespace: str, data: dict[str, object]) -> dict[str, object]:
-        """Model the bounded-read helper's ordered live-row pages."""
-        del namespace
-        return query_ordered_rows(self.deferred_rows, data)
+    upsert_state = write_state
+    delete_records = write_state
 
     def update_state(
         self,
@@ -183,26 +123,7 @@ class _FakeState:
         query: dict[str, object],
         updates: dict[str, object],
     ) -> dict[str, object]:
-        del namespace
-        inner = query.get("filters")
-        want = inner if isinstance(inner, dict) else {}
-        n = 0
-        for row in self.deferred_rows:
-            if all(row.get(k) == v for k, v in want.items()):
-                row.update(updates)
-                n += 1
-        return {"action_status": "completed", "data": {"result": {"updated": n}}}
-
-    def delete_records(self, namespace: str, query: dict[str, object]) -> dict[str, object]:
-        del namespace
-        inner = query.get("filters")
-        want = inner if isinstance(inner, dict) else {}
-        before = len(self.deferred_rows)
-        self.deferred_rows = [r for r in self.deferred_rows if not all(r.get(k) == v for k, v in want.items())]
-        return {
-            "action_status": "completed",
-            "data": {"result": {"deleted": before - len(self.deferred_rows)}},
-        }
+        return self.write_state(namespace, updates)
 
 
 def _vacant_service(
@@ -253,24 +174,21 @@ def _typed_touch_cases() -> None:
 
 
 def _vertex_routing_cases() -> None:
-    print("V3 — vertex turns still route durably under vacancy:")
-    svc, state = _vacant_service(plugin=_FakePlugin(), trigger_by_flow={"fv": _UNTAGGED})
-    out = svc.process_error({"model": {}}, {"flow_id": "fv"})
-    data = out.get("data")
-    _check(
-        isinstance(data, dict) and data.get("vertex_deferred") is True,
-        "V3 untagged flow + vacant slot + VACANT provider → vertex_deferred no-op",
-    )
-    _check(
-        any(row.get("role") == "sys:autonomic" for row in state.deferred_rows),
-        "V3b durable sys:autonomic deferred row written (NO-LOSS queue)",
-    )
+    for trigger in (_UNTAGGED, {"inference_vertex_role": "absent-role"}):
+        svc, state = _vacant_service(plugin=_FakePlugin(), trigger_by_flow={"fv": trigger})
+        out = svc.process_error({}, {"flow_id": "fv"})
+        data = out.get("data")
+        _check(
+            isinstance(data, dict) and data.get("vertex_unserved") is True and out.get("action_status") == "completed" and out.get("actions") == [],
+            f"V3 {trigger} ends as vertex_unserved",
+        )
+        _check(not state.writes, f"V3b {trigger} writes no state")
 
 
 def _structural_fault_cases() -> None:
     print("V4 — structural fault edge is LOUD-typed under vacancy, never silent:")
     svc, _ = _vacant_service(
-        plugin=_FakePlugin(raise_autonomic=True),
+        plugin=None,
         trigger_by_flow={"ff": _UNTAGGED},
     )
     try:
@@ -313,19 +231,19 @@ def _bound_behavior_cases() -> None:
 
 
 def _goal_state_cases() -> None:
-    print("V6 — GOAL STATE: vacant provider + LIVE sys:autonomic holder → forward:")
+    print("V6 — a bound session handles its flow while the local provider is vacant:")
     holder = _FakeVertexProvider()
-    svc, _ = _vacant_service(
-        plugin=_FakePlugin(autonomic_provider=holder),
-        trigger_by_flow={"fg": _UNTAGGED},
+    svc, state = _vacant_service(
+        plugin=_FakePlugin(holder),
+        trigger_by_flow={"fg": {"inference_vertex_role": "live-role"}},
     )
     out = svc.process_error({"model": {}}, {"flow_id": "fg"})
     data = out.get("data")
     _check(
-        isinstance(data, dict) and data.get("delivered_to_vertex") == "live-autonomic-holder",
-        "V6 organism turn forwards to the live autonomic holder (no raise)",
+        isinstance(data, dict) and data.get("delivered_to_vertex") == "live-instance",
+        "V6 a bound flow reaches its live session",
     )
-    _check(holder.error_calls == 1, "V6b holder received exactly one routed call")
+    _check(holder.error_calls == 1 and not state.writes, "V6b one routed call and no state writes")
 
 
 def _vacant_config_cases() -> None:

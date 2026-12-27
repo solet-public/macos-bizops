@@ -2,8 +2,7 @@
 """Smoke guidance away from the unbound io-interface process keys.
 
 The disabled JSON retirement is deferred to iss_8f6e04e2. Killing mutations:
-restore either unbound key or caller-owned session_id in a teaching surface,
-or change either disabled decorator/comment in public.py.
+restore either unbound key or caller-owned session_id in a teaching surface.
 """
 
 from __future__ import annotations
@@ -41,9 +40,7 @@ _GUIDANCE_PATHS = (
 # scaffold that genesis populates. Measured on the r21 born-clone verdict
 # (sealed 254700866ab0…): this smoke was 1 of 14 BLOCKING failures, raising
 # FileNotFoundError on exactly this path after every other assertion had passed.
-_ORIGIN_ONLY_GUIDANCE_PATHS = (
-    "profile/config/prompts/thinking_system_prompt.md",
-)
+_ORIGIN_ONLY_GUIDANCE_PATHS = ("profile/config/prompts/thinking_system_prompt.md",)
 
 _passed = 0
 _failed: list[str] = []
@@ -94,9 +91,7 @@ def _case_plugin_shapes_are_distinct() -> None:
     print("\nCase 2: plugin-specific schemas control post_message extras")
     # agent_messaging_plugin is in every capability bundle, so its leg is
     # unconditional: a missing source here is a real failure, not an absence.
-    agent_source = (REPO_ROOT / "plugins/agent_messaging_plugin/src/agent_messaging_plugin/plugin.py").read_text(
-        encoding="utf-8"
-    )
+    agent_source = (REPO_ROOT / "plugins/agent_messaging_plugin/src/agent_messaging_plugin/plugin.py").read_text(encoding="utf-8")
     _check("context_handling=ContextHandling.SESSION_AWARE" in agent_source, "agent_messaging binds session from context")
     _check('params.pop("attachments", None)' in agent_source, "agent_messaging strips attachment hints")
     _check('params.pop("job_result_ref", None)' in agent_source, "agent_messaging strips job-result hints")
@@ -117,26 +112,10 @@ def _case_plugin_shapes_are_distinct() -> None:
         print("  SKIP  discord_plugin: not in this profile's resolved plugin set")
 
 
-def _case_disabled_design_record_stays() -> None:
-    print("\nCase 3: disabled declarations retain their rationale")
-    source = (REPO_ROOT / "ananta/src/ananta/services/io_interface_service/interfaces/public.py").read_text(
-        encoding="utf-8"
-    )
-    _check(
-        "is_enabled=False,  # Model addresses IO plugins directly (plugin::<ns>::post_message)" in source,
-        "post_message remains disabled with direct-plugin rationale",
-    )
-    _check(
-        "is_enabled=False,  # Internal-only — model addresses IO plugins directly" in source,
-        "deliver_artifact remains disabled with direct-plugin rationale",
-    )
-
-
 def main() -> int:
     print("Smoke: io-interface post_message guidance")
     _case_guidance_uses_resolved_plugin_pattern()
     _case_plugin_shapes_are_distinct()
-    _case_disabled_design_record_stays()
     print(f"\n{_passed} passed, {len(_failed)} failed")
     if _failed:
         for label in _failed:

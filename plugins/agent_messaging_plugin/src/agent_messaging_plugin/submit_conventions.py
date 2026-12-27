@@ -30,7 +30,11 @@ class SubmitConvention:
 
 
 TMUX_CLAUDE_SUBMIT_CONVENTION = SubmitConvention(
-    InsertMode.BRACKETED_PASTE, SubmitForm.KEY_NAME, "Enter", True, "capture-pane diff",
+    InsertMode.BRACKETED_PASTE,
+    SubmitForm.KEY_NAME,
+    "Enter",
+    True,
+    "capture-pane diff",
 )
 """Bracketed paste, not literal keystrokes, since 2026-09-07.
 
@@ -39,14 +43,26 @@ The declared mode used to be ``LITERAL_KEYSTROKES`` and the channel used
 the HEAD of a large payload against a real Claude Code pane, so the channel
 now loads the text into a private tmux buffer and pastes it with
 ``paste-buffer -p``. This declaration follows the mechanism rather than
-leading it — see ``tmux_adapter._TmuxSendKeysDriverChannel._insert`` for the
+leading it — see ``tmux_driver_channel._TmuxSendKeysDriverChannel._insert`` for the
 measurement that forced both."""
 TMUX_CODEX_SUBMIT_CONVENTION = SubmitConvention(
-    InsertMode.LITERAL_KEYSTROKES, SubmitForm.KEY_NAME, "Enter", True, "pane diff, bounded retry",
+    InsertMode.LITERAL_KEYSTROKES,
+    SubmitForm.KEY_NAME,
+    "Enter",
+    True,
+    "pane diff, bounded retry",
 )
 ITERM2_SEAT_SUBMIT_CONVENTION = SubmitConvention(
-    InsertMode.BRACKETED_PASTE, SubmitForm.CONTROL_CHARACTER, "\r", True, "pane diff",
+    InsertMode.BRACKETED_PASTE,
+    SubmitForm.CONTROL_CHARACTER,
+    "\r",
+    True,
+    "pane diff",
 )
 HEADLESS_STREAM_JSON_SUBMIT_CONVENTION = SubmitConvention(
-    InsertMode.JSON_MESSAGE, SubmitForm.MESSAGE_BOUNDARY, None, False, "stream ack",
+    InsertMode.JSON_MESSAGE,
+    SubmitForm.MESSAGE_BOUNDARY,
+    None,
+    False,
+    "stream ack",
 )

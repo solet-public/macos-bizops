@@ -250,7 +250,6 @@ def _gauge_view(
         "current_tokens": status["current_tokens"],
         "ceiling": status["ceiling"],
         "fraction": status["fraction"],
-        "rotation_due": status["rotation_due"],
         "measured_at": status["measured_at"],
         "series_state": series_state,
         "series_reason": series_reason,

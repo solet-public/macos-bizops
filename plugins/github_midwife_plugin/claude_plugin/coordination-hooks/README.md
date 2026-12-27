@@ -119,12 +119,16 @@ macOS `~/Library/Application Support/Solet/Recovery/v1`, elsewhere
 (ignored if it is inside a repository or a synced or tool folder; an empty value
 counts as unset). Saves are never
 written as commits, branches or stashes in your repository. Content is stored once.
+The list of files of a save is stored as a gzip file, `manifest.json.gz`; the clean-up
+compresses the plain lists of older saves once they are a day old.
 Ignored files are never saved; a save is a copy of your own working files, so it can
 hold anything you keep tracked or untracked-but-not-ignored. A save is kept until
-its content is found in `HEAD` or a local branch and then for 30 days; the store has
-a 5 GiB soft cap (past it, saves continue, saves already delivered are pruned early
-and you are told once per session). At most once an hour the `Stop` hook runs a
-prune pass that deletes only inside the store. The size, file-count, store,
+its content is found in `HEAD` or a local branch and then for 30 days; an
+intermediate version that never reached git is kept. The store has a 5 GiB soft cap
+(past it, saves continue, saves already delivered are pruned early and you are told
+once per session). At most once an hour the `Stop` hook runs one slice of a prune
+pass, which deletes only inside the store: a large store is cleaned over several
+hours, and a slice that is cut off keeps its place. The size, file-count, store,
 disk-floor, grace and trash limits and three of the time budgets (`hard_seconds`,
 `publication_seconds`, `untracked_seconds`) are fields of `<store>/config.json`;
 the 60 second `Stop` budget, the 8 second deadline of the other events and the
@@ -143,6 +147,10 @@ python3 hooks/working_tree_recovery.py prune --dry-run
 `restore` never overwrites a newer edit: a file that exists is parked in a private
 sibling directory, kept, and its path reported. `forget`, `purge` or deleting the
 store folder removes saves; uninstalling the plugin leaves the store in place.
+
+**Going back to a version before 0.10.10.** An older version keeps a compressed save
+but calls it corrupt. The command line of a newer copy still shows and restores it, and
+`gunzip manifest.json.gz` in the folder of the save makes it readable for an older version.
 
 **What ships.** `recovery_claude.py` is the only hook. Beside it ship the shared
 engine's 23 modules, byte-identical copies of `coordination_hooks_common/` made by

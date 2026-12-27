@@ -31,7 +31,7 @@ sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 sys.path.insert(0, str(REPO_ROOT / "plugins" / "actr_memory_plugin" / "src"))
 
 importlib.import_module("ananta.core.config.config_manager")
-from actr_memory_plugin.backend import ACTRMemoryBackend  # noqa: E402
+from actr_memory_plugin.records import MemoryRecords  # noqa: E402
 
 _passed = 0
 _failed: list[str] = []
@@ -88,10 +88,10 @@ class _FakeState:
         return {"action_status": "completed"}
 
 
-def _make_backend(prior_ids: list[str]) -> tuple[ACTRMemoryBackend, dict[str, Any], _FakeState]:
+def _make_backend(prior_ids: list[str]) -> tuple[MemoryRecords, dict[str, Any], _FakeState]:
     rows = [{"id": pid, "tags": [_SLOT]} for pid in prior_ids]
     fake_state = _FakeState(rows)
-    backend = object.__new__(ACTRMemoryBackend)
+    backend = object.__new__(MemoryRecords)
     backend.state_service = fake_state
     backend.vector_service = _FakeVector()
 

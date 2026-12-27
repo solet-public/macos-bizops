@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from solet_manager import host_platform  # noqa: E402
 from solet_manager.answer_validation import (  # noqa: E402
     static_option_available,
     validate_normalized_answers,
@@ -33,6 +34,8 @@ from solet_manager.probe_input_projection import probe_public_inputs  # noqa: E4
 from solet_manager.release_lock import SeedLock  # noqa: E402
 from solet_manager.transaction import Transaction  # noqa: E402
 
+# This module drives the LM Studio path, so it says this Mac has LM Studio.
+host_platform.lm_studio_cli_present = lambda home: True
 _CONTRACTS = Path(__file__).resolve().parents[2] / "plugins/github_midwife_plugin/knowledge_base"
 
 

@@ -274,9 +274,13 @@ def _selected_claude_cache(
     rows = plugin_list_rows("claude", listed)
     if rows is None:
         return "supported Claude plugin-list readback did not confirm the selected installation"
-    if any(plugin_row_visible("claude", row, selector) for row in rows):
+    load_error = plugin_load_error(rows, selector)
+    enabled = any(plugin_row_visible("claude", row, selector) for row in rows)
+    if enabled and load_error is None:
         return registered_claude_cache_root(runtime, selector)
-    return rehosted_claude_cache(request, runtime, rows, selector)
+    rehosted = rehosted_claude_cache(request, runtime, rows, selector)
+    # No other copy to own the receipt: the enabled one keeps it, as before.
+    return registered_claude_cache_root(runtime, selector) if enabled and isinstance(rehosted, str) else rehosted
 
 
 @dataclass(frozen=True, slots=True)
@@ -318,13 +322,29 @@ def _rehosted_identity(row: JsonObject, configured: str) -> str | None:
     return None
 
 
+def failed_rehost(request: AdapterRequest, runtime: Runtime, rows: list[JsonObject], configured: str) -> tuple[str, Path, str, str] | None:
+    """Report a failed cache without granting a receipt write."""
+    for row in rows:
+        identity = _rehosted_identity(row, configured)
+        if identity and (error := plugin_load_error([row], identity)):
+            root = registered_claude_cache_root(runtime, identity)
+            if not isinstance(root, Path):
+                continue
+            if "installPath" in row and not _runtime_install_path_matches(row["installPath"], root):
+                continue
+            proof = _rehosted_hook_proof(request, root)
+            if proof.startswith("sha256:") or claude_cache_receipt_is_current(request, configured, root, require_default=True):
+                return identity, root, error, proof
+    return None
+
+
 def rehosted_claude_cache(
     request: AdapterRequest,
     runtime: Runtime,
     rows: list[JsonObject],
     configured: str,
 ) -> RehostedClaudeCache | str:
-    alternatives = [(identity, row) for row in rows if (identity := _rehosted_identity(row, configured)) is not None]
+    alternatives = [(identity, row) for row in rows if not row.get("errors") and (identity := _rehosted_identity(row, configured)) is not None]
     if not alternatives:
         return "no enabled re-hosted coordination-hooks installation"
     if len(alternatives) != 1:
@@ -476,6 +496,24 @@ def plugin_row_visible(cli: str, row: JsonObject, selector: str) -> bool:
     if cli == "codex":
         return row.get("pluginId") == selector and row.get("installed") is True and row.get("enabled") is True
     return row.get("id") == selector and row.get("enabled") is True
+
+
+def plugin_policy_blocked(rows: list[JsonObject], selector: str) -> bool:
+    """Only a typed policy error proves reinstalling the configured plugin is forbidden."""
+    return any(plugin_row_visible("claude", row, selector) and isinstance(details := row.get("errorDetails"), list) and any(isinstance(detail, dict) and detail.get("type") == "marketplace-blocked-by-policy" for detail in details) for row in rows)
+
+
+def plugin_load_error(rows: list[JsonObject], selector: str) -> str | None:
+    """Why Claude did not load the enabled ``selector``; ``None`` when it did, or when it is not enabled.
+
+    ``claude plugin list --json`` keeps a plugin that failed to load ``enabled``
+    and adds ``errors`` (and, from 2.1.358 at the latest, typed ``errorDetails``).
+    """
+    for row in rows:
+        errors = row.get("errors")
+        if plugin_row_visible("claude", row, selector) and isinstance(errors, list) and errors:
+            return "; ".join(str(error) for error in errors)
+    return None
 
 
 def _manifest_has_absolute_python(path: Path, target: Path) -> bool:

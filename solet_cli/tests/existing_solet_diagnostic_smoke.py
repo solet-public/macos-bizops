@@ -13,6 +13,7 @@ from collections.abc import Callable
 from functools import partial
 from itertools import product
 from pathlib import Path
+from typing import cast
 
 _PACKAGE_ROOT = Path(__file__).resolve().parents[1] / "src"
 sys.path.insert(0, str(_PACKAGE_ROOT))
@@ -25,7 +26,6 @@ from solet_manager.existing_solet_diagnostics import (  # noqa: E402
     DiagnosticCheck,
     DiagnosticStatus,
     inspect_apply_manifest_binding_contract,
-    inspect_declared_python_dependency,
     inspect_process_input_projection,
     roll_up_active_checks,
 )
@@ -67,9 +67,7 @@ _BINDING_RULE: dict[str, object] = {
         ],
     },
 }
-_LEGAL_ROLLUP_SHAPES: tuple[
-    tuple[DiagnosticStatus, str | None, str | None, str, ExitCode, int, int], ...
-] = (
+_LEGAL_ROLLUP_SHAPES: tuple[tuple[DiagnosticStatus, str | None, str | None, str, ExitCode, int, int], ...] = (
     (DiagnosticStatus.VERIFIED, None, None, "verified", ExitCode.OK, 1, 1),
     (
         DiagnosticStatus.MISSING,
@@ -104,14 +102,14 @@ _LEGAL_ROLLUP_SHAPES: tuple[
 
 def _check(condition: object, label: str, *, observed: object = None) -> None:
     global _CHECKS
-    _CHECKS += 1
+    _CHECKS += 1  # pyright: ignore[reportConstantRedefinition]
     if not condition:
         _FAILURES.append(f"{label}; observed={observed!r}")
 
 
 def _control(condition: object, label: str, *, observed: object = None) -> None:
     global _CONTROLS
-    _CONTROLS += 1
+    _CONTROLS += 1  # pyright: ignore[reportConstantRedefinition]
     if not condition:
         _FAILURES.append(f"{label}; observed={observed!r}")
 
@@ -120,11 +118,7 @@ def _snapshot(root: Path) -> dict[str, str]:
     snapshot: dict[str, str] = {}
     for path in sorted(root.rglob("*")):
         relative = str(path.relative_to(root))
-        snapshot[relative] = (
-            "directory"
-            if path.is_dir()
-            else hashlib.sha256(path.read_bytes()).hexdigest()
-        )
+        snapshot[relative] = "directory" if path.is_dir() else hashlib.sha256(path.read_bytes()).hexdigest()
     return snapshot
 
 
@@ -276,10 +270,7 @@ def _static_reader_checks() -> None:
                 timeout=1.0,
             )
             fifo_observed: object = (fifo_probe.returncode, fifo_probe.stdout.strip())
-            fifo_failed_closed = (
-                fifo_probe.returncode == 0
-                and fifo_probe.stdout.strip() == DiagnosticStatus.FAILED.value
-            )
+            fifo_failed_closed = fifo_probe.returncode == 0 and fifo_probe.stdout.strip() == DiagnosticStatus.FAILED.value
         except subprocess.TimeoutExpired:
             fifo_observed = "timed_out_after_1.0_seconds"
             fifo_failed_closed = False
@@ -442,9 +433,7 @@ def _process_projection_checks() -> None:
             ),
             (
                 "malformed-required-property",
-                _projection_document(
-                    properties={"service_bindings": {"type": "array"}}
-                ),
+                _projection_document(properties={"service_bindings": {"type": "array"}}),
                 DiagnosticStatus.FAILED,
             ),
             (
@@ -464,8 +453,7 @@ def _process_projection_checks() -> None:
             )
             if expected_status is DiagnosticStatus.FAILED:
                 _check(
-                    result.reason_code == "process_input_projection_mismatch"
-                    and result.repair_code == "repair_refused_product_schema_owner",
+                    result.reason_code == "process_input_projection_mismatch" and result.repair_code == "repair_refused_product_schema_owner",
                     f"Dax #36 {name} preserves public reason and repair codes",
                     observed=(result.reason_code, result.repair_code),
                 )
@@ -503,7 +491,7 @@ def _process_projection_checks() -> None:
         ):
             expected_contract: dict[str, object] = {
                 "service_bindings": {
-                    **_PUBLIC_INPUT_CONTRACT["service_bindings"],
+                    **cast(dict[str, object], _PUBLIC_INPUT_CONTRACT["service_bindings"]),
                     "unused": {"nested": [value]},
                 }
             }
@@ -539,16 +527,11 @@ def _binding_contract_case_checks(
                 observed=result.status,
             )
             _check(
-                result.reason_code == "apply_manifest_binding_contract_conflict"
-                and result.repair_code == "repair_refused_contract_metadata_owner",
+                result.reason_code == "apply_manifest_binding_contract_conflict" and result.repair_code == "repair_refused_contract_metadata_owner",
                 f"Dax #37 {name} preserves public reason and repair codes",
                 observed=(result.reason_code, result.repair_code),
             )
-            nested_payload = (
-                result.observed.get("nested_payload")
-                if isinstance(result.observed, dict)
-                else None
-            )
+            nested_payload = result.observed.get("nested_payload") if isinstance(result.observed, dict) else None
             _check(
                 nested_payload == expected_nested_payload,
                 f"Dax #37 {name} exposes the non-authoritative nested classification",
@@ -662,10 +645,7 @@ def _target_binding_evidence_controls() -> None:
         valid_receipt: dict[str, object] = {
             "solet_name": "fixture-solet",
             "completed_at": "2026-08-25T05:21:24+00:00",
-            "steps": [
-                {"step_name": name, "status": "completed"}
-                for name in required_steps
-            ],
+            "steps": [{"step_name": name, "status": "completed"} for name in required_steps],
         }
         _write_json(receipt, valid_receipt)
         valid = inspect_target_apply_manifest_binding(
@@ -688,15 +668,13 @@ def _target_binding_evidence_controls() -> None:
             expected_solet_name="fixture-solet",
         )
         _control(
-            mismatch.status is DiagnosticStatus.FAILED
-            and isinstance(mismatch.observed, dict)
-            and mismatch.observed["target_receipt"]["solet_name"] == "different-solet",
+            mismatch.status is DiagnosticStatus.FAILED and isinstance(mismatch.observed, dict) and cast(dict[str, dict[str, object]], mismatch.observed)["target_receipt"]["solet_name"] == "different-solet",
             "wrong receipt identity is negative and remains visible",
             observed=mismatch,
         )
 
         incomplete = dict(valid_receipt)
-        incomplete["steps"] = valid_receipt["steps"][:-1]
+        incomplete["steps"] = cast(list[object], valid_receipt["steps"])[:-1]
         _write_json(receipt, incomplete)
         incomplete_result = inspect_target_apply_manifest_binding(
             schema,
@@ -718,10 +696,7 @@ def _target_binding_evidence_controls() -> None:
             expected_solet_name="fixture-solet",
         )
         _control(
-            invalid.status is DiagnosticStatus.FAILED
-            and isinstance(invalid.observed, dict)
-            and invalid.observed.get("target_receipt_valid") is True
-            and isinstance(invalid.observed.get("target_receipt"), dict),
+            invalid.status is DiagnosticStatus.FAILED and isinstance(invalid.observed, dict) and invalid.observed.get("target_receipt_valid") is True and isinstance(invalid.observed.get("target_receipt"), dict),
             "invalid release metadata cannot be hidden by or erase valid receipt evidence",
             observed=invalid,
         )
@@ -739,9 +714,7 @@ def _target_binding_evidence_controls() -> None:
 
 
 def _binding_null_profile_name_checks() -> None:
-    _binding_contract_case_checks(
-        (("null-profile-name-definition", _binding_document(profile_name_schema=None), "invalid"),)
-    )
+    _binding_contract_case_checks((("null-profile-name-definition", _binding_document(profile_name_schema=None), "invalid"),))
 
 
 def _binding_undeclared_outer_required_checks() -> None:
@@ -768,111 +741,19 @@ def _binding_undeclared_nested_required_checks() -> None:
     )
 
 
-def _write_pyproject(
-    path: Path,
-    *,
-    dependencies: tuple[str, ...],
-    optional_dependencies: tuple[str, ...] = (),
-) -> None:
-    lines = [
-        "[project]",
-        'name = "agent-messaging-plugin"',
-        'version = "1.0.0"',
-        f"dependencies = {json.dumps(dependencies)}",
-    ]
-    if optional_dependencies:
-        lines.extend(
-            (
-                "",
-                "[project.optional-dependencies]",
-                f"seat-rotation = {json.dumps(optional_dependencies)}",
-            )
-        )
-    lines.append("")
-    path.write_text("\n".join(lines), encoding="utf-8")
-
-
-def _dependency_checks() -> None:
-    with tempfile.TemporaryDirectory() as raw:
-        root = Path(raw).resolve()
-        sentinel = root / "TARGET_CODE_EXECUTED"
-        source = root / "seat_rotation_helper.py"
-        source.write_text(
-            "\n".join(
-                (
-                    "import iterm2",
-                    "from pathlib import Path",
-                    f"Path({str(sentinel)!r}).write_text('unsafe')",
-                    "",
-                )
-            ),
-            encoding="utf-8",
-        )
-        cases: tuple[tuple[str, tuple[str, ...], tuple[str, ...], DiagnosticStatus], ...] = (
-            ("missing", (), (), DiagnosticStatus.MISSING),
-            ("malformed", ("iterm2 !!!",), (), DiagnosticStatus.FAILED),
-            (
-                "malformed-after-valid",
-                ("iterm2>=2.9", "broken !!!"),
-                (),
-                DiagnosticStatus.FAILED,
-            ),
-            (
-                "valid-version-marker",
-                ('iTerm2>=2.9; python_version >= "3.13"',),
-                (),
-                DiagnosticStatus.VERIFIED,
-            ),
-            (
-                "selected-extra-only",
-                (),
-                ("iterm2>=2.9",),
-                DiagnosticStatus.MISSING,
-            ),
-        )
-        before = _snapshot(root)
-        for name, dependencies, optional, expected_status in cases:
-            metadata = root / f"{name}.toml"
-            _write_pyproject(
-                metadata,
-                dependencies=dependencies,
-                optional_dependencies=optional,
-            )
-            result = inspect_declared_python_dependency(
-                metadata,
-                source,
-                dependency="iterm2",
-            )
-            _check(
-                result.status is expected_status,
-                f"Dax #39 {name} dependency evidence has the strict PEP 508 status",
-                observed=result.status,
-            )
-        after = _snapshot(root)
-        expected_after = dict(after)
-        for name, _, _, _ in cases:
-            expected_after.pop(f"{name}.toml")
-        _check(
-            before == expected_after,
-            "dependency diagnostics change no pre-existing target byte",
-            observed=expected_after,
-        )
-        _check(not sentinel.exists(), "dependency inspection executes no target code")
-
-
 def _diagnostic(check_id: str, status: DiagnosticStatus) -> DiagnosticCheck:
     shape = next(item for item in _LEGAL_ROLLUP_SHAPES if item[0] is status)
     _, reason_code, repair_code, _, _, _, _ = shape
     if status is DiagnosticStatus.NOT_APPLICABLE:
         return DiagnosticCheck(
-            check_id="doctor::seat_rotation_dependency_closure_v1",
+            check_id="inspect::declared_artifacts_v1",
             status=status,
-            summary="static import prerequisite is absent",
+            summary="declared inspection artifact is absent",
             reason_code=None,
             repair_code=None,
-            observed={"imported": False, "dependency": "iterm2"},
-            expected="iterm2",
-            source="static_python_source",
+            observed={"missing_artifacts": ["absent/artifact.json"]},
+            expected={"missing_artifacts": []},
+            source="declared_artifact_table",
         )
     return DiagnosticCheck(
         check_id=check_id,
@@ -901,16 +782,12 @@ def _matrix_case_matches(
     rollup: diagnostics.DiagnosticDoctorRollup,
 ) -> bool:
     expected_status, expected_exit = _expected_rollup_outcome(case)
-    expected_summary = {
-        status.value: case.count(status) for status in DiagnosticStatus
-    }
+    expected_summary = {status.value: case.count(status) for status in DiagnosticStatus}
     return (
         rollup.status == expected_status
         and rollup.exit_code is expected_exit
         and rollup.verified_count == case.count(DiagnosticStatus.VERIFIED)
-        and rollup.satisfied_count
-        == case.count(DiagnosticStatus.VERIFIED)
-        + case.count(DiagnosticStatus.NOT_APPLICABLE)
+        and rollup.satisfied_count == case.count(DiagnosticStatus.VERIFIED) + case.count(DiagnosticStatus.NOT_APPLICABLE)
         and rollup.total_count == len(case)
         and rollup.summary == expected_summary
         and rollup == roll_up_active_checks(rollup.checks)
@@ -925,10 +802,7 @@ def _rollup_matrix_checks() -> None:
             if case.count(DiagnosticStatus.NOT_APPLICABLE) > 1:
                 continue
             matrix_cases += 1
-            checks = tuple(
-                _diagnostic(f"matrix-{width}-{case_index}-{index}", status)
-                for index, status in enumerate(case)
-            )
+            checks = tuple(_diagnostic(f"matrix-{width}-{case_index}-{index}", status) for index, status in enumerate(case))
             rollup = roll_up_active_checks(checks)
             _check(
                 _matrix_case_matches(case, rollup),
@@ -951,10 +825,10 @@ def _assert_rollup_rejected(check: DiagnosticCheck, label: str) -> None:
 
 def _not_applicable_fixture(
     *,
-    check_id: str = "doctor::seat_rotation_dependency_closure_v1",
+    check_id: str = "inspect::declared_artifacts_v1",
     observed: JsonValue,
     expected: JsonValue,
-    source: str = "static_python_source",
+    source: str = "declared_artifact_table",
 ) -> DiagnosticCheck:
     return DiagnosticCheck(
         check_id=check_id,
@@ -969,14 +843,14 @@ def _not_applicable_fixture(
 
 
 def _rollup_rejection_checks() -> None:
-    for dependency in (None, {"name": "iterm2"}, "", "!!!"):
-        malformed_dependency: JsonValue = dependency
+    malformed_lists: tuple[JsonValue, ...] = (None, "a", [], [""], [1], ["a", "a"])
+    for malformed_missing in malformed_lists:
         _assert_rollup_rejected(
             _not_applicable_fixture(
-                observed={"imported": False, "dependency": malformed_dependency},
-                expected=malformed_dependency,
+                observed={"missing_artifacts": malformed_missing},
+                expected={"missing_artifacts": []},
             ),
-            f"not_applicable malformed dependency {dependency!r} is rejected",
+            f"not_applicable malformed missing list {malformed_missing!r} is rejected",
         )
 
     _assert_rollup_rejected(
@@ -1009,31 +883,31 @@ def _rollup_rejection_checks() -> None:
     near_valid_mutations: tuple[tuple[str, str, JsonValue, JsonValue, str], ...] = (
         (
             "wrong-check-id",
-            "doctor::other_dependency_closure_v1",
-            {"imported": False, "dependency": "iterm2"},
-            "iterm2",
-            "static_python_source",
+            "inspect::other_artifacts_v1",
+            {"missing_artifacts": ["a"]},
+            {"missing_artifacts": []},
+            "declared_artifact_table",
         ),
         (
             "wrong-source",
-            "doctor::seat_rotation_dependency_closure_v1",
-            {"imported": False, "dependency": "iterm2"},
-            "iterm2",
+            "inspect::declared_artifacts_v1",
+            {"missing_artifacts": ["a"]},
+            {"missing_artifacts": []},
             "static_package_metadata",
         ),
         (
-            "observed-expected-cross-pair",
-            "doctor::seat_rotation_dependency_closure_v1",
-            {"imported": False, "dependency": "requests"},
-            "iterm2",
-            "static_python_source",
+            "wrong-expected",
+            "inspect::declared_artifacts_v1",
+            {"missing_artifacts": ["a"]},
+            {"missing_artifacts": ["a"]},
+            "declared_artifact_table",
         ),
         (
-            "imported-flag-cross-pair",
-            "doctor::seat_rotation_dependency_closure_v1",
-            {"imported": True, "dependency": "iterm2"},
-            "iterm2",
-            "static_python_source",
+            "extra-observed-key",
+            "inspect::declared_artifacts_v1",
+            {"missing_artifacts": ["a"], "imported": False},
+            {"missing_artifacts": []},
+            "declared_artifact_table",
         ),
     )
     for label, check_id, observed, expected, source in near_valid_mutations:
@@ -1110,8 +984,7 @@ def _rollup_checks() -> None:
         )
     )
     _check(
-        incomplete.status == "incomplete"
-        and incomplete.exit_code is ExitCode.HUMAN_ACTION,
+        incomplete.status == "incomplete" and incomplete.exit_code is ExitCode.HUMAN_ACTION,
         "missing/unknown take precedence over satisfied checks",
         observed=incomplete,
     )
@@ -1162,11 +1035,10 @@ def main(selected: str | None = None) -> int:
         "dax-37-null-profile-name": _binding_null_profile_name_checks,
         "dax-37-undeclared-outer-required": _binding_undeclared_outer_required_checks,
         "dax-37-undeclared-nested-required": _binding_undeclared_nested_required_checks,
-        "dax-39": _dependency_checks,
         "rollup": _rollup_checks,
     }
     if selected is None:
-        for suite_name in ("static-reader", "dax-36", "dax-37", "dax-39", "rollup"):
+        for suite_name in ("static-reader", "dax-36", "dax-37", "rollup"):
             suites[suite_name]()
         _target_binding_evidence_controls()
     else:

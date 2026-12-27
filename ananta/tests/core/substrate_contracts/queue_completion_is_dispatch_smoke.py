@@ -65,7 +65,7 @@ _BLOCKING_KEY = RECORD_STEP_KEY
 def test_status_update_is_keyed_on_action_id_alone(c: Checker) -> None:
     state = RecordingStateService()
     poller = build_offline_poller(state)
-    poller._update_action_status_to_completed("ae-1")
+    poller.status_writes.update_action_status_to_completed("ae-1")
     c.check(len(state.update_calls) == 1, "exactly one status write issued")
     if state.update_calls:
         call = state.update_calls[0]
@@ -80,8 +80,7 @@ def test_status_update_is_keyed_on_action_id_alone(c: Checker) -> None:
         )
         c.check(
             call["updates"] == {"status": "completed", "error_message": None},
-            "status write sets status=completed and clears error_message "
-            "(dispatch flag; neither field is a task outcome)",
+            "status write sets status=completed and clears error_message (dispatch flag; neither field is a task outcome)",
         )
 
 
@@ -89,13 +88,8 @@ def test_mark_completed_sets_status_before_result_handling(c: Checker) -> None:
     """Completion is set at dispatch: marked even when no result detail exists."""
     state = RecordingStateService()  # query_state returns no rows -> early return
     poller = build_offline_poller(state)
-    poller._mark_action_completed("ae-2", {})
-    marked = [
-        call
-        for call in state.update_calls
-        if call["query"].get("table") == "action_events"
-        and call["updates"] == {"status": "completed", "error_message": None}
-    ]
+    poller.execution.completion.mark_action_completed("ae-2", {})
+    marked = [call for call in state.update_calls if call["query"].get("table") == "action_events" and call["updates"] == {"status": "completed", "error_message": None}]
     c.check(
         len(marked) == 1 and marked[0]["query"].get("filters") == {"id": "ae-2"},
         "status is marked completed even with no stored result (completion at dispatch)",
@@ -110,8 +104,7 @@ def test_mark_completed_sets_status_before_result_handling(c: Checker) -> None:
     # trailing "query" and still redden this check.
     c.check(
         state.events[:3] == ["query", "update", "query"],
-        "status write precedes the result lookup (dispatch before result "
-        "handling), after the pre-clear read",
+        "status write precedes the result lookup (dispatch before result handling), after the pre-clear read",
     )
 
 
@@ -119,15 +112,15 @@ def test_self_completing_dispatch_is_recognised(c: Checker) -> None:
     state = RecordingStateService()
     poller = build_offline_poller(state)
     c.check(
-        poller._handles_own_completion(_INFERENCE_DISPATCH) is True,
+        poller.execution.completion.result_templates._handles_own_completion(_INFERENCE_DISPATCH) is True,
         "claude_code inference dispatch handles its own completion (fire-and-forget)",
     )
     c.check(
-        poller._handles_own_completion(_BARE_INFERENCE) is True,
+        poller.execution.completion.result_templates._handles_own_completion(_BARE_INFERENCE) is True,
         "inference_request handles its own completion",
     )
     c.check(
-        poller._handles_own_completion(_BLOCKING_KEY) is False,
+        poller.execution.completion.result_templates._handles_own_completion(_BLOCKING_KEY) is False,
         "an ordinary process does NOT self-complete (blocking dispatch)",
     )
 
@@ -136,13 +129,12 @@ def test_self_completing_dispatch_defers_result_processing(c: Checker) -> None:
     """Dispatch != task done: the self-completing seam skips synchronous result work."""
     state = RecordingStateService()
     poller = build_offline_poller(state)
-    poller._async_process_cache[_BLOCKING_KEY] = False  # avoid a registry read
     c.check(
-        poller._should_skip_result_processor(_INFERENCE_DISPATCH) is True,
+        poller.execution.completion.result_templates._should_skip_result_processor(_INFERENCE_DISPATCH) is True,
         "inference dispatch skips synchronous result processing (result arrives later)",
     )
     c.check(
-        poller._should_skip_result_processor(_BLOCKING_KEY) is False,
+        poller.execution.completion.result_templates._should_skip_result_processor(_BLOCKING_KEY) is False,
         "an ordinary process runs result processing (not self-completing)",
     )
 

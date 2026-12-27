@@ -53,7 +53,7 @@ class Recovery:
         for digest, payload in payloads.items():
             if (payload.sha256, payload.oid) != (digest, expected[digest]):
                 raise RecoveryError("recovery_payload_identity_mismatch")
-        return store.publish_packet(self.root, ("packets", manifest["folder_key"]), store.canonical_bytes(manifest), payloads, dir_mode=0o700, file_mode=0o400, pool=("pool",))
+        return store.publish_packet(self.root, ("packets", manifest["folder_key"]), store.canonical_bytes(manifest), payloads, dir_mode=0o700, file_mode=0o400, pool=("pool",), compress=True)
 
     def packet_paths(self, include_trash: bool) -> list[tuple[str, ...]]:
         paths: list[tuple[str, ...]] = []
@@ -70,40 +70,53 @@ class Recovery:
 
     def directory_packets(self, directory: str, descriptor: int) -> list[tuple[str, ...]]:
         paths: list[tuple[str, ...]] = []
-        with ExitStack() as stack:
-            for name in sorted(os.listdir(descriptor)):
-                if not _DIGEST.fullmatch(name):
-                    continue
-                if directory == "trash":
-                    paths.append((directory, name))
-                else:
-                    folder = store.open_store_directory(self.root, (directory, name), stack)
-                    paths.extend((directory, name, packet) for packet in sorted(os.listdir(folder)) if _DIGEST.fullmatch(packet))
+        for name in sorted(os.listdir(descriptor)):
+            if not _DIGEST.fullmatch(name):
+                continue
+            if directory == "trash":
+                paths.append((directory, name))
+                continue
+            # One folder open at a time: a store has thousands, a hook process may open 256 files.
+            with ExitStack() as stack:
+                folder = store.open_store_directory(self.root, (directory, name), stack)
+                paths.extend((directory, name, packet) for packet in sorted(os.listdir(folder)) if _DIGEST.fullmatch(packet))
         return paths
 
-    def packets(self, *, include_trash: bool = False) -> list[tuple[tuple[str, ...], Json, str]]:
-        return [(parts, self.read(parts), "trashed" if parts[0] == "trash" else "present") for parts in self.packet_paths(include_trash)]
-
-    def read(self, parts: tuple[str, ...]) -> Json:
+    def read_manifest(self, parts: tuple[str, ...]) -> Json:
+        """Read one manifest and the names of its payloads, hashing no payload."""
         raw = store.read_verified(self.root, parts, packet_id=parts[-1], object_format="sha1")
         manifest = _json_bytes(raw)
-        if manifest.get("schema") != VERSION or not isinstance(manifest.get("entries"), list):
+        if manifest.get("schema") != VERSION or not isinstance(manifest.get("entries"), list) or not isinstance(manifest.get("refs"), list) or not isinstance(manifest.get("binding"), dict):
             raise RecoveryError("recovery_packet_invalid", parts[-1])
+        with ExitStack() as stack:
+            names = set(os.listdir(store.open_store_directory(self.root, (*parts, "payload"), stack)))
+        if names != self._expected(manifest).keys():
+            raise store.CustodyStoreError("custody_packet_corrupt", f"payload set disagrees in packet {parts[-1]}")
+        return manifest
+
+    @staticmethod
+    def _expected(manifest: Json) -> dict[str, tuple[str, int]]:
         expected: dict[str, tuple[str, int]] = {}
         for entry in manifest["entries"]:
             safe_path(entry["path"])
             if entry["sha256"]:
                 expected[entry["sha256"]] = entry["oid"], entry["size"]
-        store.verify_payload_set(self.root, parts, expected, object_format=manifest["binding"]["object_format"])
+        return expected
+
+    def read(self, parts: tuple[str, ...]) -> Json:
+        """Read one packet and prove every stored byte; for bytes handed back or retired."""
+        manifest = self.read_manifest(parts)
+        store.verify_payload_set(self.root, parts, self._expected(manifest), object_format=manifest["binding"]["object_format"])
         return manifest
 
     def find(self, save_id: str) -> tuple[tuple[str, ...], Json, str]:
         if not re.fullmatch(r"[0-9a-f]{8,64}", save_id):
             raise RecoveryError("save_id_invalid")
-        matches = [packet for packet in self.packets(include_trash=True) if packet[0][-1].startswith(save_id)]
+        matches = [parts for parts in self.packet_paths(include_trash=True) if parts[-1].startswith(save_id)]
         if len(matches) != 1:
             raise RecoveryError("save_id_ambiguous" if matches else "save_missing", save_id)
-        return matches[0]
+        parts = matches[0]
+        return parts, self.read(parts), "trashed" if parts[0] == "trash" else "present"
 
     def history(self) -> list[Json]:
         return read_lines(self.root, "events.jsonl")

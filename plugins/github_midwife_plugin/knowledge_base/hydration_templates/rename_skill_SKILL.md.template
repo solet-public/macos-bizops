@@ -35,7 +35,10 @@ standing default on hydrated machines).
 `local_cli/spool.py::resolve_watch_instance_id` uses a non-empty managed
 `$AGENT_INSTANCE_ID` first. Only a bare watcher without that id uses the
 derived `agi-watch-` id made from the first 24 hex chars of
-`sha256($AGENT_SESSION_ID)`. Use the same precedence here:
+`sha256($AGENT_SESSION_ID)`. A Claude Code session that was opened directly has
+none of the launcher's names; its identity comes from the session id Claude Code
+gives every command it starts, and `watch` derives the same one
+(`env_contract.py::mint_session_identity_record`). Use the same precedence here:
 
 Run this complete check before claiming or arming. The named instance launcher
 is used consistently for lookup, claim, and arm:
@@ -43,6 +46,14 @@ is used consistently for lookup, claim, and arm:
 ```bash
 set -euo pipefail
 WATCH_CLI="{{SOLET_NAME}}"
+if [[ -z "${AGENT_SESSION_ID:-}${AGENT_INSTANCE_ID:-}${AGENT_SESSION_LABEL:-}" ]]; then
+  # Opened directly, without a launcher. Do not export these: `watch` finds the same identity itself.
+  : "${CLAUDE_CODE_SESSION_ID:?neither a launcher nor Claude Code named this session}"
+  AGENT_SESSION_ID="ases-claude-$CLAUDE_CODE_SESSION_ID"
+  AGENT_INSTANCE_ID="agi-$(printf %s "solet-claude-session:$CLAUDE_CODE_SESSION_ID" | shasum -a 256 | cut -c1-32)"
+fi
+: "${AGENT_SESSION_ID:?the launcher exported a label or an instance id but no session id}"
+AGENT_IDENTITY="${AGENT_IDENTITY:-claude_code}"
 WATCH_ID="${AGENT_INSTANCE_ID:-}"
 if [[ -z "$WATCH_ID" ]]; then
   WATCH_ID="agi-watch-$(printf %s "$AGENT_SESSION_ID" | shasum -a 256 | cut -c1-24)"
@@ -67,12 +78,12 @@ if [[ -n "$PARENT_PID" ]]; then
 else
   BRANCH=1b
 fi
-printf 'WATCH_BRANCH=%s WATCH_ID=%s\n' "$BRANCH" "$WATCH_ID"
+printf 'WATCH_BRANCH=%s WATCH_ID=%s AGENT_SESSION_ID=%s\n' "$BRANCH" "$WATCH_ID" "$AGENT_SESSION_ID"
 if [[ "$BRANCH" == 1a || "$BRANCH" == 1c ]]; then
   "$WATCH_CLI" call plugin::agent_messaging_plugin::peer_claim_role \
     "{\"name\": \"$ROLE\", \"agent_id\": \"$AGENT_IDENTITY\", \"agent_instance_id\": \"$WATCH_ID\", \"agent_session_id\": \"$AGENT_SESSION_ID\", \"session_label\": \"$ROLE\"}"
 else
-  "$WATCH_CLI" watch --role "$ROLE"
+  "$WATCH_CLI" watch --role "$ROLE" --agent-id claude_code
 fi
 ```
 
@@ -84,6 +95,11 @@ fi
 
 Do not classify a registration from its id prefix: managed watchers now use
 `$AGENT_INSTANCE_ID`, the same identity their session bridge uses.
+
+The script does the claim or arms the watcher itself; the branches below say what
+each one means. To repeat a claim by hand in a session that was opened directly,
+write the `WATCH_ID` and `AGENT_SESSION_ID` the script printed, and `claude_code`,
+in place of the three variables.
 
 ### 1a. Incumbent sidecar → claim the role through it (do NOT arm a second)
 
@@ -121,23 +137,33 @@ Confirm `action` is `registered` or `updated`, then go to step 4 using
    previous watcher from this conversation is running for a different role,
    stop it first):
    ```bash
-   {{SOLET_NAME}} watch --role "$ROLE"
+   {{SOLET_NAME}} watch --role "$ROLE" --agent-id claude_code
    ```
    On arming it registers this session in the peer registry (identity from
-   the launcher-exported `AGENT_SESSION_ID`), claims `$ROLE` as
+   the launcher-exported `AGENT_SESSION_ID`, or from Claude Code's own session
+   id when the session was opened directly), claims `$ROLE` as
    the durable role binding, drains messages that arrived while unwatched,
    then streams one JSON line per delivery — and nothing while idle. It
    reconnects and re-claims automatically across solet restarts and
    blue-green swaps. It also tees each delivery into a per-session spool
    consumed by the `{{SOLET_NAME}} wake` Stop hook (installed at user
-   scope by hydration): when this session goes idle, that hook blocks at
+   scope by hydration): when a launcher-started session goes idle, that hook blocks at
    zero token cost and turns the next delivery into a session turn — no MCP,
-   and it works the same on any inference provider. If the hook is absent (a
-   harness without hook support), deliveries wait in the watch output for
-   the next look; that is the floor, not the ceiling. If the watcher exits
-   immediately complaining about a missing session id, the session was not
-   started via the `claude-{{SOLET_NAME}}` launcher or fleet
-   functions — say so rather than inventing an id.
+   and it works the same on any inference provider.
+
+   **Waking needs hooks.** A directly opened session is not woken even with
+   hooks; look for messages with the inbox command below. Without hooks
+   nothing starts a turn in an idle session: a harness without hook support has none, and a company policy can
+   switch them off in Claude Code (`disableAllHooks`, or
+   `allowManagedHooksOnly`, in its managed settings). The messages are not lost.
+   When you are not sure, send this session a message while it is idle: if no turn
+   starts, waking is not working. Then tell the user that messages will wait until
+   somebody looks, and look by hand: read the watch task's output, or run
+   `{{SOLET_NAME}} inbox`, at the start of each turn and before you report work as done.
+
+   If the watcher exits immediately complaining about a missing session id,
+   neither a launcher nor Claude Code named this session — say so rather than
+   inventing an id.
 
 2. Verify from the watcher's first output line: `"watch": "armed"` with the
    claim result (`claimed`/`updated`/`displaced`) and note the

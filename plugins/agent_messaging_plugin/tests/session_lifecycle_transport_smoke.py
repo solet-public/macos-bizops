@@ -26,6 +26,7 @@ from __future__ import annotations
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import patch
 
@@ -43,8 +44,9 @@ from ananta.core.services.call_context import CallContext  # noqa: E402
 from ananta.llm.agent_messaging.role_binding import AGENT_ROLE_BINDING_NAMESPACE  # noqa: E402
 from ananta.llm.agent_messaging.state_results import require_records  # noqa: E402
 
-import agent_messaging_plugin.plugin as plugin_module  # noqa: E402
 import agent_messaging_plugin.session_hosts as session_hosts  # noqa: E402
+from agent_messaging_plugin import session_spawn_params  # noqa: E402
+from agent_messaging_plugin.bridge_runtime_config import _SessionLifecyclePolicyConfig  # noqa: E402
 from agent_messaging_plugin.model_capability_store import load_seed_table, seed_catalog  # noqa: E402
 from agent_messaging_plugin.model_capability_verbs import select_dispatch_tier  # noqa: E402
 from agent_messaging_plugin.plugin import AgentMessagingPlugin  # noqa: E402
@@ -81,7 +83,7 @@ def _bare_plugin(state: StateManagementInterface) -> AgentMessagingPlugin:
     from _register_unit_double import coordinator_actor, seed_binding
 
     seed_binding(state, role="Coordinator-Main", instance="agi-coordinator", session="ases-coordinator")
-    plugin._dispatch_actor_from_state = lambda _context: coordinator_actor()
+    plugin._peer_delivery = lambda: cast(Any, SimpleNamespace(_dispatch_actor_from_state=lambda _context: coordinator_actor()))  # type: ignore[method-assign]
     return plugin
 
 
@@ -170,28 +172,32 @@ def test_spawn_session_transport() -> None:
     state = cast("StateManagementInterface", RealShapeState())
     plugin = _bare_plugin(state)
     generic = {"agent_runtime": "claude_code", "model": "fixture-model", "effort": "high", "first_message": "fixture first message"}
-    result = plugin.spawn_session(
+    result = session_spawn_params.spawn_session(
         _params(workspace="relative/dir", **generic),
         _state_with_context(),
+        get_state_service=plugin._get_state_service,
+        resolve_config_provider=plugin._resolve_config_provider,
     )
     _check(
         result.get("action_status") == "failed" and _error_code(result) == "generic_workspace_invalid",
         f"spawn_session transport maps VerbError to a failure result with the right code (got {result!r})",
     )
 
-    ok = plugin.spawn_session(
+    ok = session_spawn_params.spawn_session(
         _params(workspace=str(REPO_ROOT), host="operator", **generic),
         _state_with_context(),
+        get_state_service=plugin._get_state_service,
+        resolve_config_provider=plugin._resolve_config_provider,
     )
     _check(
         ok.get("action_status") == "failed" and _error_code(ok) == "host_cannot_spawn",
         "a valid-but-doomed spawn (operator host) surfaces host_cannot_spawn through the transport, not an unhandled exception",
     )
 
-    request = plugin_module._spawn_session_request_from_params(  # noqa: SLF001
+    request = session_spawn_params._spawn_session_request_from_params(  # noqa: SLF001
         {**generic, "workspace": str(REPO_ROOT), "label": "label-transport"},
         {"call_context": CallContext.for_operator()},
-        plugin_module._SessionLifecyclePolicyConfig(),  # noqa: SLF001
+        _SessionLifecyclePolicyConfig(),  # noqa: SLF001
     )
     _check(request.label == "label-transport" and request.workspace == str(REPO_ROOT), "spawn transport carries the label and workspace into the typed request")
 
@@ -204,6 +210,7 @@ def test_list_and_status_transport() -> None:
             agent_instance_id="agi-z",
             label="lane-z",
             host="operator",
+            agent_runtime="claude_code",
         ),
     )
     plugin = _bare_plugin(state)
@@ -251,7 +258,7 @@ def _permission_status(
     )
     cast("RealShapeState", state).rows(AGENT_ROLE_BINDING_NAMESPACE, TABLE_MANAGED_SESSION)[0]["host_ref"] = "fixture-pane"
     driver = object.__new__(TmuxHostDriver)
-    registry = {} if missing_driver else {("claude_code", "tmux"): driver}
+    registry = {} if missing_driver else {**session_hosts._REGISTRY, ("claude_code", "tmux"): driver}  # noqa: SLF001
     capture: dict[str, Any] = {"side_effect": pane} if isinstance(pane, Exception) else {"return_value": pane}
     with (
         patch.dict(session_hosts._REGISTRY, registry, clear=True),
@@ -305,6 +312,7 @@ def test_terminate_retire_directed_by_transport() -> None:
             agent_instance_id="agi-y",
             label="lane-y",
             host="operator",
+            agent_runtime="claude_code",
         ),
     )
     plugin = _bare_plugin(state)
@@ -342,6 +350,7 @@ def test_report_alive_transport() -> None:
             agent_instance_id="agi-w",
             label="lane-w",
             host="operator",
+            agent_runtime="claude_code",
         ),
     )
     plugin = _bare_plugin(state)

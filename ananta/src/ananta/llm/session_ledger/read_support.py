@@ -148,7 +148,7 @@ def _merge_active_leases(
     ``last_seen_at`` / ``expires_at``, then sorts ``expires_at`` DESC with an
     ``id`` total-order tie-break (the old ``ORDER BY expires_at DESC`` left ties
     arbitrary — a faithful superset). Datetime columns return as ISO strings on
-    both the old and new read paths (shared ``_serialize_for_json``); the sort
+    both the old and new read paths (shared ``statement_values.serialize_for_json``); the sort
     parses ``expires_at`` so the order is chronological, not lexical-by-accident.
     """
     session_by_id = {str(row["id"]): row for row in sessions}
@@ -262,7 +262,7 @@ def build_canonical_contributors_via_group(
 
     Datetime fidelity (the Architect's catch): the projected ``first_event_at`` /
     ``last_event_at`` are parsed back to NAIVE datetime in step 4 — ``query_state``
-    serializes them to ISO strings (``_serialize_for_json``) but the unchanged
+    serializes them to ISO strings (``statement_values.serialize_for_json``) but the unchanged
     builder + its downstream consumer expect the ``datetime`` the raw ``_fetch_all``
     returned.
     """

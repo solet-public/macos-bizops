@@ -25,6 +25,18 @@
     <true/>
     <key>KeepAlive</key>
     <true/>
+    <!-- Each proxied connection holds two descriptors; launchd's default of 256
+         is exhausted by about 125 long-lived sidecar connections. -->
+    <key>SoftResourceLimits</key>
+    <dict>
+        <key>NumberOfFiles</key>
+        <integer>10240</integer>
+    </dict>
+    <key>HardResourceLimits</key>
+    <dict>
+        <key>NumberOfFiles</key>
+        <integer>10240</integer>
+    </dict>
     <key>StandardOutPath</key>
     <string>${LOG_DIR}/router.log</string>
     <key>StandardErrorPath</key>

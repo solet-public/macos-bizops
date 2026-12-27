@@ -17,6 +17,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import sys
 import tempfile
 import time
@@ -67,19 +68,18 @@ def capture_plan(rows: Iterable[Mapping[str, Any]], directory: Path, profile_sha
 
 @contextmanager
 def capture_directory(record: bool) -> Generator[Path]:
-    """A private directory for the attempts' traces, in work-folder custody and gone when the run ends; with ``record`` false there are no traces and none is made."""
+    """A private directory for the attempts' traces, gone when the run ends; with ``record`` false there are no traces and none is made."""
     if not record:
         yield Path()
         return
-    from ananta.work_folders import process_binding, register_work_folder
-
-    path = Path(tempfile.gettempdir()) / f"smoke-reads-{secrets.token_hex(8)}"
-    path.mkdir(mode=0o700)
-    folder = register_work_folder(path, purpose="smoke_reads", bound=process_binding())
+    path = Path(tempfile.mkdtemp(prefix="smoke-reads-"))
     try:
         yield path
     finally:
-        folder.close()
+        try:
+            shutil.rmtree(path)
+        except OSError as exc:
+            print(f"ADVISORY smoke read traces retained: {path}: {exc}", file=sys.stderr)
 
 
 class Misses(list[str]):

@@ -17,7 +17,7 @@ against green. Every transport is blocked, and the block is structural:
   Streamable MCP is gated OFF by default (``streamable_enabled=False``). So a
   bridge handle exists only inside a live MCP session — i.e. an **agent**.
 * **In-process state interface:** ``PostgresProvider.initialize()`` issues DDL
-  (``_create_schema`` + ``_create_trigger_function``) on connect, and a
+  (``TableDefinitions.create_schema`` and ``TableDefinitions.create_trigger_function``) on connect, and a
   hand-built psycopg pool is direct DB access — BOTH forbidden by the operator's
   "no direct SQL/DDL, state-interface only" rule. The clean state surface lives
   on the framework-injected plugin, not constructible standalone.
@@ -221,10 +221,7 @@ def assert_binding_claimed_by(role: str, agent_instance_id: str) -> Predicate:
         if len(rows) != 1:
             return False
         row = rows[0]
-        return (
-            row.get(COL_AGENT_INSTANCE_ID) == agent_instance_id
-            and row.get(COL_AGENT_SESSION_ID) not in ("", UNCLAIMED_SESSION_ID, None)
-        )
+        return row.get(COL_AGENT_INSTANCE_ID) == agent_instance_id and row.get(COL_AGENT_SESSION_ID) not in ("", UNCLAIMED_SESSION_ID, None)
 
     return check
 
@@ -247,10 +244,7 @@ def assert_send_queued() -> Predicate:
 
     def check(result: Result) -> bool:
         data = result.get("data")
-        return (
-            isinstance(data, dict)
-            and data.get("delivery") == DELIVERY_QUEUED_FOR_REPLAY
-        )
+        return isinstance(data, dict) and data.get("delivery") == DELIVERY_QUEUED_FOR_REPLAY
 
     return check
 
@@ -385,8 +379,7 @@ def _swap_status_call() -> McpCall:
     return McpCall(
         tool="process_call",
         payload={"process_key": PK_SWAP_STATUS, "arguments": {}},
-        note="COLOR GATE: read swap_status; compare self_instance_id vs "
-        "router_status.active_instance_id.",
+        note="COLOR GATE: read swap_status; compare self_instance_id vs router_status.active_instance_id.",
     )
 
 
@@ -428,8 +421,7 @@ def _send_call(role: str, prose: str) -> McpCall:
             "process_key": PK_PEER_SEND_BY_NAME,
             "arguments": {"name": role, "content": prose},
         },
-        note=f"Role-addressed send to {role!r} via peer_send_by_name (persist-"
-        "first; queues for replay when the bound holder is offline).",
+        note=f"Role-addressed send to {role!r} via peer_send_by_name (persist-first; queues for replay when the bound holder is offline).",
     )
 
 
@@ -460,8 +452,7 @@ def build_cases(sentinel_role: str) -> tuple[Case, ...]:
         Case(
             case_id="GATE.on-active-color",
             tier=Tier.DRIVER,
-            title="ON-ACTIVE-COLOR GATE — run ABSOLUTE FIRST; abort+reconnect if "
-            "this bridge is pinned to an inactive orphan color",
+            title="ON-ACTIVE-COLOR GATE — run ABSOLUTE FIRST; abort+reconnect if this bridge is pinned to an inactive orphan color",
             steps=(
                 _swap_status_call(),
                 Assertion(
@@ -480,8 +471,7 @@ def build_cases(sentinel_role: str) -> tuple[Case, ...]:
         Case(
             case_id="GATE.on-green",
             tier=Tier.DRIVER,
-            title="ON-GREEN CODE-VERSION GATE — run after the color gate; abort if "
-            "it fails",
+            title="ON-GREEN CODE-VERSION GATE — run after the color gate; abort if it fails",
             steps=(
                 _inbox_call(include_important=False, role_after=None),
                 Assertion(
@@ -499,15 +489,12 @@ def build_cases(sentinel_role: str) -> tuple[Case, ...]:
         Case(
             case_id="GATE.clean-dispatch",
             tier=Tier.DRIVER,
-            title="V10 HOTFIX GATE — claim AND release dispatch CLEAN (no "
-            "<<placeholder>> bridge_delivery_error); run SECOND, abort on failure",
+            title="V10 HOTFIX GATE — claim AND release dispatch CLEAN (no <<placeholder>> bridge_delivery_error); run SECOND, abort on failure",
             steps=(
                 _claim_call(
                     sentinel_role,
                     _SELF_INSTANCE_TOKEN,
-                    f"Claim {sentinel_role!r} to your live instance purely to "
-                    "exercise the claim DISPATCH surface (the result-processing + "
-                    "field-sensitivity-templating layer the unit smokes bypass).",
+                    f"Claim {sentinel_role!r} to your live instance purely to exercise the claim DISPATCH surface (the result-processing + field-sensitivity-templating layer the unit smokes bypass).",
                 ),
                 Assertion(
                     "peer_claim_role dispatched CLEAN: verb-level success AND no "
@@ -520,11 +507,7 @@ def build_cases(sentinel_role: str) -> tuple[Case, ...]:
                 ),
                 _release_call(sentinel_role),
                 Assertion(
-                    "peer_release_role dispatched CLEAN: verb-level success AND no "
-                    "unresolved <<...>> placeholder / bridge_delivery_error. PRE-FIX "
-                    "this errored 'Placeholder <<PRIOR_AGENT_INSTANCE_ID>> not found'. "
-                    "Both verbs clean ⇒ the result-processing stale-field class is "
-                    "fully closed on the live dispatch surface.",
+                    "peer_release_role dispatched CLEAN: verb-level success AND no unresolved <<...>> placeholder / bridge_delivery_error. PRE-FIX this errored 'Placeholder <<PRIOR_AGENT_INSTANCE_ID>> not found'. Both verbs clean ⇒ the result-processing stale-field class is fully closed on the live dispatch surface.",
                     assert_clean_dispatch(),
                 ),
             ),
@@ -534,9 +517,7 @@ def build_cases(sentinel_role: str) -> tuple[Case, ...]:
             tier=Tier.DRIVER,
             title="backfill seeded the agent_role_binding table (read its product)",
             steps=(
-                _read_bindings_call(
-                    "T0.2: read every agent_role_binding row (audit the seed)."
-                ),
+                _read_bindings_call("T0.2: read every agent_role_binding row (audit the seed)."),
                 Assertion(
                     "≥1 agent_role_binding row exists — the one-shot backfill "
                     "seeded the table against real Postgres (verified live: the "
@@ -553,15 +534,12 @@ def build_cases(sentinel_role: str) -> tuple[Case, ...]:
         Case(
             case_id="T1.1",
             tier=Tier.DRIVER,
-            title="headline no-loss: bound-holder-offline -> queue -> reclaim -> "
-            "drain (real PG; single-session, NO real bridge reconnect)",
+            title="headline no-loss: bound-holder-offline -> queue -> reclaim -> drain (real PG; single-session, NO real bridge reconnect)",
             steps=(
                 _claim_call(
                     sentinel_role,
                     _offline_instance(),
-                    f"Seed {sentinel_role!r} bound to an OFFLINE instance (no live "
-                    "bridge) so a send resolves the binding but finds no live "
-                    "holder. Binding manipulation — NOT a real detach.",
+                    f"Seed {sentinel_role!r} bound to an OFFLINE instance (no live bridge) so a send resolves the binding but finds no live holder. Binding manipulation — NOT a real detach.",
                 ),
                 _send_call(sentinel_role, "v10 live-smoke T1.1 #1 — queued-for-replay."),
                 Assertion(
@@ -576,15 +554,11 @@ def build_cases(sentinel_role: str) -> tuple[Case, ...]:
                 _claim_call(
                     sentinel_role,
                     _SELF_INSTANCE_TOKEN,
-                    f"Re-claim {sentinel_role!r} to YOUR live instance (takeover of "
-                    "the offline binding) — you are now the live holder.",
+                    f"Re-claim {sentinel_role!r} to YOUR live instance (takeover of the offline binding) — you are now the live holder.",
                 ),
                 _inbox_call(include_important=True, role_after=None),
                 Assertion(
-                    "NO LOSS: both queued IMPORTANTs re-deliver to the new live "
-                    "holder via the repair drain — the core persist+queue+drain "
-                    "guarantee, proven live WITHOUT a real bridge reconnect "
-                    "(real reconnect-survival is the manual T2 tier)",
+                    "NO LOSS: both queued IMPORTANTs re-deliver to the new live holder via the repair drain — the core persist+queue+drain guarantee, proven live WITHOUT a real bridge reconnect (real reconnect-survival is the manual T2 tier)",
                     _both_queued_delivered(),
                 ),
                 _read_bindings_call("T1.1: the role now routes to your live instance."),
@@ -593,12 +567,9 @@ def build_cases(sentinel_role: str) -> tuple[Case, ...]:
                     assert_binding_claimed_by(sentinel_role, _SELF_INSTANCE_TOKEN),
                 ),
                 _release_call(sentinel_role),
-                _read_bindings_call(
-                    "T1.1: confirm the release hard-deleted the sentinel binding."
-                ),
+                _read_bindings_call("T1.1: confirm the release hard-deleted the sentinel binding."),
                 Assertion(
-                    "post-release the sentinel binding is GONE (hard delete; no "
-                    "orphan left in the shared DB) — cleanup verified",
+                    "post-release the sentinel binding is GONE (hard delete; no orphan left in the shared DB) — cleanup verified",
                     assert_binding_absent(sentinel_role),
                 ),
             ),
@@ -611,15 +582,12 @@ def build_cases(sentinel_role: str) -> tuple[Case, ...]:
                 _claim_call(
                     sentinel_role,
                     _SELF_INSTANCE_TOKEN,
-                    f"Claim {sentinel_role!r} to your live instance (you hold it; "
-                    "the send below delivers online).",
+                    f"Claim {sentinel_role!r} to your live instance (you hold it; the send below delivers online).",
                 ),
                 _send_call(sentinel_role, "v10 live-smoke T1.6 — sender carried."),
                 _inbox_call(include_important=True, role_after=None),
                 Assertion(
-                    "the projected role entry carries a populated "
-                    "sender_agent_instance_id (+sender_agent_id, thread_id); "
-                    "do NOT assert real-sender-reply (that is #3.2 follow-on)",
+                    "the projected role entry carries a populated sender_agent_instance_id (+sender_agent_id, thread_id); do NOT assert real-sender-reply (that is #3.2 follow-on)",
                     _entry_carries_sender(),
                 ),
                 _release_call(sentinel_role),
@@ -632,9 +600,7 @@ def build_cases(sentinel_role: str) -> tuple[Case, ...]:
             steps=(
                 _inbox_call(include_important=False, role_after="!!not-a-cursor!!"),
                 Assertion(
-                    "instance section returns normally; role_entries=() + "
-                    "role_section_status='error' + populated role_section_error; "
-                    "never a whole-call 500",
+                    "instance section returns normally; role_entries=() + role_section_status='error' + populated role_section_error; never a whole-call 500",
                     _role_section_faulted_but_instance_ok(),
                 ),
             ),
@@ -645,10 +611,7 @@ def build_cases(sentinel_role: str) -> tuple[Case, ...]:
             title="reconnect / rename / cross-kind / second-spawn — see runbook §5",
             steps=(
                 Assertion(
-                    "MANUAL: T2-a/b bridge+session-id change, T2-c /rename "
-                    "takeover, T2-e cross-kind (codex) takeover, T2-d "
-                    "reconnect-before-drain, T2-f second-spawn B5/B4 idempotency. "
-                    "Run with the operator + a second live session per runbook §5.",
+                    "MANUAL: T2-a/b bridge+session-id change, T2-c /rename takeover, T2-e cross-kind (codex) takeover, T2-d reconnect-before-drain, T2-f second-spawn B5/B4 idempotency. Run with the operator + a second live session per runbook §5.",
                     _manual_marker(),
                 ),
             ),
@@ -686,12 +649,7 @@ def _role_section_faulted_but_instance_ok() -> Predicate:
         status = result.get("role_section_status")
         entries = result.get("role_entries")
         instance = result.get("entries")
-        return (
-            status == "error"
-            and entries == []
-            and bool(result.get("role_section_error"))
-            and isinstance(instance, list)
-        )
+        return status == "error" and entries == [] and bool(result.get("role_section_error")) and isinstance(instance, list)
 
     return check
 
@@ -713,9 +671,7 @@ def _entry_text(entry: dict[str, object]) -> str:
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        return " ".join(
-            str(c.get("text", "")) for c in content if isinstance(c, dict)
-        )
+        return " ".join(str(c.get("text", "")) for c in content if isinstance(c, dict))
     return ""
 
 
@@ -758,10 +714,7 @@ def _validate_mcp(case: Case, step: McpCall, defects: list[str]) -> None:
             defects.append(f"{case.case_id}: malformed process_key {pk!r}")
     for role in _role_args_in_payload(step.payload):
         if not role.startswith(SENTINEL_PREFIX):
-            defects.append(
-                f"{case.case_id}: NON-SENTINEL role {role!r} — would touch a "
-                "real peer's binding (forbidden)"
-            )
+            defects.append(f"{case.case_id}: NON-SENTINEL role {role!r} — would touch a real peer's binding (forbidden)")
 
 
 def emit(cases: tuple[Case, ...]) -> None:
@@ -796,10 +749,7 @@ def main() -> int:
     automated = sum(1 for c in cases if c.tier is Tier.DRIVER)
     agent_run = sum(1 for c in cases if c.tier is Tier.AGENT)
     manual = sum(1 for c in cases if c.tier is Tier.MANUAL)
-    print(
-        f"cases: {len(cases)}  (DRIVER-AUTOMATED={automated}, "
-        f"AGENT-RUN={agent_run}, MANUAL={manual})"
-    )
+    print(f"cases: {len(cases)}  (DRIVER-AUTOMATED={automated}, AGENT-RUN={agent_run}, MANUAL={manual})")
     if defects:
         print("\nSTRUCTURAL DEFECTS:")
         for d in defects:
@@ -807,11 +757,7 @@ def main() -> int:
         return 1
     print("structure: OK (all payloads well-formed, all roles sentinel-scoped)")
     emit(cases)
-    print(
-        "\nThe agent executes each MCP step through its bridge against green and "
-        "applies the following assertion predicate to the returned JSON. No live "
-        "call is made by this process (a standalone .py has no bridge handle)."
-    )
+    print("\nThe agent executes each MCP step through its bridge against green and applies the following assertion predicate to the returned JSON. No live call is made by this process (a standalone .py has no bridge handle).")
     return 0
 
 

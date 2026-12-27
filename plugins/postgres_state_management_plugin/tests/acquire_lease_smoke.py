@@ -63,7 +63,8 @@ from typing import Any, LiteralString, cast
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(_REPO_ROOT / "ananta" / "src"))
 sys.path.insert(
-    0, str(_REPO_ROOT / "plugins" / "postgres_state_management_plugin" / "src"),
+    0,
+    str(_REPO_ROOT / "plugins" / "postgres_state_management_plugin" / "src"),
 )
 sys.path.insert(
     0,
@@ -82,7 +83,7 @@ from postgres_state_management_plugin.postgres_backend.config import (  # noqa: 
 from postgres_state_management_plugin.postgres_backend.provider import (  # noqa: E402
     PostgresProvider,
 )
-from postgres_state_management_plugin.postgres_backend.provider import (  # noqa: E402
+from postgres_state_management_plugin.postgres_backend.statement_values import (  # noqa: E402
     serialize_value_for_txn as pg_serialize_txn,
 )
 from rds_postgres_state_management_plugin.plugin import (  # noqa: E402
@@ -112,10 +113,7 @@ def _check(condition: object, label: str) -> None:
         print(f"  FAIL  {label}")
 
 
-_PROFILE_PG_CONFIG = (
-    _REPO_ROOT / "profile" / "config" / "plugins"
-    / "postgres_state_management_plugin.json"
-)
+_PROFILE_PG_CONFIG = _REPO_ROOT / "profile" / "config" / "plugins" / "postgres_state_management_plugin.json"
 
 _NS = "leaseprobe"
 _TABLE = "lease"
@@ -138,17 +136,12 @@ def _create_probe_table(provider: PostgresProvider | RdsProvider) -> None:
         cur.execute(
             cast(
                 LiteralString,
-                f'CREATE TABLE "{provider.config.schema_name}"."{_PHYSICAL}" ('
-                "id text PRIMARY KEY, "
-                f"{_LEASE_COL} timestamp, "
-                f"{_TOKEN_COL} text, "
-                "updated_at timestamp NOT NULL DEFAULT now(), "
-                "is_deleted integer NOT NULL DEFAULT 0)",
+                f'CREATE TABLE "{provider.config.schema_name}"."{_PHYSICAL}" (id text PRIMARY KEY, {_LEASE_COL} timestamp, {_TOKEN_COL} text, updated_at timestamp NOT NULL DEFAULT now(), is_deleted integer NOT NULL DEFAULT 0)',
             )
         )
         # Attach the real BEFORE-UPDATE updated_at trigger (function created by
         # provider.initialize()), so the trigger-coverage case is behavioral.
-        provider._create_updated_at_trigger(cur, _PHYSICAL)  # noqa: SLF001
+        provider.tables.create_updated_at_trigger(cur, _PHYSICAL)
 
 
 def _drop_schema(provider: PostgresProvider | RdsProvider, schema: str) -> None:
@@ -171,13 +164,12 @@ def _seed(
 
 def _row(provider: PostgresProvider | RdsProvider, row_id: str) -> dict[str, Any]:
     # Raw cursor: returns NATIVE datetimes (provider.select ISO-stringifies via
-    # _serialize_for_json, which would break datetime equality assertions).
+    # statement_values.serialize_for_json, which would break datetime equality assertions).
     with provider.get_transactional_connection() as conn, conn.cursor() as cur:
         cur.execute(
             cast(
                 LiteralString,
-                f'SELECT * FROM "{provider.config.schema_name}"."{_PHYSICAL}" '
-                "WHERE id = %s",
+                f'SELECT * FROM "{provider.config.schema_name}"."{_PHYSICAL}" WHERE id = %s',
             ),
             (row_id,),
         )
@@ -204,9 +196,7 @@ def _acquire(
     )
 
 
-def _acquire_raises(
-    provider: PostgresProvider | RdsProvider, filters: dict[str, Any]
-) -> bool:
+def _acquire_raises(provider: PostgresProvider | RdsProvider, filters: dict[str, Any]) -> bool:
     """True iff ``provider.acquire_lease(filters)`` raises ValueError — the
     single-row PK contract rejecting a non-scalar-``id`` (broad/empty/list/op)
     filter before any UPDATE."""
@@ -229,7 +219,7 @@ def _acquire_raises(
 
 def case_builder_composition(label: str, provider: PostgresProvider | RdsProvider) -> str:
     aware = datetime(2026, 3, 1, 12, 0, 0, tzinfo=timezone(timedelta(hours=5)))
-    composed, params = provider.build_acquire_lease_returning(
+    composed, params = provider.statements.build_acquire_lease_returning(
         _NS,
         _TABLE,
         {"id": "r1", "is_deleted": 0},
@@ -241,16 +231,13 @@ def case_builder_composition(label: str, provider: PostgresProvider | RdsProvide
         rendered = composed.as_string(conn)
     naive = pg_serialize_txn(aware)  # the real F1 seam: tz-aware -> naive UTC
     _check(
-        f'"{_LEASE_COL}" IS NULL OR "{_LEASE_COL}" <' in rendered
-        and "RETURNING id" in rendered,
-        f"[{label}] builder emits the disjunctive ({_LEASE_COL} IS NULL OR "
-        f"{_LEASE_COL} < %s) predicate + RETURNING id",
+        f'"{_LEASE_COL}" IS NULL OR "{_LEASE_COL}" <' in rendered and "RETURNING id" in rendered,
+        f"[{label}] builder emits the disjunctive ({_LEASE_COL} IS NULL OR {_LEASE_COL} < %s) predicate + RETURNING id",
     )
     # param order: [set... (until, token), filters... (id, is_deleted), now]
     _check(
         params[-1] == naive and aware not in params,
-        f"[{label}] tz-aware now serialized to NAIVE UTC as the LAST param "
-        f"(F1 seam; not bound raw) (params={params!r})",
+        f"[{label}] tz-aware now serialized to NAIVE UTC as the LAST param (F1 seam; not bound raw) (params={params!r})",
     )
     _check(
         params[0] == naive and params[1] == "tok" and params[2] == "r1" and params[3] == 0,
@@ -267,18 +254,14 @@ def case_acquire_free(label: str, provider: PostgresProvider | RdsProvider) -> N
     acquired = _acquire(provider, "free", _T0, _T0 + timedelta(minutes=10), "tok-free")
     row = _row(provider, "free")
     _check(
-        acquired
-        and row[_TOKEN_COL] == "tok-free"
-        and row[_LEASE_COL] == _T0 + timedelta(minutes=10),
+        acquired and row[_TOKEN_COL] == "tok-free" and row[_LEASE_COL] == _T0 + timedelta(minutes=10),
         f"[{label}] free (NULL) lease acquired; new until+token written",
     )
 
 
 def case_acquire_expired(label: str, provider: PostgresProvider | RdsProvider) -> None:
     _seed(provider, "expired", _T0 - timedelta(minutes=5), "stale")
-    acquired = _acquire(
-        provider, "expired", _T0, _T0 + timedelta(minutes=10), "tok-new"
-    )
+    acquired = _acquire(provider, "expired", _T0, _T0 + timedelta(minutes=10), "tok-new")
     row = _row(provider, "expired")
     _check(
         acquired and row[_TOKEN_COL] == "tok-new",
@@ -289,24 +272,17 @@ def case_acquire_expired(label: str, provider: PostgresProvider | RdsProvider) -
 def case_held_rejected(label: str, provider: PostgresProvider | RdsProvider) -> None:
     held_until = _T0 + timedelta(minutes=10)
     _seed(provider, "held", held_until, "owner")
-    acquired = _acquire(
-        provider, "held", _T0, _T0 + timedelta(minutes=99), "thief"
-    )
+    acquired = _acquire(provider, "held", _T0, _T0 + timedelta(minutes=99), "thief")
     row = _row(provider, "held")
     _check(
-        not acquired
-        and row[_TOKEN_COL] == "owner"
-        and row[_LEASE_COL] == held_until,
-        f"[{label}] HELD (future) lease NOT acquired; row UNCHANGED "
-        "(disjunct is load-bearing)",
+        not acquired and row[_TOKEN_COL] == "owner" and row[_LEASE_COL] == held_until,
+        f"[{label}] HELD (future) lease NOT acquired; row UNCHANGED (disjunct is load-bearing)",
     )
 
 
 def case_strict_boundary(label: str, provider: PostgresProvider | RdsProvider) -> None:
     _seed(provider, "boundary", _T0, "owner")
-    acquired = _acquire(
-        provider, "boundary", _T0, _T0 + timedelta(minutes=10), "thief"
-    )
+    acquired = _acquire(provider, "boundary", _T0, _T0 + timedelta(minutes=10), "thief")
     row = _row(provider, "boundary")
     _check(
         not acquired and row[_TOKEN_COL] == "owner",
@@ -317,14 +293,11 @@ def case_strict_boundary(label: str, provider: PostgresProvider | RdsProvider) -
 def case_updated_at_trigger(label: str, provider: PostgresProvider | RdsProvider) -> None:
     _seed(provider, "trig", None, None)
     before = _row(provider, "trig")["updated_at"]
-    acquired = _acquire(
-        provider, "trig", _T0, _T0 + timedelta(minutes=10), "tok-trig"
-    )
+    acquired = _acquire(provider, "trig", _T0, _T0 + timedelta(minutes=10), "tok-trig")
     after = _row(provider, "trig")["updated_at"]
     _check(
         acquired and after > before,
-        f"[{label}] acquire advances updated_at though 'set' omits it "
-        f"(BEFORE-UPDATE trigger covers the probe table) (before={before}, after={after})",
+        f"[{label}] acquire advances updated_at though 'set' omits it (BEFORE-UPDATE trigger covers the probe table) (before={before}, after={after})",
     )
 
 
@@ -334,22 +307,15 @@ def case_tz_aware_threshold(label: str, provider: PostgresProvider | RdsProvider
     _seed(provider, "tz-past", _T0 - timedelta(hours=1), "stale")
     _seed(provider, "tz-future", _T0 + timedelta(hours=1), "owner")
     now_aware = _T0.replace(tzinfo=UTC)
-    got_past = _acquire(
-        provider, "tz-past", now_aware, _T0 + timedelta(minutes=10), "tok-tz"
-    )
-    got_future = _acquire(
-        provider, "tz-future", now_aware, _T0 + timedelta(minutes=10), "thief"
-    )
+    got_past = _acquire(provider, "tz-past", now_aware, _T0 + timedelta(minutes=10), "tok-tz")
+    got_future = _acquire(provider, "tz-future", now_aware, _T0 + timedelta(minutes=10), "thief")
     _check(
         got_past and not got_future,
-        f"[{label}] tz-aware now vs stored naive-UTC: past acquires, future "
-        "rejects (F1 datetime-CAS, no skew)",
+        f"[{label}] tz-aware now vs stored naive-UTC: past acquires, future rejects (F1 datetime-CAS, no skew)",
     )
 
 
-def case_single_row_contract(
-    label: str, provider: PostgresProvider | RdsProvider
-) -> None:
+def case_single_row_contract(label: str, provider: PostgresProvider | RdsProvider) -> None:
     """A lease is identity-targeted (Codex BLOCKER 2026-06-20): a filter that
     does not pin a SINGLE row by a scalar PK ``id`` is REJECTED before any
     UPDATE — a broad / empty / list-valued-id filter must NOT silently acquire
@@ -371,8 +337,7 @@ def case_single_row_contract(
         b = _row(provider, "sr-b")
         _check(
             raised and a[_TOKEN_COL] is None and b[_TOKEN_COL] is None,
-            f"[{label}] {bad_label} filter REJECTED (ValueError) + acquires NEITHER "
-            f"row (raised={raised}, a={a[_TOKEN_COL]!r}, b={b[_TOKEN_COL]!r})",
+            f"[{label}] {bad_label} filter REJECTED (ValueError) + acquires NEITHER row (raised={raised}, a={a[_TOKEN_COL]!r}, b={b[_TOKEN_COL]!r})",
         )
     _seed(provider, "sr-keep", None, None)
     _seed(provider, "sr-sib", None, None)
@@ -381,14 +346,11 @@ def case_single_row_contract(
     sib = _row(provider, "sr-sib")
     _check(
         got and keep[_TOKEN_COL] == "kept" and sib[_TOKEN_COL] is None,
-        f"[{label}] scalar-id acquire claims exactly ONE row; sibling untouched "
-        f"(got={got}, keep={keep[_TOKEN_COL]!r}, sib={sib[_TOKEN_COL]!r})",
+        f"[{label}] scalar-id acquire claims exactly ONE row; sibling untouched (got={got}, keep={keep[_TOKEN_COL]!r}, sib={sib[_TOKEN_COL]!r})",
     )
 
 
-def case_facade_validation(
-    label: str, provider: PostgresProvider | RdsProvider, acquire_fn: Any
-) -> None:
+def case_facade_validation(label: str, provider: PostgresProvider | RdsProvider, acquire_fn: Any) -> None:
     """The facade rejects a bad 'now' cleanly and wraps success in an ActionResult.
 
     ``ActionResult`` is a TypedDict: an error result carries a non-None
@@ -405,8 +367,7 @@ def case_facade_validation(
     )
     _check(
         isinstance(bad, dict) and bad.get("error") is not None,
-        f"[{label}] facade rejects a non-datetime 'now' with an error ActionResult "
-        f"(result={bad!r})",
+        f"[{label}] facade rejects a non-datetime 'now' with an error ActionResult (result={bad!r})",
     )
     _seed(provider, "facade-ok", None, None)
     ok = acquire_fn(
@@ -418,15 +379,10 @@ def case_facade_validation(
             "set": {_LEASE_COL: _T0 + timedelta(minutes=10), _TOKEN_COL: "ftok"},
         }
     )
-    acquired = (
-        ok.get("data", {}).get("result", {}).get("acquired")
-        if isinstance(ok, dict)
-        else None
-    )
+    acquired = ok.get("data", {}).get("result", {}).get("acquired") if isinstance(ok, dict) else None
     _check(
         isinstance(ok, dict) and ok.get("error") is None and acquired is True,
-        f"[{label}] facade success returns a clean acquired=True ActionResult "
-        f"(result={ok!r})",
+        f"[{label}] facade success returns a clean acquired=True ActionResult (result={ok!r})",
     )
     broad = acquire_fn(
         {
@@ -439,8 +395,7 @@ def case_facade_validation(
     )
     _check(
         isinstance(broad, dict) and broad.get("error") is not None,
-        f"[{label}] facade rejects a non-single-row (broad, no scalar id) filter "
-        f"with an error ActionResult (result={broad!r})",
+        f"[{label}] facade rejects a non-single-row (broad, no scalar id) filter with an error ActionResult (result={broad!r})",
     )
 
 
@@ -457,9 +412,7 @@ def case_real_source_schema(provider: PostgresProvider | RdsProvider) -> None:
         cur.execute(
             cast(
                 LiteralString,
-                "SELECT trigger_name FROM information_schema.triggers "
-                "WHERE event_object_table = %s "
-                "AND action_timing = 'BEFORE' AND event_manipulation = 'UPDATE'",
+                "SELECT trigger_name FROM information_schema.triggers WHERE event_object_table = %s AND action_timing = 'BEFORE' AND event_manipulation = 'UPDATE'",
             ),
             ("session_ledger__source",),
         )
@@ -467,46 +420,37 @@ def case_real_source_schema(provider: PostgresProvider | RdsProvider) -> None:
         cur.execute(
             cast(
                 LiteralString,
-                "SELECT data_type FROM information_schema.columns "
-                "WHERE table_name = %s AND column_name = %s",
+                "SELECT data_type FROM information_schema.columns WHERE table_name = %s AND column_name = %s",
             ),
             ("session_ledger__source", _LEASE_COL),
         )
         col_rows = [dict(r) for r in cur.fetchall()]
     _check(
         any("update_updated_at" in t for t in triggers),
-        "REAL session_ledger__source carries its updated_at BEFORE-UPDATE trigger "
-        f"(consumer may omit updated_at from 'set') (triggers={triggers!r})",
+        f"REAL session_ledger__source carries its updated_at BEFORE-UPDATE trigger (consumer may omit updated_at from 'set') (triggers={triggers!r})",
     )
     data_type = col_rows[0].get("data_type") if col_rows else None
     _check(
         data_type == "timestamp without time zone",
-        f"REAL session_ledger__source.{_LEASE_COL} is 'timestamp without time zone' "
-        "(the naive-UTC F1 seam the serializer + < :now comparison presuppose; my "
-        f"probe matches) (data_type={data_type!r})",
+        f"REAL session_ledger__source.{_LEASE_COL} is 'timestamp without time zone' (the naive-UTC F1 seam the serializer + < :now comparison presuppose; my probe matches) (data_type={data_type!r})",
     )
 
 
 def case_implementers_concrete() -> None:
     """The new @abstractmethod is satisfied by BOTH plugin classes (empty
     ``__abstractmethods__`` => concrete => load-safe), and ``acquire_lease`` IS a
-    required abstractmethod — so the third implementer (the inline
-    ``StateServiceAdapter`` instantiated at platform startup) must define it too,
-    which it now does (StateService forwards to the bound plugin)."""
+    required abstractmethod."""
     _check(
         "acquire_lease" in StateManagementInterface.__abstractmethods__,
-        "acquire_lease is a required @abstractmethod on StateManagementInterface "
-        "(every implementer must define it or fail at instantiation)",
+        "acquire_lease is a required @abstractmethod on StateManagementInterface (every implementer must define it or fail at instantiation)",
     )
     _check(
         not PostgresStatePlugin.__abstractmethods__,
-        "PostgresStatePlugin is concrete — no unimplemented abstractmethods "
-        f"(remaining={set(PostgresStatePlugin.__abstractmethods__)})",
+        f"PostgresStatePlugin is concrete — no unimplemented abstractmethods (remaining={set(PostgresStatePlugin.__abstractmethods__)})",
     )
     _check(
         not RdsPostgresStateManagementPlugin.__abstractmethods__,
-        "RdsPostgresStateManagementPlugin is concrete — no unimplemented abstractmethods "
-        f"(remaining={set(RdsPostgresStateManagementPlugin.__abstractmethods__)})",
+        f"RdsPostgresStateManagementPlugin is concrete — no unimplemented abstractmethods (remaining={set(RdsPostgresStateManagementPlugin.__abstractmethods__)})",
     )
 
 
@@ -539,8 +483,7 @@ def _run_behavioral(label: str, provider: PostgresProvider | RdsProvider) -> Non
 def main() -> int:
     if os.environ.get("ACQUIRE_LEASE_SMOKE") != "1":
         print(
-            "  SKIP  ACQUIRE_LEASE_SMOKE != 1; creates/drops sandbox schemas in "
-            "the live DB.",
+            "  SKIP  ACQUIRE_LEASE_SMOKE != 1; creates/drops sandbox schemas in the live DB.",
         )
         return 0
 
@@ -553,8 +496,7 @@ def main() -> int:
         local_sql = case_builder_composition("local", local)
         rds_sql = case_builder_composition("rds", rds)
         _check(
-            local_sql.replace(local.config.schema_name, "<schema>")
-            == rds_sql.replace(rds.config.schema_name, "<schema>"),
+            local_sql.replace(local.config.schema_name, "<schema>") == rds_sql.replace(rds.config.schema_name, "<schema>"),
             "twin build_acquire_lease_returning SQL byte-identical (schema-normalized)",
         )
 
@@ -567,12 +509,8 @@ def main() -> int:
         # Facade validation: local inline facade + rds_crud function.
         local_plugin = PostgresStatePlugin()
         local_plugin._provider = local  # noqa: SLF001
-        case_facade_validation(
-            "local-facade", local, lambda d: local_plugin.acquire_lease(_NS, d)
-        )
-        case_facade_validation(
-            "rds-facade", rds, lambda d: rds_state_acquire_lease(rds, _NS, d)
-        )
+        case_facade_validation("local-facade", local, lambda d: local_plugin.acquire_lease(_NS, d))
+        case_facade_validation("rds-facade", rds, lambda d: rds_state_acquire_lease(rds, _NS, d))
 
         # ABC blast-radius: both plugin classes concrete (abstractmethod satisfied).
         case_implementers_concrete()

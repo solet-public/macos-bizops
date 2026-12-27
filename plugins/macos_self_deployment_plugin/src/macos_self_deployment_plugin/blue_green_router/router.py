@@ -39,12 +39,13 @@ import signal
 import sys
 import time
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from ananta.core.runtime.port_manager import write_private_port_file
 
 from .mcp_ingress import ROUTER_IO
+from .router_descriptors import descriptor_snapshot, watch_descriptors
 from .router_mgmt import MgmtServer
 from .router_state import (
     DEFAULT_DRAIN_WINDOW_SECONDS,
@@ -333,16 +334,7 @@ async def _wait_for_route(
 
 
 async def _write_503(writer: asyncio.StreamWriter, reason: str) -> None:
-    body = (
-        f"local_blue_green_router: no active color available "
-        f"({reason}). The router is up but no solet child is currently "
-        "active. The platform itself may be healthy on its own ephemeral "
-        "port (probe /api/v1/bridge/health there); if so, the platform's "
-        "steady-state heartbeat re-asserts activation within ~10s on "
-        "current builds — on older builds, restart the platform "
-        "LaunchAgent once more to re-trigger cold-start activation. Leave "
-        "the router itself running.\r\n"
-    ).encode()
+    body = (f"local_blue_green_router: no active color available ({reason}). The router is up, but no process of the solet answers through it: the solet is starting, or it has stopped. If this lasts longer than five minutes, `solet doctor <name>` names the cause. Leave the router itself running.").encode()
     response = (b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: " + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n") + body
     try:
         writer.write(response)
@@ -734,6 +726,7 @@ def _dispatch_status(state: RouterState) -> dict[str, object]:
             }
             for e in snap.drain_entries
         ],
+        "descriptors": asdict(descriptor_snapshot()),
     }
 
 
@@ -850,6 +843,7 @@ async def run_router(
         ),
         name="bridge_port_watchdog",
     )
+    descriptor_task = asyncio.create_task(watch_descriptors(), name="descriptor_watch")
 
     try:
         async with contextlib.AsyncExitStack() as stack:
@@ -875,11 +869,13 @@ async def run_router(
         drain_task.cancel()
         hb_task.cancel()
         bridge_port_task.cancel()
+        descriptor_task.cancel()
         with _SuppressCancel():
             await asyncio.gather(
                 drain_task,
                 hb_task,
                 bridge_port_task,
+                descriptor_task,
                 return_exceptions=True,
             )
         await mgmt.stop()

@@ -9,8 +9,8 @@ from types import TracebackType
 from typing import Any
 
 from ananta.config.core_schemas import CoreSchemaDefinitions
-from ananta.services.state_service import StateService
 from ananta.services.state_service.ordered_query import apply_ordered_query_in_memory, parse_ordered_query
+from ananta.services.state_service.record_fields import RecordFields
 from ananta.services.string_generation_operations.string_generation_service import StringGenerationService
 from ananta.types.schema_standardizer import SchemaStandardizer
 from ananta.types.schema_types import ColumnDefinition
@@ -58,8 +58,8 @@ def _returning_update_target(query: dict[str, object], updates: dict[str, object
 
 class JobState:
     def __init__(self) -> None:
-        self._id_service = StateService.__new__(StateService)
-        self._id_service._string_generation_service = StringGenerationService()
+        self._id_service = RecordFields(StringGenerationService())
+        self.fields = self
         self.rows: dict[str, list[dict[str, Any]]] = {}
         self.lock = threading.RLock()
         self.serial = 0

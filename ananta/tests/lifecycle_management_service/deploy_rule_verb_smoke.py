@@ -180,7 +180,7 @@ def _completed_data(envelope: object) -> dict[str, Any]:
 
 def _production_exports(harness: Harness) -> None:
     """The installed bridge exports every service verb (profile/config/plugins/agent_messaging_plugin.json)."""
-    harness.surface._export_policy = ProcessExportPolicy(enabled=True, allow_patterns=("plugin::*::*", "service_interface::*::*"))  # noqa: SLF001 — the installed export patterns
+    harness.surface.access.export_policy = ProcessExportPolicy(enabled=True, allow_patterns=("plugin::*::*", "service_interface::*::*"))  # The installed export patterns.
 
 
 def _base_answer() -> str:
@@ -377,7 +377,7 @@ def _run(root: Path, lines: Lines) -> None:
     service._deploy_rule_ports = DeployRulePorts(start=rule.start)  # noqa: SLF001 — the verb's one start port
     with Harness(extra_entries={KEY: entries[KEY]}) as harness:
         _production_exports(harness)
-        dispatch: Any = harness.runtime.processor.orchestrator  # the harness's service lookup, extended by the real lifecycle service
+        dispatch: Any = harness.runtime.processor.services.orchestrator  # the harness's service lookup, extended by the real lifecycle service
         lookup = dispatch.get_service
         dispatch.get_service = lambda name: service if name == "lifecycle_management_service" else lookup(name)
         first = _first_start(harness, rule, lines, paths, landed)

@@ -132,14 +132,8 @@ def load_registry(path: Path = REGISTRY_PATH) -> LlamaRegistry:
     document = _mapping(raw, "registry", {"schema_version", "formula", "executable", "host", "roles", "models"})
     if document["schema_version"] != 1:
         raise LlamaCppRegistryError("registry schema_version must be 1")
-    models = {
-        model_id: _model(model_id, row)
-        for model_id, row in _mapping(document["models"], "models", None).items()
-    }
-    roles = {
-        name: _role(name, row, models)
-        for name, row in _mapping(document["roles"], "roles", None).items()
-    }
+    models = {model_id: _model(model_id, row) for model_id, row in _mapping(document["models"], "models", None).items()}
+    roles = {name: _role(name, row, models) for name, row in _mapping(document["roles"], "roles", None).items()}
     if set(roles) != set(_ROLE_CONTRACT):
         raise LlamaCppRegistryError(f"registry roles must be exactly {sorted(_ROLE_CONTRACT)}")
     if len({role.port for role in roles.values()}) != len(roles):
@@ -224,10 +218,7 @@ def _arguments(value: object, label: str) -> tuple[str, ...]:
 
 
 def _scalars(value: object, label: str) -> dict[str, JsonValue]:
-    if not isinstance(value, dict) or not all(
-        isinstance(key, str) and isinstance(item, str | int | float | bool)
-        for key, item in cast(dict[object, object], value).items()
-    ):
+    if not isinstance(value, dict) or not all(isinstance(key, str) and isinstance(item, str | int | float | bool) for key, item in cast(dict[object, object], value).items()):
         raise LlamaCppRegistryError(f"{label} must map keys to scalars")
     return cast(dict[str, JsonValue], value)
 
@@ -282,8 +273,17 @@ def render_service(home: Path, registry: LlamaRegistry, role: LlamaRole, server:
     quoted = shlex.quote(str(artifact))
     size, digest = str(model.size_bytes), model.sha256
     serve = (
-        server, "--model", str(artifact), "--alias", model.alias, "--host", registry.host,
-        "--port", str(role.port), "--no-webui", *role.server_args,
+        server,
+        "--model",
+        str(artifact),
+        "--alias",
+        model.alias,
+        "--host",
+        registry.host,
+        "--port",
+        str(role.port),
+        "--no-webui",
+        *role.server_args,
     )
     lines = (
         "#!/bin/sh",
@@ -297,10 +297,26 @@ def render_service(home: Path, registry: LlamaRegistry, role: LlamaRole, server:
         '  /bin/rm -f "$stamp"',
         '  if [ -f "$model" ]; then /bin/mv -f "$model" "$partial"; fi',
         f'  if [ "$(/usr/bin/stat -f %z "$partial" 2>/dev/null || echo 0)" != {size} ]; then',
-        "    " + shlex.join((
-            "/usr/bin/curl", "--fail", "--location", "--silent", "--show-error", "--retry", "3",
-            "--speed-limit", "1024", "--speed-time", "120", "--continue-at", "-", "--output",
-        )) + f' "$partial" {shlex.quote(model.url)}',
+        "    "
+        + shlex.join(
+            (
+                "/usr/bin/curl",
+                "--fail",
+                "--location",
+                "--silent",
+                "--show-error",
+                "--retry",
+                "3",
+                "--speed-limit",
+                "1024",
+                "--speed-time",
+                "120",
+                "--continue-at",
+                "-",
+                "--output",
+            )
+        )
+        + f' "$partial" {shlex.quote(model.url)}',
         "  fi",
         f'  [ "$(/usr/bin/stat -f %z "$partial")" = {size} ] || {{ /bin/rm -f "$partial"; exit 1; }}',
         f'  [ "$(/usr/bin/shasum -a 256 "$partial" | /usr/bin/cut -d " " -f 1)" = {digest} ] || {{ /bin/rm -f "$partial"; exit 1; }}',
@@ -477,22 +493,18 @@ def _services_verified(request: AdapterRequest, runtime: Runtime, registry: Llam
         serving = _serving(runtime, registry, role)
         if not serving:
             waiting.append(role.name)
-        items.append(evidence(
-            evidence_id=f"llama_cpp_{role.name}_service",
-            kind="readiness",
-            status="passed" if serving else "warning",
-            summary=(
-                f"{role.label} is loaded and serving {role.model.alias}" if serving
-                else f"{role.label} is loaded; it is still fetching or loading {role.model.alias}"
-            ),
-            observed="serving" if serving else "starting",
-            expected="serving; starting is a warning while the model downloads",
-            source=f"launchctl print {role.label}; http://{registry.host}:{role.port}/health",
-        ))
-    repair = None if not waiting else (
-        f"The {', '.join(waiting)} service is still fetching or loading its model; it finishes on its own. "
-        f"Its log is in ~/{HOST_ROOT}/logs."
-    )
+        items.append(
+            evidence(
+                evidence_id=f"llama_cpp_{role.name}_service",
+                kind="readiness",
+                status="passed" if serving else "warning",
+                summary=(f"{role.label} is loaded and serving {role.model.alias}" if serving else f"{role.label} is loaded; it is still fetching or loading {role.model.alias}"),
+                observed="serving" if serving else "starting",
+                expected="serving; starting is a warning while the model downloads",
+                source=f"launchctl print {role.label}; http://{registry.host}:{role.port}/health",
+            )
+        )
+    repair = None if not waiting else (f"The {', '.join(waiting)} service is still fetching or loading its model; it finishes on its own. Its log is in ~/{HOST_ROOT}/logs.")
     return result(request, status="verified", evidence_items=items, repair=repair)
 
 
@@ -502,10 +514,7 @@ def _state_stop(request: AdapterRequest, states: Mapping[str, str]) -> JsonObjec
             request,
             status="blocked",
             error_kind="llama_cpp_service_gui_session_required",
-            repair=(
-                "Log into the macOS graphical desktop as the account running setup, "
-                f"then run solet create {request.name} --dry-run --json and review the new fingerprint before resuming."
-            ),
+            repair=(f"Log into the macOS graphical desktop as the account running setup, then run solet create {request.name} --dry-run --json and review the new fingerprint before resuming."),
         )
     if "unknown" in states.values():
         return _blocked(request, "llama_cpp_service_state_unknown", "launchctl could not report the llama.cpp login jobs; retry.")
@@ -518,10 +527,7 @@ def _planned(request: AdapterRequest, runtime: Runtime, roles: tuple[LlamaRole, 
             action_id=f"llama_cpp.install_{role.name}_service",
             title=f"Run llama.cpp {role.name} ({role.model.alias}) as a host-shared login service",
             mutation_kind="host_provisioning",
-            target=(
-                f"{plist_path(runtime.home, role)} -> {role.base_url(registry.host)}; "
-                f"model {role.model.url} ({role.model.size_bytes} bytes, sha256 {role.model.sha256})"
-            ),
+            target=(f"{plist_path(runtime.home, role)} -> {role.base_url(registry.host)}; model {role.model.url} ({role.model.size_bytes} bytes, sha256 {role.model.sha256})"),
             evidence_ref=f"llama_cpp_{role.name}_service",
         )
         for role in roles
@@ -545,22 +551,18 @@ def models_present(request: AdapterRequest, runtime: Runtime) -> JsonObject:
         verified, present = model_verified(runtime.home, role.model)
         if not verified:
             missing.append(role.model.filename)
-        items.append(evidence(
-            evidence_id=f"llama_cpp_{role.name}_model",
-            kind="readiness",
-            status="passed" if verified else "warning",
-            summary=(
-                f"{role.model.filename} is present at its pinned SHA-256" if verified
-                else f"{role.model.filename} is not verified yet ({present} of {role.model.size_bytes} bytes)"
-            ),
-            observed=[f"bytes={present}", f"verified={str(verified).lower()}"],
-            expected=[f"bytes={role.model.size_bytes}", f"sha256={role.model.sha256}"],
-            source=str(role.model.path(runtime.home)),
-        ))
-    repair = None if not missing else (
-        f"The llama.cpp services are still fetching {', '.join(missing)}; the download resumes on its own "
-        "and the solet uses the model once it is verified (a missing model is a warning, rul_18bd93a3)."
-    )
+        items.append(
+            evidence(
+                evidence_id=f"llama_cpp_{role.name}_model",
+                kind="readiness",
+                status="passed" if verified else "warning",
+                summary=(f"{role.model.filename} is present at its pinned SHA-256" if verified else f"{role.model.filename} is not verified yet ({present} of {role.model.size_bytes} bytes)"),
+                observed=[f"bytes={present}", f"verified={str(verified).lower()}"],
+                expected=[f"bytes={role.model.size_bytes}", f"sha256={role.model.sha256}"],
+                source=str(role.model.path(runtime.home)),
+            )
+        )
+    repair = None if not missing else (f"The llama.cpp services are still fetching {', '.join(missing)}; the download resumes on its own and the solet uses the model once it is verified (a missing model is a warning, rul_18bd93a3).")
     return result(request, status="verified", evidence_items=items, repair=repair)
 
 
@@ -568,23 +570,31 @@ def models_present(request: AdapterRequest, runtime: Runtime) -> JsonObject:
 
 
 def embeddings_entry(registry: LlamaRegistry) -> JsonObject:
-    """The ``openai_embeddings`` address-book entry openai_embeddings_plugin reads its endpoint from."""
+    """The ``openai_embeddings`` entry for the solet's llama.cpp server."""
 
     role = registry.roles["embeddings"]
+    return openai_embeddings_entry(role.base_url(registry.host), role.model.alias, "llama.cpp", role.max_input_tokens)
+
+
+def openai_embeddings_entry(base_url: str, model: str, server: str, max_input_tokens: int | None = None) -> JsonObject:
+    """The address-book entry openai_embeddings_plugin reads its endpoint from."""
+
     fields: list[JsonValue] = [
-        {"field_type": "base_url", "description": "llama.cpp OpenAI-compatible base URL", "value": role.base_url(registry.host)},
-        {"field_type": "model", "description": "Embeddings model name", "value": role.model.alias},
+        {"field_type": "base_url", "description": f"{server} OpenAI-compatible base URL", "value": base_url},
+        {"field_type": "model", "description": "Embeddings model name", "value": model},
     ]
-    if role.max_input_tokens is not None:
-        fields.append({
-            "field_type": "max_input_tokens",
-            "description": "Largest input the server embeds, counted with its /tokenize",
-            "value": str(role.max_input_tokens),
-        })
+    if max_input_tokens is not None:
+        fields.append(
+            {
+                "field_type": "max_input_tokens",
+                "description": "Largest input the server embeds, counted with its /tokenize",
+                "value": str(max_input_tokens),
+            }
+        )
     return {
         "name": _EMBEDDINGS_ENTRY,
         "address_type": "api",
-        "description": "OpenAI-compatible embeddings from the solet's llama.cpp server",
+        "description": f"OpenAI-compatible embeddings from the solet's {server} server",
         "tags": [],
         "entries": fields,
     }
@@ -608,18 +618,54 @@ def _entry_named(entries: list[JsonValue], name: str) -> JsonValue | None:
     return matching[0] if len(matching) == 1 else None
 
 
-def embeddings_entry_error(target: Path) -> str | None:
-    """Return why the llama.cpp embeddings entry is not written yet, or None.
+def embeddings_entry_error(target: Path, implementation: str = "llama_cpp") -> str | None:
+    """Return why the embeddings address-book entry is not written yet, or None.
 
     ``openai_embeddings_plugin`` reads its server only from this address-book
-    entry, so a solet started before ``configure_llama_cpp_embeddings`` writes
-    it cannot load the plugin (iss_aec1ef16).
+    entry, so a solet started before the models stage writes it cannot load
+    the plugin (iss_aec1ef16). The llama.cpp entry is fixed by its registry;
+    the LM Studio one holds the owner's selection, so it only has to exist.
     """
     path = target / _ADDRESS_BOOK_SEED
     entries = None if path.is_symlink() else _seed_entries(path)
-    if entries is not None and _entry_named(entries, _EMBEDDINGS_ENTRY) == embeddings_entry(load_registry()):
+    entry = None if entries is None else _entry_named(entries, _EMBEDDINGS_ENTRY)
+    if entry is not None and (implementation != "llama_cpp" or entry == embeddings_entry(load_registry())):
         return None
-    return f"the llama.cpp {_EMBEDDINGS_ENTRY} address-book entry is not written yet in {path}"
+    return f"the {implementation} {_EMBEDDINGS_ENTRY} address-book entry is not written yet in {path}"
+
+
+def embeddings_entry_current(target: Path, desired: JsonObject) -> bool | None:
+    """Whether the seed holds exactly this entry; None when the seed is unreadable."""
+
+    path = target / _ADDRESS_BOOK_SEED
+    entries = None if path.is_symlink() else _seed_entries(path)
+    return None if entries is None else _entry_named(entries, _EMBEDDINGS_ENTRY) == desired
+
+
+def embeddings_entry_serves(target: Path, base_url: str, model: str) -> bool | None:
+    """Whether the seed entry names this server and model, however else the owner wrote it; None when unreadable."""
+
+    path = target / _ADDRESS_BOOK_SEED
+    entries = None if path.is_symlink() else _seed_entries(path)
+    if entries is None:
+        return None
+    entry = _entry_named(entries, _EMBEDDINGS_ENTRY)
+    fields = entry.get("entries") if isinstance(entry, dict) else None
+    values = {field.get("field_type"): field.get("value") for field in fields if isinstance(field, dict)} if isinstance(fields, list) else {}
+    return (values.get("base_url"), values.get("model")) == (base_url, model)
+
+
+def write_embeddings_entry(target: Path, runtime: Runtime, desired: JsonObject) -> bool:
+    """Replace the entry in a readable seed and read it back."""
+
+    path = target / _ADDRESS_BOOK_SEED
+    entries = _seed_entries(path)
+    if entries is None:
+        return False
+    updated = [entry for entry in entries if not (isinstance(entry, dict) and entry.get("name") == _EMBEDDINGS_ENTRY)]
+    updated.append(desired)
+    runtime.atomic_write(path, json.dumps({"entries": updated}, indent=2) + "\n", mode=0o600)
+    return embeddings_entry_current(target, desired) is True
 
 
 def configure_embeddings(request: AdapterRequest, runtime: Runtime) -> JsonObject:
@@ -633,17 +679,14 @@ def embedding_config_valid(request: AdapterRequest, runtime: Runtime) -> JsonObj
 def _embeddings_config(request: AdapterRequest, runtime: Runtime, *, apply: bool) -> JsonObject:
     path = request.target / _ADDRESS_BOOK_SEED
     desired = embeddings_entry(load_registry())
-    entries = None if path.is_symlink() else _seed_entries(path)
-    if entries is None:
+    current = embeddings_entry_current(request.target, desired)
+    if current is None:
         return _blocked(request, "llama_cpp_config_conflict", f"{path} is not a readable address-book seed; repair it, then retry.")
-    if _entry_named(entries, _EMBEDDINGS_ENTRY) == desired:
+    if current:
         return _verified(request, "llama_cpp_embeddings_config", "openai_embeddings points at the llama.cpp server", str(path))
     if not apply:
         return _config_pending(request, path, "llama_cpp.write_embeddings_entry", "Point openai_embeddings_plugin at the llama.cpp server")
-    updated = [entry for entry in entries if not (isinstance(entry, dict) and entry.get("name") == _EMBEDDINGS_ENTRY)]
-    updated.append(desired)
-    runtime.atomic_write(path, json.dumps({"entries": updated}, indent=2) + "\n", mode=0o600)
-    if _entry_named(_seed_entries(path) or [], _EMBEDDINGS_ENTRY) != desired:
+    if not write_embeddings_entry(request.target, runtime, desired):
         return _blocked(request, "llama_cpp_config_write_failed", "Address-book seed readback differs; inspect it before retrying.")
     return result(request, status="applied", retry_safe=True)
 

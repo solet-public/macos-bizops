@@ -50,6 +50,7 @@ sys.path.insert(
 )
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from ananta.core.domain.types import ActionResult  # noqa: E402
 from ananta.llm.session_ledger.repository import SessionLedgerRepository  # noqa: E402
 from ananta.llm.session_ledger.schema import (  # noqa: E402
     NAMESPACE,
@@ -104,16 +105,16 @@ class _ResetStateAdapter(_LiveStateAdapter):
     doesn't surface: ``delete_records`` (the cursor clear) + ``count`` (the
     dry-run preserved-content counts). Both delegate to the REAL provider."""
 
-    def delete_records(self, namespace: str, data: dict[str, Any]) -> dict[str, Any]:
+    def delete_records(self, namespace: str, query: dict[str, Any]) -> ActionResult:
         deleted = self._provider.delete(
             namespace=namespace,
-            table=str(data["table"]),
-            conditions=cast("dict[str, Any]", data.get("filters") or {}),
-            soft_delete=bool(data.get("soft_delete", True)),
+            table=str(query["table"]),
+            conditions=cast("dict[str, Any]", query.get("filters") or {}),
+            soft_delete=bool(query.get("soft_delete", True)),
         )
         return _envelope({"result": {"deleted": deleted}})
 
-    def count(self, namespace: str, data: dict[str, Any]) -> dict[str, Any]:
+    def count(self, namespace: str, data: dict[str, Any]) -> ActionResult:
         value = self._provider.aggregate(
             namespace=namespace,
             table=str(data["table"]),
@@ -131,7 +132,7 @@ def _create_schema_tables(provider: PostgresProvider) -> None:
     schema_name = provider.config.schema_name
     ops = [op for table in schema.tables.values() for op in emit_create_table_ops(NAMESPACE, table, schema_name)]
     with provider.get_transactional_connection() as conn, conn.cursor() as cur:
-        provider.apply_schema_change_ops(cur, schema, ops)
+        provider.tables.apply_schema_change_ops(cur, schema, ops)
 
 
 def _count_table(provider: PostgresProvider, schema_name: str, table: str) -> int:
@@ -375,7 +376,7 @@ def main() -> int:
     if not os.environ.get(MANIFEST_ENV):
         return skip_fixture()
     print("=== reset_ingest_state_live_db_smoke ===")
-    config = PostgresConfig(**load_fixture("ledger_reset").connection_config())
+    config = PostgresConfig.model_validate(load_fixture("ledger_reset").connection_config())
     for test_fn in (
         test_reset_refuses_with_null_external_id_events,
         test_reset_is_non_destructive_and_reconverges,

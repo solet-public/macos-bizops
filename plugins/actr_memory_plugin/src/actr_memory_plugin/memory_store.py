@@ -172,44 +172,77 @@ def get_all_memories(
     state_service: Any,
     memory_type: str | None = None,
     status: str | None = None,
-    tag: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Get all memories matching filters."""
+    """Get all memories matching filters.
+
+    A tag lookup is :func:`find_memories_by_tag`, which reads only the
+    matching rows.
+    """
     filters: dict[str, Any] = {}
     if memory_type:
         filters["memory_type"] = memory_type
     if status:
         filters["status"] = status
 
-    # A DELIBERATE whole-table read: ``tags`` is a JSON-string column, so the
-    # tag filter cannot be expressed in the equality filter grammar and is
-    # applied client-side below. ``unbounded=True`` is the consented opt-in to
-    # the read_state row cap (D1, 2026-08-15) — the memory table routinely
-    # exceeds the cap because knowledge-base articles are memories, and the
-    # capped default turned every tag read into a refusal on a live store.
-    # Pushing this filter into SQL is the recorded follow-up, not this fix.
+    # A DELIBERATE whole-table read for the untagged callers. ``unbounded=True``
+    # is the consented opt-in to the read_state row cap (D1, 2026-08-15) — the
+    # memory table routinely exceeds the cap because knowledge-base articles
+    # are memories, and the capped default turned every read into a refusal
+    # on a live store.
     result = state_service.read_state(
         namespace=NAMESPACE,
         query={"table": "memory", "filters": filters, "unbounded": True} if filters else {"table": "memory", "unbounded": True},
     )
 
     rows = _read_records(result, op="read all memories")
-
-    memories: list[dict[str, Any]] = []
     for row in rows:
         parse_memory_json_fields(row)
-
-        if tag and tag not in row.get("tags", []):
-            continue
-
-        memories.append(row)
-
-    return memories
+    return rows
 
 
-def find_memories_by_tag(state_service: Any, tag: str) -> list[dict[str, Any]]:
-    """Find all memories with a specific tag (including archived)."""
-    return get_all_memories(state_service, status=None, tag=tag)
+def find_memories_by_tag(state_service: Any, tag: str, *, status: str | None) -> list[dict[str, Any]]:
+    """Find the memories whose ``tags`` JSON array holds ``tag``.
+
+    One filtered statement, so the answer is one snapshot and only matching
+    rows are read: ``(tags)::jsonb @> '["<tag>"]'`` through the
+    ``json_array_contains`` filter op, served by ``idx_memory_tags_jsonb``
+    when it exists and a scan otherwise, with the same rows either way.
+    ``status=None`` includes archived memories; ``"active"`` reads only
+    active ones. The read stays consented-unbounded because the result is
+    every match. ``tag=""`` is refused (``memory.tag_required``) rather than
+    read as "every memory". A value ``jsonb`` cannot hold (U+0000 or a
+    surrogate code point) is refused by the filter compiler with
+    ``ValueError`` before any statement; the state plugin returns that as an
+    error result, so it raises here as ``FrameworkError`` (``memory.read_error``)
+    carrying the ``ValueError`` text.
+    """
+    if not tag:
+        raise FrameworkError(
+            message="find_memories_by_tag requires a non-empty tag",
+            error_code="memory.tag_required",
+        )
+    if status:
+        result = state_service.read_state(
+            namespace=NAMESPACE,
+            query={
+                "table": "memory",
+                "filters": {"tags": {"op": "json_array_contains", "value": tag}, "status": status},
+                "unbounded": True,
+            },
+        )
+    else:
+        result = state_service.read_state(
+            namespace=NAMESPACE,
+            query={
+                "table": "memory",
+                "filters": {"tags": {"op": "json_array_contains", "value": tag}},
+                "unbounded": True,
+            },
+        )
+    rows = _read_records(result, op=f"find memories by tag {tag!r}")
+    for row in rows:
+        parse_memory_json_fields(row)
+    return rows
 
 
 def delete_memory_records(state_service: Any, memory_ids: list[str]) -> int:

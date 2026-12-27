@@ -74,9 +74,6 @@ class QualityOperations:
         self._repo_root = repo_root
         self._solet_name = solet_name
         _bind_proof_source(repo_root)
-        from platform_dev_surface_plugin.quality.full_battery import FullBatteryProducer, bridge_notifier
-
-        self.full_battery = FullBatteryProducer(repo_root, solet_name, notifier=bridge_notifier(repo_root, solet_name))
         self._venv_python = repo_root / ".venv" / "bin" / "python3"
         if not self._venv_python.exists():
             raise FileNotFoundError(f"platform_dev_surface_plugin: repo venv interpreter not found at {self._venv_python}")
@@ -123,7 +120,7 @@ class QualityOperations:
             "smokes": smokes,
             "smoke_count": len(smokes),
             "proof_schema": "platform-smoke-proof/v1",
-            "proof_lifecycle": ["select_smokes", "run_selected_smokes", "get_smoke_proof", "list_smoke_proofs", "get_smoke_proof_history", "correct_smoke_proof", "clear_smoke_proof", "retire_smoke_proof", "reinstate_smoke_proof", "trigger_full_smoke_battery", "list_full_smoke_campaigns"],
+            "proof_lifecycle": ["select_smokes", "run_selected_smokes", "get_smoke_proof", "list_smoke_proofs", "get_smoke_proof_history", "correct_smoke_proof", "clear_smoke_proof", "retire_smoke_proof", "reinstate_smoke_proof"],
         }
 
     def run_gate(self, gate: str) -> dict[str, Any]:
@@ -159,13 +156,13 @@ class QualityOperations:
                 raise QualityGateError(f"smoke '{smoke}' is not in the gate register ({_SMOKE_REGISTER_REL} or a fragment under {_SMOKE_REGISTER_FRAGMENTS_REL}); only registered smokes may be run. Register it by adding its repo-relative path as one line in your own fragment file under {_SMOKE_REGISTER_FRAGMENTS_REL}.")
             return _run_named_smoke(smoke)
         target = "suite"
-        from quality_gates.full_smoke_campaign import campaign_budget
+        from quality_gates.smoke_budget import estimate_suite_budget
         from quality_gates.smoke_pass_store import default_store_root
 
-        # Historical campaign timing is an estimate, never kill authorization.
-        budget = {**campaign_budget(default_store_root().parent, registered_count=len(self._read_smoke_register())), "enforcement": "advisory_only"}
+        # Historical whole-suite timing informs the advisory estimate.
+        budget = {**estimate_suite_budget(default_store_root().parent, registered_count=len(self._read_smoke_register())), "enforcement": "advisory_only"}
         with tempfile.TemporaryDirectory() as directory:
-            # The campaign file is the suite's structured result: its
+            # The runner writes the suite's structured result. Its
             # harness_defects names each smoke whose own exit 124 the runner
             # disclosed instead of counting it as a verdict.
             results = Path(directory) / "results.json"

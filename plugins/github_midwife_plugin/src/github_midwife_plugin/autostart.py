@@ -30,6 +30,9 @@ on the boot path):
     at all, despite accepting a `solet_name` parameter it never
     uses in the returned path. This module computes the exact spec'd
     path directly instead.
+  * `StandardOutPath` and `StandardErrorPath`: both
+    `~/.ananta/logs/<name>_autostart.log`, so that what the solet prints
+    before it opens its own log is kept.
   * `ProgramArguments`: `[<clone>/.venv/bin/python3, -m, ananta.cli,
     --app-home, <clone>/profile]` — full absolute paths, matching the
     canonical invocation in the paired root bootstrap files. A bare
@@ -85,10 +88,7 @@ _LABEL_PREFIX = "local.solet"
 # Own-copy of macos_self_deployment_plugin.constants.AUTOSTART_PATH_ENV, per
 # this module's stated fork convention (genesis's profile does not bind that
 # plugin at all -- see the module docstring). Keep the two values in lock-step.
-_PATH_ENV = (
-    "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:"
-    "/usr/bin:/bin:/usr/sbin:/sbin"
-)
+_PATH_ENV = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 _LAUNCHCTL_TIMEOUT_S = 10.0
 _LAUNCHCTL_NOT_FOUND_MARKER = "Could not find service"
 
@@ -188,8 +188,11 @@ class SimpleAutostartRenderer:
         self._launchctl(["load", "-w", str(self.plist_path)])
 
         return AutostartResult(
-            status="success", verb="install_autostart", label=self.label,
-            plist_path=str(self.plist_path), prior_state=prior_state,
+            status="success",
+            verb="install_autostart",
+            label=self.label,
+            plist_path=str(self.plist_path),
+            prior_state=prior_state,
             message=f"LaunchAgent {self.label} installed + loaded",
         )
 
@@ -202,8 +205,11 @@ class SimpleAutostartRenderer:
 
         if not observed.plist_exists and not observed.launchctl_knows:
             return AutostartResult(
-                status="success", verb="uninstall_autostart", label=self.label,
-                plist_path=str(self.plist_path), prior_state="absent",
+                status="success",
+                verb="uninstall_autostart",
+                label=self.label,
+                plist_path=str(self.plist_path),
+                prior_state="absent",
                 message="LaunchAgent already absent; no-op",
             )
 
@@ -213,8 +219,11 @@ class SimpleAutostartRenderer:
             self.plist_path.unlink()
 
         return AutostartResult(
-            status="success", verb="uninstall_autostart", label=self.label,
-            plist_path=str(self.plist_path), prior_state=prior_state,
+            status="success",
+            verb="uninstall_autostart",
+            label=self.label,
+            plist_path=str(self.plist_path),
+            prior_state=prior_state,
             message=f"LaunchAgent {self.label} uninstalled",
         )
 
@@ -225,12 +234,12 @@ class SimpleAutostartRenderer:
         observed = self._observe()
         status_token = self._classify_status(observed)
         return AutostartResult(
-            status=status_token, verb="status_autostart", label=self.label,
-            plist_path=str(self.plist_path), prior_state=status_token,
-            message=(
-                f"plist_exists={observed.plist_exists} "
-                f"launchctl_knows={observed.launchctl_knows} label={self.label}"
-            ),
+            status=status_token,
+            verb="status_autostart",
+            label=self.label,
+            plist_path=str(self.plist_path),
+            prior_state=status_token,
+            message=(f"plist_exists={observed.plist_exists} launchctl_knows={observed.launchctl_knows} label={self.label}"),
         )
 
     # ── internals ────────────────────────────────────────────────────
@@ -253,28 +262,25 @@ class SimpleAutostartRenderer:
         try:
             result = self.run(
                 [self.launchctl_path, "list", self.label],
-                capture_output=True, text=True, timeout=_LAUNCHCTL_TIMEOUT_S,
+                capture_output=True,
+                text=True,
+                timeout=_LAUNCHCTL_TIMEOUT_S,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
-            raise LaunchctlObservationError(
-                f"launchctl list {self.label!r} could not be executed: {exc}"
-            ) from exc
+            raise LaunchctlObservationError(f"launchctl list {self.label!r} could not be executed: {exc}") from exc
         if result.returncode == 0:
             return True
         if _LAUNCHCTL_NOT_FOUND_MARKER in (result.stderr or ""):
             return False
-        raise LaunchctlObservationError(
-            f"launchctl list {self.label!r} exited {result.returncode} with "
-            "an unrecognized failure shape (not the normal not-found "
-            f"signal, {_LAUNCHCTL_NOT_FOUND_MARKER!r}) -- cannot determine "
-            "load state."
-        )
+        raise LaunchctlObservationError(f"launchctl list {self.label!r} exited {result.returncode} with an unrecognized failure shape (not the normal not-found signal, {_LAUNCHCTL_NOT_FOUND_MARKER!r}) -- cannot determine load state.")
 
     def _launchctl(self, args: list[str]) -> None:
         try:
             result = self.run(
                 [self.launchctl_path, *args],
-                capture_output=True, text=True, timeout=_LAUNCHCTL_TIMEOUT_S,
+                capture_output=True,
+                text=True,
+                timeout=_LAUNCHCTL_TIMEOUT_S,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise AutostartError(f"launchctl {args[0]} failed to run: {exc}") from exc
@@ -284,8 +290,7 @@ class SimpleAutostartRenderer:
     def _render_plist(self) -> bytes:
         """The stamped render of the shipped ``launchagent.plist.template`` for this instance.
 
-        The template is the byte-for-byte layout this method used to hand-build
-        (every field below stays load-bearing on the boot path); rendering it
+        Every field of the template is load-bearing on the boot path; rendering it
         from the shipped template is what lets a later release identify a
         genesis-written plist by its ``rendered-from`` stamp instead of
         guessing (existing-install design section 6.1).  Values are
@@ -297,11 +302,7 @@ class SimpleAutostartRenderer:
         if not observed.plist_exists and not observed.launchctl_knows:
             return "absent"
         if observed.plist_exists and observed.launchctl_knows:
-            return (
-                "present_already_current"
-                if self.plist_path.read_bytes() == self._render_plist()
-                else "present_but_stale"
-            )
+            return "present_already_current" if self.plist_path.read_bytes() == self._render_plist() else "present_but_stale"
         if observed.plist_exists and not observed.launchctl_knows:
             return "present_not_loaded"
         return "present_but_stale"  # launchctl knows but no plist on disk -- treat as stale
@@ -346,6 +347,7 @@ def render_launchagent_plist(
         "{{CLONE_DIR}}": _xml_escape(str(clone_root)),
         "{{RUNTIME_DIR}}": _xml_escape(str(runtime_dir)),
         "{{PATH_ENV}}": _xml_escape(_PATH_ENV),
+        "{{LOG_DIR}}": _xml_escape(str(home_dir / ".ananta" / "logs")),
     }
     rendered = text
     for token, value in values.items():

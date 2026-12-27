@@ -22,8 +22,9 @@ from ananta.core.orchestration import startup_sequence as startup  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 from agent_messaging_plugin import http_routes  # noqa: E402
+from agent_messaging_plugin.bridge_runtime_config import _BridgeRuntimeConfig  # noqa: E402
 from agent_messaging_plugin.local_cli import cli as bridge_cli  # noqa: E402
-from agent_messaging_plugin.plugin import AgentMessagingPlugin, _BridgeRuntimeConfig  # noqa: E402
+from agent_messaging_plugin.plugin import AgentMessagingPlugin  # noqa: E402
 
 
 class PostRegistrationTests(unittest.TestCase):
@@ -136,7 +137,7 @@ class PostRegistrationTests(unittest.TestCase):
                 stack.enter_context(patch.object(plugin, name, return_value=None))
             for name in ("_register_bridge_lifecycle_routes", "_register_platform_surface_routes", "_register_direct_read_routes", "_register_peer_routes"):
                 stack.enter_context(patch.object(http_routes, name))
-            app = plugin._build_fastapi_app(bridge_manager=Mock(), peer_registry=Mock(), platform_surface=Mock(), bridge_config=config)
+            app = plugin._servers._build_fastapi_app(bridge_manager=Mock(), peer_registry=Mock(), platform_surface=Mock(), bridge_config=config)
             with TestClient(app) as client:
                 response = client.get("/api/v1/bridge/health")
                 self.assertEqual(response.status_code, 200)
@@ -144,6 +145,7 @@ class PostRegistrationTests(unittest.TestCase):
                 self.assertEqual(response.json()["post_registration_work"], orch.post_registration_work_status)
                 with patch.object(bridge_cli, "resolve_base_url", return_value="http://fixture"), patch.object(bridge_cli, "BridgeClient") as client_type:
                     client_type.return_value.health.return_value = response.json()
+                    client_type.return_value.session_history_health.return_value = {"healthy": True, "problems": []}
                     output = CliRunner().invoke(bridge_cli.cli, ["health"])
                 self.assertEqual(output.exit_code, 0)
                 self.assertEqual(json.loads(output.output)["status"], "degraded")

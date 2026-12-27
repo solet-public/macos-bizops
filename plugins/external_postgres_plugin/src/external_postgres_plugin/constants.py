@@ -204,13 +204,9 @@ CLIENT_TOOL_TIMEOUT_SECONDS_DEFAULT: Final[int] = 3600
 # Searched after client_bin_dir and PATH, newest major first (pg_dump must be
 # at least the server's major version).
 CLIENT_BIN_FALLBACK_DIRS: Final[tuple[str, ...]] = (
-    "/opt/homebrew/opt/postgresql@18/bin",
-    "/opt/homebrew/opt/postgresql@17/bin",
-    "/opt/homebrew/opt/postgresql@16/bin",
-    "/usr/local/opt/postgresql@17/bin",
-    "/usr/lib/postgresql/18/bin",
-    "/usr/lib/postgresql/17/bin",
-    "/usr/lib/postgresql/16/bin",
+    "/opt/homebrew/opt/postgresql@*/bin",
+    "/usr/local/opt/postgresql@*/bin",
+    "/usr/lib/postgresql/*/bin",
 )
 # Error text from a client program is cut to this many trailing characters.
 CLIENT_TOOL_STDERR_TAIL_CHARS: Final[int] = 2000

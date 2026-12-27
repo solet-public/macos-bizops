@@ -42,7 +42,6 @@ from agent_messaging_plugin import session_hosts  # noqa: E402
 from agent_messaging_plugin.session_hosts import (  # noqa: E402
     AGENT_RUNTIME_CLAUDE_CODE,
     AGENT_RUNTIME_CODEX,
-    DEFAULT_AGENT_RUNTIME,
     HostMechanismMissingError,
     resolve_host_driver,
 )
@@ -56,11 +55,7 @@ from agent_messaging_plugin.session_lifecycle_verbs import (  # noqa: E402
 # ship REGISTERED for both runner runtimes in this build. No driver is claimed deferred;
 # the set stays declared (not deleted) so the next D-step that adds one has
 # an obvious place to name it.
-_CLAIMED_LIVE_DRIVERS = frozenset(
-    (runtime, host)
-    for runtime in (AGENT_RUNTIME_CLAUDE_CODE, AGENT_RUNTIME_CODEX)
-    for host in ("operator", "headless", "tmux")
-)
+_CLAIMED_LIVE_DRIVERS = frozenset((runtime, host) for runtime in (AGENT_RUNTIME_CLAUDE_CODE, AGENT_RUNTIME_CODEX) for host in ("operator", "headless", "tmux"))
 _CLAIMED_DEFERRED_DRIVERS: frozenset[tuple[str, str]] = frozenset()
 
 _passed = 0
@@ -85,8 +80,7 @@ def test_a_real_consumer_is_wired_to_the_interface() -> None:
     source = inspect.getsource(_resolve_spawn_host)
     _check(
         "resolve_host_driver" in source,
-        "spawn_session's real host-resolution helper calls resolve_host_driver "
-        "-- the interface has a wired consumer, not just a declared Protocol",
+        "spawn_session's real host-resolution helper calls resolve_host_driver -- the interface has a wired consumer, not just a declared Protocol",
     )
 
 
@@ -94,18 +88,15 @@ def test_claimed_live_drivers_actually_resolve() -> None:
     for runtime, host in _CLAIMED_LIVE_DRIVERS:
         driver, resolved_host = resolve_host_driver(host, runtime)
         _check(
-            driver is not None and resolved_host == host,
-            f"docstring-claimed live driver {(runtime, host)!r} actually resolves to a "
-            "registered HostDriver (not just claimed in prose)",
+            driver is session_hosts._REGISTRY[(runtime, host)] and resolved_host == host,  # noqa: SLF001 -- the registered driver itself
+            f"docstring-claimed live driver {(runtime, host)!r} actually resolves to a registered HostDriver (not just claimed in prose)",
         )
 
 
 def test_claimed_deferred_driver_is_not_secretly_registered() -> None:
     _check(
         _CLAIMED_DEFERRED_DRIVERS == frozenset(),
-        "precondition, explicit not implicit: no driver is currently claimed "
-        "deferred (D2 registered the last one, tmux) — this loop is "
-        "intentionally a no-op below, not a silently-vacuous check",
+        "precondition, explicit not implicit: no driver is currently claimed deferred (D2 registered the last one, tmux) — this loop is intentionally a no-op below, not a silently-vacuous check",
     )
     for runtime, host in _CLAIMED_DEFERRED_DRIVERS:
         raised = False
@@ -115,9 +106,7 @@ def test_claimed_deferred_driver_is_not_secretly_registered() -> None:
             raised = True
         _check(
             raised,
-            f"docstring-claimed DEFERRED driver {(runtime, host)!r} is still correctly "
-            "unregistered -- the docstring and the registry agree on what "
-            "has NOT shipped, not just what has",
+            f"docstring-claimed DEFERRED driver {(runtime, host)!r} is still correctly unregistered -- the docstring and the registry agree on what has NOT shipped, not just what has",
         )
 
 
@@ -133,8 +122,7 @@ def test_registry_emptiness_is_actually_caught() -> None:
         would_be_live = len(session_hosts._REGISTRY) > 0
         _check(
             not would_be_live,
-            "RED: with the registry forced empty, "
-            "'>=1 live implementer' correctly reads False",
+            "RED: with the registry forced empty, '>=1 live implementer' correctly reads False",
         )
     finally:
         session_hosts._REGISTRY.clear()
@@ -150,7 +138,7 @@ def test_a_claimed_driver_going_missing_is_actually_caught() -> None:
     driver (headless) out of the registry — the "docstring names an
     implementer that does not exist" failure shape — confirm resolution then
     raises, then restore."""
-    target = (DEFAULT_AGENT_RUNTIME, "headless")
+    target = (AGENT_RUNTIME_CLAUDE_CODE, "headless")
     _check(
         target in session_hosts._REGISTRY,
         f"precondition: {target!r} is really registered before mutating it",
@@ -164,8 +152,7 @@ def test_a_claimed_driver_going_missing_is_actually_caught() -> None:
             raised = True
         _check(
             raised,
-            f"RED: with {target!r} forced out of the registry, resolving the "
-            "docstring-claimed driver correctly raises HostMechanismMissingError",
+            f"RED: with {target!r} forced out of the registry, resolving the docstring-claimed driver correctly raises HostMechanismMissingError",
         )
     finally:
         session_hosts._REGISTRY[target] = removed
@@ -183,9 +170,7 @@ def test_registry_is_never_empty_while_a_consumer_is_wired() -> None:
     consumer_wired = "resolve_host_driver" in inspect.getsource(_resolve_spawn_host)
     _check(
         consumer_wired and len(session_hosts._REGISTRY) > 0,
-        "the HostDriver interface has >=1 live registered implementer while "
-        "a real consumer is wired to it -- never the now-retired-BackendRouter-shape gap "
-        "of wired-consumers-with-zero-implementers",
+        "the HostDriver interface has >=1 live registered implementer while a real consumer is wired to it -- never the now-retired-BackendRouter-shape gap of wired-consumers-with-zero-implementers",
     )
 
 

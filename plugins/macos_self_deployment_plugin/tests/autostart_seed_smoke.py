@@ -72,9 +72,9 @@ def _make_autostart(source: Path, releases_root: Path, scratch: Path) -> Autosta
 
 def _make_plugin(rm: ReleaseManager, am: AutostartManager) -> MacosSelfDeploymentPlugin:
     plugin = MacosSelfDeploymentPlugin()
-    plugin._solet_name = "smoke"  # noqa: SLF001
-    plugin.set_release_manager(rm)
-    plugin.set_autostart_manager(am)
+    plugin.self_runtime.solet_name = "smoke"  # noqa: SLF001
+    plugin.releases.release_manager = rm
+    plugin.releases.autostart_manager = am
     return plugin
 
 
@@ -136,8 +136,7 @@ def run_smoke() -> int:
             "the on-disk plist is byte-identical after the flip — NO re-render needed",
         )
         rec.check(
-            baked.is_file() and os.path.basename(os.path.dirname(
-                os.path.dirname(os.path.dirname(os.path.realpath(baked))))) == flipped_rel,
+            baked.is_file() and os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(baked))))) == flipped_rel,
             "baked path now resolves (via current) to the NEW release's interpreter",
         )
     finally:

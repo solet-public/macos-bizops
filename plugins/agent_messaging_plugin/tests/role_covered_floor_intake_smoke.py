@@ -101,14 +101,14 @@ def _read(
     limit: int = 10,
     role_after: str | None = None,
 ) -> tuple[Any, ...]:
-    return ris._make_service(state).list_silent_for_roles(
+    return ris._make_service(state).role_reading.read_role_section(
         agent_instance_id=ris._INSTANCE,
         include_important=True,
         limit=limit,
         role_after=role_after,
         observer=observer,
         include_covered=include_covered,
-    )
+    )[0]
 
 
 def test_service_reads_past_the_floor_including_the_mark_row() -> None:
@@ -135,12 +135,12 @@ def test_service_reads_past_the_floor_including_the_mark_row() -> None:
 def test_service_default_is_floored_and_observer_only() -> None:
     state = _seeded_state()
     service = ris._make_service(state)
-    entries, _, floor_applied, _ = service.list_silent_for_roles(
+    entries, _, floor_applied, _ = service.role_reading.read_role_section(
         agent_instance_id=ris._INSTANCE,
         include_important=True,
         limit=10,
         role_after=None,
-    )
+    )[0]
     _check(ris._page_ids(entries) == ["msg-f04", "msg-f03"] and floor_applied is True, "default read without the argument is floored")
     try:
         _read(state, observer=False, include_covered=True)
@@ -149,7 +149,7 @@ def test_service_default_is_floored_and_observer_only() -> None:
     else:
         refused = False
     _check(refused, "include_covered without observer is refused")
-    section = ris._make_service(state)._collect_role_section(
+    section = ris._make_service(state).role_reading.collect_role_section(
         PeerInboxRequest(
             recipient_agent_id="claude_code",
             recipient_agent_instance_id=ris._INSTANCE,

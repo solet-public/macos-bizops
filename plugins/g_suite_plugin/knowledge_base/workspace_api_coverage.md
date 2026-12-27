@@ -34,7 +34,9 @@ the completion contains `account`, `method` and `response`, preserving the
 vendor's complete response envelope. `response_headers` retains ETag and
 Last-Modified when Google provides them for conditional requests. Terminal operations with no response
 schema return `response: null`; methods with an Empty schema may return `{}`.
-Media downloads and exports return `file_blob_key`, `mime_type` and byte `size`.
+Media downloads and exports save a file and return `path`, `saved_by`, `mime_type`
+and byte `size`; `as_blob=true`, or no writable folder, returns `file_blob_key`
+instead (see "Where downloads go" in the overview).
 Upload-capable operations accept `blob_key` and optional `mime_type`; ingest a
 local file through blob storage first. Request content never reads arbitrary
 local paths. Download, metadata read and long-running Drive download are

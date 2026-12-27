@@ -37,13 +37,24 @@ sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 
 # Imports follow path selection so the shared venv never substitutes master's modules.
 from ananta.core.actions import _measured_action_lane as lane  # noqa: E402
-from ananta.core.actions.action_queue_poller import ActionQueuePoller, QueuedAction  # noqa: E402
+from ananta.core.actions.action_attachments import ActionAttachments  # noqa: E402
+from ananta.core.actions.action_completion import ActionCompletion  # noqa: E402
+from ananta.core.actions.action_execution import ActionExecution  # noqa: E402
+from ananta.core.actions.action_failure import ActionFailure  # noqa: E402
+from ananta.core.actions.action_queue_poller import ActionQueuePoller  # noqa: E402
+from ananta.core.actions.action_queue_types import QueuedAction  # noqa: E402
+from ananta.core.actions.action_records import ActionRecords  # noqa: E402
+from ananta.core.actions.action_status_writes import ActionStatusWrites  # noqa: E402
+from ananta.core.actions.detached_deploys import DetachedDeploys  # noqa: E402
+from ananta.core.actions.flow_error_routing import FlowErrorRouting  # noqa: E402
+from ananta.core.actions.queue_reader import QueueReader  # noqa: E402
+from ananta.interfaces.state_service_protocol import StateServiceProtocol  # noqa: E402
 
 assert Path(lane.__file__).resolve().is_relative_to(REPO_ROOT), lane.__file__
 
 RETIRE = "plugin::agent_messaging_plugin::retire_session"
 SPAWN = "plugin::agent_messaging_plugin::spawn_session"
-SERIAL_CONTROL = "plugin::agent_messaging_plugin::rotate_session"
+SERIAL_CONTROL = "plugin::agent_messaging_plugin::clear_session"
 BRIDGE_CALL = "plugin::agent_messaging_plugin::peer_list"
 FAST = "plugin::agent_messaging_plugin::report_alive"
 SEED = "plugin::seed_factory_plugin::verify_seed_bundle_status"
@@ -52,7 +63,7 @@ TIME_SCALE = 50.0
 
 def _shipped_long_poll_seconds() -> float:
     """The bridge's shipped ``long_poll_timeout_seconds`` default, read from source."""
-    source = REPO_ROOT / "plugins/agent_messaging_plugin/src/agent_messaging_plugin/plugin.py"
+    source = REPO_ROOT / "plugins/agent_messaging_plugin/src/agent_messaging_plugin/bridge_runtime_config.py"
     for node in ast.walk(ast.parse(source.read_text())):
         if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "long_poll_timeout_seconds" and isinstance(node.value, ast.Constant):
             return float(cast(int, node.value.value))
@@ -72,6 +83,30 @@ class _Poller:
         self.completed: dict[str, float] = {}
         self.failed: dict[str, tuple[str, object]] = {}
         p = cast(Any, ActionQueuePoller.__new__(ActionQueuePoller))
+        p.deploys = object.__new__(DetachedDeploys)
+        p.execution = object.__new__(ActionExecution)
+        p.execution.attachments = object.__new__(ActionAttachments)
+        p.execution.completion = object.__new__(ActionCompletion)
+        p.execution.flow_errors = object.__new__(FlowErrorRouting)
+        p.failure = object.__new__(ActionFailure)
+        p.queue_reader = object.__new__(QueueReader)
+        p.status_writes = object.__new__(ActionStatusWrites)
+        p.status_writes.records = object.__new__(ActionRecords)
+        p.execution.failure = p.failure
+        p.execution.completion.status_writes = p.status_writes
+        p.execution.completion.records = p.status_writes.records
+        p.execution.completion.attachments = p.execution.attachments
+        p.execution.completion.failure = p.failure
+        p.execution.completion.flow_errors = p.execution.flow_errors
+        p.failure.status_writes = p.status_writes
+        p.failure.records = p.status_writes.records
+        p.failure.flow_errors = p.execution.flow_errors
+        p.queue_reader.deploys = p.deploys
+        p.queue_reader.records = p.status_writes.records
+        p.queue_reader.failure = p.failure
+        p.deploys.records = p.status_writes.records
+        p.execution.flow_errors.records = p.status_writes.records
+        p.execution.flow_errors.status_writes = p.status_writes
 
         async def get_queued() -> list[QueuedAction]:
             return list(self.queue)
@@ -89,32 +124,32 @@ class _Poller:
         def failed(action_id: str, message: str, *_args: object, error_detail: object = None, **_kwargs: object) -> None:
             self.failed[action_id] = (message, error_detail)
 
-        p._get_queued_actions = get_queued
-        p._mark_action_processing = claim
-        p._is_terminated_flow_sibling = lambda _action: False
-        p._prepare_action_for_execution = lambda _action: True
-        p._resolve_io_context = lambda _action: None
-        p._mark_action_completed = completed
-        p._mark_action_failed = failed
-        p.action_processor = type("Processor", (), {"execute_action": staticmethod(execute)})()
+        p.queue_reader.get_queued_actions = get_queued
+        p.status_writes.mark_action_processing = claim
+        p.execution.flow_errors.is_terminated_flow_sibling = lambda _action: False
+        p.execution._prepare_action_for_execution = lambda _action: True
+        p.execution.attachments.resolve_io_context = lambda _action: None
+        p.execution.completion.mark_action_completed = completed
+        p.failure.mark_action_failed = failed
+        p.execution.action_processor = type("Processor", (), {"execute_action": staticmethod(execute)})()
         p.total_actions_processed = 0
         p.total_poll_cycles = 0
-        p._last_observed_queue_depth = 0
+        p.queue_reader.last_observed_queue_depth = 0
         self.poller = p
 
     async def cycle(self) -> None:
         await self.poller._poll_once()
 
     def slot_task(self, lane_name: str) -> asyncio.Task[None]:
-        task = lane._states[self.poller].slots[lane_name].task
+        task = lane._states[self.poller.deploys].slots[lane_name].task
         assert task is not None
         return task
 
 
 class SessionLifecycleLaneTest(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self) -> None:
-        for poller in list(lane._states):
-            await lane.stop(poller)
+        for deploys in list(lane._states):
+            await lane.stop(deploys)
 
     async def _bridge_latencies(self, heavy_key: str) -> tuple[list[float], float, float]:
         """Hold ``heavy_key`` for 2x the scaled long poll while a bridge caller keeps calling."""
@@ -149,7 +184,7 @@ class SessionLifecycleLaneTest(unittest.IsolatedAsyncioTestCase):
         while not done():
             await h.cycle()
             await asyncio.sleep(0.01)
-        for slot in list(lane._states.get(h.poller, lane._State()).slots.values()):
+        for slot in list(lane._states.get(h.poller.deploys, lane._State()).slots.values()):
             if slot.task is not None:
                 await slot.task
 
@@ -182,7 +217,7 @@ class SessionLifecycleLaneTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("lane tree is dirty", h.failed["ae-refused"][0])
         self.assertIn("host refused termination", h.failed["ae-raises"][0], "a raising handler is recorded, not swallowed")
         self.assertEqual(h.completed, {})
-        self.assertEqual(lane.live_ids(h.poller), frozenset())
+        self.assertEqual(lane.live_ids(h.poller.deploys), frozenset())
 
     async def test_lifecycle_rows_stay_fifo_and_lanes_are_independent(self) -> None:
         gates = {key: threading.Event() for key in (SPAWN, RETIRE, SEED)}
@@ -226,11 +261,11 @@ class SessionLifecycleLaneTest(unittest.IsolatedAsyncioTestCase):
             {"id": "ae-fast", "sequence": 3, "process_key": FAST},
         ]
         page = {"action_status": "completed", "data": {"records": rows}}
-        h.poller.state_service = type("State", (), {"query_ordered": staticmethod(lambda _ns, _data: page)})()
+        h.poller.state_service = cast(StateServiceProtocol, type("State", (), {"query_ordered": staticmethod(lambda _ns, _data: page)})())
         h.queue.append(_action("ae-retire-1", RETIRE))
         await h.cycle()
         try:
-            result = await lane.query_ordered(h.poller, "core", {"table": "action_events"})
+            result = await lane.query_ordered(h.poller.deploys, h.poller.state_service, "core", {"table": "action_events"})
             eligible = [row["id"] for row in cast(dict[str, Any], result.get("data"))["records"]]
             self.assertEqual(eligible, ["ae-seed", "ae-fast"], "only the running lifecycle lane's row is skipped")
         finally:
@@ -254,7 +289,7 @@ class SessionLifecycleLaneTest(unittest.IsolatedAsyncioTestCase):
             return {"action_status": "completed", "data": {"records": newer[:1]}}
 
         h = _Poller(lambda _action: {"success": True})
-        h.poller.state_service = type("State", (), {"query_ordered": staticmethod(query)})()
+        h.poller.state_service = cast(StateServiceProtocol, type("State", (), {"query_ordered": staticmethod(query)})())
         seed_release, retire_release = asyncio.Event(), asyncio.Event()
 
         async def running(release: asyncio.Event) -> None:
@@ -263,23 +298,23 @@ class SessionLifecycleLaneTest(unittest.IsolatedAsyncioTestCase):
         seed_task = asyncio.create_task(running(seed_release))
         retire_task = asyncio.create_task(running(retire_release))
         state = lane._State(slots={"measured": lane._Slot(task=seed_task), "session_lifecycle": lane._Slot(task=retire_task)})
-        lane._states[h.poller] = state
+        lane._states[h.poller.deploys] = state
         try:
-            first = await lane.query_ordered(h.poller, "core", {"limit": 1})
+            first = await lane.query_ordered(h.poller.deploys, h.poller.state_service, "core", {"limit": 1})
             self.assertEqual(cast(dict[str, Any], first.get("data"))["records"], [])
             self.assertEqual(state.cursor, (1, "ae-old-retire"), "the busy read paged past the running lane's row")
             retire_release.set()
             await retire_task
-            lane.report(h.poller)
+            lane.report(h.poller.deploys)
             self.assertFalse(seed_task.done(), "the seed lane is still running")
-            second = await lane.query_ordered(h.poller, "core", {"limit": 1})
+            second = await lane.query_ordered(h.poller.deploys, h.poller.state_service, "core", {"limit": 1})
             returned = [row["id"] for row in cast(dict[str, Any], second.get("data"))["records"]]
             self.assertEqual(returned, ["ae-old-retire"], "the older lifecycle row precedes the newer one")
         finally:
             seed_release.set()
             retire_release.set()
             await asyncio.gather(seed_task, retire_task)
-            lane._states.pop(h.poller, None)
+            lane._states.pop(h.poller.deploys, None)
 
     async def test_fast_only_queue_is_unchanged(self) -> None:
         order: list[str] = []
@@ -293,7 +328,7 @@ class SessionLifecycleLaneTest(unittest.IsolatedAsyncioTestCase):
         await h.cycle()
         self.assertEqual(order, [f"ae-{n}" for n in range(5)])
         self.assertEqual(list(h.completed), order)
-        self.assertNotIn(h.poller, lane._states, "ordinary rows create no lane state")
+        self.assertNotIn(h.poller.deploys, lane._states, "ordinary rows create no lane state")
 
     def test_lifecycle_keys_are_shipped_and_disjoint(self) -> None:
         declared = {json.loads(p.read_text()).get("process_key") for p in (REPO_ROOT / "plugins/agent_messaging_plugin/knowledge_base/processes").glob("*.json")}

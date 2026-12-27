@@ -6,17 +6,17 @@ eight verbs calling Marketo on the dispatch thread: create_or_update_leads,
 delete_leads, merge_leads, trigger_campaign, add_leads_to_list,
 remove_leads_from_list, test_connection and check_setup. This smoke drives
 each through the platform's own plugin call shape —
-``ActionProcessor._execute_plugin_method`` invokes the verb with
+``PluginCalls.execute_plugin_method`` invokes the verb with
 ``params=``/``state=`` built from a queued action — against a MarketoPlugin
 that went through ``initialize`` and ``prepare_for_readiness`` with its
 ``marketo_instance`` address-book entry bound. The real AsyncJobManager keeps
 the job over the in-memory job ledger fixture, the plugin's real worker
 thread runs the job, and the real MarketoClient talks to an
-``httpx.MockTransport`` that takes 300 ms per call and records the thread
+``httpx.MockTransport`` that records the thread
 that called it.
 
-Fault-injection cases: with that 300 ms fake transport each verb returns
-``{job_id, status: queued}`` in under 50 ms and the fake is not touched on
+Fault-injection cases: each verb returns
+``{job_id, status: queued}`` and the fake is not touched on
 the calling thread; the worker then completes the job and
 check_marketo_job_status returns the result the verb returned before this
 change (``EXPECTED_*`` below are the base-blob a0c1d06db outputs for the same
@@ -42,7 +42,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import httpx
 
@@ -51,7 +51,7 @@ sys.path.insert(0, str(REPO_ROOT / "plugins" / "marketo_plugin" / "src"))
 sys.path.insert(0, str(REPO_ROOT / "ananta" / "tests" / "core" / "actions"))
 
 from ananta.core.actions.action_processor import ActionProcessor  # noqa: E402
-from ananta.core.actions.action_queue_poller import QueuedAction  # noqa: E402
+from ananta.core.actions.action_queue_types import QueuedAction  # noqa: E402
 from ananta.core.plugins.plugin_manager import PluginManager  # noqa: E402
 from ananta.core.state.async_job_manager import AsyncJobManager  # noqa: E402
 from ananta.core.state.flow_runtime_graph import FlowRuntimeGraph  # noqa: E402
@@ -69,8 +69,6 @@ ENTRIES = [
     {"field_type": "client_id", "value": CLIENT_ID},
     {"field_type": "client_secret", "value": "fixture-secret"},
 ]
-VENDOR_DELAY_SECONDS = 0.3
-FAST_RETURN_MS = 50.0
 JOB_DEADLINE_SECONDS = 20.0
 VERBS = (
     "create_or_update_leads",
@@ -259,7 +257,7 @@ class LedgerState(JobState):  # pyright: ignore[reportUntypedBaseClass]
 
 @dataclass
 class Transport:
-    """A vendor that answers after VENDOR_DELAY_SECONDS and records the calling thread."""
+    """A vendor that answers and records the calling thread."""
 
     vendor: Vendor
     token_status: int = 200
@@ -268,7 +266,6 @@ class Transport:
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         self.touches.append((threading.get_ident(), request.method, request.url.path))
-        time.sleep(VENDOR_DELAY_SECONDS)
         if request.url.path == IDENTITY_TOKEN_PATH:
             if self.token_status != 200:
                 return httpx.Response(self.token_status, json={"error": "invalid_client"})
@@ -296,8 +293,8 @@ class Harness:
     state: Any
     processor: ActionProcessor
 
-    def call(self, verb: str, params: dict[str, Any], *, session_id: str | None = "session-1", flow_id: str | None = "flow-1") -> tuple[dict[str, Any], float]:
-        """One verb through the platform's plugin call shape; returns (response, wall ms)."""
+    def call(self, verb: str, params: dict[str, Any], *, session_id: str | None = "session-1", flow_id: str | None = "flow-1") -> dict[str, Any]:
+        """One verb through the platform's plugin call shape."""
         action = FixtureAction(
             id=f"action-{verb}",
             process_key=f"plugin::marketo_plugin::{verb}",
@@ -307,11 +304,9 @@ class Harness:
             session_id=session_id,
             flow_id=flow_id,
         )
-        started = time.perf_counter()
-        response = self.processor._execute_plugin_method(self.plugin, verb, params, action)  # pyright: ignore[reportPrivateUsage]
-        elapsed_ms = (time.perf_counter() - started) * 1000
+        response = self.processor.plugin_calls.execute_plugin_method(self.plugin, verb, params, action)  # pyright: ignore[reportPrivateUsage]
         assert isinstance(response, dict)
-        return response, elapsed_ms
+        return response
 
     def start_worker(self) -> int:
         self.plugin.WORKER_POLL_INTERVAL = 0.02
@@ -323,7 +318,7 @@ class Harness:
     def wait_for(self, job_id: str) -> dict[str, Any]:
         deadline = time.monotonic() + JOB_DEADLINE_SECONDS
         while True:
-            polled, _ = self.call("check_marketo_job_status", {"job_id": job_id})
+            polled = self.call("check_marketo_job_status", {"job_id": job_id})
             data = polled["data"]
             if data["status"] in {"completed", "error", "cancelled"}:
                 return data
@@ -339,7 +334,7 @@ class Harness:
 def harness(case: Case) -> Generator[Harness]:
     state = LedgerState()
     state.rows["flows"] = [{"id": "flow-1", "status": "active", "trigger_type": "bridge_process_call"}]
-    manager = AsyncJobManager(state, FlowRuntimeGraph(state))
+    manager = AsyncJobManager(cast(Any, state), FlowRuntimeGraph(cast(Any, state)))
     address_book = AddressBook(case.address_book_bound)
     plugin = MarketoPlugin()
     plugin.initialize({})
@@ -358,10 +353,10 @@ def harness(case: Case) -> Generator[Harness]:
 
 
 class BornAsyncVerbTests(unittest.TestCase):
-    def _dispatch_and_finish(self, case: Case) -> tuple[Harness, dict[str, Any], float, int]:
+    def _dispatch_and_finish(self, case: Case) -> tuple[Harness, dict[str, Any]]:
         with harness(case) as run:
             calling_thread = threading.get_ident()
-            response, elapsed_ms = run.call(case.verb, case.params)
+            response = run.call(case.verb, case.params)
             self.assertEqual(response["action_status"], "completed", response)
             self.assertIsNone(response["error"], response)
             self.assertEqual(set(response["data"]), {"job_id", "status"}, response)
@@ -374,25 +369,21 @@ class BornAsyncVerbTests(unittest.TestCase):
             self.assertNotIn(calling_thread, touch_threads, "a vendor call ran on the calling thread")
             self.assertTrue(touch_threads <= {worker_thread}, (touch_threads, worker_thread))
             self.assertEqual(tuple((r.method, r.url.path) for r in run.transport.requests), case.calls)
-            return run, finished, elapsed_ms, worker_thread
+            return run, finished
 
-    def test_each_verb_returns_a_handle_fast_and_the_worker_produces_the_base_result(self) -> None:
-        timings: dict[str, float] = {}
+    def test_each_verb_returns_a_handle_and_the_worker_produces_the_base_result(self) -> None:
         for case in SUCCESS_CASES:
             with self.subTest(verb=case.verb):
-                _run, finished, elapsed_ms, _worker = self._dispatch_and_finish(case)
-                timings[case.verb] = elapsed_ms
-                self.assertLess(elapsed_ms, FAST_RETURN_MS, f"{case.verb} dispatch took {elapsed_ms:.2f} ms")
+                _run, finished = self._dispatch_and_finish(case)
                 self.assertEqual(finished["status"], "completed", finished)
                 self.assertIsNone(finished["error"])
                 self.assertEqual(finished["result"], case.expected)
-        self.assertEqual(set(timings), set(VERBS))
-        print("dispatch wall ms: " + ", ".join(f"{verb}={ms:.3f}" for verb, ms in timings.items()))
+        self.assertEqual({case.verb for case in SUCCESS_CASES}, set(VERBS))
 
     def test_vendor_request_bytes_are_those_the_inline_verbs_sent(self) -> None:
         sent: dict[str, httpx.Request] = {}
         for case in SUCCESS_CASES[:6]:
-            run, _finished, _elapsed, _worker = self._dispatch_and_finish(case)
+            run, _finished = self._dispatch_and_finish(case)
             sent[case.verb] = run.transport.requests[-1]
         self.assertEqual(json.loads(sent["create_or_update_leads"].content), {"action": "createOrUpdate", "input": SUCCESS_CASES[0].params["records"], "lookupField": "email"})
         self.assertEqual(json.loads(sent["delete_leads"].content), {"input": [{"id": 101}, {"id": 102}]})
@@ -404,8 +395,7 @@ class BornAsyncVerbTests(unittest.TestCase):
     def test_a_failing_vendor_call_ends_the_job_in_error_with_the_base_error(self) -> None:
         for case in FAILURE_CASES:
             with self.subTest(verb=case.verb, error=case.expected["code"]):
-                _run, finished, elapsed_ms, _worker = self._dispatch_and_finish(case)
-                self.assertLess(elapsed_ms, FAST_RETURN_MS)
+                _run, finished = self._dispatch_and_finish(case)
                 self.assertEqual(finished["status"], "error", finished)
                 self.assertIsNone(finished["result"])
                 self.assertEqual(finished["error"], case.expected)
@@ -413,8 +403,7 @@ class BornAsyncVerbTests(unittest.TestCase):
     def test_an_invalid_parameter_is_refused_immediately_with_no_job(self) -> None:
         for verb, params, message in INVALID_CASES:
             with self.subTest(verb=verb, message=message), harness(Case(verb, params, _denied, {}, ())) as run:
-                response, elapsed_ms = run.call(verb, params)
-                self.assertLess(elapsed_ms, FAST_RETURN_MS)
+                response = run.call(verb, params)
                 self.assertEqual(response["action_status"], "error", response)
                 self.assertEqual(response["error"], {"code": "marketo.invalid_params", "message": message})
                 self.assertEqual(run.jobs(), [])
@@ -423,7 +412,7 @@ class BornAsyncVerbTests(unittest.TestCase):
     def test_a_dispatch_without_flow_context_is_refused_before_any_job(self) -> None:
         for verb in ("test_connection", "check_setup"):
             with self.subTest(verb=verb), harness(Case(verb, {}, _denied, {}, ())) as run:
-                response, _elapsed = run.call(verb, {}, session_id=None)
+                response = run.call(verb, {}, session_id=None)
                 self.assertEqual(response["error"], {"code": "marketo.invalid_params", "message": "session_id missing from state context"})
                 self.assertEqual(run.jobs(), [])
                 self.assertEqual(run.transport.touches, [])

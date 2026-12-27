@@ -6,8 +6,8 @@ prompt from the inference base template + a process's customizations.
 Track B (frontier-first consolidation) deleted ``ProcessorPolicyService`` (B1),
 the exposure filter + ``field_sensitivities`` consumers (B2), and the now-optional
 ``field_sensitivities`` declarations (B4). B5 proves those deletions did NOT sever
-the preserved capability: ``ActionFactory._get_result_processor_from_customizations``
-/ ``_get_error_processor_from_customizations`` (``action_factory.py``) remain the
+the preserved capability: ``ProcessorCustomizations.get_result_processor_from_customizations``
+/ ``get_error_processor_from_customizations`` (``processor_customizations.py``) remain the
 SOLE merge of a process's ``result_processor_customizations`` /
 ``error_processor_customizations`` onto the inference base template, and the
 ``inference`` result-processor-kind route still attaches that merge.
@@ -51,7 +51,7 @@ _ERROR_BASE = "service_interface::inference_service::process_error"
 # ActionFactory merges onto the inference base template at action-creation time.
 _VERB = "service_interface::knowledge_service::search"
 # A verb with NO customizations — exercises the "(optional) customizations" arm.
-_VERB_NO_CUSTOM = "service_interface::vault_service::store"
+_VERB_NO_CUSTOM = "service_interface::vault_service::exists"
 
 # A distinctive marker in the base ``model`` slot; asserting it survives the merge
 # proves the merged processor INHERITS the base template arguments (deep-copied),
@@ -103,7 +103,7 @@ def _base_prompt() -> dict[str, object]:
 def _make_factory() -> ActionFactory:
     """ActionFactory over a minimal-but-faithful registry: the two inference
     base templates plus one verb with customizations and one without. No helper
-    is stubbed — the real merge + the real ``_validate_action_legacy`` gate run."""
+    is stubbed — the real merge + the real ``validate_action_legacy`` gate run."""
     registry: dict[str, object] = {
         "processes": {
             _RESULTS_BASE: {
@@ -173,7 +173,7 @@ def _instructions(processor: dict[str, object]) -> list[str]:
 def test_result_processor_merge_assembles_from_base_and_customizations() -> None:
     """Load-bearing: process_results result-processor = base template ⊕ customizations."""
     factory = _make_factory()
-    processor = factory._get_result_processor_from_customizations(_VERB)
+    processor = factory.customizations.get_result_processor_from_customizations(_VERB)
 
     _check(processor is not None, "merge returns a processor when customizations + base template exist")
     if processor is None:
@@ -219,7 +219,7 @@ def test_result_processor_merge_assembles_from_base_and_customizations() -> None
 def test_error_processor_merge_assembles_from_process_error_base() -> None:
     """Mirror path: error-processor = process_error base ⊕ error customizations."""
     factory = _make_factory()
-    processor = factory._get_error_processor_from_customizations(_VERB)
+    processor = factory.customizations.get_error_processor_from_customizations(_VERB)
 
     _check(processor is not None, "error merge returns a processor when error customizations + base exist")
     if processor is None:
@@ -238,11 +238,11 @@ def test_optional_customizations_arm_returns_none() -> None:
     """A verb with NO customizations yields no merged processor (base-only path)."""
     factory = _make_factory()
     _check(
-        factory._get_result_processor_from_customizations(_VERB_NO_CUSTOM) is None,
+        factory.customizations.get_result_processor_from_customizations(_VERB_NO_CUSTOM) is None,
         "no result_processor_customizations -> no merged processor ('(optional) customizations' arm)",
     )
     _check(
-        factory._get_error_processor_from_customizations(_VERB_NO_CUSTOM) is None,
+        factory.customizations.get_error_processor_from_customizations(_VERB_NO_CUSTOM) is None,
         "no error_processor_customizations -> no merged error processor",
     )
 
@@ -255,35 +255,32 @@ def test_merge_requires_the_real_base_template() -> None:
     }
     factory = ActionFactory(process_registry=registry)
     _check(
-        factory._get_result_processor_from_customizations(_VERB) is None,
-        "merge declines when the process_results base template is absent (assembles FROM base, "
-        "never hardcodes the prompt)",
+        factory.customizations.get_result_processor_from_customizations(_VERB) is None,
+        "merge declines when the process_results base template is absent (assembles FROM base, never hardcodes the prompt)",
     )
 
 
 def test_inference_kind_routes_through_merge_bridge_and_none_unaffected() -> None:
-    """Route: _validate_action_legacy attaches the merge for kind=inference and
+    """Route: validate_action_legacy attaches the merge for kind=inference and
     leaves bridge_delivery + None untouched (behavior-preserving)."""
     factory = _make_factory()
 
     inference_def: dict[str, object] = {"process_key": _VERB, "result_processor_kind": "inference"}
-    factory._validate_action_legacy(inference_def)
+    factory.builder.validate_action_legacy(inference_def)
     _check(
-        inference_def.get("result_processor") is not None
-        and isinstance(inference_def["result_processor"], dict)
-        and inference_def["result_processor"].get("process_key") == _RESULTS_BASE,
+        inference_def.get("result_processor") is not None and isinstance(inference_def["result_processor"], dict) and inference_def["result_processor"].get("process_key") == _RESULTS_BASE,
         "kind=inference action is attached the merged process_results processor (route intact)",
     )
 
     bridge_def: dict[str, object] = {"process_key": _VERB, "result_processor_kind": "bridge_delivery"}
-    factory._validate_action_legacy(bridge_def)
+    factory.builder.validate_action_legacy(bridge_def)
     _check(
         "result_processor" not in bridge_def,
         "kind=bridge_delivery is NOT routed through the merge (bridge owns delivery) — unaffected",
     )
 
     none_def: dict[str, object] = {"process_key": _VERB, "result_processor_kind": None}
-    factory._validate_action_legacy(none_def)
+    factory.builder.validate_action_legacy(none_def)
     _check(
         none_def.get("result_processor") is None,
         "kind=None stays terminal (EDGE_SINK) — not routed through the merge — unaffected",
@@ -300,8 +297,7 @@ def main() -> int:
     if _failures:
         print(f"\nFAIL: {len(_failures)} check(s) failed")
         return 1
-    print("\nPASS: the single ActionFactory merge assembles local-inference prompts "
-          "from base ⊕ customizations; inference-kind route intact; bridge/None unaffected")
+    print("\nPASS: the single ActionFactory merge assembles local-inference prompts from base ⊕ customizations; inference-kind route intact; bridge/None unaffected")
     return 0
 
 

@@ -2,8 +2,8 @@
 """Bridge peer-identity registration retry smoke — the half-alive-session defect.
 
 `Forwarder.open_bridge()` opens the bridge and then registers the peer identity.
-`_open_with_retry` loops UNBOUNDED until the solet accepts the open, but
-`_register_identity` used to get exactly ONE attempt and swallow any exception
+`BridgeConnection.open_with_retry` loops UNBOUNDED until the solet accepts the open, but
+`BridgeIdentity.register_identity` used to get exactly ONE attempt and swallow any exception
 into a log line, returning None.
 
 That asymmetry produced a silent half-alive session: the bridge is open, so
@@ -16,7 +16,7 @@ sessions in one evening; each time it presented to the operator as "that agent
 is idle / ignoring me", never as a registration error, because the only evidence
 was one line on a subprocess's stderr.
 
-RED-FIRST design: every case below fails if `_register_identity` is reverted to
+RED-FIRST design: every case below fails if `BridgeIdentity.register_identity` is reverted to
 a single attempt.
 
   R1  transient-then-success -- the exact startup race. Registration fails twice
@@ -30,7 +30,7 @@ a single attempt.
   R4  the happy path still costs exactly one POST -- the retry must not turn
       normal startup into repeated registration traffic.
 
-Hermetic: no bridge, no network, no sleeping. `_post` is replaced with a
+Hermetic: no bridge, no network, no sleeping. `BridgeTransport.post` is replaced with a
 scripted fake and the retry backoff is patched to a no-op.
 """
 
@@ -49,18 +49,16 @@ _SRC = _PLUGIN_ROOT / "src"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
-import agent_messaging_plugin.mcp_bridge.forwarder as fwd_mod
+import agent_messaging_plugin.mcp_bridge.bridge_identity as fwd_mod
 from agent_messaging_plugin.mcp_bridge.__main__ import (
     AGENT_ROLE_AUTOBIND_ENV,
     AGENT_ROLE_ENV,
     AGENT_SESSION_LABEL_ENV,
     _compute_session_role,
 )
-from agent_messaging_plugin.mcp_bridge.forwarder import (
-    REGISTER_IDENTITY_ATTEMPTS,
-    REGISTER_REASSERT_INTERVAL_S,
-    Forwarder,
-)
+from agent_messaging_plugin.mcp_bridge.bridge_identity import REGISTER_IDENTITY_ATTEMPTS
+from agent_messaging_plugin.mcp_bridge.event_poll import REGISTER_REASSERT_INTERVAL_S
+from agent_messaging_plugin.mcp_bridge.forwarder import Forwarder
 
 _BRIDGE_ID = "agc-smoke0000"
 _LABEL = "Git-Controller"
@@ -82,7 +80,7 @@ def _make_forwarder(*, session_role: str = "") -> Forwarder:
         provides_inference=True,
         session_role=session_role,
     )
-    fw._bridge_id = _BRIDGE_ID  # noqa: SLF001 — bridge-open is not under test
+    fw._transport.bridge_id = _BRIDGE_ID  # noqa: SLF001 — bridge-open is not under test
     return fw
 
 
@@ -104,14 +102,14 @@ class _ScriptedPost:
 
 
 def _run_register(fw: Forwarder, post: _ScriptedPost) -> tuple[str | None, list[str]]:
-    """Drive `_register_identity` with a scripted `_post` and captured logs."""
+    """Drive `BridgeIdentity.register_identity` with a scripted `BridgeTransport.post` and captured logs."""
     logs: list[str] = []
     with (
-        patch.object(fw, "_post", post),
-        patch.object(fwd_mod, "_log", logs.append),
+        patch.object(fw._transport, "post", post),
+        patch.object(fwd_mod, "log", logs.append),
         patch.object(fwd_mod.asyncio, "sleep", _no_sleep),
     ):
-        result = asyncio.run(fw._register_identity())  # noqa: SLF001
+        result = asyncio.run(fw._identity.register_identity())  # noqa: SLF001
     return result, logs
 
 
@@ -138,9 +136,7 @@ def test_attempt_budget_is_bounded_and_honoured() -> None:
     post = _ScriptedPost(failures=REGISTER_IDENTITY_ATTEMPTS + 10)
     result, _ = _run_register(fw, post)
     assert result is None, f"expected None after exhausting attempts, got {result!r}"
-    assert post.calls == REGISTER_IDENTITY_ATTEMPTS, (
-        f"expected exactly {REGISTER_IDENTITY_ATTEMPTS} attempts, got {post.calls}"
-    )
+    assert post.calls == REGISTER_IDENTITY_ATTEMPTS, f"expected exactly {REGISTER_IDENTITY_ATTEMPTS} attempts, got {post.calls}"
 
 
 def test_terminal_failure_is_loud_about_the_half_alive_state() -> None:
@@ -168,7 +164,7 @@ def test_happy_path_costs_exactly_one_post() -> None:
 def test_no_bridge_id_short_circuits_without_posting() -> None:
     # Guard the precondition: registration is meaningless before the open.
     fw = _make_forwarder()
-    fw._bridge_id = None  # noqa: SLF001
+    fw._transport.bridge_id = None  # noqa: SLF001
     post = _ScriptedPost(failures=0)
     result, _ = _run_register(fw, post)
     assert result is None
@@ -181,8 +177,8 @@ def test_steady_state_reassert_posts_and_is_silent_when_healthy() -> None:
     fw = _make_forwarder()
     post = _ScriptedPost(failures=0)
     logs: list[str] = []
-    with patch.object(fw, "_post", post), patch.object(fwd_mod, "_log", logs.append):
-        asyncio.run(fw._reassert_identity())  # noqa: SLF001
+    with patch.object(fw._transport, "post", post), patch.object(fwd_mod, "log", logs.append):
+        asyncio.run(fw._identity.reassert_identity())  # noqa: SLF001
     assert post.calls == 1, f"expected one re-assert POST, got {post.calls}"
     assert post.paths == [f"/api/v1/bridge/{_BRIDGE_ID}/peer/register"], post.paths
     assert not logs, f"steady-state re-assert must be silent when healthy: {logs}"
@@ -195,8 +191,8 @@ def test_steady_state_reassert_failure_is_logged_not_raised() -> None:
     fw = _make_forwarder()
     post = _ScriptedPost(failures=1)
     logs: list[str] = []
-    with patch.object(fw, "_post", post), patch.object(fwd_mod, "_log", logs.append):
-        asyncio.run(fw._reassert_identity())  # noqa: SLF001
+    with patch.object(fw._transport, "post", post), patch.object(fwd_mod, "log", logs.append):
+        asyncio.run(fw._identity.reassert_identity())  # noqa: SLF001
     assert post.calls == 1, "re-assert must be single-attempt, not a retry storm"
     assert any("re-assert failed" in line for line in logs), logs
 
@@ -205,8 +201,8 @@ def test_dense_event_burst_does_not_accelerate_reassert() -> None:
     """Many immediate drains before the deadline must produce zero heartbeats."""
     now = 100.0
     fw = _make_forwarder()
-    fw._monotonic_clock = lambda: now  # noqa: SLF001
-    fw._poll_active = True  # noqa: SLF001
+    fw._poll._monotonic_clock = lambda: now  # noqa: SLF001
+    fw._poll._poll_active = True  # noqa: SLF001
     drains = 0
     reasserts = 0
 
@@ -214,30 +210,28 @@ def test_dense_event_burst_does_not_accelerate_reassert() -> None:
         nonlocal drains
         drains += 1
         if drains == 100:
-            fw._poll_active = False  # noqa: SLF001
+            fw._poll._poll_active = False  # noqa: SLF001
 
     async def _reassert() -> None:
         nonlocal reasserts
         reasserts += 1
 
     with (
-        patch.object(fw, "_drain_once", _drain),
-        patch.object(fw, "_reassert_identity", _reassert),
+        patch.object(fw._poll, "drain_once", _drain),
+        patch.object(fw._identity, "reassert_identity", _reassert),
     ):
-        asyncio.run(fw._long_poll_loop())  # noqa: SLF001
+        asyncio.run(fw._poll._long_poll_loop())  # noqa: SLF001
 
     assert drains == 100
-    assert reasserts == 0, (
-        "event volume must not accelerate the elapsed-time heartbeat"
-    )
+    assert reasserts == 0, "event volume must not accelerate the elapsed-time heartbeat"
 
 
 def test_elapsed_deadline_reasserts_once() -> None:
     """Crossing one monotonic deadline produces exactly one reassertion."""
     now = 100.0
     fw = _make_forwarder()
-    fw._monotonic_clock = lambda: now  # noqa: SLF001
-    fw._poll_active = True  # noqa: SLF001
+    fw._poll._monotonic_clock = lambda: now  # noqa: SLF001
+    fw._poll._poll_active = True  # noqa: SLF001
     drains = 0
     reasserts = 0
 
@@ -245,17 +239,17 @@ def test_elapsed_deadline_reasserts_once() -> None:
         nonlocal drains, now
         drains += 1
         now += REGISTER_REASSERT_INTERVAL_S
-        fw._poll_active = False  # noqa: SLF001
+        fw._poll._poll_active = False  # noqa: SLF001
 
     async def _reassert() -> None:
         nonlocal reasserts
         reasserts += 1
 
     with (
-        patch.object(fw, "_drain_once", _drain),
-        patch.object(fw, "_reassert_identity", _reassert),
+        patch.object(fw._poll, "drain_once", _drain),
+        patch.object(fw._identity, "reassert_identity", _reassert),
     ):
-        asyncio.run(fw._long_poll_loop())  # noqa: SLF001
+        asyncio.run(fw._poll._long_poll_loop())  # noqa: SLF001
 
     assert drains == 1
     assert reasserts == 1, "one elapsed deadline must produce one heartbeat"
@@ -288,16 +282,16 @@ def test_reconnect_claims_configured_role_from_registered_identity() -> None:
         raise AssertionError(f"unexpected GET path: {path}")
 
     async def _open() -> None:
-        fw._bridge_id = _BRIDGE_ID  # noqa: SLF001
+        fw._transport.bridge_id = _BRIDGE_ID  # noqa: SLF001
 
     async def _drive() -> None:
         with (
-            patch.object(fw, "_post", _post),
-            patch.object(fw, "_get", _get),
+            patch.object(fw._transport, "post", _post),
+            patch.object(fw._transport, "get", _get),
             patch.object(fwd_mod.asyncio, "sleep", _no_sleep),
         ):
-            fw._open_with_retry = _open  # type: ignore[method-assign]
-            await fw._reconnect()  # noqa: SLF001
+            fw._connection.open_with_retry = _open  # type: ignore[method-assign]
+            await fw._connection.reconnect()  # noqa: SLF001
 
     asyncio.run(_drive())
     assert [path for path, _ in posted] == [
@@ -321,12 +315,15 @@ def test_failed_role_claim_is_loud_without_breaking_bridge_registration() -> Non
         # The route answers a refusal in the body with no recognised ``action``.
         return {"code": "missing_session_id", "message": "scripted role rejection"}
 
-    with patch.object(fw, "_post", _post), patch.object(
-        fwd_mod,
-        "_log",
-        logs.append,
+    with (
+        patch.object(fw._transport, "post", _post),
+        patch.object(
+            fwd_mod,
+            "log",
+            logs.append,
+        ),
     ):
-        claimed = asyncio.run(fw._claim_session_role())  # noqa: SLF001
+        claimed = asyncio.run(fw._identity.claim_session_role())  # noqa: SLF001
     assert claimed is False
     assert any("ROLE UNCLAIMED" in line for line in logs), logs
     assert any(_LABEL in line for line in logs), logs
@@ -402,10 +399,7 @@ def _reassert_with_role_held_verdict(verdict: object) -> list[str]:
     async def _post(path: str, body: dict[str, Any]) -> dict[str, Any]:
         paths.append(path)
         if path.endswith("/peer/register"):
-            assert body["session_role"] == _LABEL, (
-                "register must declare the configured role, or the server "
-                "cannot answer session_role_held"
-            )
+            assert body["session_role"] == _LABEL, "register must declare the configured role, or the server cannot answer session_role_held"
             payload: dict[str, Any] = {
                 "agent_session_id": "ases-smoke",
                 "session_label": _LABEL,
@@ -422,8 +416,8 @@ def _reassert_with_role_held_verdict(verdict: object) -> list[str]:
             }
         raise AssertionError(f"unexpected POST path: {path}")
 
-    with patch.object(fw, "_post", _post):
-        asyncio.run(fw._reassert_identity())  # noqa: SLF001
+    with patch.object(fw._transport, "post", _post):
+        asyncio.run(fw._identity.reassert_identity())  # noqa: SLF001
     return paths
 
 

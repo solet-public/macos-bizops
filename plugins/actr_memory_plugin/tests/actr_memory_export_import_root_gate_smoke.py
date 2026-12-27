@@ -32,13 +32,13 @@ sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 sys.path.insert(0, str(REPO_ROOT / "plugins" / "actr_memory_plugin" / "src"))
 
 importlib.import_module("ananta.core.config.config_manager")
-from actr_memory_plugin.backend import ACTRMemoryBackend  # noqa: E402
 from actr_memory_plugin.constants import (  # noqa: E402
     CONFIG_KEY_EXPORT_ALLOWED_ROOTS,
     ERROR_EXPORT_PATH_REFUSED,
     PLUGIN_NAME,
 )
 from actr_memory_plugin.export_containment import assert_path_within_allowed_roots  # noqa: E402
+from actr_memory_plugin.transfer import MemoryTransfer  # noqa: E402
 from ananta.error_handling import FrameworkError  # noqa: E402
 
 _passed = 0
@@ -56,9 +56,7 @@ def _check(condition: object, label: str) -> None:
 
 
 def _gate(path: str, roots: list[str]) -> str:
-    return assert_path_within_allowed_roots(
-        path, roots, config_key=CONFIG_KEY_EXPORT_ALLOWED_ROOTS, plugin_name=PLUGIN_NAME
-    )
+    return assert_path_within_allowed_roots(path, roots, config_key=CONFIG_KEY_EXPORT_ALLOWED_ROOTS, plugin_name=PLUGIN_NAME)
 
 
 def _refused(path: str, roots: list[str], label: str) -> None:
@@ -117,9 +115,7 @@ def test_codex_passthrough_spool_containment() -> None:
     # shipped content is an identity marker the seed seal refuses.
     codex_home = os.path.join(os.path.expanduser("~"), ".codex")
     codex_root = f"{codex_home}/{reserved_origin}_memory_passthrough"
-    codex_spool = (
-        f"{codex_root}/df2531d3148917c3/spool/export.json"
-    )
+    codex_spool = f"{codex_root}/df2531d3148917c3/spool/export.json"
     _check(
         _gate(codex_spool, [codex_root]) == os.path.realpath(codex_spool),
         "the exact Codex passthrough spool path is admitted by its narrow root",
@@ -140,9 +136,9 @@ def test_backend_export_gating() -> None:
     root = os.path.realpath(tempfile.mkdtemp())
     outside = os.path.realpath(tempfile.mkdtemp())
 
-    backend = object.__new__(ACTRMemoryBackend)
+    backend = object.__new__(MemoryTransfer)
     backend.state_service = _FakeExportState()
-    backend._export_allowed_roots = [root]
+    backend.export_allowed_roots = [root]
 
     inside = os.path.join(root, "export.json")
     result = backend.export_memories(file_path=inside)
@@ -161,7 +157,7 @@ def test_backend_export_gating() -> None:
     except FrameworkError as e:
         _check(e.error_code == ERROR_EXPORT_PATH_REFUSED, f"export outside allowed root refused ({e.error_code})")
 
-    backend._export_allowed_roots = []
+    backend.export_allowed_roots = []
     try:
         backend.export_memories(file_path=inside)
         _check(False, "refuse-all export — expected refusal")
@@ -173,8 +169,8 @@ def test_backend_import_gating() -> None:
     root = os.path.realpath(tempfile.mkdtemp())
     outside = os.path.realpath(tempfile.mkdtemp())
 
-    backend = object.__new__(ACTRMemoryBackend)
-    backend._export_allowed_roots = [root]
+    backend = object.__new__(MemoryTransfer)
+    backend.export_allowed_roots = [root]
 
     inside = os.path.join(root, "import.json")
     with open(inside, "w", encoding="utf-8") as f:
@@ -192,7 +188,7 @@ def test_backend_import_gating() -> None:
     except FrameworkError as e:
         _check(e.error_code == ERROR_EXPORT_PATH_REFUSED, f"import outside allowed root refused ({e.error_code})")
 
-    backend._export_allowed_roots = []
+    backend.export_allowed_roots = []
     try:
         backend._load_import_file(inside)
         _check(False, "refuse-all import — expected refusal")

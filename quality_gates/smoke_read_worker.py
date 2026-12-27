@@ -12,27 +12,25 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import uuid
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
-
-from ananta.work_folders import process_binding, register_work_folder
 
 from quality_gates.smoke_reads import TraceRecorder
 
 
 @contextmanager
 def _scratch(prefix: str, parent: Path | None = None) -> Generator[Path]:
-    """Give disposable worker state process-bound work-folder custody."""
-    path = (parent or Path(tempfile.gettempdir())) / (prefix + uuid.uuid4().hex)
-    path.mkdir(mode=0o700)
-    folder = register_work_folder(path, purpose="smoke_read_worker", bound=process_binding())
+    """Disposable worker state, gone when the block ends; a grandchild still writing there is an advisory, never a failure."""
+    path = Path(tempfile.mkdtemp(prefix=prefix, dir=parent))
     try:
         yield path
     finally:
-        folder.close()
+        try:
+            shutil.rmtree(path)
+        except OSError as exc:
+            print(f"ADVISORY smoke read scratch retained: {path}: {exc}", file=sys.stderr)
 
 
 def _write_trace(path: Path, trace: dict[str, Any]) -> None:

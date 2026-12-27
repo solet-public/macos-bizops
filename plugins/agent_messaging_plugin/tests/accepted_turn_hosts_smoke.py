@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import shutil
 import tempfile
@@ -80,7 +81,7 @@ def _drivers(root: Path) -> list[Any]:
     ]
 
 
-def _transcript(home: Path, workspace: Path, codex: bool, text: str, *, user: bool = True, suffix: str = "1") -> Path:
+def _transcript(home: Path, workspace: Path, codex: bool, text: str, *, user: bool = True, suffix: str = "1", copies: int = 1) -> Path:
     now = datetime.now(UTC) + timedelta(seconds=1)
     stamp = now.isoformat()
     if codex:
@@ -99,16 +100,17 @@ def _transcript(home: Path, workspace: Path, codex: bool, text: str, *, user: bo
             {"type": "turn_context"},
         ]
         if user:
-            rows.append(
+            rows.extend(
                 {
                     "type": "response_item",
                     "payload": {
                         "type": "message",
                         "role": "user",
-                        "id": "turn-1",
+                        "id": f"turn-{number}",
                         "content": [{"type": "input_text", "text": text}],
                     },
                 }
+                for number in range(1, copies + 1)
             )
         filename = f"rollout-{suffix}.jsonl"
     else:
@@ -129,7 +131,7 @@ def _transcript(home: Path, workspace: Path, codex: bool, text: str, *, user: bo
             },
         ]
         if user:
-            rows.append({"type": "user", "uuid": "turn-1", "message": {"content": text}})
+            rows.extend({"type": "user", "uuid": f"turn-{number}", "message": {"content": text}} for number in range(1, copies + 1))
         filename = f"{suffix}.jsonl"
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / filename
@@ -160,6 +162,27 @@ def _exit(driver: Any, ref: str, index: int) -> None:
         assert not driver.alive(ref), index
 
 
+def _assert_old_record(fx: Any, driver: Any, instance: str, ref: str, path: Path) -> None:
+    """A record in the shape from before it named its instance, with a cached turn."""
+    record = json.loads(path.read_text(encoding="utf-8"))
+    assert record.pop("agent_instance_id") == instance and "turn" in record, record
+    old = json.dumps(record)
+    path.write_text(old, encoding="utf-8")
+    records: list[logging.LogRecord] = []
+    handler = logging.Handler()
+    handler.emit = records.append
+    logging.getLogger().addHandler(handler)
+    try:
+        reply = _reply(_read(fx, agent_instance_id=instance))
+    finally:
+        logging.getLogger().removeHandler(handler)
+    assert reply == {"state": "unavailable"}, reply
+    warnings = [entry.getMessage() for entry in records if entry.levelno == logging.WARNING]
+    assert len(warnings) == 1 and instance in warnings[0], warnings
+    assert driver.recorded_host_ref(instance) == ref
+    assert path.read_text(encoding="utf-8") == old
+
+
 def _case(index: int, text: str) -> None:
     with tempfile.TemporaryDirectory() as tmp, _supply_fixture() as fx:
         root = Path(tmp).resolve()
@@ -182,6 +205,8 @@ def _case(index: int, text: str) -> None:
                 }
             )
             _install_driver(fx, driver)
+            record_path = app / "data" / "accepted_turn_record" / f"{instance}.json"
+            assert json.loads(record_path.read_text(encoding="utf-8"))["agent_instance_id"] == instance
             assert driver.recorded_host_ref(instance) == ref
             assert driver.recorded_host_ref("agi-unknown") is None
             assert _reply(_read(fx, agent_instance_id=instance)) == {"state": "pending"}
@@ -201,6 +226,7 @@ def _case(index: int, text: str) -> None:
                 "sequence": 4 if index >= 2 else 3,
                 "byte_count": len(text.encode()),
                 "sha256": hashlib.sha256(text.encode()).hexdigest(),
+                "accepted_start_turns": 1,
             }
             _exit(driver, ref, index)
             transcript.unlink()
@@ -210,12 +236,59 @@ def _case(index: int, text: str) -> None:
             assert _reply(_read(fx, agent_instance_id=instance)) == reply
             with patch.dict(os.environ, {}, clear=True):
                 assert _reply(_read(fx, agent_instance_id=instance)) == {"state": "unavailable"}
+            _assert_old_record(fx, after_exit, instance, ref, record_path)
         _without_home(_drivers(root / "without-home")[index], home, root)
+
+
+def _count_case(index: int, text: str) -> None:
+    """The start turn is counted while its transcript can be read, and the last number is kept."""
+    codex = index >= 2
+    with tempfile.TemporaryDirectory() as tmp, _supply_fixture() as fx:
+        root = Path(tmp).resolve()
+        home, app, workspace = root / "home", root / "app", root / "workspace"
+        home.mkdir()
+        app.mkdir()
+        workspace.mkdir()
+        with patch.dict(os.environ, {"HOME": str(home), "APP_HOME": str(app)}):
+            driver = _drivers(root / "drivers")[index]
+            _data(_ensure(fx), "acknowledged")
+            instance = _instance(fx)
+            driver.spawn({"agent_instance_id": instance, "label": "lane", "workspace": str(workspace), "transport": "mcp"})
+            _install_driver(fx, driver)
+            transcript = _transcript(home, workspace, codex, text)
+            once = _reply(_read(fx, agent_instance_id=instance))
+            assert (once["state"], once["sha256"], once["accepted_start_turns"]) == ("accepted", hashlib.sha256(text.encode()).hexdigest(), 1), once
+            twice = {**once, "accepted_start_turns": 2}
+            _transcript(home, workspace, codex, text, copies=2)
+            assert _reply(_read(fx, agent_instance_id=instance)) == twice
+            _assert_kept_count(fx, instance, app, home, workspace, codex, text, once, transcript)
+
+
+def _assert_kept_count(fx: Any, instance: str, app: Path, home: Path, workspace: Path, codex: bool, text: str, once: dict[str, Any], transcript: Path) -> None:
+    """From a kept 2: every way of not counting answers it, or leaves the field out when none is kept."""
+    twice = {**once, "accepted_start_turns": 2}
+    other = _transcript(home, workspace, codex, text, suffix="2")
+    assert _reply(_read(fx, agent_instance_id=instance)) == twice
+    record_path = app / "data" / "accepted_turn_record" / f"{instance}.json"
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    assert record.pop("accepted_start_turns") == 2, record
+    record_path.write_text(json.dumps(record), encoding="utf-8")
+    assert _reply(_read(fx, agent_instance_id=instance)) == {key: value for key, value in once.items() if key != "accepted_start_turns"}
+    other.unlink()
+    assert _reply(_read(fx, agent_instance_id=instance)) == twice
+    _transcript(home, workspace, codex, "another turn")
+    assert _reply(_read(fx, agent_instance_id=instance)) == twice
+    transcript.write_text("not a transcript row\n", encoding="utf-8")
+    assert _reply(_read(fx, agent_instance_id=instance)) == twice
+    transcript.unlink()
+    assert _reply(_read(fx, agent_instance_id=instance)) == twice
+    assert [path.name for path in record_path.parent.iterdir()] == [record_path.name]
 
 
 def main() -> None:
     for index in range(4):
         _case(index, "你好\r\nline\n")
+        _count_case(index, "你好\r\nline\n")
     print("accepted turn hosts: PASS")
 
 

@@ -7,7 +7,7 @@ import json
 import os
 import sys
 import tempfile
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
 
@@ -28,7 +28,6 @@ from agent_messaging_plugin.session_context_status_store import (  # noqa: E402
     read_session_context_status_history,
     upsert_session_context_status,
 )
-from agent_messaging_plugin.session_sweep import _gauge_stale_prose  # noqa: E402
 
 
 class _NaiveDatetimeReadbackState(RealShapeState):
@@ -297,32 +296,10 @@ def _check_stored_datetime_object(res: Results, state: _NaiveDatetimeReadbackSta
     res.check(object_readback is True, "stored datetime objects normalize as UTC before comparison")
 
 
-def _check_gauge_stale_prose(res: Results) -> None:
-    """The stale notice guides readers to the correct runtime and evidence."""
-    prose = _gauge_stale_prose(
-        agent_instance_id="agi-naive-readback",
-        row={"label": "gauge-naive-readback"},
-        last_alive=datetime(2026, 9, 1, 18, 0, tzinfo=UTC),
-        measured_at=datetime(2026, 9, 1, 17, 0, tzinfo=UTC),
-        clock=datetime(2026, 9, 1, 18, 0, tzinfo=UTC),
-    )
-    res.check(
-        "session_context_status_history" in prose and "upsert-only and keeps no history" not in prose,
-        "notice points readers to GAU-15 history instead of claiming history is absent",
-        prose,
-    )
-    res.check(
-        "PostToolUse" not in prose and "rotation_due_watch" not in prose and "gauge reporter" in prose,
-        "notice stays runtime-neutral and names the per-runtime gauge reporter",
-        prose,
-    )
-
-
 def _check_naive_readback_regressions(res: Results) -> None:
     state = _check_store_series(res)
     _check_incoming_strictness(res, state)
     _check_stored_datetime_object(res, state)
-    _check_gauge_stale_prose(res)
 
 
 def main() -> int:

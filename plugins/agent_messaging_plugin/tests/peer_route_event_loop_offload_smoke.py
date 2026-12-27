@@ -7,7 +7,7 @@ driver's ``_wait_for_paste_stable`` (``time.sleep`` + ``subprocess.run``, up to
 10 s per Claude wake), so every send froze the loop that serves every other
 bridge's ``/events`` long-poll and ``/health``. The same shape existed on
 ``peer/send_by_name``, ``peer/claim_role`` (handover notice → dispatch),
-``peer/register`` (tmux/ps host probes + an autonomic claim's handover) and
+``peer/register`` (tmux/ps host probes and registry writes) and
 the streamable ``POST`` (``tools/call`` → dispatch).
 
 Each case replaces the blocking step with a fake that sleeps ``SLOW_S`` and
@@ -210,13 +210,13 @@ async def case_5_register_bodies_never_overlap() -> None:
     transport = httpx.ASGITransport(app=app)
     counter_lock = threading.Lock()
     inside = 0
-    peak = 0
+    observed_counts: list[int] = []
 
     def _tracking_conflict(**_kwargs: object) -> JSONResponse:
-        nonlocal inside, peak
+        nonlocal inside
         with counter_lock:
             inside += 1
-            peak = max(peak, inside)
+            observed_counts.append(inside)
         time.sleep(REGISTER_HOLD_S)
         with counter_lock:
             inside -= 1
@@ -224,14 +224,17 @@ async def case_5_register_bodies_never_overlap() -> None:
 
     with _patched(http_routes, "_session_id_conflict", _tracking_conflict):
         async with httpx.AsyncClient(transport=transport, base_url=BASE_URL) as client:
-            responses = await asyncio.gather(*(
-                client.post(
-                    f"/api/v1/bridge/{bridge.bridge_id}/peer/register",
-                    json=_route_body("/peer/register"),
+            responses = await asyncio.gather(
+                *(
+                    client.post(
+                        f"/api/v1/bridge/{bridge.bridge_id}/peer/register",
+                        json=_route_body("/peer/register"),
+                    )
+                    for bridge in bridges
                 )
-                for bridge in bridges
-            ))
+            )
     label = "case 5 (peer/register serialization)"
+    peak = max(observed_counts, default=0)
     if peak != 1:
         _fail(label, f"{peak} register bodies ran concurrently; expected 1")
     if any(response.status_code != 409 for response in responses):
@@ -314,7 +317,9 @@ async def case_7_worker_thread_append_wakes_long_poll() -> None:
 async def _main() -> None:
     bid = "agc-unused"
     await _case_route_does_not_block(
-        "case 1 (peer/send)", "_peer_send_impl", f"/api/v1/bridge/{bid}/peer/send",
+        "case 1 (peer/send)",
+        "_peer_send_impl",
+        f"/api/v1/bridge/{bid}/peer/send",
     )
     await _case_route_does_not_block(
         "case 2 (peer/send_by_name)",

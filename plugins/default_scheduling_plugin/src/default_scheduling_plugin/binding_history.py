@@ -71,9 +71,9 @@ def append_history(state: StateServiceProtocol, transaction: StateTransaction, n
     """Baseline observation and mutation are in the caller's row transaction."""
     if before is not None and before.revision == 0 and transaction.count(namespace, {"table": "binding_history", "filters": {"schedule_id": before.id}}) == 0:
         baseline = history_record(None, before, "observed_baseline", "attribution_unavailable", "First observed revision; historical creator is unknown")
-        transaction.write_state(namespace, {"table": "binding_history", "record": state.prepare_record(namespace, "binding_history", baseline)})
+        transaction.write_state(namespace, {"table": "binding_history", "record": state.fields.prepare_record(namespace, "binding_history", baseline)})
     event = history_record(before, after, operation, actor, reason)
-    transaction.write_state(namespace, {"table": "binding_history", "record": state.prepare_record(namespace, "binding_history", event)})
+    transaction.write_state(namespace, {"table": "binding_history", "record": state.fields.prepare_record(namespace, "binding_history", event)})
     transaction.increment_and_return(namespace, {"table": "registry_metadata", "filters": {"key": "registry"}, "column": "epoch", "by": 1})
 
 

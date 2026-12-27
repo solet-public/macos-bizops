@@ -70,7 +70,6 @@ plugins/postgres_state_management_plugin::psycopg_pool  # owner: lane-gte15-camp
 plugins/rds_pgvector_service_plugin::psycopg  # owner: lane-gte15-campaign reason: migrate-with lane-gte15-campaign, 2026-09-03 W2-1 sweep; tracked missing dependency declaration expires: 2027-03-20
 plugins/rds_postgres_state_management_plugin::psycopg_pool  # owner: lane-gte15-campaign reason: migrate-with lane-gte15-campaign, 2026-09-03 W2-1 sweep; tracked missing dependency declaration expires: 2027-03-20
 plugins/secrets_manager_vault_plugin::rds_postgres_state_management_plugin  # owner: lane-gte15-campaign reason: migrate-with lane-gte15-campaign, 2026-09-03 W2-1 sweep; tracked missing dependency declaration expires: 2027-03-20
-plugins/session_bridge_plugin::ananta  # owner: lane-gte15-campaign reason: migrate-with lane-gte15-campaign, 2026-09-03 W2-1 sweep; tracked missing dependency declaration expires: 2027-03-20
 plugins/session_shipper_bootstrap_plugin::ananta  # owner: lane-gte15-campaign reason: migrate-with lane-gte15-campaign, 2026-09-03 W2-1 sweep; tracked missing dependency declaration expires: 2027-03-20
 plugins/session_shipper_bootstrap_plugin::pydantic  # owner: lane-gte15-campaign reason: migrate-with lane-gte15-campaign, 2026-09-03 W2-1 sweep; tracked missing dependency declaration expires: 2027-03-20
 plugins/snowflake_plugin::cryptography  # owner: lane-gte15-campaign reason: migrate-with lane-gte15-campaign, 2026-09-03 W2-1 sweep; tracked missing dependency declaration expires: 2027-03-20

@@ -76,6 +76,8 @@ class RecoveryTests(RecoveryBase):
         f.write("f", b"locked publication\n")
         code = """import dataclasses, json, pathlib, sys
 sys.path.insert(0, sys.argv[1])
+sys.path.insert(0, sys.argv[4])
+import recovery_test_support  # the same store guard as the parent
 from working_tree_recovery import HookEvent, handle
 from recovery_packets import Recovery
 original = Recovery.publish
@@ -88,7 +90,7 @@ print(json.dumps(dataclasses.asdict(handle(event, root=pathlib.Path(sys.argv[3])
 """
         descriptor = os.open(f.store, os.O_RDONLY | os.O_DIRECTORY)
         fcntl.flock(descriptor, fcntl.LOCK_EX)
-        child = subprocess.Popen([sys.executable, "-c", code, str(COMMON), str(f.repo), str(f.store)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        child = subprocess.Popen([sys.executable, "-c", code, str(COMMON), str(f.repo), str(f.store), str(Path(__file__).parent)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         stalled = False
         output, error = b"", b""
         try:

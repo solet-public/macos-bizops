@@ -52,7 +52,7 @@ COUNTS = {
     "seed_factory_plugin": 6,
     "aws_self_deployment_plugin": 6,
     "fleet_maintenance_plugin": 3,
-    "jira_plugin": 21,
+    "jira_plugin": 24,
     "aws_undertaker_plugin": 3,
     "schwab_market_data_plugin": 3,
     "soundcloud_artist_studio_plugin": 3,
@@ -224,7 +224,7 @@ def _check_population() -> Any:
     module = next(item for item in modules if item.PREPARER_NAME == "connectors-v1")
     assert module.PLUGINS == frozenset(COUNTS)
     assert {name: len(verbs) for name, verbs in module.VERBS.items()} == COUNTS
-    assert sum(COUNTS.values()) == 132
+    assert sum(COUNTS.values()) == 135
     assert len(module.MARKETO_EXPORT_VERBS) == 29
     _check_safety_declarations(module)
     print("PASS connector fixture ownership: 25 plugins, 132 verbs, 29 exports")

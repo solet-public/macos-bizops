@@ -1,0 +1,1 @@
+# A release run's scratch folder: removed on completion, kept otherwise (split from release_run_smoke for the MI gate).

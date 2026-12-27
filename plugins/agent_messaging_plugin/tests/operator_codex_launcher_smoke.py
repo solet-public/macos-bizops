@@ -228,7 +228,7 @@ class RegistrationTests(unittest.TestCase):
         body = _claude_body()
         body["operator_tmux_host"] = ""
         body["watcher_declared"] = False
-        with _client(state) as client, patch.object(http_routes, "claude_operator_tmux_host_ref", return_value=CLAUDE_HOST), patch.object(registration, "_output", side_effect=_claude_probe), patch.object(registration.shutil, "which", return_value="/bin/tmux"):
+        with _client(state) as client, patch.object(registration, "claude_operator_tmux_host_ref", return_value=CLAUDE_HOST), patch.object(registration, "_output", side_effect=_claude_probe), patch.object(registration.shutil, "which", return_value="/bin/tmux"):
             bridge = client.post("/api/v1/bridge/open", json={}).json()["bridge_id"]
             result = client.post(f"/api/v1/bridge/{bridge}/peer/register", json=body)
             self.assertEqual(result.status_code, 200, result.text)
@@ -243,7 +243,7 @@ class RegistrationTests(unittest.TestCase):
         state = RealShapeState()
         body = _claude_body()
         body["operator_tmux_host"] = ""
-        with _client(state) as client, patch.object(http_routes, "claude_operator_tmux_host_ref", return_value=CLAUDE_HOST), patch.object(registration, "_output", side_effect=missing_transport), patch.object(registration.shutil, "which", return_value="/bin/tmux"):
+        with _client(state) as client, patch.object(registration, "claude_operator_tmux_host_ref", return_value=CLAUDE_HOST), patch.object(registration, "_output", side_effect=missing_transport), patch.object(registration.shutil, "which", return_value="/bin/tmux"):
             bridge = client.post("/api/v1/bridge/open", json={}).json()["bridge_id"]
             with self.assertLogs(http_routes.logger, level="WARNING"):
                 result = client.post(f"/api/v1/bridge/{bridge}/peer/register", json=body)

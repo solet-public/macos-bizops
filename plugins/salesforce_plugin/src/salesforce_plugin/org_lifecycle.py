@@ -24,8 +24,8 @@ Each operation is one documented ``sf`` command (``cli_commands``), or for
 
 Creates are always submitted with ``--async`` and resumes check once
 (``--wait 0``): a scratch org takes minutes and a sandbox hours, and the
-plugin's one job worker must not be held that long, the same reason Bulk
-ingest is submitted ``--async``. The caller resumes until the org is ready.
+plugin's one job worker must not be held that long, the same reason a Bulk
+ingest job is not waited for. The caller resumes until the org is ready.
 Nothing here classifies an operation as safe or unsafe: deleting a scratch
 org or sandbox is first-class, and Salesforce's permissions on the bound user
 decide (a Dev Hub user needs scratch org permissions; sandbox work needs the

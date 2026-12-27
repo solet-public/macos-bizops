@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import sys
 import tempfile
+from datetime import date, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -30,8 +31,7 @@ def _fixture(root: Path, *, low: int = 10, high: int = 20) -> Path:
     validator = root / gate._VALIDATOR_REL
     _write(
         validator,
-        f"EMBEDDING_DESCRIPTION_MIN_LENGTH = {low}\n"
-        f"EMBEDDING_DESCRIPTION_MAX_LENGTH = {high}\n",
+        f"EMBEDDING_DESCRIPTION_MIN_LENGTH = {low}\nEMBEDDING_DESCRIPTION_MAX_LENGTH = {high}\n",
     )
     process = root / "plugins/example_plugin/processes/example.json"
     _write(
@@ -65,20 +65,38 @@ def test_out_of_range_description_is_a_blocking_finding() -> None:
         check("finding carries the process key", findings[0].process_key == "example::verb")
 
 
+def _write_allowlist(path: Path, expires: date) -> None:
+    _write(
+        path,
+        f"plugins/example_plugin/processes/example.json::example::verb  # owner: iss_4f2cea3c reason: fixture suppression expires: {expires.isoformat()}\n",
+    )
+
+
 def test_tagged_allowlist_suppresses_only_the_named_finding() -> None:
     with tempfile.TemporaryDirectory(prefix="embedding_bound_") as tmp:
         root = Path(tmp)
         _fixture(root)
         allowlist = root / "allowlist.txt"
-        _write(
-            allowlist,
-            "plugins/example_plugin/processes/example.json::example::verb  # "
-            "owner: iss_4f2cea3c reason: fixture suppression expires: 2026-12-31\n",
-        )
+        # Dated from today: the gate compares with today, so a fixed day would lapse.
+        _write_allowlist(allowlist, date.today() + timedelta(days=30))
         files = gate._iter_process_json(gate._scan_roots(root))
         _, findings, used = gate._scan(files, root, 11, 20, gate._load_allowlist(allowlist), False)
         check("named tagged entry suppresses its finding", len(findings) == 1 and findings[0].allowlisted)
         check("the matching tagged entry is recorded", len(used) == 1)
+
+
+def test_expired_allowlist_entry_does_not_suppress() -> None:
+    with tempfile.TemporaryDirectory(prefix="embedding_bound_") as tmp:
+        root = Path(tmp)
+        _fixture(root)
+        allowlist = root / "allowlist.txt"
+        _write_allowlist(allowlist, date.today() - timedelta(days=1))
+        files = gate._iter_process_json(gate._scan_roots(root))
+        _, findings, used = gate._scan(files, root, 11, 20, gate._load_allowlist(allowlist), False)
+        check(
+            "an entry expired yesterday does not suppress the finding",
+            len(findings) == 1 and not findings[0].allowlisted and used == set(),
+        )
 
 
 def main() -> int:
@@ -86,6 +104,7 @@ def main() -> int:
     test_bound_is_read_from_validator_ast()
     test_out_of_range_description_is_a_blocking_finding()
     test_tagged_allowlist_suppresses_only_the_named_finding()
+    test_expired_allowlist_entry_does_not_suppress()
     if _FAILURES:
         print(f"\nFAILED: {_FAILURES}")
         return 1

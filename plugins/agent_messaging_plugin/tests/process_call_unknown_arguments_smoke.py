@@ -14,32 +14,28 @@ import logging
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 sys.path.insert(0, str(REPO_ROOT / "plugins" / "agent_messaging_plugin" / "src"))
 
 if TYPE_CHECKING:
-    from ananta.core.actions.action_factory import StateService
+    from ananta.core.actions.action_building import StateService
     from ananta.core.actions.action_processor import QueuedActionProtocol
 
     from agent_messaging_plugin.bridge_sessions import BridgeSessionManager
 
-from ananta.core.actions.action_factory import (  # noqa: E402
-    UNKNOWN_ARGUMENTS_ERROR_CODE,
-    ActionFactory,
-)
+from ananta.core.actions.action_factory import ActionFactory  # noqa: E402
 from ananta.core.actions.action_metadata import ActionMetadata  # noqa: E402
 from ananta.core.actions.action_processor import ActionProcessor  # noqa: E402
+from ananta.core.actions.process_arguments import UNKNOWN_ARGUMENTS_ERROR_CODE  # noqa: E402
 from ananta.error_handling import FrameworkError  # noqa: E402
 
+from agent_messaging_plugin.bridge_failures import BridgeError  # noqa: E402
 from agent_messaging_plugin.http_routes import _bridge_error_response  # noqa: E402
 from agent_messaging_plugin.models import BridgeSessionState  # noqa: E402
-from agent_messaging_plugin.platform_surface import (  # noqa: E402
-    BridgeError,
-    PlatformSurface,
-)
+from agent_messaging_plugin.platform_surface import PlatformSurface  # noqa: E402
 from agent_messaging_plugin.plugin import AgentMessagingPlugin  # noqa: E402
 from agent_messaging_plugin.process_exposure import ProcessExportPolicy  # noqa: E402
 
@@ -72,6 +68,9 @@ class _TemplateEngine:
 
 
 class _StateService:
+    def __init__(self) -> None:
+        self.fields = self
+
     def generate_unique_string(self, length: int, encoding: str) -> dict[str, object]:
         return {
             "action_status": "completed",
@@ -225,10 +224,10 @@ def test_unknown_arguments_refused_on_both_families_and_surfaces() -> None:
 
 
 def test_service_processor_rejects_a_bypassed_undeclared_argument() -> None:
-    processor = object.__new__(ActionProcessor)
+    processor = ActionProcessor(cast("Any", SimpleNamespace()))
     action = cast("QueuedActionProtocol", SimpleNamespace(process_key=_SERVICE_KEY))
     try:
-        processor._filter_and_inject_arguments(
+        processor.call_context.filter_and_inject_arguments(
             {"query": "needle", "xyzzy": "bad"},
             {"query": {"required": True}},
             action,
@@ -413,7 +412,7 @@ def test_true_server_faults_stay_500() -> None:
 
 
 def main() -> int:
-    logging.getLogger("agent_messaging_plugin.platform_surface").setLevel(logging.CRITICAL)
+    logging.getLogger("agent_messaging_plugin.process_submission").setLevel(logging.CRITICAL)
     print("process-call undeclared argument refusal smoke")
     test_unknown_arguments_refused_on_both_families_and_surfaces()
     test_service_processor_rejects_a_bypassed_undeclared_argument()

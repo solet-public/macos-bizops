@@ -10,7 +10,7 @@ smoke — this file's job is to prove the SHAPE of the fix (ordering, the
 stability-poll contract, the fail-open timeout, and that a send-primitive
 failure never attempts the Enter), matching this repo's own established
 split between offline-shape smokes and live-measurement legs
-(``seat_rotation_helper_smoke.py`` / rotation-systematization fix loop #2).
+(as ``seat_rotation_helper_smoke.py`` did in rotation-systematization fix loop #2).
 
 Proves: the submitting Enter is sent ONLY after
 ``stable_samples_required`` CONSECUTIVE identical ``capture-pane`` reads
@@ -42,6 +42,7 @@ import codex_eventual_pickup_smoke as pickup  # noqa: E402
 from composer_tmux_fixture import FixtureSession, report_tmux_unmeasured, tmux_missing  # noqa: E402
 
 from agent_messaging_plugin import tmux_adapter as tmux_module  # noqa: E402
+from agent_messaging_plugin import tmux_driver_channel as channel_module  # noqa: E402
 from agent_messaging_plugin.codex_tmux import _CodexTmuxDriverChannel  # noqa: E402
 from agent_messaging_plugin.park_drive import send_delivery_notice  # noqa: E402
 from agent_messaging_plugin.session_hosts import DriverChannelSendError  # noqa: E402
@@ -151,7 +152,7 @@ def test_enter_sent_only_after_n_consecutive_stable_samples() -> None:
     ``test_timeout_still_sends_enter_fail_open``) — so demonstrating the
     N-consecutive-match counting shape now needs a fixture with a genuine
     pre/post transition: 1 baseline + 1 sample establishing the new value
-    (no count, off-by-one, same shape ``wait_for_screen_stable`` has) + 3
+    (no count, off-by-one, same shape ``wait_for_screen_stable`` had) + 3
     matching confirmations = 5 raw captures for a 3-sample streak. (This
     fixture's baseline already differs from its stable value on the very
     first transition, so it does not itself distinguish the baseline-gated
@@ -163,7 +164,7 @@ def test_enter_sent_only_after_n_consecutive_stable_samples() -> None:
     below.)
     """
     runner = _FakeTmuxRunner(capture_pane_sequence=["A", "B", "B", "B", "B"])
-    channel = tmux_module._TmuxSendKeysDriverChannel(  # noqa: SLF001
+    channel = channel_module._TmuxSendKeysDriverChannel(  # noqa: SLF001
         tmux_bin="tmux",
         session="s1",
         run_fn=runner,
@@ -194,7 +195,7 @@ def test_non_matching_sample_resets_the_consecutive_counter() -> None:
     non-matching sample (e.g. mid-render) must not count toward the streak
     -- kills a mutation that forgets to reset on mismatch."""
     runner = _FakeTmuxRunner(capture_pane_sequence=["A", "B", "B", "B"])
-    channel = tmux_module._TmuxSendKeysDriverChannel(  # noqa: SLF001
+    channel = channel_module._TmuxSendKeysDriverChannel(  # noqa: SLF001
         tmux_bin="tmux",
         session="s1",
         run_fn=runner,
@@ -217,7 +218,7 @@ def test_timeout_still_sends_enter_fail_open() -> None:
     still get the Enter, not be abandoned mid-composer forever."""
     ever_changing = [f"frame-{i}" for i in range(1000)]
     runner = _FakeTmuxRunner(capture_pane_sequence=ever_changing)
-    channel = tmux_module._TmuxSendKeysDriverChannel(  # noqa: SLF001
+    channel = channel_module._TmuxSendKeysDriverChannel(  # noqa: SLF001
         tmux_bin="tmux",
         session="s1",
         run_fn=runner,
@@ -232,7 +233,7 @@ def test_timeout_still_sends_enter_fail_open() -> None:
 
 def test_payload_insert_failure_never_attempts_enter() -> None:
     runner = _FakeTmuxRunner(fail_payload_insert=True)
-    channel = tmux_module._TmuxSendKeysDriverChannel(  # noqa: SLF001
+    channel = channel_module._TmuxSendKeysDriverChannel(  # noqa: SLF001
         tmux_bin="tmux",
         session="s1",
         run_fn=runner,
@@ -257,7 +258,7 @@ def test_submit_after_settling_insert_never_reinserts_text() -> None:
     runner = _FakeTmuxRunner(
         capture_pane_sequence=["before", "after", "after", "after", "after"],
     )
-    channel = tmux_module._TmuxSendKeysDriverChannel(  # noqa: SLF001
+    channel = channel_module._TmuxSendKeysDriverChannel(  # noqa: SLF001
         tmux_bin="tmux",
         session="s1",
         run_fn=runner,
@@ -294,7 +295,7 @@ def test_payload_insert_uses_bracketed_paste_never_send_keys_literal() -> None:
     racing the submitting Enter), AND ``send-keys -l`` must not carry it.
     """
     runner = _FakeTmuxRunner(capture_pane_sequence=["A", "B", "B", "B", "B"])
-    channel = tmux_module._TmuxSendKeysDriverChannel(  # noqa: SLF001
+    channel = channel_module._TmuxSendKeysDriverChannel(  # noqa: SLF001
         tmux_bin="tmux",
         session="s1",
         run_fn=runner,
@@ -330,7 +331,7 @@ def test_payload_insert_uses_bracketed_paste_never_send_keys_literal() -> None:
         "the paste reads back the buffer this call loaded",
     )
     other = _FakeTmuxRunner(capture_pane_sequence=["A", "B", "B", "B", "B"])
-    tmux_module._TmuxSendKeysDriverChannel(  # noqa: SLF001
+    channel_module._TmuxSendKeysDriverChannel(  # noqa: SLF001
         tmux_bin="tmux",
         session="s2",
         run_fn=other,
@@ -359,7 +360,7 @@ def test_insert_raises_when_the_payload_buffer_load_fails() -> None:
     exception through the verb layer) is unchanged.
     """
     runner = _FakeTmuxRunner(fail_payload_insert=True)
-    channel = tmux_module._TmuxSendKeysDriverChannel(  # noqa: SLF001
+    channel = channel_module._TmuxSendKeysDriverChannel(  # noqa: SLF001
         tmux_bin="tmux",
         session="s1",
         run_fn=runner,
@@ -375,7 +376,7 @@ def test_insert_raises_when_the_payload_buffer_load_fails() -> None:
     _check(not runner.enter_sent(), "a failed insert never leaves a bare Enter behind")
 
     fire_and_forget = _FakeTmuxRunner(fail_payload_insert=True)
-    tmux_module._TmuxSendKeysDriverChannel(  # noqa: SLF001
+    channel_module._TmuxSendKeysDriverChannel(  # noqa: SLF001
         tmux_bin="tmux",
         session="s1",
         run_fn=fire_and_forget,
@@ -633,11 +634,11 @@ def _claude_like_pane(*options: str) -> Any:
         fixture.close()
 
 
-def _real_channel(fixture: FixtureSession, *, boundary_seconds: float | None = None, **kwargs: Any) -> tmux_module._TmuxSendKeysDriverChannel:  # noqa: SLF001
+def _real_channel(fixture: FixtureSession, *, boundary_seconds: float | None = None, **kwargs: Any) -> channel_module._TmuxSendKeysDriverChannel:  # noqa: SLF001
     """The base (blind-send) channel, or the shipped boundary channel with an explicit bound."""
     if boundary_seconds is None:
-        return tmux_module._TmuxSendKeysDriverChannel(tmux_bin=fixture.tmux, session=fixture.name, run_fn=fixture.run, **kwargs)  # noqa: SLF001
-    channel = tmux_module._BoundarySendKeysDriverChannel(tmux_bin=fixture.tmux, session=fixture.name, run_fn=fixture.run, **kwargs)  # noqa: SLF001
+        return channel_module._TmuxSendKeysDriverChannel(tmux_bin=fixture.tmux, session=fixture.name, run_fn=fixture.run, **kwargs)  # noqa: SLF001
+    channel = channel_module._BoundarySendKeysDriverChannel(tmux_bin=fixture.tmux, session=fixture.name, run_fn=fixture.run, **kwargs)  # noqa: SLF001
     channel._send_boundary_timeout_seconds = boundary_seconds  # noqa: SLF001
     return channel
 
@@ -791,7 +792,7 @@ def test_faint_idle_classification_table() -> None:
         "faint text that is a prefix of the driven text": f"{glyph}{nbsp}{faint}delivery waiting from{reset}",
         "faint glyph row above a normal-colour draft row": f"{glyph}{nbsp}{faint}{_SUGGESTION}{reset}\n{glyph}{nbsp}{bright}{_DRAFT}{reset}",
     }
-    channel = tmux_module._TmuxSendKeysDriverChannel(tmux_bin="tmux", session="s1", run_fn=_FakeTmuxRunner())  # noqa: SLF001
+    channel = channel_module._TmuxSendKeysDriverChannel(tmux_bin="tmux", session="s1", run_fn=_FakeTmuxRunner())  # noqa: SLF001
     for label, pane in idle_rows.items():
         _check(channel._classify_drive_sample(pane, _NOTICE)[2] is True, f"idle: {label}")  # noqa: SLF001
     for label, pane in occupied_rows.items():
@@ -805,8 +806,8 @@ def test_driver_channel_carries_the_shipped_bound_and_direct_channels_do_not_wai
         driver = tmux_module.TmuxHostDriver(tmux_bin=fixture.tmux, run_fn=fixture.run)
         shipped = driver.driver_channel(fixture.name)
         assert shipped is not None
-        _check(type(shipped) is tmux_module._BoundarySendKeysDriverChannel and shipped._send_boundary_timeout_seconds == tmux_module.DEFAULT_SEND_BOUNDARY_TIMEOUT_SECONDS > 0, "driver_channel() returns the boundary channel with DEFAULT_SEND_BOUNDARY_TIMEOUT_SECONDS")  # noqa: SLF001
-        _check(not isinstance(_real_channel(fixture), tmux_module._BoundarySendKeysDriverChannel), "a directly constructed base channel keeps the legacy blind send (no wait)")  # noqa: SLF001
+        _check(type(shipped) is channel_module._BoundarySendKeysDriverChannel and shipped._send_boundary_timeout_seconds == channel_module.DEFAULT_SEND_BOUNDARY_TIMEOUT_SECONDS > 0, "driver_channel() returns the boundary channel with DEFAULT_SEND_BOUNDARY_TIMEOUT_SECONDS")  # noqa: SLF001
+        _check(not isinstance(_real_channel(fixture), channel_module._BoundarySendKeysDriverChannel), "a directly constructed base channel keeps the legacy blind send (no wait)")  # noqa: SLF001
 
 
 def test_real_pane_no_resend_invariant_and_drive_classification_are_unchanged() -> None:

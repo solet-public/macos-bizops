@@ -648,40 +648,13 @@ def test_read_events_stops_at_partial_trailing_line() -> None:
 
 
 class _QualificationLedger:
-    def __init__(
-        self,
-        *,
-        root_uri: str,
-        registered: bool = True,
-        events_persisted: int = 4,
-    ) -> None:
-        self.registered = registered
-        self.root_uri = root_uri
-        self.events_persisted = events_persisted
-        self.polled_source_id: str | None = None
+    """Only the source rows: any import or session read by the check fails on the missing method."""
+
+    def __init__(self, *, root_uri: str, registered: bool = True, enabled: bool = True) -> None:
+        self.rows: list[object] = [{"source_kind": "claude_code_local", "source_id": "src-claude-fixture", "enabled": enabled, "root_uri": root_uri}] if registered else []
 
     def list_sources(self) -> dict[str, object]:
-        rows: list[object] = []
-        if self.registered:
-            rows.append(
-                {
-                    "source_kind": "claude_code_local",
-                    "source_id": "src-claude-fixture",
-                    "enabled": True,
-                    "root_uri": self.root_uri,
-                }
-            )
-        return {"sources": rows}
-
-    def poll_source(self, source_id: str) -> dict[str, int]:
-        self.polled_source_id = source_id
-        return {"events_persisted": self.events_persisted}
-
-    def list_sessions(self, **kwargs: object) -> dict[str, object]:
-        return {"sessions": [{"session_id": "les-claude-fixture"}]}
-
-    def get_session_timeline(self, **kwargs: object) -> dict[str, object]:
-        return {"events": [{"content_text": "fixture only"}]}
+        return {"sources": self.rows}
 
 
 class _QualificationOrchestrator:
@@ -692,55 +665,19 @@ class _QualificationOrchestrator:
         return self._ledger if name == "session_ledger_service" else None
 
 
-def test_qualify_is_source_local_and_content_blind() -> None:
+def test_qualify_asks_only_whether_the_source_is_on() -> None:
     with tempfile.TemporaryDirectory() as tmp:
-        (Path(tmp) / "fixture-session.jsonl").write_text("fixture only\n", encoding="utf-8")
-        ledger = _QualificationLedger(root_uri=tmp)
-        plugin = ClaudeCodeFilesystemSessionSourcePlugin()
-        plugin.orchestrator_ref = _QualificationOrchestrator(ledger)  # type: ignore[assignment]
-        result = plugin.qualify({}, {})
-        _check(result["action_status"] == "completed", "qualify completes for fixture source")
-        _check(ledger.polled_source_id == "src-claude-fixture", "qualify polls its registered source")
-        _check(
-            result["data"]
-            == {
-                "source_registered": True,
-                "source_kind": "claude_code_local",
-                "backfill_count": 4,
-                "sample_content_retrieved": True,
-            },
-            "qualify returns the bounded proof shape without sample payload",
-        )
+        for root, label in ((tmp, "an existing root with nothing imported yet"), (str(Path(tmp) / "never-created"), "a root the agent has not created yet")):
+            plugin = ClaudeCodeFilesystemSessionSourcePlugin()
+            plugin.orchestrator_ref = _QualificationOrchestrator(_QualificationLedger(root_uri=root))  # type: ignore[assignment]
+            result = plugin.qualify({}, {})
+            _check(result["action_status"] == "completed" and result["data"] == {"source_registered": True, "source_kind": "claude_code_local"}, f"qualify passes for {label}, without an import")
 
 
-def test_qualify_allows_absent_registered_root() -> None:
-    with tempfile.TemporaryDirectory() as tmp:
-        ledger = _QualificationLedger(root_uri=str(Path(tmp) / "never-created"), events_persisted=0)
-        plugin = ClaudeCodeFilesystemSessionSourcePlugin()
-        plugin.orchestrator_ref = _QualificationOrchestrator(ledger)  # type: ignore[assignment]
-        result = plugin.qualify({}, {})
-    _check(result["action_status"] == "completed", "qualify accepts an absent registered root")
-    _check(ledger.polled_source_id is None, "absent root bypasses the impossible backfill")
-    _check(
-        result["data"]
-        == {
-            "source_registered": True,
-            "source_kind": "claude_code_local",
-            "backfill_count": 0,
-            "sample_content_retrieved": False,
-        },
-        "absent root returns an honest empty proof",
-    )
-
-
-def test_qualify_refuses_existing_empty_root() -> None:
-    with tempfile.TemporaryDirectory() as tmp:
-        ledger = _QualificationLedger(root_uri=tmp, events_persisted=0)
-        plugin = ClaudeCodeFilesystemSessionSourcePlugin()
-        plugin.orchestrator_ref = _QualificationOrchestrator(ledger)  # type: ignore[assignment]
-        result = plugin.qualify({}, {})
-    _check(result["action_status"] == "failed", "qualify refuses an existing empty root")
-    _check(ledger.polled_source_id == "src-claude-fixture", "existing root still runs backfill")
+def test_qualify_refuses_a_disabled_source() -> None:
+    plugin = ClaudeCodeFilesystemSessionSourcePlugin()
+    plugin.orchestrator_ref = _QualificationOrchestrator(_QualificationLedger(root_uri="/unused", enabled=False))  # type: ignore[assignment]
+    _check(plugin.qualify({}, {})["action_status"] == "failed", "qualify fails for a source that is switched off")
 
 
 def test_qualify_refuses_unregistered_source() -> None:
@@ -926,7 +863,9 @@ def _poll_second_sweep(case: Any) -> None:
     second = case.importer.poll_once()
     assert second.sessions_seen == 2, "second full sweep sees old append and new non-head file"
     assert any("second-sweep" in str(row.record) for row in case.state.upserts if row.table == "event"), "second sweep imports actual old-append event, not only metadata"
-    assert case.repo.cursors[case.source_key] == {"version": 1, "state": "caught_up", "after": None}
+    cursor = case.repo.cursors[case.source_key]
+    assert cursor["read_through"] == cursor["walk_started_at"]
+    assert {key: cursor[key] for key in ("version", "state", "after")} == {"version": 1, "state": "caught_up", "after": None}
 
 
 def _poll_fail_reset(case: Any) -> None:
@@ -1024,7 +963,9 @@ def test_resumable_filesystem_poll() -> None:
             else:
                 importer, repo, _ = case.runtime.runtime_importer(_poll_fresh(case), str(root))
                 assert importer.poll_once().sessions_seen == 0
-                assert repo.cursors[case.source_key] == {"version": 1, "state": "caught_up", "after": None}, "empty/no-ref EOF resets state"
+                cursor = repo.cursors[case.source_key]
+                assert cursor["read_through"] == cursor["walk_started_at"]
+                assert {key: cursor[key] for key in ("version", "state", "after")} == {"version": 1, "state": "caught_up", "after": None}, "empty/no-ref EOF resets state"
     print("PASS real claude pair/version/restart/EOF/reset coverage")
 
 
@@ -1057,14 +998,10 @@ def _oversized_deferral(case: Any) -> None:
 
 
 def _oversized_fresh_regular(case: Any) -> None:
-    """Insert regular work before the authoritative leased recheck.
-
-    F1 may invalidate only state, preserving version and the existing boundary."""
+    """Exercise a deferred turn while a new regular session waits."""
     from collections.abc import Iterator
 
     case.runtime._legacy_path(case.kind, case.fixture, case.root, 2)
-    original = dict(case.repo.cursors[case.source_key])
-    case.repo.cursors[case.source_key] = dict(original)
     read_events = case.plugin.read_events
 
     def track(root_uri: str, ref: Any, cursor: dict[str, object] | None) -> Iterator[Any]:
@@ -1072,14 +1009,10 @@ def _oversized_fresh_regular(case: Any) -> None:
         yield from read_events(root_uri, ref, cursor)
 
     case.plugin.read_events = track
-    case.repo.trace.clear()
-    case.importer.poll_one_oversized()
-    assert not case.reads, "fresh regular pending must forbid every oversized read"
-    assert case.repo.cursors[case.source_key] == {**original, "state": "backfilling"}, "leased F1 invalidation changes only state preserving version/after"
-    assert case.repo.trace[0] == "acquire" and case.repo.trace.index("acquire") < case.repo.trace.index("write:discovery"), "source lease precedes authoritative selection and writes"
-    case.importer.poll_once()
-    assert case.reads and case.repo.cursors[case.source_key]["state"] == "caught_up", "next normal producer imports fresh regular work"
-    case.reads.clear()
+    _oversized_refusal_success(case)
+    assert case.importer.poll_once().sessions_seen == 1, "next normal visit imports the waiting regular session"
+    assert len(case.reads) == 2 and case.reads[1] != case.large_key, "regular visit reads only the waiting session"
+    assert case.repo.cursors[case.source_key]["state"] == "caught_up"
 
 
 def _oversized_refusal_success(case: Any) -> None:
@@ -1114,8 +1047,7 @@ def test_oversized_provider_policy() -> None:
         with patch.object(policy, "OVERSIZED_SESSION_BYTES", case.threshold), patch.object(importer_mod, "OVERSIZED_SESSION_BYTES", case.threshold):
             _oversized_deferral(case)
             _oversized_fresh_regular(case)
-            _oversized_refusal_success(case)
-    print("PASS real claude threshold/regular-pending/leased-oversized coverage")
+    print("PASS real claude threshold and leased oversized turn coverage")
 
 
 def test_unknown_offsets() -> None:
@@ -1317,9 +1249,8 @@ def main() -> int:
     test_discover_high_water_skips_unchanged_files()
     test_read_events_resumes_from_offset()
     test_read_events_stops_at_partial_trailing_line()
-    test_qualify_is_source_local_and_content_blind()
-    test_qualify_allows_absent_registered_root()
-    test_qualify_refuses_existing_empty_root()
+    test_qualify_asks_only_whether_the_source_is_on()
+    test_qualify_refuses_a_disabled_source()
     test_qualify_refuses_unregistered_source()
     print(f"\n{_passed} passed, {len(_failed)} failed")
     if _failed:

@@ -1,0 +1,2 @@
+# chg_1fd626ce: daily log compaction and retention on real files in a scratch folder, offline.
+plugins/platform_health_plugin/tests/log_archive_smoke.py

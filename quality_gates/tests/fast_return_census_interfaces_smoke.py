@@ -214,13 +214,8 @@ class InterfaceProofSmoke(unittest.TestCase):
             "resolve_caller_provenance",
             "report_alive",
             "report_context_status",
-            "report_inbox_consumption",
             "read_model_capability_history",
-            "read_model_catalog_policy",
             "read_session_usage_window",
-            "record_fleet_liveness_run",
-            "record_fleet_progress_run",
-            "arm_session_dependency",
         }
         with smoke_scratch(ROOT) as scratch:
             plugin = next(item for item in self.inventory if item.entry.plugin == "agent_messaging_plugin")
@@ -264,7 +259,7 @@ class InterfaceProofSmoke(unittest.TestCase):
         residual, interfaces = modules["residual"], modules["interfaces"]
         self.assertEqual(len(residual.RESIDUAL), 30)
         self.assertEqual(Counter(residual.RESIDUAL.values()), {"R1": 6, "R2": 3, "R3": 5, "R4": 3, "R5": 13})
-        self.assertEqual(len(interfaces.INTERFACE_VERBS), 27)
+        self.assertEqual(len(interfaces.INTERFACE_VERBS), 26)
         self.assertFalse(set(residual.RESIDUAL) & set(interfaces.INTERFACE_VERBS))
         counts: Counter[str] = Counter()
         with smoke_scratch(ROOT) as scratch:
@@ -289,7 +284,7 @@ class InterfaceProofSmoke(unittest.TestCase):
                             counts[str(proof["result"])] += 1
                 expected = sum(_plugin_present(plugin) for module in (residual, interfaces) for plugin, _verb in module.RESIDUAL)
                 self.assertEqual(sum(counts.values()), expected)
-        print(f"RESIDUAL_PROOFS={dict(counts)} measured={sum(counts.values())}/52")
+        print(f"RESIDUAL_PROOFS={dict(counts)} measured={sum(counts.values())}/51")
 
     def test_public_channel_helpers_create_and_reuse_bindings(self) -> None:
         interfaces = _discover()["interfaces"]

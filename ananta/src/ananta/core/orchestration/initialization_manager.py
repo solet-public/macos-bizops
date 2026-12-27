@@ -17,11 +17,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
-from ananta.core.orchestration.action_processor import ActionProcessor
 from ananta.core.orchestration.startup_sequence import (
     STARTUP_SEQUENCE,
     StartupError,
     StartupSequenceRunner,
+    write_failed_start,
 )
 
 _PROBE_MODE_ENV_VAR = "SOLET_PROBE_MODE"
@@ -34,31 +34,17 @@ logger = logging.getLogger(__name__)
 
 
 class InitializationResult(NamedTuple):
-    """Complete initialization result with all EventOrchestrator components."""
+    """What EventOrchestrator.__init__ takes from the initialization."""
 
     # Configuration and state
     config: object
-    APP_HOME: str
-    starting_prompt: str
-    max_consecutive_errors: int | None
-    max_actions_per_cycle: int | None
-    plugin_operational_config: dict[str, dict[str, object]]
-    default_inference_provider: str | None
     current_session_id: str | None
     current_flow_id: str | None
-    session_timeout_hours: int
 
     # Event system
-    event_queue: object
-    event_handler_registry: object
-    event_bus: object
     event: asyncio.Event
     shutdown_event: asyncio.Event
     ready_event: asyncio.Event
-    main_loop: object | None
-
-    # Processors
-    action_processor: ActionProcessor | None
 
 
 class InitializationManager:
@@ -77,20 +63,13 @@ class InitializationManager:
         self,
         orchestrator: "EventOrchestrator",
         starting_prompt: str,
-        max_consecutive_errors: int | None,
-        max_actions_per_cycle: int | None,
         plugin_config: dict[str, dict[str, object]] | None,
-        default_inference_provider: str | None,
     ) -> None:
         """Configure orchestrator state needed by startup sequence."""
         orchestrator.starting_prompt = starting_prompt
-        orchestrator.max_consecutive_errors = max_consecutive_errors or 5
-        orchestrator.max_actions_per_cycle = max_actions_per_cycle or 10
         orchestrator._state_plugin_name = (  # type: ignore[attr-defined]
             plugin_config.get("_state_plugin_name") if plugin_config else None
         )
-        orchestrator.plugin_operational_config = plugin_config or {}
-        orchestrator.default_inference_provider = default_inference_provider
         orchestrator._session_timeout_hours = 1
 
     def _run_startup_sequence(self, orchestrator: "EventOrchestrator") -> None:
@@ -107,7 +86,8 @@ class InitializationManager:
         try:
             runner.run(orchestrator)
         except StartupError as e:
-            logger.critical(f"FATAL: Startup sequence failed: {e}")
+            # Written here and not only at the exit: the clean-up below may never return.
+            write_failed_start(logger, f"FATAL StartupError during startup: {e}", e)
             self._stop_lifecycle_services_after_startup_failure(orchestrator)
             self._capture_probe_failure_if_applicable(orchestrator, e)
             raise
@@ -146,8 +126,7 @@ class InitializationManager:
         app_home = getattr(orchestrator, "APP_HOME", None)
         if not app_home:
             logger.warning(
-                "Probe mode active but orchestrator.APP_HOME unset; "
-                "cannot emit probe_failure.json",
+                "Probe mode active but orchestrator.APP_HOME unset; cannot emit probe_failure.json",
             )
             return
         failure_path = Path(app_home) / _PROBE_FAILURE_FILENAME
@@ -173,97 +152,37 @@ class InitializationManager:
                 io_exc,
             )
 
-    def _validate_orchestrator_state(
-        self,
-        orchestrator: "EventOrchestrator",
-        starting_prompt: str,
-        plugin_config: dict[str, dict[str, object]] | None,
-    ) -> dict[str, dict[str, object]]:
-        """Validate orchestrator state and return plugin operational config."""
-        if not isinstance(orchestrator.max_consecutive_errors, int):
-            raise TypeError("max_consecutive_errors must be an int")
-        if not isinstance(orchestrator.max_actions_per_cycle, int):
-            raise TypeError("max_actions_per_cycle must be an int")
-
-        plugin_operational_config = plugin_config or {}
-        return plugin_operational_config
-
     def _build_initialization_result(
         self,
         orchestrator: "EventOrchestrator",
-        starting_prompt: str,
-        plugin_operational_config: dict[str, dict[str, object]],
-        default_inference_provider: str | None,
     ) -> InitializationResult:
         """Build the final initialization result."""
         return InitializationResult(
             config=orchestrator.config_manager,  # type: ignore[attr-defined]
-            APP_HOME=orchestrator.APP_HOME,
-            starting_prompt=starting_prompt,
-            max_consecutive_errors=orchestrator.max_consecutive_errors,
-            max_actions_per_cycle=orchestrator.max_actions_per_cycle,
-            plugin_operational_config=plugin_operational_config,
-            default_inference_provider=default_inference_provider,
             current_session_id=None,
             current_flow_id=None,
-            session_timeout_hours=1,
-            event_queue=orchestrator.event_queue,
-            event_handler_registry=orchestrator.event_handler_registry,
-            event_bus=orchestrator.event_bus,
             event=asyncio.Event(),
             shutdown_event=asyncio.Event(),
             ready_event=asyncio.Event(),
-            main_loop=None,
-            action_processor=None,
         )
 
     def initialize_orchestrator(
         self,
         orchestrator: "EventOrchestrator",
         starting_prompt: str,
-        max_consecutive_errors: int | None = None,
-        max_actions_per_cycle: int | None = None,
         plugin_config: dict[str, dict[str, object]] | None = None,
-        default_inference_provider: str | None = None,
     ) -> InitializationResult:
         """
         Complete EventOrchestrator initialization using deterministic startup sequence.
 
-        Returns InitializationResult with all components ready for use.
+        Returns what the constructor takes from the initialization.
         """
         logger.debug("InitializationManager: Starting deterministic startup sequence")
 
-        self._configure_orchestrator_state(
-            orchestrator,
-            starting_prompt,
-            max_consecutive_errors,
-            max_actions_per_cycle,
-            plugin_config,
-            default_inference_provider,
-        )
+        self._configure_orchestrator_state(orchestrator, starting_prompt, plugin_config)
 
         self._run_startup_sequence(orchestrator)
 
-        plugin_operational_config = self._validate_orchestrator_state(
-            orchestrator, starting_prompt, plugin_config
-        )
-
         logger.debug("InitializationManager: Deterministic startup sequence completed successfully")
 
-        return self._build_initialization_result(
-            orchestrator, starting_prompt, plugin_operational_config, default_inference_provider
-        )
-
-    def get_initialization_summary(self) -> dict[str, object]:
-        """Get summary of InitializationManager for debugging."""
-        return {
-            "component": "InitializationManager",
-            "responsibility": "Complete EventOrchestrator deterministic initialization",
-            "approach": "Deterministic startup sequence with explicit dependencies",
-            "features": [
-                "Dependency-ordered steps",
-                "Service plugins started before wrappers",
-                "Readiness verification",
-                "Complete state setup",
-            ],
-        }
+        return self._build_initialization_result(orchestrator)

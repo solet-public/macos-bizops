@@ -43,6 +43,12 @@ _MANIFEST = _SOLET_CLI_ROOT / "src/solet_manager/released_metadata/contract_reco
 _CONTROLLER_RETIREMENT_DIGEST = "sha256:81f8688f750de3aad153c98227ba7fd1cab6f66a28919667fd42bba797c7b1e4"
 _WORKER_WORDING_DIGEST = "sha256:c44e4837c96a059b1361914b94d1693faa5049a7e293e45596713c4437e7f9e0"
 
+_ROUTE_WORDING_DIGEST = "sha256:46b7bb0d6f54a32471f54232b0718ec41d8c40586dadd3d50d5c3d43c0285fb1"
+_PUBLISHED_STABLE_REVISIONS = {
+    "b2e33679add9f262cb36561ee9bd03b52a5a3ac5",  # r75
+    "135848cbee24435e4f50f27fb7fe5b1b37eccd5e",  # r76
+}
+
 
 def _check(condition: object, label: str) -> None:
     global _checks
@@ -289,6 +295,31 @@ def _check_worker_wording_upgrade_routes() -> None:
         _check(forward == expected, f"wording-only bridge preserves the already-reconciled journal at {revision}")
 
 
+def _check_route_wording_upgrade_routes() -> None:
+    """Every journal that reaches the worker-wording digest, or sits on it, advances to the route wording."""
+    declarations = load_contract_reconciliations()
+    previous = tuple(entry for entry in declarations if entry.destination_digest == _WORKER_WORDING_DIGEST)
+    journal = _transaction()
+    for entry in previous:
+        original = replace(journal, flow_id=entry.flow_id, flow_source_revision=entry.source_revision, flow_contract_digest=entry.source_digest)
+        forward = resolve_reconciliation_chain(original, _ROUTE_WORDING_DIGEST, declarations)
+        expected = replace(entry, migration_id=forward.migration_id, destination_digest=_ROUTE_WORDING_DIGEST)
+        _check(forward == expected, f"route-wording bridge preserves the migration payload of {entry.migration_id}")
+
+    for revision in {entry.source_revision for entry in previous} | _PUBLISHED_STABLE_REVISIONS:
+        current = replace(journal, flow_source_revision=revision, flow_contract_digest=_WORKER_WORDING_DIGEST)
+        forward = resolve_reconciliation_chain(current, _ROUTE_WORDING_DIGEST, declarations)
+        expected = ContractReconciliation(
+            migration_id=forward.migration_id,
+            flow_id=journal.flow_id,
+            source_revision=revision,
+            source_digest=_WORKER_WORDING_DIGEST,
+            destination_digest=_ROUTE_WORDING_DIGEST,
+            stage_probe_mappings=(),
+        )
+        _check(forward == expected, f"a journal already on the worker-wording digest advances unchanged at {revision}")
+
+
 def _check_digest_tool() -> None:
     """Split per Architect arm-5b37e64a section 3: the SEAM leg ships, the TOOL leg does not.
 
@@ -337,6 +368,7 @@ def main() -> int:
     _check_116_destination_selection()
     _check_manifest_destination_shape()
     _check_worker_wording_upgrade_routes()
+    _check_route_wording_upgrade_routes()
     _check_digest_tool()
     print(f"reconciliation_identity_i1_smoke: {_checks} checks passed")
     return 0

@@ -47,14 +47,14 @@ def _plugin(bindings: dict[str, str]) -> AgentMessagingPlugin:
 
 def _actor(plugin: AgentMessagingPlugin, state: dict[str, Any]) -> DispatchActor | str:
     try:
-        return plugin._dispatch_actor_from_state(state)  # noqa: SLF001
+        return plugin._peer_delivery()._dispatch_actor_from_state(state)  # noqa: SLF001
     except VerbError as exc:
         return exc.code
 
 
 def _check_catalog_consumer_envelopes(plugin: AgentMessagingPlugin) -> None:
     """A rejected caller reaches the verb result as the same code and message."""
-    anonymous = plugin.set_model_catalog_policy({}, {})
+    anonymous = plugin.set_model_cells_enabled({}, {})
     error = anonymous["error"]
     _check(
         anonymous["action_status"] == "failed" and error["code"] == "dispatch_authentication_required",

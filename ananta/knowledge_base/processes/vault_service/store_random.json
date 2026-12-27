@@ -12,7 +12,7 @@
   },
   "error_processor_customizations": {
     "action_context": "Generates byte_length cryptographically-random bytes via os.urandom, base64-encodes the result, and stores it under the supplied key via the same AES-256-GCM-at-rest path used for every other vault secret.",
-    "error_interpretation": "InvalidByteLength: byte_length must be at least 16 (128 bits of entropy). KeyExists: the secret already exists — use rotate() if you intend to replace it.",
-    "recovery_guidance": "For InvalidByteLength: raise byte_length to 16 or higher. For KeyExists: if the existing value is acceptable, skip; otherwise rotate."
+    "error_interpretation": "InvalidByteLength: byte_length must be at least 16 (128 bits of entropy). KeyExists: the secret already exists. Rename the old entry, store and verify the replacement, then delete the renamed entry.",
+    "recovery_guidance": "For InvalidByteLength: raise byte_length to 16 or higher. For KeyExists: keep an acceptable value. To replace it, rename the existing entry to an unused key in the same namespace, mint the replacement under the original key, verify that the consumer works, then delete the renamed entry. If replacement fails, delete any new entry and rename the previous entry back."
   }
 }

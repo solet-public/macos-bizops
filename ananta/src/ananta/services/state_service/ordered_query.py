@@ -28,7 +28,7 @@ provider, and the in-memory bootstrap storage all agree:
 * **AND-range comparison filters (Gap-A)** — alongside scalar equality,
   list ``= ANY``, and ``is_null``/``is_not_null``, a filter value may be
   ``{"op": "lt"|"lte"|"gt"|"gte", "value": X}`` for a half-open range
-  predicate. The SQL providers compile it in ``_build_filter_clauses``;
+  predicate. The SQL providers compile it in ``build_filter_clauses``;
   the in-memory matcher below mirrors it.
 * **Default ``is_deleted = 0``** — soft-deleted rows are excluded unless
   the caller opts in with ``include_deleted=True`` (avoids the
@@ -44,12 +44,13 @@ like (no created_at type mismatch across backends).
 
 from __future__ import annotations
 
+import json
 import operator
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 
 # Same cap discipline as ``_MAX_LIST_LIMIT`` in
 # ``ananta/llm/session_ledger`` / ``agent_messaging`` repositories.
@@ -59,6 +60,11 @@ _MAX_ORDERED_LIMIT = 100
 # convention. Rejecting anything else is the first injection defense
 # (the providers quote via ``sql.Identifier`` as defense in depth).
 _IDENTIFIER_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
+
+# Code points PostgreSQL ``jsonb`` cannot hold: U+0000 and every surrogate.
+# Lockstep with the postgres/rds providers' ``_JSONB_UNSTORABLE``.
+_JSONB_UNSTORABLE = re.compile("[\x00\ud800-\udfff]")
+_JSON_ARRAY_CONTAINS = "json_array_contains"
 
 _ASC = "asc"
 _DESC = "desc"
@@ -125,8 +131,7 @@ def _natural_key_value(value: object) -> Any:
 def _validate_identifier(name: object, *, role: str) -> str:
     if not isinstance(name, str) or not _IDENTIFIER_RE.match(name):
         raise OrderedQueryError(
-            f"query_ordered: {role} {name!r} is not a valid lowercase "
-            "snake_case identifier",
+            f"query_ordered: {role} {name!r} is not a valid lowercase snake_case identifier",
         )
     return name
 
@@ -134,29 +139,25 @@ def _validate_identifier(name: object, *, role: str) -> str:
 def _parse_order_by(raw: object) -> tuple[tuple[str, ...], str]:
     if not isinstance(raw, (list, tuple)) or len(raw) < 2:
         raise OrderedQueryError(
-            "query_ordered: order_by must be a composite of at least two "
-            "(column, direction) pairs (a single column is not tie-safe)",
+            "query_ordered: order_by must be a composite of at least two (column, direction) pairs (a single column is not tie-safe)",
         )
     columns: list[str] = []
     directions: set[str] = set()
     for pair in raw:
         if not isinstance(pair, (list, tuple)) or len(pair) != 2:
             raise OrderedQueryError(
-                f"query_ordered: order_by entry {pair!r} must be a "
-                "(column, direction) pair",
+                f"query_ordered: order_by entry {pair!r} must be a (column, direction) pair",
             )
         column, direction = pair
         columns.append(_validate_identifier(column, role="order_by column"))
         if direction not in _VALID_DIRECTIONS:
             raise OrderedQueryError(
-                f"query_ordered: order_by direction {direction!r} must be "
-                "'asc' or 'desc'",
+                f"query_ordered: order_by direction {direction!r} must be 'asc' or 'desc'",
             )
         directions.add(direction)
     if len(directions) != 1:
         raise OrderedQueryError(
-            "query_ordered: all order_by directions must match (the "
-            "row-value 'after' cursor compares a single direction)",
+            "query_ordered: all order_by directions must match (the row-value 'after' cursor compares a single direction)",
         )
     return tuple(columns), next(iter(directions))
 
@@ -173,10 +174,8 @@ def parse_ordered_query(data: dict[str, object]) -> OrderedQuerySpec:
     filters_raw = data.get("filters", {})
     if not isinstance(filters_raw, dict):
         raise OrderedQueryError("query_ordered: filters must be a dict")
-    filters: dict[str, object] = {
-        _validate_identifier(key, role="filter column"): value
-        for key, value in filters_raw.items()
-    }
+    filters: dict[str, object] = {_validate_identifier(key, role="filter column"): value for key, value in filters_raw.items()}
+    _validate_json_array_contains(filters)
 
     order_columns, direction = _parse_order_by(data.get("order_by"))
 
@@ -190,10 +189,7 @@ def parse_ordered_query(data: dict[str, object]) -> OrderedQuerySpec:
     unbounded = bool(data.get("unbounded", False))
     if limit_raw > _MAX_ORDERED_LIMIT and not unbounded:
         raise OrderedQueryError(
-            f"query_ordered: limit {limit_raw} exceeds the cap "
-            f"{_MAX_ORDERED_LIMIT}; pass unbounded=True to opt into a larger "
-            "page (silent truncation is refused — the caller must consent to "
-            "the larger scan).",
+            f"query_ordered: limit {limit_raw} exceeds the cap {_MAX_ORDERED_LIMIT}; pass unbounded=True to opt into a larger page (silent truncation is refused — the caller must consent to the larger scan).",
         )
     limit = max(1, limit_raw)
 
@@ -210,6 +206,43 @@ def parse_ordered_query(data: dict[str, object]) -> OrderedQuerySpec:
         after=after,
         include_deleted=include_deleted,
     )
+
+
+def _json_array_contains_value(spec: dict[Any, Any]) -> str:
+    """Return a ``json_array_contains`` lookup string, or raise.
+
+    Parity with the providers' ``_build_dict_op_clause``: the value must be a
+    non-empty ``str`` holding no U+0000 and no surrogate code point.
+    """
+    value = spec.get("value")
+    if not isinstance(value, str) or not value or _JSONB_UNSTORABLE.search(value):
+        raise OrderedQueryError(
+            f"query_ordered: filter op 'json_array_contains' requires a non-empty str 'value' with no U+0000 and no surrogate code point (got {value!r})",
+        )
+    return value
+
+
+def _validate_json_array_contains(filters: dict[str, object]) -> None:
+    """Refuse a malformed ``json_array_contains`` value before any row is read."""
+    for spec in filters.values():
+        if isinstance(spec, dict) and spec.get("op") == _JSON_ARRAY_CONTAINS:
+            _json_array_contains_value(cast(dict[Any, Any], spec))
+
+
+def _json_array_contains_matches(cell: object, value: str) -> bool:
+    """Mirror ``(cell)::jsonb @> '[value]'`` for one cell.
+
+    A ``str`` cell is parsed with ``json.loads``; invalid JSON (blank text
+    included) raises, as PostgreSQL's 22P02 does. It matches when the parsed
+    value is a list holding a ``str`` element equal to ``value``. A NULL cell, a
+    non-list value, a nested list and a non-string element do not match.
+    """
+    if cell is None:
+        return False
+    parsed: object = json.loads(cell) if isinstance(cell, str) else cell
+    if not isinstance(parsed, list):
+        return False
+    return any(isinstance(element, str) and element == value for element in cast(list[object], parsed))
 
 
 def _to_naive_utc(value: object) -> object:
@@ -237,8 +270,7 @@ def _parse_after(raw: object, *, arity: int) -> tuple[object, ...] | None:
         return None
     if not isinstance(raw, (list, tuple)) or len(raw) != arity:
         raise OrderedQueryError(
-            f"query_ordered: after cursor must be a {arity}-tuple matching "
-            "order_by arity",
+            f"query_ordered: after cursor must be a {arity}-tuple matching order_by arity",
         )
     return tuple(_to_naive_utc(value) for value in raw)
 
@@ -261,12 +293,13 @@ _COMPARISON_FUNCS: dict[str, Callable[[Any, Any], bool]] = {
 
 
 def _filter_matches(cell: object, spec: object) -> bool:
-    """Mirror the SQL ``_build_filter_clauses`` grammar for one column in memory.
+    """Mirror the SQL ``build_filter_clauses`` grammar for one column in memory.
 
     Keeps the in-memory bootstrap backend in agreement with the postgres/rds
     providers (the module invariant): scalar → equality; list/tuple →
     ``= ANY`` membership; ``{"op": "is_null"|"is_not_null"}`` → NULL test;
-    ``{"op": "lt"|"lte"|"gt"|"gte", "value": X}`` → AND-range compare (Gap-A).
+    ``{"op": "lt"|"lte"|"gt"|"gte", "value": X}`` → AND-range compare (Gap-A);
+    ``{"op": "json_array_contains", "value": S}`` → JSON array membership.
     A NULL cell on the left of a comparison is UNKNOWN → excluded (SQL
     three-valued logic). Comparison operands normalize via
     :func:`_natural_key_value` so numerics stay numeric (value order, not
@@ -288,11 +321,13 @@ def _filter_matches(cell: object, spec: object) -> bool:
             if cell is None:
                 return False
             return _COMPARISON_FUNCS[op](
-                _natural_key_value(cell), _natural_key_value(spec["value"]),
+                _natural_key_value(cell),
+                _natural_key_value(spec["value"]),
             )
+        if op == _JSON_ARRAY_CONTAINS:
+            return _json_array_contains_matches(cell, _json_array_contains_value(spec))
         raise OrderedQueryError(
-            f"query_ordered: unsupported filter op {op!r}; expected 'is_null', "
-            "'is_not_null', 'lt', 'lte', 'gt', or 'gte'",
+            f"query_ordered: unsupported filter op {op!r}; expected 'is_null', 'is_not_null', 'lt', 'lte', 'gt', 'gte', or 'json_array_contains'",
         )
     if isinstance(spec, (list, tuple)):
         return cell in spec
@@ -300,19 +335,17 @@ def _filter_matches(cell: object, spec: object) -> bool:
 
 
 def _matches_filters(
-    record: dict[str, object], filters: dict[str, object],
+    record: dict[str, object],
+    filters: dict[str, object],
 ) -> bool:
-    return all(
-        _filter_matches(record.get(key), value) for key, value in filters.items()
-    )
+    return all(_filter_matches(record.get(key), value) for key, value in filters.items())
 
 
 def _sort_key(
-    record: dict[str, object], order_columns: tuple[str, ...],
+    record: dict[str, object],
+    order_columns: tuple[str, ...],
 ) -> tuple[Any, ...]:
-    return tuple(
-        _natural_key_value(record.get(column)) for column in order_columns
-    )
+    return tuple(_natural_key_value(record.get(column)) for column in order_columns)
 
 
 def _after_keeps(
@@ -327,7 +360,8 @@ def _after_keeps(
 
 
 def apply_ordered_query_in_memory(
-    records: list[dict[str, object]], spec: OrderedQuerySpec,
+    records: list[dict[str, object]],
+    spec: OrderedQuerySpec,
 ) -> list[dict[str, object]]:
     """Apply an :class:`OrderedQuerySpec` to in-memory rows.
 
@@ -341,12 +375,7 @@ def apply_ordered_query_in_memory(
     """
     descending = spec.direction == _DESC
 
-    selected = [
-        record
-        for record in records
-        if _row_is_live(record, include_deleted=spec.include_deleted)
-        and _matches_filters(record, spec.filters)
-    ]
+    selected = [record for record in records if _row_is_live(record, include_deleted=spec.include_deleted) and _matches_filters(record, spec.filters)]
     selected.sort(
         key=lambda record: _sort_key(record, spec.order_columns),
         reverse=descending,
@@ -358,7 +387,10 @@ def apply_ordered_query_in_memory(
             record
             for record in selected
             if _after_keeps(
-                record, spec.order_columns, cursor, descending=descending,
+                record,
+                spec.order_columns,
+                cursor,
+                descending=descending,
             )
         ]
 

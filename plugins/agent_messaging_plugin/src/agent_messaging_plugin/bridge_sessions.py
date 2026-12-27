@@ -77,7 +77,7 @@ MANAGEMENT_ALLOWLIST: tuple[str, ...] = (
     "service_interface::vault_service::oauth_client_list",
     "plugin::agent_messaging_plugin::peer_send_by_name",
 )
-# Distinct identity from EMPTY_ALLOWLIST so PlatformSurface can recognise
+# Distinct identity from EMPTY_ALLOWLIST so BridgeAccess can recognise
 # "unrestricted" via ``policy is _UNRESTRICTED`` and skip the membership
 # check. The placeholder string never matches any real process_key.
 _UNRESTRICTED: tuple[str, ...] = ("__operator_equivalent_unrestricted__",)
@@ -86,7 +86,7 @@ _UNRESTRICTED: tuple[str, ...] = ("__operator_equivalent_unrestricted__",)
 def bridge_allows_process(bridge: BridgeSessionState, process_key: str) -> bool:
     """M5 §14.5 per-session allowlist: may ``bridge`` invoke ``process_key``?
 
-    The ONE statement of the policy, used by ``PlatformSurface`` for
+    The ONE statement of the policy, used by ``BridgeAccess`` for
     ``process/call`` and by the direct bridge routes that serve a process's read
     without the action queue (``peer/holds_role``, ``peer/inbox_for_session``),
     so a route can never be looser than the process it stands in for.
@@ -205,6 +205,13 @@ class BridgeSessionManager:
             parent_pid,
         )
         return bridge
+
+    def renew_session(self, bridge: BridgeSessionState, missing_session: str) -> str:
+        """Concurrent calls on the same stale bridge share one replacement."""
+        with self._registry_lock:
+            if bridge.session_id == missing_session:
+                bridge.session_id = self._session_id_factory("")
+            return bridge.session_id
 
     def open_bridge(
         self,

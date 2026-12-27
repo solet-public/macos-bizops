@@ -19,7 +19,7 @@ from .flow import (
     current_frontier_stage_ids,
     reconcile_stage_probe_activation,
 )
-from .inference_probe_policy import advisory_inference_probe_result
+from .inference_probe_policy import ADVISORY_ERROR_KIND, advisory_inference_probe_result
 from .models import CheckpointStatus, CommandResult, ExitCode, InstanceRecord, JsonValue
 from .operation_records import (
     attempt_record,
@@ -224,12 +224,18 @@ def _run_pending_operation(
             request=inventory_request,
         ),
     )
-    drift = _planned_action_drift(
-        operation,
-        inventory,
-        approved_actions.get(operation.operation_id, []),
-    )
-    if drift:
+    approved = approved_actions.get(operation.operation_id, [])
+    if approved and _nothing_left_to_run(inventory):
+        verified = _record_operation_result(
+            updated,
+            operation,
+            inventory,
+            phase="pre_probe",
+            attempt=attempt,
+            paths=paths,
+        )
+        return OperationOutcome(verified, None)
+    if _planned_action_drift(operation, inventory, approved):
         return _probe_drift_outcome(
             operation,
             updated,
@@ -237,11 +243,7 @@ def _run_pending_operation(
             refresh_preview,
         )
     stop = _pre_apply_stop(bundle, operation, probe, updated)
-    inventory_has_approved_pending_action = (
-        transaction.operation_statuses.get(operation.operation_id)
-        in {CheckpointStatus.PENDING, CheckpointStatus.AWAITING_USER}
-        and bool(inventory.planned_actions)
-    )
+    inventory_has_approved_pending_action = transaction.operation_statuses.get(operation.operation_id) in {CheckpointStatus.PENDING, CheckpointStatus.AWAITING_USER} and bool(inventory.planned_actions)
     if stop is not None or (
         not inventory_has_approved_pending_action
         and probe.checkpoint_status
@@ -271,11 +273,7 @@ def _invoke_operation_probe(
     purpose: str,
     attempt: int,
 ) -> OperationResult:
-    declared_probe_ids = (
-        operation.precondition_probe_ids
-        if purpose == "pre_apply"
-        else operation.postcondition_probe_ids
-    )
+    declared_probe_ids = operation.precondition_probe_ids if purpose == "pre_apply" else operation.postcondition_probe_ids
     if declared_probe_ids:
         result: OperationResult | None = None
         for probe_id in declared_probe_ids:
@@ -347,10 +345,7 @@ def reconcile_interrupted_operation_attempt(
     if probe.checkpoint_status is not CheckpointStatus.VERIFIED and probe.repair is None:
         probe = replace(
             probe,
-            repair=(
-                "Re-run the approved operation after resolving the declared "
-                "pre-apply probe result."
-            ),
+            repair=("Re-run the approved operation after resolving the declared pre-apply probe result."),
         )
     updated = transaction.with_operation_status(
         operation.operation_id,
@@ -377,15 +372,12 @@ def _require_reconcilable_operation_attempt(
 ) -> None:
     definition = bundle.operations.get(operation.operation_id)
     idempotency = None if definition is None else definition.get("idempotency")
-    if (
-        not _is_pinned_probe_then_apply_operation(
-            bundle,
-            operation,
-            transaction,
-            idempotency,
-        )
-        or not _is_retry_safe_pre_probe_mismatch(operation, mismatch)
-    ):
+    if not _is_pinned_probe_then_apply_operation(
+        bundle,
+        operation,
+        transaction,
+        idempotency,
+    ) or not _is_retry_safe_pre_probe_mismatch(operation, mismatch):
         raise mismatch
 
 
@@ -395,26 +387,31 @@ def _is_pinned_probe_then_apply_operation(
     transaction: Transaction,
     idempotency: JsonValue | None,
 ) -> bool:
-    return (
-        transaction.flow_contract_digest == bundle.contract_digest
-        and isinstance(idempotency, dict)
-        and idempotency.get("mode") == "probe_then_apply"
-        and bool(operation.precondition_probe_ids)
-    )
+    return transaction.flow_contract_digest == bundle.contract_digest and isinstance(idempotency, dict) and idempotency.get("mode") == "probe_then_apply" and bool(operation.precondition_probe_ids)
 
 
 def _is_retry_safe_pre_probe_mismatch(
     operation: PlannedOperation,
     mismatch: OperationAttemptMismatch,
 ) -> bool:
+    return mismatch.operation == operation.operation_id and is_retry_safe_pre_probe_mismatch(mismatch)
+
+
+def is_retry_safe_pre_probe_mismatch(mismatch: OperationAttemptMismatch) -> bool:
+    """The interrupted-apply shape: ``applying`` over a retry-safe pre-apply probe.
+
+    A probe that was ``blocked`` is one the operation itself remediates (the apply ran because of it), so it is
+    part of the same crash window as ``pending`` and ``awaiting_user`` (iss_bc6b6825).
+    """
+
     return (
-        mismatch.operation == operation.operation_id
-        and mismatch.current is CheckpointStatus.APPLYING
+        mismatch.current is CheckpointStatus.APPLYING
         and mismatch.latest.get("phase") == "pre_probe"
         and mismatch.latest.get("checkpoint_status")
         in {
             CheckpointStatus.PENDING.value,
             CheckpointStatus.AWAITING_USER.value,
+            CheckpointStatus.BLOCKED.value,
         }
         and mismatch.latest.get("retry_safe") is True
     )
@@ -444,15 +441,21 @@ def _record_operation_result(
     return updated
 
 
+def _nothing_left_to_run(inventory: OperationResult) -> bool:
+    """Whether the host reports the operation done, so no approved action will run.
+
+    An advisory pass is a probe that did not succeed, so it is not such a report.
+    """
+
+    return inventory.checkpoint_status is CheckpointStatus.VERIFIED and not inventory.planned_actions and inventory.error_kind != ADVISORY_ERROR_KIND
+
+
 def _planned_action_drift(
     operation: PlannedOperation,
     probe: OperationResult,
     approved: list[JsonValue],
 ) -> bool:
-    observed: list[JsonValue] = [
-        {"operation_id": operation.operation_id, **action.to_dict()}
-        for action in probe.planned_actions
-    ]
+    observed: list[JsonValue] = [{"operation_id": operation.operation_id, **action.to_dict()} for action in probe.planned_actions]
     return observed != approved
 
 
@@ -464,13 +467,8 @@ def _probe_drift_outcome(
 ) -> OperationOutcome:
     preview = refresh_preview()
     refreshed_fingerprint = preview.data.get("approval_fingerprint")
-    if (
-        transaction.approval_fingerprint is not None
-        and refreshed_fingerprint == transaction.approval_fingerprint
-    ):
-        raise StateConflictError(
-            "planned action drift regenerated the rejected approval fingerprint"
-        )
+    if transaction.approval_fingerprint is not None and refreshed_fingerprint == transaction.approval_fingerprint:
+        raise StateConflictError("planned action drift regenerated the rejected approval fingerprint")
     updated = transaction.with_operation_status(
         operation.operation_id,
         CheckpointStatus.AWAITING_USER,
@@ -489,10 +487,7 @@ def _pre_apply_stop(
     probe: OperationResult,
     transaction: Transaction,
 ) -> CommandResult | None:
-    if (
-        probe.checkpoint_status is CheckpointStatus.AWAITING_USER
-        and probe.planned_actions
-    ):
+    if probe.checkpoint_status is CheckpointStatus.AWAITING_USER and probe.planned_actions:
         return None
     incomplete = {
         CheckpointStatus.AWAITING_USER,
@@ -501,11 +496,7 @@ def _pre_apply_stop(
     }
     if probe.checkpoint_status not in incomplete:
         return None
-    if (
-        probe.checkpoint_status is CheckpointStatus.BLOCKED
-        and probe.operation_id in operation.precondition_probe_ids
-        and _probe_remediates_operation(bundle, probe.operation_id, operation.operation_id)
-    ):
+    if probe.checkpoint_status is CheckpointStatus.BLOCKED and probe.operation_id in operation.precondition_probe_ids and _probe_remediates_operation(bundle, probe.operation_id, operation.operation_id):
         return None
     return adapter_stop_result(operation.operation_id, probe.to_dict(), transaction)
 
@@ -521,12 +512,8 @@ def _probe_remediates_operation(
     if "remediation_operation_refs" not in definition:
         return False
     remediation_refs = definition["remediation_operation_refs"]
-    if not isinstance(remediation_refs, list) or not all(
-        isinstance(item, str) for item in remediation_refs
-    ):
-        raise StateConflictError(
-            f"declared precondition probe {probe_id!r} has invalid remediation references"
-        )
+    if not isinstance(remediation_refs, list) or not all(isinstance(item, str) for item in remediation_refs):
+        raise StateConflictError(f"declared precondition probe {probe_id!r} has invalid remediation references")
     return operation_id in remediation_refs
 
 
@@ -555,9 +542,7 @@ def _apply_operation(
     )
     target = Path(applying.target)
     before = tracked_edit_digests(target, applying.seed.tree_hash)
-    result = normalize_apply_result(
-        invoke_adapter(registry, runner=operation.runner, request=request)
-    )
+    result = normalize_apply_result(invoke_adapter(registry, runner=operation.runner, request=request))
     if result.checkpoint_status is CheckpointStatus.APPLIED:
         # iss_9cd4359a: the doctor accepts exactly the tracked bytes an approved apply left behind.
         record_applied_edits(
@@ -577,10 +562,7 @@ def _apply_operation(
         attempt=attempt,
         paths=paths,
     )
-    if (
-        operation.operation_id == "install_python_runtime"
-        and result.checkpoint_status is CheckpointStatus.APPLIED
-    ):
+    if operation.operation_id == "install_python_runtime" and result.checkpoint_status is CheckpointStatus.APPLIED:
         registry.refresh_base_python()
     if result.checkpoint_status is not CheckpointStatus.APPLIED:
         return OperationOutcome(
@@ -638,11 +620,7 @@ def _finish_operation_stages(
     refresh_preview: Callable[[], CommandResult],
     stage_ids: tuple[str, ...] | None = None,
 ) -> OperationOutcome:
-    selected_stage_ids = (
-        stage_ids
-        if stage_ids is not None
-        else tuple(dict.fromkeys(item.stage_id for item in plan.operations))
-    )
+    selected_stage_ids = stage_ids if stage_ids is not None else tuple(dict.fromkeys(item.stage_id for item in plan.operations))
     updated, _observations, failures = run_stage_boundaries(
         bundle=bundle,
         transaction=transaction,
@@ -671,9 +649,7 @@ def _stage_limited_result(
 
     stage_status = transaction.stages.get(stage_id)
     if stage_status not in {CheckpointStatus.VERIFIED, CheckpointStatus.NOT_APPLICABLE}:
-        raise StateConflictError(
-            f"stage-limited execution ended without a completed stage: {stage_id!r}"
-        )
+        raise StateConflictError(f"stage-limited execution ended without a completed stage: {stage_id!r}")
     updated = transaction.with_result_kind("stage_resume_completed")
     write_transaction(paths.transaction_path(updated.name), updated)
     return CommandResult(
@@ -822,15 +798,10 @@ def stage_remediation_preview(
         CommandResult(
             kind=preview.kind,
             status="awaiting_user",
-            message=(
-                f"Setup requires remediation for stage boundary {failure.identity}."
-            ),
+            message=(f"Setup requires remediation for stage boundary {failure.identity}."),
             exit_code=ExitCode.HUMAN_ACTION,
             error_kind="stage_boundary_remediation_required",
-            repair=(
-                "Review the newly rendered remediation preview and rerun with its "
-                "approval fingerprint."
-            ),
+            repair=("Review the newly rendered remediation preview and rerun with its approval fingerprint."),
             data=preview.data,
         ),
     )
@@ -846,27 +817,17 @@ def _complete_create(
 ) -> CommandResult:
     updated, checks = run_completion_probes(bundle, transaction, registry, paths)
     verified = updated.status.value == "verified"
-    updated = updated.with_result_kind(
-        "created" if verified else "created_needs_attention"
-    )
+    updated = updated.with_result_kind("created" if verified else "created_needs_attention")
     write_transaction(paths.transaction_path(updated.name), updated)
     if verified:
         ensure_registry(instance_registry, updated)
     return CommandResult(
         kind="create",
         status=updated.status.value,
-        message=(
-            "Installation and every required completion probe verified."
-            if verified
-            else "Manager-owned setup operations completed, but required completion remains unresolved."
-        ),
+        message=("Installation and every required completion probe verified." if verified else "Manager-owned setup operations completed, but required completion remains unresolved."),
         exit_code=ExitCode.OK if verified else ExitCode.HUMAN_ACTION,
         error_kind=None if verified else "created_needs_attention",
-        repair=(
-            None
-            if verified
-            else "Repair the listed completion checks and resume."
-        ),
+        repair=(None if verified else "Repair the listed completion checks and resume."),
         data={"transaction": updated.to_dict(), "completion_checks": checks},
     )
 
@@ -889,9 +850,7 @@ def ensure_registry(registry: InstanceRegistry, transaction: Transaction) -> Non
         lifecycle_state="verified",
         input_fingerprint=transaction.input_fingerprint,
         expected_router_name=transaction.name,
-        expected_router_socket=str(
-            Path.home() / ".ananta/runtime" / f"{transaction.name}.router.sock"
-        ),
+        expected_router_socket=str(Path.home() / ".ananta/runtime" / f"{transaction.name}.router.sock"),
         expected_router_port_range="8800-8999",
     )
     registry.add(record)
@@ -909,10 +868,7 @@ def adapter_stop_result(
         message=f"Setup stopped at operation {operation_id!r}.",
         exit_code=ExitCode.FAILED if status == "failed" else ExitCode.HUMAN_ACTION,
         error_kind=str(adapter_result.get("error_kind") or "adapter_incomplete"),
-        repair=str(
-            adapter_result.get("repair")
-            or "Repair the target-local adapter result and resume."
-        ),
+        repair=str(adapter_result.get("repair") or "Repair the target-local adapter result and resume."),
         data={
             "operation_id": operation_id,
             "adapter_result": adapter_result,
@@ -939,10 +895,7 @@ def approval_stale_preview(preview: CommandResult) -> CommandResult:
     return CommandResult(
         kind=preview.kind,
         status="awaiting_user",
-        message=(
-            "Approval is stale: the fingerprint preimage now includes permission "
-            "preflight semantic content."
-        ),
+        message=("Approval is stale: the fingerprint preimage now includes permission preflight semantic content."),
         exit_code=ExitCode.HUMAN_ACTION,
         error_kind="approval_stale",
         repair="Run a fresh dry-run, review permission preflight, and re-approve.",

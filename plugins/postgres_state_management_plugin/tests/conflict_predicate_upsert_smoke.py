@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Live-Postgres behavioral smoke for the #3 conflict-predicate upsert.
 
-Pins ``provider.upsert_conditional`` + ``_build_conflict_predicate`` +
-``_build_upsert_sql(on_conflict_do_nothing=True)`` — the
+Pins ``provider.upsert_conditional`` + ``build_conflict_predicate`` +
+``StatementBuilder.build_upsert_sql(on_conflict_do_nothing=True)`` — the
 ``upsert_state(on_conflict="do_nothing", conflict_predicate=[...])`` path
 (capability-primitive UNIT B, 2026-06-20). The target is the ledger's
 two-phase canonical dispatch: ``INSERT ... ON CONFLICT (vendor,
@@ -26,7 +26,7 @@ load-bearing.
 
 Coverage model (surfaced, not silent): the postgres provider gets full live
 coverage; the RDS provider's predicate compiler is proved byte-identical via
-``_build_conflict_predicate`` rendering (staticmethod). Live RDS *behavioral*
+``build_conflict_predicate`` rendering. Live RDS *behavioral*
 coverage (RDS provider/txn against LOCAL Postgres, no cloud IAM required) +
 malformed-predicate facade negatives live in
 ``consolidated_fix_regression_smoke.py``.
@@ -53,7 +53,8 @@ from typing import Any, LiteralString, cast
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(_REPO_ROOT / "ananta" / "src"))
 sys.path.insert(
-    0, str(_REPO_ROOT / "plugins" / "postgres_state_management_plugin" / "src"),
+    0,
+    str(_REPO_ROOT / "plugins" / "postgres_state_management_plugin" / "src"),
 )
 sys.path.insert(
     0,
@@ -67,9 +68,8 @@ from postgres_state_management_plugin.postgres_backend.config import (  # noqa: 
 from postgres_state_management_plugin.postgres_backend.provider import (  # noqa: E402
     PostgresProvider,
 )
-from rds_postgres_state_management_plugin.postgres_backend.provider import (  # noqa: E402
-    PostgresProvider as RdsProvider,
-)
+from postgres_state_management_plugin.postgres_backend.statement_filters import build_conflict_predicate as pg_build_conflict_predicate  # noqa: E402
+from rds_postgres_state_management_plugin.postgres_backend.statement_filters import build_conflict_predicate as rds_build_conflict_predicate  # noqa: E402
 
 _passed = 0
 _failed: list[str] = []
@@ -85,13 +85,7 @@ def _check(condition: object, label: str) -> None:
         print(f"  FAIL  {label}")
 
 
-_PROFILE_PG_CONFIG = (
-    _REPO_ROOT
-    / "profile"
-    / "config"
-    / "plugins"
-    / "postgres_state_management_plugin.json"
-)
+_PROFILE_PG_CONFIG = _REPO_ROOT / "profile" / "config" / "plugins" / "postgres_state_management_plugin.json"
 
 # Mirror the ledger session shape; namespace/table chosen so build_table_name
 # yields the real physical name `session_ledger__session`.
@@ -124,22 +118,13 @@ def _create_ledger_like_table(provider: PostgresProvider, schema_name: str) -> N
         cur.execute(
             cast(
                 LiteralString,
-                f'CREATE TABLE "{schema_name}"."{_PHYSICAL}" ('
-                "id text PRIMARY KEY, "
-                "vendor text NOT NULL, "
-                "external_session_id text NOT NULL, "
-                "canonical_external_session_id text, "
-                "is_deleted integer NOT NULL DEFAULT 0"
-                ")",
+                f'CREATE TABLE "{schema_name}"."{_PHYSICAL}" (id text PRIMARY KEY, vendor text NOT NULL, external_session_id text NOT NULL, canonical_external_session_id text, is_deleted integer NOT NULL DEFAULT 0)',
             )
         )
         cur.execute(
             cast(
                 LiteralString,
-                f'CREATE UNIQUE INDEX "{idx_name}" ON '
-                f'"{schema_name}"."{_PHYSICAL}" (vendor, external_session_id) '
-                "WHERE ((canonical_external_session_id IS NULL) "
-                "AND (is_deleted = 0))",
+                f'CREATE UNIQUE INDEX "{idx_name}" ON "{schema_name}"."{_PHYSICAL}" (vendor, external_session_id) WHERE ((canonical_external_session_id IS NULL) AND (is_deleted = 0))',
             )
         )
 
@@ -150,11 +135,7 @@ def _create_plain_unique_table(provider: PostgresProvider, schema_name: str) -> 
         cur.execute(
             cast(
                 LiteralString,
-                f'CREATE TABLE "{schema_name}"."{_PLAIN_PHYSICAL}" ('
-                "id text PRIMARY KEY, "
-                "k text NOT NULL UNIQUE, "
-                "v text"
-                ")",
+                f'CREATE TABLE "{schema_name}"."{_PLAIN_PHYSICAL}" (id text PRIMARY KEY, k text NOT NULL UNIQUE, v text)',
             )
         )
 
@@ -175,8 +156,7 @@ def case_first_insert_returns_inserted(provider: PostgresProvider) -> None:
     )
     _check(
         inserted is True and row_id == "s1",
-        f"first insert -> (inserted=True, id='s1') (got {inserted!r}, {row_id!r}); "
-        "ON CONFLICT inference matched the real partial-unique index",
+        f"first insert -> (inserted=True, id='s1') (got {inserted!r}, {row_id!r}); ON CONFLICT inference matched the real partial-unique index",
     )
 
 
@@ -196,8 +176,7 @@ def case_conflicting_insert_skipped(provider: PostgresProvider) -> None:
     )
     _check(
         inserted is False and row_id is None,
-        f"conflicting insert -> (inserted=False, id=None) (got {inserted!r}, "
-        f"{row_id!r}); DO NOTHING skipped the duplicate",
+        f"conflicting insert -> (inserted=False, id=None) (got {inserted!r}, {row_id!r}); DO NOTHING skipped the duplicate",
     )
 
 
@@ -217,8 +196,7 @@ def case_non_conflicting_insert(provider: PostgresProvider) -> None:
     )
     _check(
         inserted is True and row_id == "s2",
-        f"distinct external_session_id -> (inserted=True, id='s2') "
-        f"(got {inserted!r}, {row_id!r})",
+        f"distinct external_session_id -> (inserted=True, id='s2') (got {inserted!r}, {row_id!r})",
     )
 
 
@@ -289,26 +267,21 @@ def case_no_predicate_do_nothing(provider: PostgresProvider) -> None:
     )
 
 
-_EXPECTED_PREDICATE_SQL = (
-    '"canonical_external_session_id" IS NULL AND "is_deleted" = 0'
-)
+_EXPECTED_PREDICATE_SQL = '"canonical_external_session_id" IS NULL AND "is_deleted" = 0'
 
 
 def case_predicate_sql_uses_literal(provider: PostgresProvider) -> None:
     """The compiled predicate is constant-folded (literal 0, not a placeholder)."""
     with provider.get_connection() as conn:
-        rendered = PostgresProvider._build_conflict_predicate(
-            _LEDGER_PREDICATE
-        ).as_string(conn)
+        rendered = pg_build_conflict_predicate(_LEDGER_PREDICATE).as_string(conn)
     _check(
         rendered == _EXPECTED_PREDICATE_SQL,
-        f"predicate compiles to literal form {_EXPECTED_PREDICATE_SQL!r} "
-        f"(got {rendered!r})",
+        f"predicate compiles to literal form {_EXPECTED_PREDICATE_SQL!r} (got {rendered!r})",
     )
 
 
 def case_rds_predicate_parity(provider: PostgresProvider) -> None:
-    """RDS ``_build_conflict_predicate`` is byte-identical to postgres."""
+    """RDS ``build_conflict_predicate`` is byte-identical to postgres."""
     cases: tuple[list[dict[str, Any]], ...] = (
         _LEDGER_PREDICATE,
         [{"column": "x", "op": "is_not_null"}],
@@ -316,8 +289,8 @@ def case_rds_predicate_parity(provider: PostgresProvider) -> None:
     )
     with provider.get_connection() as conn:
         for predicate in cases:
-            pg = PostgresProvider._build_conflict_predicate(predicate).as_string(conn)
-            rds = RdsProvider._build_conflict_predicate(predicate).as_string(conn)
+            pg = pg_build_conflict_predicate(predicate).as_string(conn)
+            rds = rds_build_conflict_predicate(predicate).as_string(conn)
             _check(
                 pg == rds,
                 f"RDS predicate parity for {predicate!r}: {pg!r} == {rds!r}",
@@ -326,16 +299,13 @@ def case_rds_predicate_parity(provider: PostgresProvider) -> None:
 
 def _drop_schema(provider: PostgresProvider, schema_name: str) -> None:
     with provider.get_transactional_connection() as conn, conn.cursor() as cur:
-        cur.execute(
-            cast(LiteralString, f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
-        )
+        cur.execute(cast(LiteralString, f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE'))
 
 
 def main() -> int:
     if os.environ.get("CONFLICT_PREDICATE_SMOKE") != "1":
         print(
-            "  SKIP  CONFLICT_PREDICATE_SMOKE != 1; "
-            "this smoke creates and drops a sandbox schema in the live DB.",
+            "  SKIP  CONFLICT_PREDICATE_SMOKE != 1; this smoke creates and drops a sandbox schema in the live DB.",
         )
         return 0
     schema_name = f"example_test_conflict_predicate_{secrets.token_hex(4)}"

@@ -13,7 +13,7 @@ insurance — R2).
 
 F1 (existential): ``peer/register`` is INFRA, not model activity — the forwarder
 auto-invokes it on every attach AND every reconnect with NO model turn
-(``forwarder.open_bridge`` / ``_reconnect`` → ``_register_identity``). Had it
+(``Forwarder.open_bridge`` / ``BridgeConnection.reconnect`` → ``BridgeIdentity.register_identity``). Had it
 stamped, every deploy-flap reconnect would auto-consume every owed row, silently
 killing the insurance for exactly the reconnect-strand class. The accepted cost:
 a genuinely model-initiated ``/rename`` (which calls peer_register) does not

@@ -1,11 +1,10 @@
 """
 Validation Coordination Service
 
-Responsibility: Handle plugin and service validation operations for ActionManager
-Dependencies: ValidationService, Core error handling
+Responsibility: Handle plugin and service validation operations
+Dependencies: Core error handling
 Complexity: Low-Medium - focused validation coordination
 
-Extracted from ActionManager god class during Phase 4 decomposition
 """
 
 import logging
@@ -29,21 +28,15 @@ ServiceFunction = Callable[[dict[str, object]], object]
 class ValidationServiceProtocol(Protocol):
     """Protocol for validation service dependency."""
 
-    def validate_plugin_execution_prerequisites(
-        self, plugin: PluginInterface, action_name: str
-    ) -> None:
+    def validate_plugin_execution_prerequisites(self, plugin: PluginInterface, action_name: str) -> None:
         """Validate plugin execution prerequisites."""
         ...
 
-    def validate_and_get_plugin_function(
-        self, plugin: PluginInterface, function_name: str, action_name: str
-    ) -> object:
+    def validate_and_get_plugin_function(self, plugin: PluginInterface, function_name: str, action_name: str) -> object:
         """Validate plugin has required function and return it."""
         ...
 
-    def validate_service_function(
-        self, service: object, function_name: str, action_name: str
-    ) -> object:
+    def validate_service_function(self, service: object, function_name: str, action_name: str) -> object:
         """Validate service has required function and return it."""
         ...
 
@@ -52,8 +45,6 @@ class ValidationCoordinator:
     """
     Service for coordinating plugin and service validation operations.
 
-    ARCHITECTURAL ROLE: Supporting service that extracts validation coordination logic
-    from ActionManager to create cleaner separation of concerns.
 
     This service handles:
     - Plugin execution prerequisite validation
@@ -66,9 +57,7 @@ class ValidationCoordinator:
         """Initialize ValidationCoordinator with validation service dependency."""
         self.validation_service = validation_service
 
-    def validate_plugin_execution_prerequisites(
-        self, plugin: PluginInterface, action_name: str
-    ) -> None:
+    def validate_plugin_execution_prerequisites(self, plugin: PluginInterface, action_name: str) -> None:
         """Validate that plugin execution prerequisites are met.
 
         Args:
@@ -86,9 +75,7 @@ class ValidationCoordinator:
                 details={"action": action_name},
             )
 
-    def validate_and_get_plugin_function(
-        self, plugin: PluginInterface, function_name: str, action_name: str
-    ) -> PluginFunction:
+    def validate_and_get_plugin_function(self, plugin: PluginInterface, function_name: str, action_name: str) -> PluginFunction:
         """Validate plugin function exists and is callable.
 
         Args:
@@ -108,9 +95,7 @@ class ValidationCoordinator:
 
         # Validate function exists
         if not hasattr(plugin, function_name):
-            logger.error(
-                f"Plugin '{plugin.__class__.__name__}' missing required function '{function_name}' for action '{action_name}'"
-            )
+            logger.error(f"Plugin '{plugin.__class__.__name__}' missing required function '{function_name}' for action '{action_name}'")
             raise PluginError(
                 message=f"Plugin missing required function: {function_name}",
                 error_code=ErrorCode.PLUGIN_MISSING_METHOD,
@@ -124,9 +109,7 @@ class ValidationCoordinator:
         # Validate function is callable
         function = getattr(plugin, function_name)
         if not callable(function):
-            logger.error(
-                f"Plugin '{plugin.__class__.__name__}' function '{function_name}' is not callable for action '{action_name}'"
-            )
+            logger.error(f"Plugin '{plugin.__class__.__name__}' function '{function_name}' is not callable for action '{action_name}'")
             raise PluginError(
                 message=f"Plugin function is not callable: {function_name}",
                 error_code=ErrorCode.PLUGIN_MISSING_METHOD,
@@ -167,16 +150,12 @@ class ValidationCoordinator:
         Raises:
             FrameworkError: If result validation fails
         """
-        logger.debug(
-            f"ACTION_MANAGER_DEBUG: Calling plugin function with action_object: {action_object}"
-        )
+        logger.debug(f"ACTION_MANAGER_DEBUG: Calling plugin function with action_object: {action_object}")
         result = plugin_function(action_object, state, app_home, plugin_config)
 
         # Type narrow result to dict before validation
         if not isinstance(result, dict):
-            logger.error(
-                f"Plugin returned non-dict result for action '{action_name}': {type(result).__name__}"
-            )
+            logger.error(f"Plugin returned non-dict result for action '{action_name}': {type(result).__name__}")
             raise FrameworkError(
                 message=f"Plugin returned non-dict result: {type(result).__name__}",
                 error_code=ErrorCode.ACTION_INVALID_RESPONSE_FORMAT,
@@ -186,9 +165,7 @@ class ValidationCoordinator:
         # Validate result format
         validation_error = validate_action_response(result)
         if validation_error:
-            logger.error(
-                f"Plugin returned invalid response format for action '{action_name}': {validation_error}"
-            )
+            logger.error(f"Plugin returned invalid response format for action '{action_name}': {validation_error}")
             raise FrameworkError(
                 message="Plugin returned invalid response format",
                 error_code=ErrorCode.ACTION_INVALID_RESPONSE_FORMAT,
@@ -201,9 +178,7 @@ class ValidationCoordinator:
 
         return result
 
-    def validate_service_function(
-        self, service: object, function_name: str, action_name: str
-    ) -> ServiceFunction:
+    def validate_service_function(self, service: object, function_name: str, action_name: str) -> ServiceFunction:
         """Validate that service has the required function and it's callable.
 
         Args:
@@ -219,9 +194,7 @@ class ValidationCoordinator:
         """
         # Validate function exists
         if not hasattr(service, function_name):
-            logger.error(
-                f"Service '{service.__class__.__name__}' missing required function '{function_name}' for action '{action_name}'"
-            )
+            logger.error(f"Service '{service.__class__.__name__}' missing required function '{function_name}' for action '{action_name}'")
             raise FrameworkError(
                 message=f"Service missing required function: {function_name}",
                 error_code=ErrorCode.PLUGIN_MISSING_METHOD,
@@ -235,9 +208,7 @@ class ValidationCoordinator:
         # Validate function is callable
         function = getattr(service, function_name)
         if not callable(function):
-            logger.error(
-                f"Service '{service.__class__.__name__}' function '{function_name}' is not callable for action '{action_name}'"
-            )
+            logger.error(f"Service '{service.__class__.__name__}' function '{function_name}' is not callable for action '{action_name}'")
             raise FrameworkError(
                 message=f"Service function is not callable: {function_name}",
                 error_code=ErrorCode.PLUGIN_MISSING_METHOD,

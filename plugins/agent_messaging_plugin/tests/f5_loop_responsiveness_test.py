@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import importlib
-import inspect
 import json
 import logging
 import os
@@ -16,7 +15,6 @@ import unittest
 from collections.abc import Awaitable, Callable
 from contextlib import ExitStack, nullcontext
 from contextvars import ContextVar
-from functools import partial
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
@@ -24,14 +22,12 @@ from unittest.mock import AsyncMock, Mock, patch
 
 ROOT = Path(__file__).resolve().parents[3]
 CLASSES = {
-    "actr_memory_plugin": "ACTRMemoryPlugin",
     "agent_messaging_plugin": "AgentMessagingPlugin",
     "claude_code_cloud_session_source_plugin": "ClaudeCodeCloudSessionSourcePlugin",
     "codex_cloud_session_source_plugin": "CodexCloudSessionSourcePlugin",
     "comfyui_image_generation_plugin": "ComfyUIImageGenerationPlugin",
     "coreai_embeddings_plugin": "CoreAIEmbeddingsPlugin",
     "cosyvoice2_tts_plugin": "CosyVoice2TTSPlugin",
-    "default_inference_plugin": "Plugin",
     "default_scheduling_plugin": "SchedulingPlugin",
     "discord_plugin": "DiscordPlugin",
     "g_suite_plugin": "GSuitePlugin",
@@ -41,12 +37,16 @@ CLASSES = {
     "rds_pgvector_service_plugin": "RDSPGVectorServicePlugin",
     "rds_postgres_state_management_plugin": "RdsPostgresStateManagementPlugin",
     "seed_factory_plugin": "SeedFactoryPlugin",
-    "session_bridge_plugin": "SessionBridgePlugin",
     "signal_plugin": "SignalPlugin",
 }
 for _name in CLASSES:
     sys.path.insert(0, str(ROOT / "plugins" / _name / "src"))
 sys.path.insert(0, str(ROOT / "ananta" / "src"))
+
+
+def load_executor(name: str) -> ModuleType:
+    suffix = ".plugin_startup" if name == "agent_messaging_plugin" else ".plugin"
+    return importlib.import_module(name + suffix)
 
 
 def load(name: str) -> tuple[ModuleType, Any]:
@@ -62,6 +62,8 @@ def load(name: str) -> tuple[ModuleType, Any]:
         _service_started_at=None,
         _service_error=None,
     )
+    if name == "agent_messaging_plugin":
+        plugin._start_state = load_executor(name).StartState()
     plugin.is_active_interface_provider = Mock(return_value=False)
     plugin.set_ready = Mock()
     return module, plugin
@@ -103,13 +105,13 @@ class JoiningThread:
         self.alive = False
 
 
-LIFECYCLE_NAMES = tuple(name for name in CLASSES if name not in {"actr_memory_plugin", "default_inference_plugin"})
+LIFECYCLE_NAMES = tuple(CLASSES)
 
 
 def configure_agent(plugin: Any, backend: SlowBackend, stack: ExitStack) -> None:
+    plugin.orchestrator_ref = SimpleNamespace(plugin_manager=SimpleNamespace(get_all_plugin_names=lambda: []))
     plugin._launch_jobs = SimpleNamespace(start=backend, stop=Mock())
-    plugin._start_choreography_worker = Mock()
-    plugin._stop_choreography_worker = Mock()
+    plugin._choreography = SimpleNamespace(_start_choreography_worker=Mock(), _stop_choreography_worker=Mock())
     hosts = importlib.import_module(plugin.name + ".session_hosts")
     stack.enter_context(patch.object(hosts, "shutdown_all_drivers", backend))
 
@@ -166,11 +168,6 @@ def configure_seed(plugin: Any, backend: SlowBackend, stack: ExitStack) -> None:
     backend.value = True
 
 
-def configure_session_bridge(plugin: Any, backend: SlowBackend, stack: ExitStack) -> None:
-    plugin._drain_lock = threading.Lock()
-    plugin._drain_executor = None
-
-
 CONFIGURERS: dict[str, Callable[[Any, SlowBackend, ExitStack], None]] = {
     "agent_messaging_plugin": configure_agent,
     "claude_code_cloud_session_source_plugin": configure_cloud,
@@ -183,7 +180,6 @@ CONFIGURERS: dict[str, Callable[[Any, SlowBackend, ExitStack], None]] = {
     "pgvector_service_plugin": configure_vector,
     "rds_pgvector_service_plugin": configure_vector,
     "seed_factory_plugin": configure_seed,
-    "session_bridge_plugin": configure_session_bridge,
 }
 IMMEDIATE_STARTS = {"discord_plugin", "signal_plugin"}
 JOINING_PLUGINS = {
@@ -191,7 +187,6 @@ JOINING_PLUGINS = {
     "cosyvoice2_tts_plugin",
     "g_suite_plugin",
     "marketo_plugin",
-    "session_bridge_plugin",
     "signal_plugin",
 }
 ENVELOPED_FAILURES = {
@@ -217,7 +212,6 @@ ENVELOPED_FAILURES.update(
             "g_suite_plugin",
             "marketo_plugin",
             "seed_factory_plugin",
-            "session_bridge_plugin",
             "signal_plugin",
         }
         for method in ("start_services", "stop_services")
@@ -263,7 +257,6 @@ def lifecycle_case(
         "comfyui_image_generation_plugin",
         "g_suite_plugin",
         "marketo_plugin",
-        "session_bridge_plugin",
     }:
         stack.enter_context(patch.object(module, "threading", SimpleNamespace(Thread=Mock(return_value=plugin._worker_thread))))
     return plugin
@@ -296,48 +289,6 @@ class LoopResponsivenessTest(unittest.IsolatedAsyncioTestCase):
         print(f"TICKER max_gap={maximum:.6f}s", flush=True)
         self.assertLess(maximum, 0.1, "slow backend blocked its caller's event loop")
         return value, error
-
-    async def test_memory_facades(self) -> None:
-        module, plugin = load("actr_memory_plugin")
-        cls = getattr(module, CLASSES["actr_memory_plugin"])
-        methods = [name for name in vars(cls) if name.endswith("_async")]
-        # The vector population action adds populate_memory_vectors_async to the facade.
-        self.assertEqual(len(methods), 32)
-        for method in methods:
-            arguments = {
-                key: {"ids": ["memory-1"], "compacted_event_count": 2, "params": {"parameters": {}}, "state": {"session_id": "session", "flow_id": "flow"}}.get(key, f"argument-{key}") for key, parameter in inspect.signature(getattr(plugin, method)).parameters.items() if parameter.default is inspect.Parameter.empty
-            }
-            for failure in (False, True):
-                with self.subTest(method=method, failure=failure):
-                    token = {"action_status": "completed", "data": {"method": method}, "error": None}
-                    backend = SlowBackend(failure, token)
-                    setattr(plugin, method.removesuffix("_async"), backend)
-                    value, error = await self.measure(partial(getattr(plugin, method), **arguments))
-                    self.assertEqual(len(backend.calls), 1)
-                    self.assertNotEqual(backend.thread_ids, [threading.get_ident()])
-                    if failure:
-                        self.assertIsInstance(error, OSError)
-                    else:
-                        self.assertIs(value, token)
-                        self.assertIsNone(error)
-                    for key, argument in arguments.items():
-                        self.assertEqual(backend.calls[0][1][key], argument)
-
-    async def test_inference_facade(self) -> None:
-        _, plugin = load("default_inference_plugin")
-        for failure in (False, True):
-            with self.subTest(failure=failure):
-                token = {"action_status": "completed", "data": {"response": "answer"}, "error": None}
-                backend = SlowBackend(failure, token)
-                plugin._process_inference_request = backend
-                params, state = {"prompt": "question"}, {"session_id": "session"}
-                value, error = await self.measure(partial(plugin.execute_async, params, state))
-                self.assertEqual(backend.calls, [((params, state), {})])
-                if failure:
-                    self.assertIsInstance(error, OSError)
-                else:
-                    self.assertIs(value, token)
-                    self.assertIsNone(error)
 
     async def test_lifecycle_entries(self) -> None:
         for name in LIFECYCLE_NAMES:
@@ -382,11 +333,30 @@ class LoopResponsivenessTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(result["action_status"], "completed")
                     self.assertEqual(plugin._services_started, method == "start_services")
 
+    async def test_agent_messaging_service_status(self) -> None:
+        module = importlib.import_module("agent_messaging_plugin.plugin")
+        assert Path(str(module.__file__)).resolve().is_relative_to(ROOT)
+        plugin = module.AgentMessagingPlugin()
+        with ExitStack() as stack:
+            backend = SlowBackend(False)
+            backend.delay = 0.001
+            configure_agent(plugin, backend, stack)
+            result = await plugin.start_services()
+            try:
+                self.assertEqual(result["action_status"], "completed")
+                self.assertIs(plugin.is_running(), True)
+                self.assertIsNotNone(plugin.get_service_status()["started_at"])
+            finally:
+                stopped = await plugin.stop_services()
+            self.assertEqual(stopped["action_status"], "completed")
+            self.assertIs(plugin.is_running(), False)
+            self.assertIsNone(plugin.get_service_status()["started_at"])
+
     async def test_context_order_and_cancelled_owner(self) -> None:
         identity: ContextVar[str] = ContextVar("f5_test_identity", default="missing")
         for name in CLASSES:
             with self.subTest(plugin=name):
-                module, _ = load(name)
+                module = load_executor(name)
                 started, release = threading.Event(), threading.Event()
                 seen: list[str] = []
 
@@ -414,28 +384,6 @@ class LoopResponsivenessTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(seen, ["request-owner", "next-owner"])
                 finally:
                     release.set()
-
-    async def test_cancelled_backend_failure_is_logged(self) -> None:
-        module, _ = load("actr_memory_plugin")
-        started, release = threading.Event(), threading.Event()
-
-        def fail() -> None:
-            started.set()
-            release.wait(2)
-            raise OSError("cancelled owner backend failed")
-
-        owner = asyncio.create_task(module._run_f5_blocking(fail))
-        try:
-            await self.wait_for_event(started)
-            owner.cancel()
-            with self.assertRaises(asyncio.CancelledError):
-                await owner
-            with self.assertLogs(module.__name__, level="ERROR") as logs:
-                release.set()
-                await module._run_f5_blocking(lambda: None)
-            self.assertTrue(any("cancelled owner backend failed" in line for line in logs.output))
-        finally:
-            release.set()
 
     async def wait_for_event(self, event: threading.Event) -> None:
         for _ in range(1000):
@@ -512,7 +460,7 @@ class LoopResponsivenessTest(unittest.IsolatedAsyncioTestCase):
         future = jobs._executor.submit(release.wait)
         jobs._active_owner = {"operation_id": "outstanding-owner"}
         plugin._launch_jobs = jobs
-        plugin._stop_choreography_worker = Mock()
+        plugin._choreography = SimpleNamespace(_stop_choreography_worker=Mock())
         hosts = importlib.import_module("agent_messaging_plugin.session_hosts")
         try:
             with patch.object(hosts, "shutdown_all_drivers"):

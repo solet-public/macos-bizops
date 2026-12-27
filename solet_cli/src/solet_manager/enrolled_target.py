@@ -2,17 +2,12 @@
 
 from __future__ import annotations
 
+import os
 import shlex
 from pathlib import Path
 
+from .errors import ManagerError, StateConflictError
 from .models import InstanceInventoryRecordV2
-
-TARGET_RECOVERY = (
-    "Preserve the inventory and locate the originally enrolled directory with its recorded filesystem identity. "
-    "Copying files into a new directory does not restore that identity. "
-    "If the original directory is unavailable, a supported same-path rebind is needed; "
-    "the Manager does not provide that repair yet. Stop retrying import, update and reconciliation."
-)
 
 
 def identity_mismatches(record: InstanceInventoryRecordV2, target: Path, target_inode: int, parent_inode: int) -> tuple[str, ...]:
@@ -52,6 +47,25 @@ def identity_drift_message(record: InstanceInventoryRecordV2, reasons: tuple[str
 
 
 def identity_repair(record: InstanceInventoryRecordV2) -> str:
+    target = record.target.canonical_path
+    if os.path.isdir(target) and not os.path.islink(target):
+        return f"Preview the repair with `solet-manager rebind {record.name} --dry-run`."
+    return f"Put the solet's folder back at {target}, then run the command again."
+
+
+def name_taken_repair(record: InstanceInventoryRecordV2) -> str:
+    """The advice for a folder at another path that asks for an enrolled name."""
     target = shlex.quote(record.target.canonical_path)
     channel = shlex.quote(record.channel.channel_id)
-    return f"Read the enrollment with `solet-manager inspect --target {target} --channel {channel} --json`. {TARGET_RECOVERY}"
+    return f"The name {record.name!r} belongs to the enrolled solet. Read it with `solet-manager inspect --target {target} --channel {channel} --json`."
+
+
+def advise_rebind(error: ManagerError, record: InstanceInventoryRecordV2 | None, target: Path) -> None:
+    """Add the way out to a refusal over the enrolled path whose folder no longer matches its row."""
+    if record is None or str(target.resolve()) != record.target.canonical_path or not observe_identity_mismatches(record):
+        return
+    advice = identity_repair(record)
+    if isinstance(error, StateConflictError) or error.repair is None:
+        error.repair = advice
+    elif advice not in error.repair:
+        error.repair = f"{error.repair} {advice}"

@@ -76,10 +76,17 @@ from pathlib import Path
 from threading import RLock
 from typing import TYPE_CHECKING, Any, cast
 
-from .accepted_turn_record import AcceptedTurnRecordMixin, launch_time, record_launch
+from .accepted_turn_record import launch_time, record_launch
 from .claude_hook_commands import optional_hook_command
-from .coordination_receipt import declared_receipt_path, receipt_finding
+from .claude_runtime import CLAUDE_RUNTIME_CAPABILITIES, ClaudeRuntimeMixin
+from .coordination_receipt import (
+    DEVELOPMENT_CHECKOUT_HINT,
+    INSTALLED_SOLET_HINT,
+    declared_receipt_path,
+    receipt_finding,
+)
 from .host_end_notice import notify_on_exit
+from .local_cli.job_done import job_done_hook
 from .schema import CAPTURE_SOURCE_INIT_EVENT
 from .session_workspace import resolve_workspace
 from .solet_cli import (
@@ -87,6 +94,8 @@ from .solet_cli import (
     managed_worker_path,
     watch_sidecar_argv,
 )
+from .tmux_launch_fault import fault_text
+from .worker_hook_plugin import WorkerHookPlugin, loaded_worker_hook_plugin, worker_hook_paths, worker_settings
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -222,11 +231,11 @@ def _iter_managed_policies(
             if not path.is_file():
                 continue
             raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
             logger.warning(
-                "managed-settings preflight: %s exists but could not be read or parsed — proceeding WITHOUT these checks (an unparseable policy file is not evidence that anything is stripped)",
-                path,
-                exc_info=True,
+                "managed-settings preflight: %s exists but could not be read or parsed (%s) — proceeding WITHOUT these checks (an unparseable policy file is not evidence that anything is stripped)",
+                path.name,
+                fault_text(exc),
             )
             continue
         if not isinstance(raw, dict):
@@ -352,7 +361,7 @@ def _warn_permission_denies_inert(
         "honoured on this host is the managed file's own permissions.deny — "
         "adding [%s] there is the fix, and it belongs to whoever administers "
         "that file.",
-        policy_path,
+        policy_path.name,
         _ALLOW_MANAGED_PERMISSION_RULES_ONLY_KEY,
         host,
         denied,
@@ -365,7 +374,7 @@ def _warn_permission_denies_inert(
 def _claude_bin_remedy(claude_bin: str) -> str | None:
     if claude_bin and os.access(claude_bin, os.X_OK):
         return None
-    return f"no executable 'claude' binary found (checked PATH via shutil.which, then {claude_bin!r}) — install Claude Code or pass claude_bin explicitly."
+    return "no executable 'claude' binary found (checked PATH via shutil.which, then the configured claude_bin) — install Claude Code or pass claude_bin explicitly."
 
 
 def _solet_name_remedy(solet_name: str) -> str | None:
@@ -384,7 +393,7 @@ def _mcp_config_remedy(resolved_transport: str, mcp_config_path: Path) -> str | 
     if resolved_transport != "mcp" or mcp_config_path.exists():
         return None
     return (
-        f"no MCP config found at {mcp_config_path} — required because "
+        "no MCP config found at the configured mcp_config_path — required because "
         "the resolved transport is 'mcp' (a real MCP bridge config must "
         "exist and is passed verbatim to --mcp-config); 'watch' transport "
         "spawns with an inline empty MCP config and never reads this file, "
@@ -397,6 +406,8 @@ def _managed_policy_remedy(
     managed_settings_paths: tuple[Path, ...] | None,
     *,
     degraded_hooks_acknowledged: bool,
+    claude_bin: str,
+    solet_name: str,
 ) -> str | None:
     """W4A item 2: an attributable refusal, matching this module's own
     :class:`WorkerHookResolutionError` precedent — a spawn we can PROVE will
@@ -407,21 +418,48 @@ def _managed_policy_remedy(
     policy_path = _managed_policy_strips_hooks(
         managed_settings_paths if managed_settings_paths is not None else _MANAGED_SETTINGS_PATHS,
     )
-    if policy_path is None:
+    if policy_path is None or loaded_worker_hook_plugin(claude_bin, solet_name) is not None:
         return None
+    return _hooks_stripped_refusal(policy_path, solet_name)
+
+
+def _hooks_stripped_refusal(policy_path: Path, solet_name: str) -> str:
+    """The one refusal of a start whose hooks the policy strips and no plugin carries."""
     return (
-        f"the managed Claude Code policy at {policy_path} lists "
+        f"the managed Claude Code policy file {policy_path.name} lists "
         f"{_STRICT_PLUGIN_ONLY_HOOKS!r} in {_STRICT_PLUGIN_ONLY_KEY}, which "
         "strips hooks from every non-plugin source — including the "
         "--settings blob this driver injects the worker's hooks through. "
         "A worker spawned here would answer turns while running NONE of "
         "its hooks: it would never register, never heartbeat, and never "
-        "capture its session mapping. Delivering the worker hooks as "
-        "PLUGIN hooks is the capability fix and is not yet shipped. To "
+        "capture its session mapping. The coordination-hooks plugin carries "
+        "the same hooks and runs under this policy, but Claude does not load "
+        "it here: install and enable "
+        f"coordination-hooks@{solet_name.replace('_', '-')}, or a copy from a "
+        "marketplace your company allows, and look at `claude plugin list`. To "
         "spawn anyway, set degraded_hooks_acknowledged on the spawn — it "
         "is recorded on the ledger row, so running degraded stays a "
         "stated choice rather than a later discovery."
     )
+
+
+def worker_hook_plugin_under_policy(claude_bin: str, solet_name: str, *, degraded_hooks_acknowledged: bool) -> WorkerHookPlugin | None:
+    """The plugin copy that carries the worker's hooks where a policy strips the injected ones.
+
+    This look, not the check before the start, decides: with no copy and no
+    acknowledgement it refuses the start.
+    """
+    from .session_hosts import HostCannotSpawnError  # noqa: PLC0415
+
+    policy_path = _managed_policy_strips_hooks(_MANAGED_SETTINGS_PATHS)
+    if policy_path is None:
+        return None
+    plugin = loaded_worker_hook_plugin(claude_bin, solet_name)
+    if plugin is not None:
+        logger.warning("a managed policy allows only plugin hooks: this worker runs its hooks from %s; ends_when_done has no plugin hook, so end such a worker yourself", plugin.selector)
+    elif not degraded_hooks_acknowledged:
+        raise HostCannotSpawnError(_hooks_stripped_refusal(policy_path, solet_name))
+    return plugin
 
 
 def _resolve_local_label(spec: Mapping[str, object], *, agent_instance_id: str) -> str:
@@ -438,24 +476,26 @@ def _resolve_local_label(spec: Mapping[str, object], *, agent_instance_id: str) 
 
 def _announce_managed_policy(
     degraded_ok: bool,
+    hook_plugin: WorkerHookPlugin | None,
     *,
     agent_instance_id: str,
     host: str,
     denied_tools: tuple[str, ...],
-) -> None:
-    """Both spawn-time managed-policy announcements, in one call.
+) -> WorkerHookPlugin | None:
+    """Both spawn-time managed-policy announcements, in one call; hands ``hook_plugin`` back.
 
     Shared by both host drivers so neither can grow one announcement and not
     the other, and module-level because both driver classes are within a few
     lines of the god-class ceiling.
     """
-    _log_degraded_spawn(degraded_ok, agent_instance_id=agent_instance_id)
+    _log_degraded_spawn(degraded_ok and hook_plugin is None, agent_instance_id=agent_instance_id)
     _warn_permission_denies_inert(
         _MANAGED_SETTINGS_PATHS,
         agent_instance_id=agent_instance_id,
         host=host,
         denied_tools=denied_tools,
     )
+    return hook_plugin
 
 
 def _log_degraded_spawn(degraded_ok: bool, *, agent_instance_id: str) -> None:
@@ -489,10 +529,10 @@ def _resolve_worker_hook_path(repo_root: Path, filename: str) -> Path:
     if rung2.is_file():
         return rung2
     if filename not in {"headless_tool_allowlist_gate.py", "lane_write_boundary.py", "remote_control_guard.py"}:
-        logger.warning("Optional worker hook %r missing at %s and %s; inline hook will advise and skip", filename, rung1, rung2)
+        logger.warning("Optional worker hook %r missing at both rungs; inline hook will advise and skip", filename)
         return rung1
     raise WorkerHookResolutionError(
-        f"required worker hook {filename!r} resolves at neither rung probed: {rung1} (origin checkout) nor {rung2} (shipped plugin fallback). Refusing to emit spawn settings pointing at a nonexistent path.",
+        f"required worker hook {filename!r} resolves at neither rung probed: the origin checkout nor the shipped plugin fallback. Refusing to emit spawn settings pointing at a nonexistent path.",
     )
 
 
@@ -536,9 +576,17 @@ def _resolve_coordination_receipt_path(solet_name: str, reporter: Path) -> Path 
     stderr, so the spawn is where it is said out loud (2026-10-02,
     unt_c9c98375). ``reporter`` is the designated gauge hook the session runs."""
     finding = receipt_finding(solet_name, reporter)
-    if finding is not None:
-        logger.warning("COORDINATION RECEIPT REFUSED: %s", finding)
-    return declared_receipt_path()
+    receipt = declared_receipt_path()
+    if finding is not None and receipt is not None:
+        # The finding holds paths and the guard's own text: log only our words.
+        state = "missing" if not receipt.is_file() else "drifted" if "drifted" in finding else "not accepted"
+        remedy = INSTALLED_SOLET_HINT if finding.endswith(INSTALLED_SOLET_HINT) else DEVELOPMENT_CHECKOUT_HINT
+        logger.warning(
+            "COORDINATION RECEIPT REFUSED: the receipt is %s, so managed sessions' wake and context-gauge hooks will refuse ownership and do nothing. %s",
+            state,
+            remedy,
+        )
+    return receipt
 
 
 def _add_coordination_receipt_env(env: dict[str, str], solet_name: str, reporter: Path) -> None:
@@ -674,7 +722,7 @@ def _write_init_event_spool_file(*, agent_instance_id: str, claude_session_id: s
         logger.warning(
             "init-event spool write failed for agent_instance_id=%s: %s",
             agent_instance_id,
-            exc,
+            fault_text(exc),
         )
 
 
@@ -816,7 +864,7 @@ def _arm_watcher(
         logger.warning(
             "presence watcher failed to arm for headless worker pid=%d (%s) — the worker will run UNREGISTERED: not in peer_list, unreachable by peer_send, contributing no liveness",
             parent_pid,
-            exc,
+            fault_text(exc),
         )
         return None
 
@@ -883,7 +931,7 @@ class _StreamJsonDriverChannel:
         self.submit()
 
 
-class HeadlessHostDriver(AcceptedTurnRecordMixin):
+class HeadlessHostDriver(ClaudeRuntimeMixin):
     """The ``headless`` driver (§5): universal floor, no presentation
     layer. One real Claude Code subprocess per :meth:`spawn` call, driven
     over stream-json stdin/stdout."""
@@ -983,15 +1031,12 @@ class HeadlessHostDriver(AcceptedTurnRecordMixin):
                 transport if transport is not None else (self._transport or "watch"),
                 self._mcp_config_path,
             ),
-            _managed_policy_remedy(
-                managed_settings_paths,
-                degraded_hooks_acknowledged=degraded_hooks_acknowledged,
-            ),
+            _managed_policy_remedy(managed_settings_paths, degraded_hooks_acknowledged=degraded_hooks_acknowledged, claude_bin=self._claude_bin, solet_name=self._solet_name),
         )
         return [remedy for remedy in candidates if remedy is not None]
 
     def capability_report(self) -> dict[str, object]:
-        return _headless_capability_report()
+        return {**_headless_capability_report(), **CLAUDE_RUNTIME_CAPABILITIES}
 
     def _spawn_env(
         self,
@@ -1047,6 +1092,8 @@ class HeadlessHostDriver(AcceptedTurnRecordMixin):
     def _hook_settings_json(
         self,
         resolved_hooks: Mapping[str, Path] | None = None,
+        *,
+        ends_when_done: bool = False,
     ) -> str:
         """Pure per-worker settings: existing guards, capture and liveness;
         bounded live SessionStart context replaces static message/role text.
@@ -1128,6 +1175,7 @@ class HeadlessHostDriver(AcceptedTurnRecordMixin):
                             },
                         ],
                     },
+                    *([job_done_hook()] if ends_when_done else []),
                 ],
             },
         }
@@ -1140,6 +1188,7 @@ class HeadlessHostDriver(AcceptedTurnRecordMixin):
         label: str,
         transport: str,
         resolved_hooks: Mapping[str, Path] | None = None,
+        hook_plugin: WorkerHookPlugin | None = None,
     ) -> list[str]:
         # spec-level permission_mode (§6 ruling, resolved from plugin.yaml's
         # headless_permission_mode at the platform_process shim) takes
@@ -1168,7 +1217,7 @@ class HeadlessHostDriver(AcceptedTurnRecordMixin):
             "--setting-sources",
             "project",
             "--settings",
-            self._hook_settings_json(resolved_hooks),
+            worker_settings(self._hook_settings_json(resolved_hooks, ends_when_done=spec.get("ends_when_done") is True), hook_plugin),
             "--name",
             label,
         ]
@@ -1246,8 +1295,9 @@ class HeadlessHostDriver(AcceptedTurnRecordMixin):
             raise HostCannotSpawnError(
                 f"{exc} — restore the owned solet-bridge or install Claude Code and pass an absolute claude_bin.",
             ) from exc
-        _announce_managed_policy(
+        hook_plugin = _announce_managed_policy(
             degraded_ok,
+            worker_hook_plugin_under_policy(self._claude_bin, self._solet_name, degraded_hooks_acknowledged=degraded_ok),
             agent_instance_id=agent_instance_id,
             host="headless",
             denied_tools=_HEADLESS_DENIED_TOOLS,
@@ -1257,7 +1307,7 @@ class HeadlessHostDriver(AcceptedTurnRecordMixin):
         # evaluations of an identity expression is two identities).
         agent_session_id = f"ases-{agent_instance_id}"
         cwd = resolve_workspace(spec.get("workspace"), self._cwd)
-        resolved_hooks = _resolve_worker_hook_paths_for_spawn(self._cwd)
+        resolved_hooks = worker_hook_paths(_resolve_worker_hook_paths_for_spawn(self._cwd), hook_plugin)
         env = self._spawn_env(
             agent_instance_id=agent_instance_id,
             agent_session_id=agent_session_id,
@@ -1274,6 +1324,7 @@ class HeadlessHostDriver(AcceptedTurnRecordMixin):
             label=label,
             transport=transport,
             resolved_hooks=resolved_hooks,
+            hook_plugin=hook_plugin,
         )
 
         worker_env = _worker_provider_env(spec, env)
@@ -1291,10 +1342,10 @@ class HeadlessHostDriver(AcceptedTurnRecordMixin):
                 start_new_session=True,
             )
         except OSError as exc:
-            raise HostCannotSpawnError(f"subprocess.Popen raised: {exc}") from exc
+            raise HostCannotSpawnError(f"subprocess.Popen raised: {fault_text(exc)}") from exc
 
         host_ref = str(proc.pid)
-        record_launch(agent_instance_id, host_ref, "claude", cwd, launched_at)
+        record_launch(agent_instance_id, host_ref, cwd, launched_at)
         watcher = _arm_watcher(
             self._popen_fn,
             solet_bin,

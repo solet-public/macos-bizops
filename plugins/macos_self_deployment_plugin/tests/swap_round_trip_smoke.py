@@ -63,8 +63,11 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 from ananta.core.runtime import drain_sentinel as core_drain_sentinel  # noqa: E402
-from macos_self_deployment_plugin import plugin as plugin_module  # noqa: E402
-from macos_self_deployment_plugin import process_identity  # noqa: E402
+from macos_self_deployment_plugin import (  # noqa: E402
+    process_identity,
+    runtime_paths,
+    stand_by,
+)
 from macos_self_deployment_plugin.blue_green_router.router import run_router  # noqa: E402
 from macos_self_deployment_plugin.constants import (  # noqa: E402
     COLOR_BLUE,
@@ -86,6 +89,7 @@ from macos_self_deployment_plugin.preflight_probe_runner import ProbeOutcome  # 
 from macos_self_deployment_plugin.release_manager import (  # noqa: E402
     CandidatePaths,
     GcResult,
+    ReleaseManagerError,
     SwapResult,
 )
 from macos_self_deployment_plugin.router_client import (  # noqa: E402
@@ -94,6 +98,10 @@ from macos_self_deployment_plugin.router_client import (  # noqa: E402
 from macos_self_deployment_plugin.schema_preflight import (  # noqa: E402
     PreflightVerdict,
 )
+
+# No test reaches the real launchd: the kickstart is recorded instead.
+_LAUNCHD_CALLS: list[list[str]] = []
+stand_by.run_launchctl = lambda command: _LAUNCHD_CALLS.append(command) or 0
 from macos_self_deployment_plugin.swap_orchestrator import (  # noqa: E402
     SwapOrchestrator,
 )
@@ -151,7 +159,6 @@ def _close_private_resources(resources: _SmokeResources, *, retain_artifacts: bo
             resources.harness.stop()
         finally:
             _remove_private_scratch(resources, retain_artifacts=retain_artifacts)
-
 
 
 def _smoke_green_probe(*, candidate: CandidatePaths, app_home: Path) -> ProbeOutcome:
@@ -336,11 +343,7 @@ def _listening_socket(port: int) -> socket.socket:
 
 def _serve_bridge_health(listener: socket.socket, stop_event: threading.Event) -> None:
     """Answer bridge health requests until the smoke finalizer stops the listener."""
-    response = (
-        b"HTTP/1.1 200 OK\r\n"
-        b"Content-Length: 0\r\n"
-        b"Connection: close\r\n\r\n"
-    )
+    response = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     while not stop_event.is_set():
         try:
             connection, _address = listener.accept()
@@ -395,6 +398,8 @@ class _FakeReleaseManager:
         self.build_count = 0
         self.cutover_release_ids: list[str] = []
         self.gc_count = 0
+        self.refuse = False
+        self.extra_keywords: list[dict[str, object]] = []
 
     def gc(self, *, keep: int | None = None) -> GcResult:
         del keep
@@ -402,12 +407,18 @@ class _FakeReleaseManager:
         return GcResult(deleted=(), retained=())
 
     def build_candidate(
-        self, *, manifest_etag: str = "",
+        self,
+        *,
+        manifest_etag: str = "",
         manifest_plugins: tuple[str, ...] | None = None,
         schema_snapshot_fn: Callable[[Path], dict[str, object]] | None = None,
         reconciliation_provenance: dict[str, str] | None = None,
+        **extra: object,
     ) -> CandidatePaths:
         del manifest_etag, manifest_plugins, schema_snapshot_fn, reconciliation_provenance
+        self.extra_keywords.append(extra)
+        if self.refuse:
+            raise ReleaseManagerError("smoke: refused before anything was built")
         self.build_count += 1
         rel = "rel-smoke-green"
         base = Path("/nonexistent") / rel
@@ -445,7 +456,8 @@ class _FakeReleaseManager:
 
 
 def _additive_preflight(
-    candidate: CandidatePaths, *,
+    candidate: CandidatePaths,
+    *,
     current_snapshot: dict[str, object] | None,
     current_release_exists: bool,
 ) -> PreflightVerdict:
@@ -468,11 +480,11 @@ def _make_plugin(
     """Build a plugin instance wired by hand (skipping prepare_for_readiness)."""
     plugin = MacosSelfDeploymentPlugin()
     plugin.action_factory = action_factory  # type: ignore[assignment]
-    plugin._solet_name = "smoke"  # noqa: SLF001 — smoke wiring
-    plugin._self_color = self_color  # noqa: SLF001
-    plugin._self_instance_id = self_instance_id  # noqa: SLF001
-    plugin._router_client = router_client  # noqa: SLF001
-    plugin._orchestrator = SwapOrchestrator(  # noqa: SLF001
+    plugin.self_runtime.solet_name = "smoke"  # noqa: SLF001 — smoke wiring
+    plugin.self_runtime.color = self_color  # noqa: SLF001
+    plugin.self_runtime.instance_id = self_instance_id  # noqa: SLF001
+    plugin.self_runtime.router_client = router_client  # noqa: SLF001
+    plugin.swaps.orchestrator = SwapOrchestrator(  # noqa: SLF001
         router_client=router_client,
         action_factory=action_factory,
         session_factory=lambda: "sess-smoke-round-trip",
@@ -560,7 +572,9 @@ def _run_smoke_body(
             },
         )
         result = client.register_color(
-            green_port, next_color, next_instance_id,
+            green_port,
+            next_color,
+            next_instance_id,
         )
         expect(bool(result.get("accepted")), f"fake_spawn register: {result}")
         return _SYNTHETIC_GREEN_PID
@@ -580,6 +594,24 @@ def _run_smoke_body(
     # The candidate readiness gate sends its bridge-health request to the
     # green's registered port; the per-run responder remains live through the
     # swap and is stopped at teardown below.
+
+    # A yes to local changes reaches the build. The fake refuses there, so
+    # nothing is spawned and verb 1 below starts from the same state.
+    release_mgr.refuse = True
+    refused = plugin.restart_with_manifest(
+        new_manifest={},
+        expected_etag="etag-smoke-0",
+        reason="smoke-allow-dirty",
+        dry_run=False,
+        allow_dirty=True,
+    )
+    expect(
+        release_mgr.extra_keywords == [{"allow_dirty": True}],
+        f"allow_dirty=True reaches build_candidate: {release_mgr.extra_keywords} ({refused.status} {refused.message})",
+    )
+    expect(not spawn_calls, f"the refused build spawned nothing: {spawn_calls}")
+    release_mgr.refuse = False
+    release_mgr.extra_keywords.clear()
 
     # ----------------------------------------------------------------
     # Verb 1 — restart_with_manifest
@@ -613,6 +645,10 @@ def _run_smoke_body(
         f"build_candidate called exactly once: {release_mgr.build_count}",
     )
     expect(
+        release_mgr.extra_keywords == [{}],
+        f"without allow_dirty build_candidate is called as before: {release_mgr.extra_keywords}",
+    )
+    expect(
         spawn_calls[0]["candidate_release_id"] == "rel-smoke-green",
         f"candidate threaded into spawn: {spawn_calls[0]}",
     )
@@ -631,9 +667,7 @@ def _run_smoke_body(
     )
     drain_entries = snap.get("drain_entries") or []
     expect(
-        any(
-            isinstance(e, dict) and e.get("color") == COLOR_BLUE for e in drain_entries
-        ),
+        any(isinstance(e, dict) and e.get("color") == COLOR_BLUE for e in drain_entries),
         f"blue should be in drain after activate: {drain_entries}",
     )
     expect(
@@ -676,8 +710,7 @@ def _run_smoke_body(
         f"prior_instance_id: {enqueued['arguments'].get('prior_instance_id')}",
     )
     print(
-        "[smoke] verb-1 restart_with_manifest: PASS "
-        f"(action_id={result.restart_action_id})",
+        f"[smoke] verb-1 restart_with_manifest: PASS (action_id={result.restart_action_id})",
     )
 
     # ----------------------------------------------------------------
@@ -688,7 +721,7 @@ def _run_smoke_body(
     # the live start-time token still matches (no bare-pid kill). Seed a record
     # naming the stand-in prior (the real sleep child) with its real token, at
     # the path complete_swap reads, so the verb reaps exactly that process.
-    finisher_path = pending_finisher_path(tmpdir, plugin._solet_name)  # noqa: SLF001
+    finisher_path = pending_finisher_path(tmpdir, plugin.self_runtime.solet_name)  # noqa: SLF001
     expect(
         finisher_path.resolve().parent == tmpdir.resolve(),
         "complete_swap record path is confined to smoke runtime",
@@ -705,10 +738,10 @@ def _run_smoke_body(
     )
     with (
         patch.object(core_drain_sentinel, "get_runtime_dir", return_value=tmpdir),
-        patch.object(plugin_module, "_runtime_dir", return_value=tmpdir),
+        patch.object(runtime_paths, "runtime_dir", return_value=tmpdir),
     ):
         expect(
-            plugin_module._runtime_dir().resolve() == tmpdir.resolve(),
+            runtime_paths.runtime_dir().resolve() == tmpdir.resolve(),
             "complete_swap resolves its runtime to smoke scratch",
         )
         swap_result = plugin.complete_swap(
@@ -725,10 +758,7 @@ def _run_smoke_body(
         f"prior-blue pid {prior_pid} should be reaped after SIGTERM",
     )
     snap = client.status()
-    blue_still_registered = any(
-        isinstance(b, dict) and b.get("instance_id") == blue_instance_id
-        for b in snap.get("colors") or []
-    )
+    blue_still_registered = any(isinstance(b, dict) and b.get("instance_id") == blue_instance_id for b in snap.get("colors") or [])
     expect(
         not blue_still_registered,
         f"blue should be unregistered from router: {snap}",

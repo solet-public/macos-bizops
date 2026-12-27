@@ -40,13 +40,14 @@ class _EvaluationTarget:
     shape: str
     is_explicit_external_scope: bool
 
+
 # ─── Orchestrator protocol used by the sweep ────────────────────────────────
 
 
 class _PluginManagerProtocol(Protocol):
     """Subset of ``PluginManager`` used by the sweep.
 
-    Canonical plugin lookup per ``ActionProcessor._execute_plugin_action``:
+    Canonical plugin lookup per ``PluginCalls.execute_plugin_action``:
     ``plugin_manager.get_plugin(plugin_name)``. The public
     ``OrchestratorProtocol`` does NOT declare ``plugin_manager`` (by design),
     so the dispatch site uses ``getattr`` + a runtime ``cast`` to this
@@ -178,7 +179,7 @@ def _resolve_service(
     orchestrator: _OrchestratorProtocol,
     provider: str,
 ) -> object:
-    """Mirror ActionProcessor._resolve_service for the legacy-direct services."""
+    """Like ServiceCalls.resolve_service, but a direct service is an orchestrator attribute."""
     direct = getattr(orchestrator, provider, None)
     if direct is not None:
         return direct
@@ -230,7 +231,8 @@ def run_sweep(
         }
     """
     external_namespace_set = _validate_external_scope(
-        external_namespaces, operator_confirmation,
+        external_namespaces,
+        operator_confirmation,
     )
     registry = orchestrator.get_process_registry()
     processes_obj = registry.get("processes", {})
@@ -270,7 +272,9 @@ def _evaluate_one(
     operator_confirmation: str | None,
 ) -> dict[str, object]:
     target, skipped_row = _evaluation_target(
-        process_key, write_enabled, external_namespaces,
+        process_key,
+        write_enabled,
+        external_namespaces,
     )
     if skipped_row is not None:
         return skipped_row
@@ -291,46 +295,48 @@ def _evaluate_one(
         dispatch_one(orchestrator, target.namespace, target.provider, target.method_name, args)
     except Exception as exc:  # noqa: BLE001 — intentional broad capture: gate surfaces ANY exception
         return _row(
-            process_key, target.shape,
-            STATUS_FAILED, True,
+            process_key,
+            target.shape,
+            STATUS_FAILED,
+            True,
             type(exc).__name__,
             str(exc),
             _external_confirmation(target, operator_confirmation),
         )
     return _row(
-        process_key, target.shape, STATUS_OK, True, None, None,
+        process_key,
+        target.shape,
+        STATUS_OK,
+        True,
+        None,
+        None,
         _external_confirmation(target, operator_confirmation),
     )
 
 
 def _validate_external_scope(
-    external_namespaces: tuple[str, ...], operator_confirmation: str | None,
+    external_namespaces: tuple[str, ...],
+    operator_confirmation: str | None,
 ) -> frozenset[str]:
     if external_namespaces and not operator_confirmation:
         names = ", ".join(external_namespaces)
         raise ValueError(
-            "operator_confirmation is required when external_namespaces are "
-            f"enumerated: {names}",
+            f"operator_confirmation is required when external_namespaces are enumerated: {names}",
         )
     namespace_set = frozenset(external_namespaces)
     unknown_namespaces = sorted(namespace_set - OUTWARD_FACING_PLUGIN_NAMESPACES)
     if unknown_namespaces:
         raise ValueError(
-            "external_namespaces contains providers without a declared outward-facing "
-            f"classification: {', '.join(unknown_namespaces)}",
+            f"external_namespaces contains providers without a declared outward-facing classification: {', '.join(unknown_namespaces)}",
         )
     return namespace_set
 
 
 def _filtered_processes(
-    processes: dict[object, object], include_pattern: str | None,
+    processes: dict[object, object],
+    include_pattern: str | None,
 ) -> list[tuple[str, object]]:
-    return [
-        (process_key, process_def)
-        for process_key, process_def in processes.items()
-        if isinstance(process_key, str)
-        and (include_pattern is None or include_pattern in process_key)
-    ]
+    return [(process_key, process_def) for process_key, process_def in processes.items() if isinstance(process_key, str) and (include_pattern is None or include_pattern in process_key)]
 
 
 def _count_row(counts: dict[str, int], row: dict[str, object]) -> None:
@@ -346,15 +352,22 @@ def _count_row(counts: dict[str, int], row: dict[str, object]) -> None:
 
 
 def _evaluation_target(
-    process_key: str, write_enabled: bool, external_namespaces: frozenset[str],
+    process_key: str,
+    write_enabled: bool,
+    external_namespaces: frozenset[str],
 ) -> tuple[_EvaluationTarget | None, dict[str, object] | None]:
     if process_key == SELF_PROCESS_KEY:
         return None, _row(process_key, "read", STATUS_SKIPPED_SELF, False, None, None, None)
     split = split_process_key(process_key)
     if split is None:
         return None, _row(
-            process_key, "write", STATUS_SKIPPED_UNRESOLVED, False, None,
-            "malformed process_key", None,
+            process_key,
+            "write",
+            STATUS_SKIPPED_UNRESOLVED,
+            False,
+            None,
+            "malformed process_key",
+            None,
         )
     namespace, provider, method_name = split
     shape = classify_shape(method_name)
@@ -364,12 +377,17 @@ def _evaluation_target(
     if namespace != "service_interface" and not is_explicit_external_scope:
         return None, _row(process_key, shape, STATUS_SKIPPED_SCOPE, False, None, None, None)
     return _EvaluationTarget(
-        namespace, provider, method_name, shape, is_explicit_external_scope,
+        namespace,
+        provider,
+        method_name,
+        shape,
+        is_explicit_external_scope,
     ), None
 
 
 def _external_confirmation(
-    target: _EvaluationTarget, operator_confirmation: str | None,
+    target: _EvaluationTarget,
+    operator_confirmation: str | None,
 ) -> str | None:
     if target.is_explicit_external_scope:
         return operator_confirmation

@@ -155,6 +155,7 @@ class FakeStateService:
     def __init__(self) -> None:
         self.records: list[dict[str, Any]] = []
         self._next = 0
+        self.fields = self
 
     def read_state(self, namespace: str, query: dict[str, Any]) -> dict[str, Any]:
         assert namespace == PLUGIN_NAME

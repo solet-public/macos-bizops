@@ -1,0 +1,1 @@
+plugins/agent_messaging_plugin/tests/clone_root_command_smoke.py

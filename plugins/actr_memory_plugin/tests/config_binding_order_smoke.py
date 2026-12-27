@@ -129,16 +129,12 @@ def test_prepare_for_readiness_sees_configured_roots_before_initialize() -> None
             resolved = plugin._resolve_export_allowed_roots()  # noqa: SLF001
             _check(
                 resolved == [configured_root],
-                f"RED-vs-GREEN: prepare_for_readiness alone (BEFORE initialize() ever "
-                f"runs) sees the configured export_allowed_roots from disk (got "
-                f"{resolved!r}) — pre-fix this was always [] because "
-                f"self._operator_config was only ever populated by initialize()",
+                f"RED-vs-GREEN: prepare_for_readiness alone (BEFORE initialize() ever runs) sees the configured export_allowed_roots from disk (got {resolved!r}) — pre-fix this was always [] because self._operator_config was only ever populated by initialize()",
             )
             _check(
                 plugin._backend is not None  # noqa: SLF001
-                and plugin._backend._export_allowed_roots == [configured_root],  # noqa: SLF001
-                "the constructed backend itself was built with the configured roots, "
-                "not an empty list",
+                and plugin._backend.transfer.export_allowed_roots == [configured_root],  # noqa: SLF001
+                "the constructed backend itself was built with the configured roots, not an empty list",
             )
 
             # THEN the platform calls initialize() — must not un-bind or diverge.
@@ -193,12 +189,9 @@ def test_reload_rebinds_live_backend_export_roots() -> None:
                 json.dumps({"export_allowed_roots": [str(reloaded_root)]}),
                 encoding="utf-8",
             )
-            reload_result = LifecycleManagementService(orchestrator).reload_plugin_config(
-                PLUGIN_NAME
-            )
+            reload_result = LifecycleManagementService(orchestrator).reload_plugin_config(PLUGIN_NAME)
             _check(
-                reload_result["action_status"] == "completed"
-                and reload_result["data"]["dirty_keys"] == ["export_allowed_roots"],
+                reload_result["action_status"] == "completed" and reload_result["data"]["dirty_keys"] == ["export_allowed_roots"],
                 "edit-config then reload reports export_allowed_roots as applied",
             )
 
@@ -216,12 +209,9 @@ def test_reload_rebinds_live_backend_export_roots() -> None:
                 json.dumps({"export_allowed_roots": "not-a-list"}),
                 encoding="utf-8",
             )
-            malformed_result = LifecycleManagementService(orchestrator).reload_plugin_config(
-                PLUGIN_NAME
-            )
+            malformed_result = LifecycleManagementService(orchestrator).reload_plugin_config(PLUGIN_NAME)
             _check(
-                malformed_result["action_status"] == "error"
-                and "must be a list of directory path strings" in malformed_result["error"],
+                malformed_result["action_status"] == "error" and "must be a list of directory path strings" in malformed_result["error"],
                 "malformed export_allowed_roots remains a loud reload fault",
             )
         finally:

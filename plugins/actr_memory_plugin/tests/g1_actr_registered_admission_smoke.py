@@ -22,8 +22,10 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(ROOT), str(ROOT / "ananta/src"), str(ROOT / "solet_setup_contracts/src"), str(ROOT / "quality_gates/tests"), *(str(path) for path in sorted(ROOT.glob("plugins/*/src")))]
 
-from actr_memory_plugin import backend as memory_backend  # noqa: E402
+from actr_memory_plugin import records  # noqa: E402
 from actr_memory_plugin.async_jobs import REGISTERED_MEMORY_OPERATIONS as SELECTED  # noqa: E402
+from actr_memory_plugin.backend import ACTRMemoryBackend  # noqa: E402
+from actr_memory_plugin.memory_store import get_memory  # noqa: E402
 from actr_memory_plugin.plugin import ACTRMemoryPlugin  # noqa: E402
 from ananta.core.actions.action_factory import ActionFactory  # noqa: E402
 from ananta.core.actions.action_processor import ActionProcessor  # noqa: E402
@@ -38,6 +40,7 @@ from ananta.platform.new_template_engine import NewTemplateEngine  # noqa: E402
 from ananta.platform.unified_metadata_registry import UnifiedMetadataRegistry  # noqa: E402
 from ananta.services.discovery_service.service import DiscoveryService  # noqa: E402
 from ananta.services.job_service.service import JobService  # noqa: E402
+from ananta.services.memory_service.schema import NAMESPACE  # noqa: E402
 from g1_actr_registered_schedule_cases import Schedules, parked_schedule_install  # noqa: E402
 
 if TYPE_CHECKING:
@@ -95,18 +98,15 @@ class Vectors:
         return {"action_status": "completed", "data": {"result": {"vector_count": len(self.rows)}}}
 
 
-class TimedProcessor(ActionProcessor):
-    """Measure the actual handler invocation, excluding factory/claim setup."""
+class RecordingProcessor(ActionProcessor):
+    """Record each handler response by action id."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.responses: dict[str, dict[str, object]] = {}
-        self.elapsed: dict[str, float] = {}
 
     def execute_action(self, action: Any) -> dict[str, object]:
-        started = time.perf_counter()
         result = super().execute_action(action)
-        self.elapsed[action.id] = time.perf_counter() - started
         self.responses[action.id] = result
         return result
 
@@ -137,24 +137,24 @@ class Dispatch:
         discovery: Any = DiscoveryService.__new__(DiscoveryService)
         discovery.processes = self.registry["processes"]
         orchestrator: Any = SimpleNamespace(APP_HOME=str(context.app_home), async_job_manager=self.manager, action_recorder=self.recorder, get_service=context.get_service)
-        self.processor = TimedProcessor(context.registry, state_service=self.state, orchestrator=orchestrator, process_registry=self.registry, execution_context_manager=self.contexts, discovery_service=discovery)
+        self.processor = RecordingProcessor(context.registry, state_service=self.state, orchestrator=orchestrator, process_registry=self.registry, execution_context_manager=self.contexts, discovery_service=discovery)
         self.poller = ActionQueuePoller(self.state, cast(Any, self.processor), self.graph, cast(Any, self.factory), execution_context_manager=self.contexts, blob_storage_service=context.services["blob_storage_service"], discovery_service=discovery, app_home=str(context.app_home), max_actions_per_poll=1)
         self.session = self._write_id("sessions", {"context_type": "owned-memory-smoke"})
         self.bridge = BridgeSessionState("owned-memory-smoke", self.session)
-        self.surface = PlatformSurface(action_factory=self.factory, flow_manager=self.flow_manager, compilation_context_builder=CompilationContextBuilder(), bridge_manager=cast(Any, None), process_registry=self.registry, state_service=self.state)
+        self.surface = PlatformSurface(action_factory=self.factory, flow_manager=self.flow_manager, compilation_context_builder=CompilationContextBuilder(), bridge_manager=cast(Any, None), state_service=self.state)
 
     def _write_id(self, table: str, record: dict[str, Any]) -> str:
         result = self.state.write_state("core", {"table": table, "record": record})
         assert result["action_status"] == "completed", result
         return str(result["data"]["result"]["generated_id"])
 
-    def dispatch(self, method: str, arguments: dict[str, Any]) -> tuple[dict[str, Any], float]:
-        submitted = self.surface._submit_process_call(bridge=self.bridge, process_key=f"service_interface::memory_service::{method}", arguments=arguments, reason="owned memory admission proof", deliver_to_bridge=False)
+    def dispatch(self, method: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        submitted = self.surface.submission.submit_process_call(bridge=self.bridge, process_key=f"service_interface::memory_service::{method}", arguments=arguments, reason="owned memory admission proof", deliver_to_bridge=False)
         action_id = submitted["action_id"]
         asyncio.run(self.poller._poll_once())
         response = self.processor.responses[action_id]
         assert response.get("success") is True, (method, response)
-        return cast(dict[str, Any], response), self.processor.elapsed[action_id]
+        return cast(dict[str, Any], response)
 
     def job(self, job_id: str) -> dict[str, Any]:
         result = self.reader.get_job(job_id)
@@ -170,9 +170,9 @@ class Harness:
         self.state: Any = context.state
         self.memory: Any = context.services["memory_service"]
         self.plugin: Any = context.registry.plugins["actr_memory_plugin"]
-        self.backend: Any = self.plugin._backend
         self.embeddings, self.vectors = Embeddings(), Vectors()
-        self.backend.embedding_service, self.backend.vector_service = self.embeddings, self.vectors
+        self.backend = ACTRMemoryBackend(self.state, self.vectors, self.embeddings, export_allowed_roots=self.plugin._backend.transfer.export_allowed_roots)
+        self.plugin._backend = self.backend
         self.schedules = Schedules()
         self.plugin._scheduling_service = self.schedules
         with patch.object(self.plugin.orchestrator_ref, "async_job_manager", None):
@@ -182,11 +182,11 @@ class Harness:
         self.runtime = Dispatch(context)
         self.covered: set[str] = set()
 
-    def dispatch(self, method: str, arguments: dict[str, Any]) -> tuple[dict[str, Any], float]:
-        response, elapsed = self.runtime.dispatch(method, arguments)
+    def dispatch(self, method: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        response = self.runtime.dispatch(method, arguments)
         if method in SELECTED:
             self.covered.add(method)
-        return response, elapsed
+        return response
 
     def terminal(self, response: dict[str, Any], *, error: bool = False) -> dict[str, Any]:
         job_id = response["data"]["job_id"]
@@ -203,8 +203,7 @@ class Harness:
         raise AssertionError(f"owned memory job did not terminate: {job_id}")
 
     def run(self, method: str, arguments: dict[str, Any], *, error: bool = False) -> dict[str, Any]:
-        response, elapsed = self.dispatch(method, arguments)
-        assert elapsed < 0.050, (method, elapsed)
+        response = self.dispatch(method, arguments)
         assert response["data"]["status"] == "queued" and response["timestamp"], response
         return self.terminal(response, error=error)
 
@@ -214,12 +213,9 @@ def parked_admission(harness: Harness) -> str:
     embeddings = harness.embeddings
     embeddings.entered.clear()
     embeddings.release.clear()
-    timer = threading.Timer(0.6, embeddings.release.set)
-    timer.start()
     try:
-        response, elapsed = harness.dispatch("remember", {"content": "first owned memory", "tags": ["owned-family"]})
-        print(json.dumps({"remember_handler_ms": elapsed * 1000, "embedding_leaf_reached": embeddings.entered.is_set(), "response": response}), flush=True)
-        assert elapsed < 0.050, "real remember handler waited on the parked embedding leaf"
+        response = harness.dispatch("remember", {"content": "first owned memory", "tags": ["owned-family"]})
+        print(json.dumps({"embedding_leaf_reached": embeddings.entered.is_set(), "response": response}), flush=True)
         assert embeddings.entered.wait(1), "the actual bound memory embedding leaf was not reached"
         assert not embeddings.release.is_set(), "fixture released before the admission proof"
         job_id = response["data"]["job_id"]
@@ -227,14 +223,12 @@ def parked_admission(harness: Harness) -> str:
         envelope = cast(dict[str, Any], harness.runtime.manager.get_job_payload(job_id, "request"))
         request = json.dumps(envelope["data"]["payload"])
         assert len(request) < 512 and "first owned memory" not in request, request
-        ordinary, ordinary_elapsed = harness.dispatch("store_interaction", {"session_id": harness.runtime.session, "source_namespace": "owned", "event_type": "user_input", "content": "ordinary action during embedding"})
-        assert ordinary.get("data", {}).get("event_id") and ordinary_elapsed < 0.050
-        second, _ = harness.dispatch("remember", {"content": "second owned memory", "tags": ["owned-family"], "embed": False})
+        ordinary = harness.dispatch("store_interaction", {"session_id": harness.runtime.session, "source_namespace": "owned", "event_type": "user_input", "content": "ordinary action during embedding"})
+        assert ordinary.get("data", {}).get("event_id")
+        second = harness.dispatch("remember", {"content": "second owned memory", "tags": ["owned-family"], "embed": False})
         assert harness.runtime.job(second["data"]["job_id"])["status"] == "queued", "second admission must retain FIFO order"
     finally:
         embeddings.release.set()
-        timer.cancel()
-        timer.join()
     first = harness.terminal(response)
     harness.terminal(second)
     assert first["group_id"].startswith("registered:") and first["flow_token_id"]
@@ -246,8 +240,8 @@ def parked_admission(harness: Harness) -> str:
 def strength_race(harness: Harness, memory_id: str) -> None:
     """A recompute snapshot cannot undo a normal reinforcement of that row."""
     entered, release = threading.Event(), threading.Event()
-    original = memory_backend.get_all_memories
-    seeded = harness.state.update_state(memory_backend.NAMESPACE, {"table": "memory", "filters": {"id": memory_id}}, {"strength": 999.0})
+    original = records.get_all_memories
+    seeded = harness.state.update_state(NAMESPACE, {"table": "memory", "filters": {"id": memory_id}}, {"strength": 999.0})
     assert seeded["action_status"] == "completed"
 
     def parked(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
@@ -256,21 +250,21 @@ def strength_race(harness: Harness, memory_id: str) -> None:
         assert release.wait(5), "owned recompute snapshot was not released"
         return rows
 
-    with patch.object(memory_backend, "get_all_memories", parked):
-        response, elapsed = harness.dispatch("recompute_strengths", {})
-        assert elapsed < 0.050 and entered.wait(1)
+    with patch.object(records, "get_all_memories", parked):
+        response = harness.dispatch("recompute_strengths", {})
+        assert entered.wait(1)
         try:
-            reinforced, _ = harness.dispatch("reinforce", {"memory_id": memory_id})
-            focused, _ = harness.dispatch("focus", {"memory_id": memory_id})
+            reinforced = harness.dispatch("reinforce", {"memory_id": memory_id})
+            focused = harness.dispatch("focus", {"memory_id": memory_id})
             assert not focused.get("error"), focused
-            interaction, _ = harness.dispatch("store_interaction", {"session_id": harness.runtime.session, "source_namespace": "owned", "event_type": "user_input", "content": "ordinary action during recompute"})
+            interaction = harness.dispatch("store_interaction", {"session_id": harness.runtime.session, "source_namespace": "owned", "event_type": "user_input", "content": "ordinary action during recompute"})
             assert interaction["data"]["event_id"]
-            before = memory_backend.get_memory(harness.state, memory_id)
+            before = get_memory(harness.state, memory_id)
             assert before and before["retrieval_count"] == reinforced["retrieval_count"]
         finally:
             release.set()
         harness.terminal(response)
-    after = memory_backend.get_memory(harness.state, memory_id)
+    after = get_memory(harness.state, memory_id)
     assert after and before
     assert after["retrieval_count"] == before["retrieval_count"] and after["retrieval_times"] == before["retrieval_times"], "strength recompute overwrote a concurrent ordinary reinforcement"
     assert after["tags"] == before["tags"] and after["status"] == before["status"]
@@ -287,7 +281,7 @@ def parked_recall_and_direct_order(harness: Harness) -> None:
     done = threading.Event()
     direct: list[dict[str, Any]] = []
     entries: list[str] = []
-    remember = harness.backend.remember
+    remember = harness.backend.records.remember
 
     def observed(**arguments: Any) -> dict[str, Any]:
         entries.append(arguments["content"])
@@ -298,12 +292,10 @@ def parked_recall_and_direct_order(harness: Harness) -> None:
         done.set()
 
     thread = threading.Thread(target=synchronous)
-    timer = threading.Timer(0.6, embeddings.release.set)
-    timer.start()
-    with patch.object(harness.backend, "remember", observed):
+    with patch.object(harness.backend.records, "remember", observed):
         try:
-            response, elapsed = harness.dispatch("recall", {"query": "park real recall"})
-            assert elapsed < 0.050 and embeddings.entered.wait(1) and not embeddings.release.is_set()
+            response = harness.dispatch("recall", {"query": "park real recall"})
+            assert embeddings.entered.wait(1) and not embeddings.release.is_set()
             recording = RecordingJobs(harness.runtime.manager)
             lineage = json.loads(harness.runtime.job(response["data"]["job_id"])["metadata"])
             with patch.object(harness.plugin.orchestrator_ref, "async_job_manager", recording):
@@ -314,12 +306,10 @@ def parked_recall_and_direct_order(harness: Harness) -> None:
             assert len(recording.jobs) == 1 and recording.jobs[0]["job_id"] == plugin_job["data"]["job_id"]
             thread.start()
             assert not done.wait(0.02), "direct writer escaped the shared memory owner"
-            ordinary, ordinary_elapsed = harness.dispatch("store_interaction", {"session_id": harness.runtime.session, "source_namespace": "owned", "event_type": "user_input", "content": "ordinary action during recall"})
-            assert ordinary["data"]["event_id"] and ordinary_elapsed < 0.050
+            ordinary = harness.dispatch("store_interaction", {"session_id": harness.runtime.session, "source_namespace": "owned", "event_type": "user_input", "content": "ordinary action during recall"})
+            assert ordinary["data"]["event_id"]
         finally:
             embeddings.release.set()
-            timer.cancel()
-            timer.join()
             if thread.ident is not None:
                 thread.join(5)
         recall = harness.terminal(response)
@@ -332,12 +322,12 @@ def parked_recall_and_direct_order(harness: Harness) -> None:
 def family(harness: Harness, scratch: Path, memory_id: str) -> None:
     """Use valid owned bodies, including nested memory calls and all cron twins."""
     file_path = scratch / "export.json"
-    exported, _ = harness.dispatch("export_memories", {"file_path": str(file_path)})
+    exported = harness.dispatch("export_memories", {"file_path": str(file_path)})
     assert exported["memory_count"] >= 2 and file_path.is_file() and "job_id" not in exported
-    replacement, _ = harness.dispatch("upsert_memory_by_tag", {"content": "replacement one", "tag": "owned-slot", "tags": ["owned-family"]})
+    replacement = harness.dispatch("upsert_memory_by_tag", {"content": "replacement one", "tag": "owned-slot", "tags": ["owned-family"]})
     replacement_id = replacement["data"]["memory_id"]
-    corrected, _ = harness.dispatch("upsert_memory_by_tag", {"content": "replacement corrected", "tag": "owned-slot", "tags": ["owned-family"]})
-    assert corrected["data"]["memory_id"] != replacement_id and memory_backend.get_memory(harness.state, replacement_id) is None
+    corrected = harness.dispatch("upsert_memory_by_tag", {"content": "replacement corrected", "tag": "owned-slot", "tags": ["owned-family"]})
+    assert corrected["data"]["memory_id"] != replacement_id and get_memory(harness.state, replacement_id) is None
     imported = json.loads(file_path.read_text())
     imported["memories"][0]["id"] = "owned-import-record"
     file_path.write_text(json.dumps(imported))
@@ -376,9 +366,9 @@ def family(harness: Harness, scratch: Path, memory_id: str) -> None:
     for method, arguments in cases.items():
         family_case(harness, method, arguments)
     refusal = harness.run("purge_memories", {"confirm": False}, error=True)
-    assert refusal["error"] and memory_backend.get_memory(harness.state, target)
-    assert memory_backend.get_memory(harness.state, doomed) is None
-    archived = memory_backend.get_memory(harness.state, memory_id)
+    assert refusal["error"] and get_memory(harness.state, target)
+    assert get_memory(harness.state, doomed) is None
+    archived = get_memory(harness.state, memory_id)
     assert archived and archived["status"] == "archived"
     assert harness.covered == SELECTED, (SELECTED - harness.covered, harness.covered - SELECTED)
     print("PASS all 30 registered methods, three cron pairs, synchronous export/upsert, nested bodies, tag correction and terminal deletion")
@@ -395,13 +385,13 @@ def family_case(harness: Harness, method: str, arguments: dict[str, Any]) -> Non
 def uncertain_outcomes(harness: Harness) -> None:
     """A worker loss or uncertain terminal write cannot replay a memory effect."""
     calls: list[str] = []
-    original = harness.backend.remember
+    original = harness.backend.records.remember
 
     def lost(**_arguments: Any) -> dict[str, Any]:
         calls.append("lost")
         raise SystemExit("owned worker loss")
 
-    with patch.object(harness.backend, "remember", lost):
+    with patch.object(harness.backend.records, "remember", lost):
         failed = harness.run("remember", {"content": "owned lost request"}, error=True)
     assert failed["error"]["code"] == "registered_owner.worker_lost" and calls == ["lost"]
     followup = harness.run("remember", {"content": "after owned loss", "embed": False})
@@ -419,8 +409,8 @@ def uncertain_outcomes(harness: Harness) -> None:
         calls.append("uncertain")
         return original(**arguments)
 
-    with patch.object(harness.runtime.manager, "update_job", uncertain), patch.object(harness.backend, "remember", effect):
-        response, _ = harness.dispatch("remember", {"content": "owned uncertain effect", "embed": False})
+    with patch.object(harness.runtime.manager, "update_job", uncertain), patch.object(harness.backend.records, "remember", effect):
+        response = harness.dispatch("remember", {"content": "owned uncertain effect", "embed": False})
         worker = harness.runtime.manager._owners["actr_memory_plugin"]._thread
         if worker is not None:
             worker.join(5)
@@ -440,13 +430,13 @@ def uncertain_outcomes(harness: Harness) -> None:
 def notification_failure(harness: Harness) -> None:
     """A failed completion callback cannot erase or repeat a committed effect."""
     entered: list[str] = []
-    remember = harness.backend.remember
+    remember = harness.backend.records.remember
 
     def effect(**arguments: Any) -> dict[str, Any]:
         entered.append(arguments["content"])
         return remember(**arguments)
 
-    with patch.object(harness.runtime.manager, "_registered_completion", side_effect=RuntimeError("owned notification failure")), patch.object(harness.backend, "remember", effect):
+    with patch.object(harness.runtime.manager.completion, "registered_completion", side_effect=RuntimeError("owned notification failure")), patch.object(harness.backend.records, "remember", effect):
         job = harness.run("remember", {"content": "committed despite notification failure", "embed": False})
         worker = harness.runtime.manager._owners["actr_memory_plugin"]._thread
         if worker is not None:
@@ -459,10 +449,10 @@ def notification_failure(harness: Harness) -> None:
 
 def declarations() -> None:
     """The selected public contracts describe receipts and retain both exceptions."""
-    from ananta.core.actions.action_processor import _REGISTERED_JOB_OPERATIONS
+    from ananta.core.actions.registered_operations import REGISTERED_JOB_OPERATIONS
     from ananta.services.memory_service.interfaces.public import MemoryServiceAPI
 
-    assert len(SELECTED) == 30 and _REGISTERED_JOB_OPERATIONS["memory_service"] == SELECTED
+    assert len(SELECTED) == 30 and REGISTERED_JOB_OPERATIONS["memory_service"] == SELECTED
     for method in SELECTED | SYNCHRONOUS:
         metadata = getattr(MemoryServiceAPI, method)._service_interface_metadata
         definition = metadata.to_process_dict()

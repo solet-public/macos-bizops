@@ -24,7 +24,7 @@ sys.path.insert(0, str(_ROOT / "ananta" / "src"))
 sys.path.insert(0, str(_ROOT / "plugins" / "macos_coding_agent_session_plugin" / "src"))
 # ruff: noqa: E402, SLF001 -- explicit isolated plugin fixtures
 from ananta.core.actions.action_processor import ActionProcessor
-from ananta.core.state.async_job_manager import AsyncJobManager
+from ananta.core.state.async_job_persistence import extract_update_fields
 from macos_coding_agent_session_plugin.bridge_tracker import BridgeTracker
 from macos_coding_agent_session_plugin.plugin import MacosCodingAgentSessionPlugin
 
@@ -42,7 +42,6 @@ class Ledger:
         self.requests: dict[str, dict[str, Any]] = {}
         self.lock = threading.RLock()
         self.gate = threading.Event()
-        self.manager = AsyncJobManager.__new__(AsyncJobManager)
 
     def create_job(self, **kwargs: Any) -> dict[str, Any]:
         with self.lock:
@@ -62,7 +61,7 @@ class Ledger:
 
     def update_job(self, job_id: str, updates: dict[str, Any]) -> dict[str, Any]:
         with self.lock:
-            fields, result, error = self.manager._extract_update_fields(updates)
+            fields, result, error = extract_update_fields(updates)
             self.rows[job_id].update(deepcopy(fields))
             for kind, payload in (("result", result), ("error", error)):
                 if payload is not None:
@@ -77,14 +76,13 @@ class Ledger:
 
 def execute(plugin: Any, verb: str, params: dict[str, Any]) -> dict[str, Any]:
     """Exercise the real registered action lookup and outer ActionResult guard."""
-    processor = ActionProcessor.__new__(ActionProcessor)
-    processor.plugin_manager = cast("Any", SimpleNamespace(get_plugin=lambda _name: plugin))
+    processor = ActionProcessor(cast("Any", SimpleNamespace(get_plugin=lambda _name: plugin)))
     action = SimpleNamespace(id="fixture-action", session_id=CONTEXT["session_id"], flow_id=CONTEXT["flow_id"], context_id=None, flow_token_id=None, process_key=f"plugin::{plugin.name}::{verb}")
     with ExitStack() as stack:
-        stack.enter_context(patch.object(processor, "_prepare_arguments", return_value=params))
-        stack.enter_context(patch.object(processor, "_resolve_placeholders", side_effect=lambda arguments, _action: arguments))
-        for name in ("_store_result_in_context", "_setup_plugin_context", "_lift_inference_vertex_identity", "_build_call_context"):
-            stack.enter_context(patch.object(processor, name, return_value=None))
+        stack.enter_context(patch.object(processor.arguments, "prepare_arguments", return_value=params))
+        stack.enter_context(patch.object(processor.results, "resolve_placeholders", side_effect=lambda arguments, _action: arguments))
+        for part, name in ((processor.results, "store_result_in_context"), (processor.plugin_calls, "setup_plugin_context"), (processor.call_context, "lift_inference_vertex_identity"), (processor.call_context, "build_call_context")):
+            stack.enter_context(patch.object(part, name, return_value=None))
         return processor.execute_action(cast("Any", action))
 
 

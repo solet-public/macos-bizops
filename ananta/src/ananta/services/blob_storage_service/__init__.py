@@ -8,7 +8,10 @@ from ananta.core.domain.enums import ErrorSeverity
 from ananta.core.domain.types import ActionResult, ErrorDetail
 from ananta.core.plugins.plugin_manager import PluginManager
 from ananta.error_handling import FrameworkError
-from ananta.interfaces.blob_storage_service_interface import BlobStorageServiceInterface
+from ananta.interfaces.blob_storage_service_interface import (
+    BlobCleanupInterface,
+    BlobStorageServiceInterface,
+)
 from ananta.interfaces.bootstrappable_service_interface import (
     BootstrappableServiceInterface,
 )
@@ -71,7 +74,7 @@ class BlobStoragePluginProtocol(Protocol):
 logger = logging.getLogger(__name__)
 
 
-class BlobStorageService(BootstrappableServiceInterface, BlobStorageServiceInterface):
+class BlobStorageService(BootstrappableServiceInterface, BlobStorageServiceInterface, BlobCleanupInterface):
     def __init__(
         self,
         plugin_manager: PluginManager | None = None,
@@ -92,14 +95,6 @@ class BlobStorageService(BootstrappableServiceInterface, BlobStorageServiceInter
     def _init_plugin(self) -> None:
         # Deferred validation - do not call _validate_blob_storage_plugin() during transition
         # Plugin validation will occur lazily during first _execute_blob_storage_action() call
-        pass
-
-    def _capture_bootstrap_state(self) -> dict[str, object]:
-        return {"blobs": dict(self.memory_blobs)}
-
-    def _restore_bootstrap_data(self, data: dict[str, object]) -> None:
-        # Bootstrap blobs should be migrated to plugin storage via operation replay
-        # No additional restoration needed
         pass
 
     def _get_plugin_instance(self) -> BlobStoragePluginProtocol:
@@ -165,7 +160,12 @@ class BlobStorageService(BootstrappableServiceInterface, BlobStorageServiceInter
 
         return plugin
 
-    def _execute_blob_storage_action(self, action_name: str, parameters: dict[str, object]) -> ActionResult:
+    def _execute_blob_storage_action(
+        self,
+        action_name: str,
+        parameters: dict[str, object],
+        state: dict[str, object] | None = None,
+    ) -> ActionResult:
         if self.bootstrap_mode:
             raise FrameworkError(
                 message=f"Cannot execute plugin action '{action_name}' in bootstrap mode",
@@ -180,7 +180,7 @@ class BlobStorageService(BootstrappableServiceInterface, BlobStorageServiceInter
         try:
             result = plugin.take_action(
                 params=action_params,
-                state={},
+                state=state or {},
             )
             return self._convert_plugin_result(result)
 
@@ -387,69 +387,6 @@ class BlobStorageService(BootstrappableServiceInterface, BlobStorageServiceInter
         plugin = self._ensure_ready()
         result = plugin.store_blob_from_file(namespace, file_path, filename, mime_type, metadata, artifact_type)
         return self._convert_plugin_result(result)
-
-    @staticmethod
-    def _validate_ingestion_path(file_path: str) -> Path:
-        path = Path(file_path)
-        if not path.is_absolute():
-            raise FrameworkError(
-                message=f"file_path must be absolute, got {file_path!r}",
-                error_code="blob_storage.file_path_not_absolute",
-                details={"file_path": file_path},
-                severity=ErrorSeverity.ERROR,
-            )
-        if not path.exists():
-            raise FrameworkError(
-                message=f"file_path does not exist: {file_path}",
-                error_code="blob_storage.file_not_found",
-                details={"file_path": file_path},
-                severity=ErrorSeverity.ERROR,
-            )
-        if not path.is_file():
-            raise FrameworkError(
-                message=f"file_path is not a regular file: {file_path}",
-                error_code="blob_storage.file_not_regular",
-                details={"file_path": file_path},
-                severity=ErrorSeverity.ERROR,
-            )
-        return path
-
-    @staticmethod
-    def _resolve_ingestion_mime_type(file_path: str, resolved_filename: str, mime_type: str | None) -> str:
-        import mimetypes
-
-        if mime_type:
-            return mime_type
-        guessed = mimetypes.guess_type(resolved_filename)[0]
-        if guessed:
-            return guessed
-        raise FrameworkError(
-            message=(f"mime_type could not be inferred for {file_path!r}; supply mime_type explicitly"),
-            error_code="blob_storage.mime_type_unknown",
-            details={"file_path": file_path, "filename": resolved_filename},
-            severity=ErrorSeverity.ERROR,
-        )
-
-    @staticmethod
-    def _build_ingestion_metadata(
-        caller_metadata: dict[str, object] | None,
-        path: Path,
-        filename: str,
-        resolved_mime_type: str,
-        byte_count: int,
-        artifact_type: str | None,
-    ) -> dict[str, object]:
-        merged: dict[str, object] = dict(caller_metadata or {})
-        merged.setdefault("filename", filename)
-        merged.setdefault("original_name", filename)
-        merged.setdefault("mime_type", resolved_mime_type)
-        merged.setdefault("source_path", str(path))
-        merged.setdefault("byte_count", byte_count)
-        if artifact_type is not None:
-            merged.setdefault("artifact_type", artifact_type)
-        elif "/" in resolved_mime_type:
-            merged.setdefault("artifact_type", resolved_mime_type.split("/", 1)[0])
-        return merged
 
     def retrieve_blob(self, blob_id: str) -> ActionResult:
         """Retrieve blob by internal blob_id.
@@ -673,36 +610,8 @@ class BlobStorageService(BootstrappableServiceInterface, BlobStorageServiceInter
         first_match = files[0]
         return first_match if isinstance(first_match, dict) else None
 
-    def resolve_blob_url(self, blob_url: str, namespace: str | None = None) -> str | None:
-        """Resolve blob:// URL to filesystem path, supporting name-based resolution.
+    def cleanup_orphaned_files(self, state: dict[str, object], apply: bool = False) -> ActionResult:
+        return self._execute_blob_storage_action("cleanup_orphaned_files", {"apply": apply}, state)
 
-        Supports two URL formats:
-        - blob://<blob_id> - Direct blob ID lookup (legacy)
-        - blob://<filename> - Name-based lookup via external_id
-
-        Args:
-            blob_url: URL in blob:// format
-            namespace: Optional namespace for name-based resolution
-
-        Returns:
-            Filesystem path if resolved, None if not found
-        """
-        if not blob_url.startswith("blob://"):
-            return blob_url  # Return as-is if not a blob URL
-
-        identifier = blob_url.replace("blob://", "")
-
-        # First, try direct blob ID resolution (legacy path)
-        direct_path = self.resolve_blob_path(blob_url)
-        if direct_path:
-            return direct_path
-
-        # If direct resolution failed, try name-based resolution
-        blob_metadata = self.get_by_name(identifier, namespace)
-        if blob_metadata:
-            blob_id = blob_metadata.get("blob_id")
-            if blob_id and isinstance(blob_id, str):
-                return self.resolve_blob_path(f"blob://{blob_id}")
-
-        logger.warning(f"Could not resolve blob URL: {blob_url}")
-        return None
+    def ensure_blob_cleanup_schedule(self, state: dict[str, object]) -> ActionResult:
+        return self._execute_blob_storage_action("ensure_blob_cleanup_schedule", {}, state)

@@ -139,42 +139,7 @@ class EnvironmentConfig:
         """Get configured log outputs."""
         return EnvironmentConfig.get_list("ANANTA_LOG_OUTPUTS", default=["console"])
 
-    # Feature flags - Action Processing
-    @staticmethod
-    def use_action_processor() -> bool:
-        """Check if action processor is enabled."""
-        return EnvironmentConfig.get_bool("ANANTA_USE_ACTION_PROCESSOR", False)
-
-    @staticmethod
-    def use_session_manager() -> bool:
-        """Check if session manager is enabled."""
-        return EnvironmentConfig.get_bool("ANANTA_USE_SESSION_MANAGER", False)
-
-    @staticmethod
-    def use_service_coordinator() -> bool:
-        """Check if service coordinator is enabled."""
-        return EnvironmentConfig.get_bool("ANANTA_USE_SERVICE_COORDINATOR", False)
-
-    @staticmethod
-    def use_event_coordinator() -> bool:
-        """Check if event coordinator is enabled."""
-        return EnvironmentConfig.get_bool("ANANTA_USE_EVENT_COORDINATOR", False)
-
-    @staticmethod
-    def use_action_queue_manager() -> bool:
-        """Check if action queue manager is enabled."""
-        return EnvironmentConfig.get_bool("ANANTA_USE_ACTION_QUEUE_MANAGER", False)
-
-    @staticmethod
-    def use_flow_manager() -> bool:
-        """Check if flow manager is enabled."""
-        return EnvironmentConfig.get_bool("ANANTA_USE_FLOW_MANAGER", False)
-
-    @staticmethod
-    def use_action_event_recorder() -> bool:
-        """Check if action event recorder is enabled."""
-        return EnvironmentConfig.get_bool("ANANTA_USE_ACTION_EVENT_RECORDER", True)
-
+    # Feature flags
     @staticmethod
     def use_metadata_registry() -> bool:
         """Check if metadata registry is enabled."""
@@ -186,35 +151,11 @@ class EnvironmentConfig:
         return EnvironmentConfig.get_bool("ANANTA_USE_NEW_TEMPLATE_ENGINE", True)
 
     @staticmethod
-    def use_system_platform_manager() -> bool:
-        """Check if system platform manager is enabled."""
-        return EnvironmentConfig.get_bool("ANANTA_USE_SYSTEM_PLATFORM_MANAGER", True)
-
-    @staticmethod
-    def use_process_registry_manager() -> bool:
-        """Check if process registry manager is enabled."""
-        return EnvironmentConfig.get_bool("ANANTA_USE_PROCESS_REGISTRY_MANAGER", True)
-
-    @staticmethod
-    def use_event_processor() -> bool:
-        """Check if event processor is enabled."""
-        return EnvironmentConfig.get_bool("ANANTA_USE_EVENT_PROCESSOR", False)
-
-    @staticmethod
-    def use_event_orchestrator() -> bool:
-        """Check if event orchestrator is enabled."""
-        return EnvironmentConfig.get_bool("ANANTA_USE_EVENT_ORCHESTRATOR", True)
-
-    @staticmethod
     def enable_all_orchestration_features() -> bool:
         """Check if all orchestration features should be enabled."""
         return EnvironmentConfig.get_bool("ANANTA_ENABLE_ALL_ORCHESTRATION_FEATURES", False)
 
     # New metadata system flags
-    @staticmethod
-    def use_new_metadata_system() -> bool:
-        """Check if new metadata system is enabled."""
-        return EnvironmentConfig.get_bool("ANANTA_USE_NEW_METADATA_SYSTEM", True)
 
 
 class FeatureFlags:
@@ -222,55 +163,6 @@ class FeatureFlags:
     Convenience wrapper for feature flag checks.
     Checks enable_all first, then individual flags.
     """
-
-    @staticmethod
-    def use_action_processor() -> bool:
-        """Check if action processor is enabled (respects enable_all)."""
-        if EnvironmentConfig.enable_all_orchestration_features():
-            return True
-        return EnvironmentConfig.use_action_processor()
-
-    @staticmethod
-    def use_session_manager() -> bool:
-        """Check if session manager is enabled (respects enable_all)."""
-        if EnvironmentConfig.enable_all_orchestration_features():
-            return True
-        return EnvironmentConfig.use_session_manager()
-
-    @staticmethod
-    def use_service_coordinator() -> bool:
-        """Check if service coordinator is enabled (respects enable_all)."""
-        if EnvironmentConfig.enable_all_orchestration_features():
-            return True
-        return EnvironmentConfig.use_service_coordinator()
-
-    @staticmethod
-    def use_event_coordinator() -> bool:
-        """Check if event coordinator is enabled (respects enable_all)."""
-        if EnvironmentConfig.enable_all_orchestration_features():
-            return True
-        return EnvironmentConfig.use_event_coordinator()
-
-    @staticmethod
-    def use_action_queue_manager() -> bool:
-        """Check if action queue manager is enabled (respects enable_all)."""
-        if EnvironmentConfig.enable_all_orchestration_features():
-            return True
-        return EnvironmentConfig.use_action_queue_manager()
-
-    @staticmethod
-    def use_flow_manager() -> bool:
-        """Check if flow manager is enabled (respects enable_all)."""
-        if EnvironmentConfig.enable_all_orchestration_features():
-            return True
-        return EnvironmentConfig.use_flow_manager()
-
-    @staticmethod
-    def use_action_event_recorder() -> bool:
-        """Check if action event recorder is enabled (respects enable_all)."""
-        if EnvironmentConfig.enable_all_orchestration_features():
-            return True
-        return EnvironmentConfig.use_action_event_recorder()
 
     @staticmethod
     def use_metadata_registry() -> bool:
@@ -285,31 +177,3 @@ class FeatureFlags:
         if EnvironmentConfig.enable_all_orchestration_features():
             return True
         return EnvironmentConfig.use_new_template_engine()
-
-    @staticmethod
-    def use_system_platform_manager() -> bool:
-        """Check if system platform manager is enabled (respects enable_all)."""
-        if EnvironmentConfig.enable_all_orchestration_features():
-            return True
-        return EnvironmentConfig.use_system_platform_manager()
-
-    @staticmethod
-    def use_process_registry_manager() -> bool:
-        """Check if process registry manager is enabled (respects enable_all)."""
-        if EnvironmentConfig.enable_all_orchestration_features():
-            return True
-        return EnvironmentConfig.use_process_registry_manager()
-
-    @staticmethod
-    def use_event_processor() -> bool:
-        """Check if event processor is enabled (respects enable_all)."""
-        if EnvironmentConfig.enable_all_orchestration_features():
-            return True
-        return EnvironmentConfig.use_event_processor()
-
-    @staticmethod
-    def use_event_orchestrator() -> bool:
-        """Check if event orchestrator is enabled (respects enable_all)."""
-        if EnvironmentConfig.enable_all_orchestration_features():
-            return True
-        return EnvironmentConfig.use_event_orchestrator()

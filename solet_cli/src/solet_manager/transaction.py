@@ -386,10 +386,7 @@ class Transaction:
         replacement and therefore deliberately preserves ``updated_at``.
         """
 
-        completion = {
-            probe_id: self.completion.get(probe_id, CheckpointStatus.PENDING)
-            for probe_id in completion_probe_ids
-        }
+        completion = {probe_id: self.completion.get(probe_id, CheckpointStatus.PENDING) for probe_id in completion_probe_ids}
 
         return replace(
             self,
@@ -613,11 +610,16 @@ def target_install_state_projection(transaction: Transaction) -> dict[str, JsonV
 def _transaction_from_parsed(parsed: ParsedJournal) -> Transaction:
     return Transaction(
         operation_id=parsed.operation_id,
-        name=parsed.name, target=parsed.target,
-        input_fingerprint=parsed.input_fingerprint, answers=parsed.answers,
-        answers_fingerprint=parsed.answers_fingerprint, approval_fingerprint=parsed.approval_fingerprint,
-        approval_recorded_at=parsed.approval_recorded_at, seed=parsed.seed,
-        flow_id=parsed.flow_id, flow_source_revision=parsed.flow_source_revision,
+        name=parsed.name,
+        target=parsed.target,
+        input_fingerprint=parsed.input_fingerprint,
+        answers=parsed.answers,
+        answers_fingerprint=parsed.answers_fingerprint,
+        approval_fingerprint=parsed.approval_fingerprint,
+        approval_recorded_at=parsed.approval_recorded_at,
+        seed=parsed.seed,
+        flow_id=parsed.flow_id,
+        flow_source_revision=parsed.flow_source_revision,
         flow_contract_digest=parsed.flow_contract_digest,
         status=parsed.status,
         stages=parsed.stages,
@@ -650,5 +652,5 @@ def assert_resume_identity(
     if existing.input_fingerprint != input_fingerprint:
         raise StateConflictError(
             "requested inputs differ from the retained transaction",
-            repair=("Resume with the original inputs or inspect the transaction before another lifecycle step."),
+            repair=f"Resume with the original inputs, or remove the unfinished installation and start again: `solet abandon {name} --dry-run`.",
         )

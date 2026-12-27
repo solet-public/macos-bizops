@@ -38,41 +38,12 @@ def _no_host_command(*_args: object, **_kwargs: object) -> subprocess.CompletedP
     raise AssertionError("invalid LM Studio inputs must not invoke a host command")
 
 
-def _apply_install_runner(home: Path, calls: list[tuple[list[str], dict[str, object]]]) -> Any:
-    """Model curl and sh while requiring the pinned script on sh's stdin."""
+def _failing_pull_runner(calls: list[list[str]]) -> Any:
+    """Record the vendor command the bridge runs, and fail it so nothing is watched."""
 
-    def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-        calls.append((command, kwargs))
-        if command[0] == "/usr/bin/curl":
-            return subprocess.CompletedProcess(command, 0, 'APP_VERSION="0.0.24-1"\necho installer\n', "")
-        if command[0] == "/bin/sh":
-            script = kwargs.get("input")
-            if script != 'APP_VERSION="0.0.23-1"\necho installer\n':
-                return subprocess.CompletedProcess(command, 1, "", "installer script missing from stdin")
-            cli = home / ".lmstudio/bin/lms"
-            cli.parent.mkdir(parents=True)
-            cli.write_text("fixture executable\n", encoding="utf-8")
-            cli.chmod(0o700)
-            return subprocess.CompletedProcess(command, 0, "installer consumed stdin\n", "")
-        raise AssertionError(f"unexpected host command: {command}")
-
-    return run
-
-
-def _silent_install_runner(home: Path) -> Any:
-    """Model the prior silent shell exit even if a fixture leaves a CLI behind."""
-
-    def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-        if command[0] == "/usr/bin/curl":
-            return subprocess.CompletedProcess(command, 0, 'APP_VERSION="0.0.24-1"\necho installer\n', "")
-        if command[0] == "/bin/sh":
-            if kwargs.get("input") != 'APP_VERSION="0.0.23-1"\necho installer\n':
-                raise AssertionError("installer script was not forwarded to the shell")
-            cli = home / ".lmstudio/bin/lms"
-            cli.parent.mkdir(parents=True)
-            cli.write_text("stale fixture executable\n", encoding="utf-8")
-            return subprocess.CompletedProcess(command, 0, "", "")
-        raise AssertionError(f"unexpected host command: {command}")
+    def run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(command)
+        return subprocess.CompletedProcess(command, 1, "", "fixture refusal")
 
     return run
 
@@ -100,86 +71,72 @@ def check_lm_studio_routes(
             lambda _name: None,
         )
         check(
-            response["checkpoint_status"] == "blocked"
-            and response["error_kind"] == "lm_studio_inputs_invalid",
+            response["checkpoint_status"] == "blocked" and response["error_kind"] == "lm_studio_inputs_invalid",
             f"{operation_id} resolves through the base-Python LM Studio adapter",
         )
     target = root / "lm-studio-target"
     registry = target / "plugins/github_midwife_plugin/knowledge_base/profile_templates/lm_studio_models.yaml"
     registry.parent.mkdir(parents=True)
     registry.write_text(
-        (
-            repository_root
-            / "plugins/github_midwife_plugin/knowledge_base/profile_templates/lm_studio_models.yaml"
-        ).read_text(encoding="utf-8"),
+        (repository_root / "plugins/github_midwife_plugin/knowledge_base/profile_templates/lm_studio_models.yaml").read_text(encoding="utf-8"),
         encoding="utf-8",
     )
-    with patch.dict(os.environ, {"HOME": str(root / "lm-studio-home")}):
+    home = root / "lm-studio-home"
+    with patch.dict(os.environ, {"HOME": str(home)}):
         preview = execute(
+            module,
+            request_factory(
+                target,
+                operation_id="pull_lm_studio_embedding_model",
+                operation_ref="setup::lm_studio.pull_embedding",
+                public_inputs=_VALID_INPUTS,
+            ),
+            _no_host_command,
+            lambda _name: None,
+        )
+        install = execute(
             module,
             request_factory(
                 target,
                 operation_id="install_lm_studio",
                 operation_ref="setup::lm_studio.install",
+                phase="apply",
+                purpose=None,
+                approval="sha256:" + "b" * 64,
                 public_inputs=_VALID_INPUTS,
             ),
             _no_host_command,
             lambda _name: None,
         )
     check(
-        preview["checkpoint_status"] == "pending"
-        and preview["planned_actions"][0]["id"] == "lm_studio.install",
-        "base-Python LM Studio install preview validates the pinned registry without host commands",
+        preview["checkpoint_status"] == "pending" and preview["planned_actions"][0]["id"] == "lm_studio.pull_embedding",
+        "base-Python LM Studio pull preview validates the pinned registry without host commands",
     )
-    home = root / "lm-studio-apply-home"
-    calls: list[tuple[list[str], dict[str, object]]] = []
+    check(
+        install["checkpoint_status"] == "blocked" and install["error_kind"] == "lm_studio_not_installed",
+        "setup does not install LM Studio: a missing CLI is reported and nothing runs",
+    )
+    cli = home / ".lmstudio/bin/lms"
+    cli.parent.mkdir(parents=True)
+    cli.write_text("fixture executable\n", encoding="utf-8")
+    cli.chmod(0o700)
+    calls: list[list[str]] = []
     with patch.dict(os.environ, {"HOME": str(home)}):
-        applied = execute(
+        pulled = execute(
             module,
             request_factory(
                 target,
-                operation_id="install_lm_studio",
-                operation_ref="setup::lm_studio.install",
+                operation_id="pull_lm_studio_embedding_model",
+                operation_ref="setup::lm_studio.pull_embedding",
                 phase="apply",
                 purpose=None,
                 approval="sha256:" + "b" * 64,
                 public_inputs=_VALID_INPUTS,
             ),
-            _apply_install_runner(home, calls),
+            _failing_pull_runner(calls),
             lambda _name: None,
         )
     check(
-        applied["checkpoint_status"] == "applied"
-        and (home / ".lmstudio/bin/lms").is_file(),
-        "apply install delivers the pinned installer body to sh and materializes the CLI (red: drop input)",
-    )
-    check(
-        [command for command, _kwargs in calls]
-        == [
-            ["/usr/bin/curl", "-fsSL", "--max-time", "30", "https://lmstudio.ai/install.sh"],
-            ["/bin/sh", "-s", "--", "--quiet", "--no-modify-path"],
-        ],
-        "apply install uses the reviewed curl and shell vectors",
-    )
-    silent_home = root / "lm-studio-silent-apply-home"
-    with patch.dict(os.environ, {"HOME": str(silent_home)}):
-        silent = execute(
-            module,
-            request_factory(
-                target,
-                operation_id="install_lm_studio",
-                operation_ref="setup::lm_studio.install",
-                phase="apply",
-                purpose=None,
-                approval="sha256:" + "b" * 64,
-                public_inputs=_VALID_INPUTS,
-            ),
-            _silent_install_runner(silent_home),
-            lambda _name: None,
-        )
-    check(
-        silent["checkpoint_status"] == "blocked"
-        and silent["error_kind"] == "lm_studio_installer_did_not_run"
-        and silent["evidence"][0]["id"] == "lm_studio_installer_outcome",
-        "a silent zero-exit installer is distinct from CLI unavailability (red: remove silence guard)",
+        pulled["checkpoint_status"] == "failed" and [command[:2] for command in calls] == [[str(cli), "get"]],
+        "apply runs the reviewed vendor vector through the base-Python bridge",
     )

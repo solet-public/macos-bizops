@@ -58,7 +58,7 @@ def _host_probe(runtime: str, argv: list[str]) -> str:
 def _host_patches(harness: RegistrationHarness, stack: ExitStack, probe: Callable[[list[str]], str]) -> None:
     stack.enter_context(harness.patched(registration, "_output", probe))
     stack.enter_context(harness.patched(registration.shutil, "which", lambda _name: "/bin/tmux"))
-    stack.enter_context(harness.patched(http_routes, "claude_operator_tmux_host_ref", lambda _label: host_smoke.CLAUDE_HOST))
+    stack.enter_context(harness.patched(registration, "claude_operator_tmux_host_ref", lambda _label: host_smoke.CLAUDE_HOST))
 
 
 async def _blocked_host_registration(harness: RegistrationHarness, runtime: str) -> None:
@@ -204,7 +204,7 @@ def _check_host_success(harness: RegistrationHarness, result: httpx.Response, ru
     payload = result.json()
     harness.check(result.status_code == 200, f"L: {runtime}/{variant} HTTP 200 ({result.text})")
     key = "operator_codex_host" if runtime == "codex" else "operator_claude_host"
-    harness.check(set(payload) == {"agent_id", "agent_instance_id", "agent_session_id", "session_label", "parent_pid", "bridge_id", "status", "operator_codex_host", "operator_claude_host", "self_refresh", "autonomic", "session_role_held", "session_id_downgrade"}, f"L: {runtime}/{variant} exact response keys")
+    harness.check(set(payload) == {"agent_id", "agent_instance_id", "agent_session_id", "session_label", "parent_pid", "bridge_id", "status", "operator_codex_host", "operator_claude_host", "self_refresh", "session_role_held", "session_id_downgrade"}, f"L: {runtime}/{variant} exact response keys")
     degraded = variant in {"probe", "orphan"}
     expected_session = "" if variant == "orphan" else host_smoke.SESSION
     expected = _expected_host_metadata(runtime, degraded)

@@ -251,9 +251,15 @@ def _validate_phase(request: Request) -> None:
         raise AdapterRequestError("apply request requires a well-formed approval fingerprint")
 
 
-_LM_SERVED_REFS = frozenset(f"setup::lm_studio.{suffix}" for suffix in (
-    "load_embedding", "load_inference", "embedding_model_served", "inference_model_served",
-))
+_LM_SERVED_REFS = frozenset(
+    f"setup::lm_studio.{suffix}"
+    for suffix in (
+        "load_embedding",
+        "load_inference",
+        "embedding_model_served",
+        "inference_model_served",
+    )
+)
 
 _LM_STUDIO_PUBLIC_INPUTS = frozenset({"embeddings_implementation", "inference_implementation", "lm_studio_base_url"})
 
@@ -349,6 +355,9 @@ def result(
     actions = list(planned_actions)
     if request.get("phase") == "apply" or purpose in EMPTY_ACTION_PURPOSES:
         actions = []
+    if request.get("phase") == "apply" and status == "verified":
+        # An apply that finds its work already done is applied; the Manager's post-apply probe verifies it.
+        status = "applied"
     error_status = status in {"awaiting_user", "blocked", "failed"}
     if error_status != (error_kind is not None):
         raise AdapterError("checkpoint status and error_kind disagree")

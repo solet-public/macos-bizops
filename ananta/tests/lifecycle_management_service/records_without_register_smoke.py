@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""Prove the solet keeps work-folder and deployment records without the external register.
+"""Prove the solet keeps deployment records without the external register.
 
-Offline: the work-folder half uses A4's schema-enforced state fake and the
-deploy half uses A3's fixture ports over the real deployment-record store.
+Offline: it uses A3's fixture ports over the real deployment-record store.
 
 Run from the repository root:
     PYTHONPATH=src .venv/bin/python ananta/tests/lifecycle_management_service/records_without_register_smoke.py
@@ -25,12 +24,6 @@ sys.path.insert(0, str(REPO_ROOT / "plugins" / "agent_messaging_plugin" / "tests
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from _deploy_by_rule_fixture_support import TARGET, Fixture  # noqa: E402
-from ananta.services.lifecycle_management_service.work_folder_records import (  # noqa: E402
-    get,
-    history,
-)
-from ananta.work_folders import register_work_folder  # noqa: E402
-from work_folder_records_smoke import _store  # noqa: E402
 
 
 def _assert_isolated_environment(home: Path) -> None:
@@ -43,33 +36,6 @@ def _register_free_environment(home: Path) -> dict[str, str]:
     environment = {name: value for name, value in os.environ.items() if not name.startswith("PROJECT_" + "SOLET")}
     environment["HOME"] = str(home)
     return environment
-
-
-def _work_folder_lifecycle(root: Path) -> None:
-    store = _store()
-    path = root / "work"
-    path.mkdir()
-    (path / "scratch.txt").write_text("scratch", encoding="utf-8")
-
-    folder = register_work_folder(
-        path,
-        purpose="records-without-register smoke",
-        bound="release_run:records-without-register",
-        state=store,
-    )
-    assert folder.folder_id is not None, "WORK_FOLDER_REGISTERED_IN_SOLET_STATE"
-    folder.close()
-
-    row = get(store, folder_id=folder.folder_id)
-    assert row is not None and row["state"] == "deleted", "WORK_FOLDER_ROW_IS_TERMINAL"
-    assert not path.exists(), "WORK_FOLDER_WAS_REMOVED_BY_CLOSE"
-    events = history(store, folder_id=folder.folder_id, limit=100).rows
-    assert [(event["ordinal"], event["kind"]) for event in events] == [
-        (1, "opened"),
-        (2, "closed"),
-        (3, "harvested"),
-        (4, "deleted"),
-    ], "WORK_FOLDER_HISTORY_IS_COMPLETE"
 
 
 def _deployment_lifecycle() -> None:
@@ -106,14 +72,13 @@ def main() -> None:
             redirect_stderr(stderr),
         ):
             _assert_isolated_environment(home)
-            _work_folder_lifecycle(root)
             _deployment_lifecycle()
             assert not any(home.iterdir()), "NOTHING_WAS_CREATED_UNDER_HOME"
             assert subprocess_run.call_count == 0, "NO_REAL_SUBPROCESS_WAS_STARTED"
 
         assert "ADVISORY" not in stderr.getvalue(), f"NO_TRACKING_ADVISORY: {stderr.getvalue()}"
 
-    print("records without the external register: work folders and deployments PASS")
+    print("records without the external register: deployments PASS")
 
 
 if __name__ == "__main__":

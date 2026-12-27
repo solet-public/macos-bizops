@@ -164,11 +164,12 @@ class _ProcessPlugin(AgentMessagingPlugin):
         self._state = h.state
         self._bridge_manager = h.manager
         self._peer_registry = h.registry
+        self._session_manager = None
 
     def _get_state_service(self) -> Any:
         return self._state
 
-    def _handover_service(self) -> object:
+    def _require_service(self) -> Any:
         return object()
 
 
@@ -449,15 +450,15 @@ def test_watch_command_forwards_the_operator_takeover_flag() -> None:
         patch.object(cli_module, "write_watch_pairing", return_value=None),
         patch.object(cli_module, "_watch_forever", run_watch),
     ):
-        result = CliRunner().invoke(
-            cli_module.cli,
-            ["watch", "--no-spool", "--takeover"],
-            env={
-                "AGENT_SESSION_ID": "ases-command-takeover",
-                "AGENT_SESSION_LABEL": _ROLE,
-            },
-            obj={},
-        )
+        session_env = {"AGENT_SESSION_ID": "ases-command-takeover", "AGENT_SESSION_LABEL": _ROLE}
+        # A session with no peer kind is refused by name before the watch starts (chg_cc341da9).
+        refused = CliRunner().invoke(cli_module.cli, ["watch", "--no-spool", "--takeover"], env={**session_env, "AGENT_IDENTITY": None}, obj={})
+        seen_after_refusal = list(seen)
+        result = CliRunner().invoke(cli_module.cli, ["watch", "--no-spool", "--takeover"], env={**session_env, "AGENT_IDENTITY": "claude_code"}, obj={})
+    _check(
+        refused.exit_code != 0 and "agent_identity_missing" in refused.output and seen_after_refusal == [],
+        f"LEG9 binding-2: the watch command with no AGENT_IDENTITY is refused agent_identity_missing before any watch starts (exit={refused.exit_code}, output={refused.output!r})",
+    )
     _check(
         result.exit_code == 0 and seen == [True],
         f"LEG9 binding-2: shipped watch command forwards takeover=True exactly once (exit={result.exit_code}, seen={seen}, output={result.output!r})",

@@ -50,9 +50,9 @@ def _scenario_dry_run_plans_without_mutating() -> None:
         os.environ["XDG_RUNTIME_DIR"] = tmp
         try:
             plugin = MacosSelfDeploymentPlugin()
-            plugin._solet_name = "smoketest"
-            plugin._self_color = "blue"
-            plugin._self_instance_id = "smoketest-blue-dryrun"
+            plugin.self_runtime.solet_name = "smoketest"
+            plugin.self_runtime.color = "blue"
+            plugin.self_runtime.instance_id = "smoketest-blue-dryrun"
             sentinel = drain_sentinel.sentinel_path("smoketest")
             spawner_calls: list[WatchdogRequest] = []
 
@@ -60,7 +60,7 @@ def _scenario_dry_run_plans_without_mutating() -> None:
                 spawner_calls.append(request)
                 return 0
 
-            plugin.set_watchdog_spawner_for_smoke(fake_spawner)
+            plugin.watchdog_spawner = fake_spawner
 
             result = plugin.stop_self(reason="dry-run-test", dry_run=True)
 

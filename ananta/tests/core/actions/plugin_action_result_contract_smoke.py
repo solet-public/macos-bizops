@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Smoke: every plugin result carries the five ActionResult fields (iss_dae31745).
 
-``ActionProcessor._execute_plugin_action`` refuses a plugin result that omits any of
+``PluginCalls.execute_plugin_action`` refuses a plugin result that omits any of
 ``action_status``, ``data``, ``actions``, ``error``, ``timestamp`` (and requires ``data``
 to be a dict and ``actions`` a list) with ``PLUGIN CONTRACT VIOLATION``.
 ``openai_embeddings_plugin.success_result`` omitted ``error`` and its ``error_result``
@@ -56,7 +56,13 @@ REQUIRED_FIELDS = ("action_status", "data", "actions", "error", "timestamp")
 # Sites the source audit finds but which are not plugin results (value = why).
 _NOT_A_PLUGIN_RESULT: dict[str, str] = {
     "audio_processing_plugin/sweep.py::_invoke_inner": ("the sweep's own per-combination record; never returned from a verb"),
-    "actr_memory_plugin/backend.py::*": ("memory-service API results (MemoryServiceInterface), reached through the service-interface path that requires only a dict; the plugin's own @platform_process verbs wrap them with _build_response"),
+    "actr_memory_plugin/purge.py::purge_memories": ("internal purge result; the plugin's @platform_process verb wraps it with _build_response"),
+    "actr_memory_plugin/records.py::delete_memories_by_tag": "plain memory-service deletion result",
+    "actr_memory_plugin/records.py::delete_memories_by_ids": "plain memory-service deletion result",
+    "actr_memory_plugin/records.py::upsert_memory_by_tag": "plain memory-service upsert result",
+    "actr_memory_plugin/session_events.py::store_interaction": "plain memory-service interaction result",
+    "actr_memory_plugin/session_events.py::clear_session_memory": "internal session-events deletion result",
+    "actr_memory_plugin/vector_upkeep.py::reindex_orphaned_vectors": "plain memory-service reindex result",
 }
 
 _passed = 0
@@ -108,9 +114,9 @@ class _Action:
 
 
 def _dispatch(plugin: object, verb: str, params: Mapping[str, object] | None = None) -> dict[str, object]:
-    """Run ``plugin.<verb>`` through ``ActionProcessor._execute_plugin_action``."""
+    """Run ``plugin.<verb>`` through ``PluginCalls.execute_plugin_action``."""
     processor = ActionProcessor(plugin_manager=_PluginManager(plugin))  # type: ignore[arg-type]
-    return processor._execute_plugin_action("contract_smoke", verb, dict(params or {}), _Action())  # type: ignore[arg-type]
+    return processor.plugin_calls.execute_plugin_action("contract_smoke", verb, dict(params or {}), _Action())  # type: ignore[arg-type]
 
 
 class _Adapter:
@@ -320,16 +326,6 @@ def test_coreai_embeddings() -> None:
     )
 
 
-def test_thinking_planning_submit() -> None:
-    from default_thinking_plugin.plugin import DefaultThinkingPlugin
-
-    plugin = DefaultThinkingPlugin()
-    _adapter(
-        "thinking._submit_planning_actions success",
-        lambda: plugin._submit_planning_actions([{"name": "a"}], "ctx-1", "pbk-1"),  # type: ignore[arg-type,return-value]
-    )
-
-
 def _lifecycle(label: str, plugin: Any) -> None:
     """Start/stop hooks (async, no params): completed both ways, and the refused stop."""
     plugin._services_started = False
@@ -492,7 +488,6 @@ def main() -> int:
     test_postgres_state_management()
     test_rds_postgres_state_management()
     test_coreai_embeddings()
-    test_thinking_planning_submit()
     test_lifecycle_hooks()
     test_source_audit_skips_bundled_venv()
     test_source_audit()

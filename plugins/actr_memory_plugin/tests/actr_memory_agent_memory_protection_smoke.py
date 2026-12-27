@@ -45,12 +45,9 @@ sys.path.insert(0, str(REPO_ROOT / "plugins" / "actr_memory_plugin" / "src"))
 # ``ananta.utils`` initializes — avoids the utils<->config circular import when
 # the backend is imported standalone.
 importlib.import_module("ananta.core.config.config_manager")
-from actr_memory_plugin.backend import (  # noqa: E402
-    AGENT_MEMORY_TAG,
-    EPISODIC_CONSOLIDATION_THRESHOLD,
-    KNOWLEDGE_OFFICIAL_TAG,
-    ACTRMemoryBackend,
-)
+from actr_memory_plugin.consolidation import EPISODIC_CONSOLIDATION_THRESHOLD, Consolidation  # noqa: E402
+from actr_memory_plugin.constants import AGENT_MEMORY_TAG, KNOWLEDGE_OFFICIAL_TAG  # noqa: E402
+from actr_memory_plugin.purge import MemoryPurge  # noqa: E402
 from ananta.services.state_service.ordered_query import (  # noqa: E402
     apply_ordered_query_in_memory,
     parse_ordered_query,
@@ -84,10 +81,8 @@ def _memory(mid: str, *, tags: list[str], content: str) -> dict[str, Any]:
 
 
 def _filter(memories: list[dict[str, Any]]) -> set[str]:
-    backend = object.__new__(ACTRMemoryBackend)  # method uses no instance state
-    candidates = backend._filter_consolidation_candidates(
-        memories, EPISODIC_CONSOLIDATION_THRESHOLD, _CUTOFF, _NOW
-    )
+    backend = object.__new__(Consolidation)  # method uses no instance state
+    candidates = backend._filter_consolidation_candidates(memories, EPISODIC_CONSOLIDATION_THRESHOLD, _CUTOFF, _NOW)
     return {m["id"] for m in candidates}
 
 
@@ -140,7 +135,8 @@ class _FakeState:
         del namespace
         spec = parse_ordered_query(query)
         selected = apply_ordered_query_in_memory(
-            [dict(m) for m in self._memories], spec,
+            [dict(m) for m in self._memories],
+            spec,
         )
         return {
             "action_status": "completed",
@@ -193,7 +189,7 @@ def test_agent_memory_survives_delete_all_records() -> None:
     """`_delete_all_memory_records(exclude_protected=True)` deletes ordinary records
     but preserves agent_memory AND knowledge:official."""
     fake = _FakeState(_purge_fixtures())
-    backend = object.__new__(ACTRMemoryBackend)
+    backend = object.__new__(MemoryPurge)
     backend.state_service = fake
 
     deleted_count = backend._delete_all_memory_records(exclude_protected=True)
@@ -211,7 +207,7 @@ def test_agent_memory_survives_get_all_memory_ids() -> None:
     """`_get_all_memory_ids(exclude_protected=True)` (the vector-side of purge) omits
     agent_memory AND knowledge:official, symmetric with the record-side delete."""
     fake = _FakeState(_purge_fixtures())
-    backend = object.__new__(ACTRMemoryBackend)
+    backend = object.__new__(MemoryPurge)
     backend.state_service = fake
 
     ids = backend._get_all_memory_ids(exclude_protected=True)
@@ -240,24 +236,20 @@ def test_protection_holds_past_the_page_boundary() -> None:
     short walk would never reach them — so this also proves the protection is
     enforced across the whole table, not just its head.
     """
-    plain = [
-        _memory(f"m-plain-{n:05d}", tags=["conversation"], content=f"ordinary {n}")
-        for n in range(250)
-    ]
+    plain = [_memory(f"m-plain-{n:05d}", tags=["conversation"], content=f"ordinary {n}") for n in range(250)]
     protected = [
         _memory("m-zz-agent", tags=[AGENT_MEMORY_TAG], content="projection record"),
         _memory("m-zz-kb", tags=[KNOWLEDGE_OFFICIAL_TAG], content="official KB chunk"),
     ]
     fake = _FakeState([*plain, *protected])
-    backend = object.__new__(ACTRMemoryBackend)
+    backend = object.__new__(MemoryPurge)
     backend.state_service = fake
 
     ids = backend._get_all_memory_ids(exclude_protected=True)
 
     _check(
         len(ids) == len(plain),
-        f"every unprotected id across all pages is returned "
-        f"(expected {len(plain)}, got {len(ids)}) — a one-page walk returns 100",
+        f"every unprotected id across all pages is returned (expected {len(plain)}, got {len(ids)}) — a one-page walk returns 100",
     )
     _check(
         len(set(ids)) == len(ids),

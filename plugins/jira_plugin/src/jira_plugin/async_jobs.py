@@ -41,6 +41,7 @@ from typing import TYPE_CHECKING, Any
 
 from ananta.constants import CONTEXT_KEY_FLOW_ID, CONTEXT_KEY_SESSION_ID
 from ananta.core.actions.action_metadata import ParameterMetadata, ParameterType, ReturnValueSchema
+from ananta.file_locations.containment import job_location_session, location_session
 
 from . import attachment_actions, comment_actions, completion_templates, issue_actions
 from .constants import ERROR_API_ERROR, PLUGIN_NAME
@@ -209,9 +210,14 @@ def _process_job(
 ) -> None:
     """Run one job's real Jira I/O and complete it. Runs on the ONE worker thread only."""
     try:
-        _complete_job(plugin, async_job_manager, job_id, action_name)
-    except Exception:  # noqa: BLE001 — raw request/vendor parsing must never enter the job ledger
-        _publish_job(plugin, async_job_manager, job_id, {"status": "error", "error": {"code": ERROR_API_ERROR, "message": "Jira job failed; exception details suppressed."}})
+        record = async_job_manager.get_job(job_id)
+    except Exception:  # noqa: BLE001 — an unknown origin must not fail the job
+        record = None
+    with location_session(job_location_session(record)):
+        try:
+            _complete_job(plugin, async_job_manager, job_id, action_name)
+        except Exception:  # noqa: BLE001 — raw request/vendor parsing must never enter the job ledger
+            _publish_job(plugin, async_job_manager, job_id, {"status": "error", "error": {"code": ERROR_API_ERROR, "message": "Jira job failed; exception details suppressed."}})
 
 
 def _complete_job(plugin: JiraPlugin, async_job_manager: Any, job_id: str, action_name: str) -> None:
@@ -260,4 +266,4 @@ def _attachment_data(plugin: JiraPlugin, action_name: str, params: dict[str, Any
     client = plugin._require_client()
     if action_name == "add_attachment":
         return attachment_actions.add_attachment(client, params, plugin._load_attachment)
-    return attachment_actions.download_attachment(client, params, plugin._store_blob)
+    return attachment_actions.download_attachment(client, params, plugin._store_blob, plugin._save_download)

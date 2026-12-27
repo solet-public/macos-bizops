@@ -14,7 +14,7 @@ from unittest.mock import patch
 from _real_state_fake import RealShapeState
 from model_cell_enablement_smoke import NS, typed
 
-from agent_messaging_plugin import codex_window_ingest, session_end
+from agent_messaging_plugin import codex_common, codex_window_ingest, session_end
 from agent_messaging_plugin.host_end_notice import HostObservation
 from agent_messaging_plugin.model_capability_store import CatalogError
 from agent_messaging_plugin.provider_window_readings import read_provider_window_readings, record_provider_window_reading
@@ -81,7 +81,7 @@ def state_with_session() -> RealShapeState:
 
 
 def end(state: RealShapeState, root: Path, host: bool = False) -> dict[str, Any]:
-    with patch.object(session_end, "codex_sessions_root", return_value=root):
+    with patch.object(codex_common, "codex_sessions_root", return_value=root):
         if host:
             with patch.object(session_end, "observe_host", return_value=HostObservation("gone", "fixture host gone")):
                 return session_end.on_host_session_closed(typed(state), host="tmux", host_ref="fixture-host", directed_by="fixture")

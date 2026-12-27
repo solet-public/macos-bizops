@@ -409,6 +409,17 @@ def _session_table() -> TableSchema:
                 columns=["source_id", "external_session_id"],
                 unique=True,
             ),
+            # Session ID lookup and usage sibling expansion across sources.
+            IndexDefinition(
+                name="idx_session_external_id_vendor",
+                columns=["external_session_id", "vendor"],
+            ),
+            # Codex alias lookup during usage sibling expansion.
+            IndexDefinition(
+                name="idx_session_vendor_session_label",
+                columns=["vendor_session_label"],
+                where="vendor_session_label IS NOT NULL",
+            ),
             # M18 partial-unique enforces first-write-wins for canonical
             # rows at the database level. At most ONE row per
             # (vendor, external_session_id) pair may claim canonical

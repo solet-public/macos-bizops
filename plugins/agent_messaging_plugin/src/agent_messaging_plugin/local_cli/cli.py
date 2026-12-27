@@ -36,11 +36,13 @@ from ananta.llm.agent_messaging.schema import (
     RECIPIENT_KIND_ROLE,
 )
 
+from ..client_runtimes import client_runtime
 from ..codex_common import codex_busy_reason
 
 # The parent package __init__ is lazy (PEP 562) and ``models`` is stdlib-only,
 # so this import keeps the console script's bare-PATH contract intact.
 from ..env_contract import (
+    AGENT_IDENTITY_ENV,
     AGENT_INSTANCE_ID_ENV,
     CLAUDE_SESSION_ID_ENV,
     SESSION_IDENTITY_AGENT_ID,
@@ -64,15 +66,19 @@ from .client import (
     SoletNotRunningError,
     queued_job_id,
     resolve_base_url,
+    resolve_clone_root,
     resolve_solet_name,
 )
 from .inbox_bound import (
     BoundedInbox,
+    direct_shown_path,
     inbox_section,
     load_direct_cursor,
     role_cursor_exhausted,
     save_direct_progress,
+    save_direct_shown,
 )
+from .job_done import JOB_DONE_PROCESS, report_job_done
 from .spool import (
     WATCH_SESSION_ID_ENV,
     WATCH_SESSION_LABEL_ENV,
@@ -87,7 +93,7 @@ from .spool import (
     write_watch_marks,
     write_watch_pairing,
 )
-from .wake import wake
+from .wake import is_bridge_result, wake
 
 # watch: reconnect backoff after a transient bridge error / solet-down /
 # bridge rotation (blue-green swap 404, idle-reap). Kept short so a swap gap is
@@ -223,7 +229,7 @@ def _caller_agent_session_id() -> str:
     return file_identity.agent_session_id if file_identity else ""
 
 
-def _env_less_identity() -> SessionIdentity | None:
+def _env_less_identity(resolve: Callable[..., SessionIdentity | None] = resolve_session_identity) -> SessionIdentity | None:
     """This env-less Claude Code session's persisted identity, else ``None``.
 
     ``None`` whenever a launcher exported any identity name (env wins and the
@@ -238,7 +244,7 @@ def _env_less_identity() -> SessionIdentity | None:
         runtime_dir = get_runtime_dir(solet_name)
     except (SoletIdentityError, RuntimeError, OSError):
         return None
-    return resolve_session_identity(
+    return resolve(
         os.environ,
         runtime_dir=runtime_dir,
         solet_name=solet_name,
@@ -288,6 +294,23 @@ def cli() -> None:
 
 
 @cli.command()
+def job_done() -> None:
+    """Report an idle Claude Stop event for this managed session."""
+
+    def submit() -> None:
+        session_id = _caller_agent_session_id()
+        if not session_id:
+            raise ValueError("managed session identity is missing")
+        with BridgeClient(resolve_base_url(), caller_agent_session_id=session_id) as client:
+            response = client.call_and_wait(JOB_DONE_PROCESS, {})
+        result = response.get("result")
+        if not isinstance(result, dict) or result.get("action_status") != "completed" or result.get("success") is False:
+            raise ValueError(f"solet did not accept the completion signal: {result!r}")
+
+    report_job_done(sys.stdin, submit, lambda message: click.echo(message, err=True))
+
+
+@cli.command()
 @click.argument("process_key")
 @click.argument("arguments", default="{}")
 @click.option("--reason", default=None, help="Optional human reason for the call.")
@@ -303,7 +326,13 @@ def cli() -> None:
     "--wait/--no-wait",
     "wait",
     default=None,
-    help=("Wait for a born-async job's terminal result (default for terminals, pipes and files). --no-wait returns its queued handle and keeps completion delivery enabled."),
+    help=("Wait for a born-async job's terminal result (default for terminals, pipes and files). --no-wait returns its queued handle and keeps completion delivery enabled unless --no-completion-message is given."),
+)
+@click.option(
+    "--no-completion-message",
+    is_flag=True,
+    default=False,
+    help="With --no-wait only: nobody is told when the job ends. The caller reads it with service_interface::job_service::get_job and the printed job id.",
 )
 @click.option(
     "--job-timeout",
@@ -319,6 +348,7 @@ def call(
     reason: str | None,
     timeout_s: float,
     wait: bool | None,
+    no_completion_message: bool,
     job_timeout_s: float,
 ) -> None:
     """Invoke PROCESS_KEY with ARGUMENTS (a JSON object) and wait for the result.
@@ -331,15 +361,21 @@ def call(
     """
     args = _parse_json_args(arguments)
     should_wait = True if wait is None else wait
+    if no_completion_message and should_wait:
+        raise click.UsageError("--no-completion-message needs --no-wait: a waiting call prints the result and gets no completion message.")
     if should_wait:
         _install_sigterm_unwind(include_sighup=True)
-    _run(lambda client: _call_and_emit(client, process_key, args, reason=reason, timeout_s=timeout_s, should_wait=should_wait, job_timeout_s=job_timeout_s))
+    _run(lambda client: _call_and_emit(client, process_key, args, reason=reason, timeout_s=timeout_s, should_wait=should_wait, silent=no_completion_message, job_timeout_s=job_timeout_s))
 
 
-def _call_and_emit(client: BridgeClient, process_key: str, arguments: dict[str, Any], *, reason: str | None, timeout_s: float, should_wait: bool, job_timeout_s: float) -> dict[str, Any]:
-    """Keep the originating bridge open through polling, output and any release."""
+def _call_and_emit(client: BridgeClient, process_key: str, arguments: dict[str, Any], *, reason: str | None, timeout_s: float, should_wait: bool, silent: bool = False, job_timeout_s: float) -> dict[str, Any]:
+    """Keep the originating bridge open through polling, output and any release.
+
+    ``silent`` attaches the wait marker without waiting. Nothing releases it, so
+    the job's end is never sent to anyone; its record stays readable by id.
+    """
     try:
-        result = client.call_and_wait(process_key, arguments, reason=reason, poll_timeout_s=timeout_s, bridge_wait_attached=should_wait)
+        result = client.call_and_wait(process_key, arguments, reason=reason, poll_timeout_s=timeout_s, bridge_wait_attached=should_wait or silent)
     except BridgeRefusedError:
         # A definite answer: the bridge refused the dispatch and queued nothing.
         # `_run` prints the refusal and exits non-zero; saying the release is
@@ -361,10 +397,26 @@ def _call_and_emit(client: BridgeClient, process_key: str, arguments: dict[str, 
     job_id = queued_job_id(result)
     if job_id is None or not should_wait:
         _emit(result)
+        if job_id is None:
+            _note_inbox_call(process_key, arguments, result)
         return result
 
-    _await_and_emit_job(client, job_id, timeout_s=timeout_s, job_timeout_s=job_timeout_s)
+    job = _await_and_emit_job(client, job_id, timeout_s=timeout_s, job_timeout_s=job_timeout_s)
+    _note_inbox_call(process_key, arguments, job)
     return result
+
+
+def _note_inbox_call(process_key: str, arguments: Mapping[str, Any], job: Mapping[str, Any]) -> None:
+    """A read of the caller's own inbox through ``call`` marks its direct rows read, as ``solet-bridge inbox`` does."""
+    session_id = arguments.get("agent_session_id")
+    if process_key != "plugin::agent_messaging_plugin::peer_inbox" or arguments.get("observer") or not session_id or session_id != _caller_agent_session_id():
+        return
+    outcome = job.get("result")
+    data = outcome.get("data") if isinstance(outcome, Mapping) else None
+    entries = data.get("entries") if isinstance(data, Mapping) else None
+    if isinstance(entries, list):
+        _flush_inbox_output()
+        save_direct_shown(direct_shown_path(resolve_solet_name(), session_id), entries)
 
 
 def _stored_no_wake_process_result(process_key: str, result: Mapping[str, Any]) -> bool:
@@ -402,7 +454,7 @@ def _release_waiter(client: BridgeClient, job_id: str) -> dict[str, Any]:
         return {"job_id": job_id, "released": None, "advisory": "waiter_release_uncertain"}
 
 
-def _await_and_emit_job(client: BridgeClient, job_id: str, *, timeout_s: float, job_timeout_s: float) -> None:
+def _await_and_emit_job(client: BridgeClient, job_id: str, *, timeout_s: float, job_timeout_s: float) -> dict[str, Any]:
     """Poll a dispatched job to terminal state and print the finished record.
 
     Progress goes to STDERR so stdout stays a single parseable JSON document —
@@ -441,6 +493,7 @@ def _await_and_emit_job(client: BridgeClient, job_id: str, *, timeout_s: float, 
         raise
     if str(job.get("status")) != "completed":
         raise SystemExit(int(ExitCodes.EXTERNAL_ERROR))
+    return job
 
 
 @cli.command()
@@ -524,6 +577,26 @@ def wait_asker_change(asker: str, token: str) -> None:
     _emit(_run(lambda client: client.wait_asker_change(asker, previous), open_bridge=False))
 
 
+@cli.command("clone-root")
+def clone_root() -> None:
+    """Print the solet's own folder, from wherever it is called; it needs no running solet."""
+    try:
+        click.echo(str(resolve_clone_root()))
+    except SoletIdentityError as exc:
+        _die(str(exc), ExitCodes.CONNECTION_ERROR)
+
+
+def _session_history(client: BridgeClient) -> dict[str, Any]:
+    """The history's own verdict, its problems also on stderr; a failed read is named and never ends the command."""
+    try:
+        history = client.session_history_health()
+    except (httpx.HTTPError, BridgeCallError) as exc:
+        return {"healthy": None, "error": f"{type(exc).__name__}: {exc}"}
+    for problem in history.get("problems") or []:
+        click.echo(f"session history: {problem}", err=True)
+    return history
+
+
 @cli.command()
 def health() -> None:
     """Report bridge reachability AND action-path liveness.
@@ -534,6 +607,10 @@ def health() -> None:
     that stayed alive. The ``action_path`` block in the response carries the
     half that died — ``action_path_stalled`` is the verdict, and ``status``
     reads ``degraded`` when it trips.
+
+    ``session_history`` says whether past conversations stay whole and
+    searchable. It does not change ``status``: setup and update wait for that
+    word, and an old session that cannot be read must not hold them.
     """
     try:
         base_url = resolve_base_url()
@@ -541,10 +618,10 @@ def health() -> None:
         _die(str(exc), ExitCodes.CONNECTION_ERROR)
     client = BridgeClient(base_url)
     try:
-        payload = client.health()
+        payload = {**client.health(), "session_history": _session_history(client)}
     except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
         _die(f"cannot reach the solet bridge at {base_url}: {exc}", ExitCodes.CONNECTION_ERROR)
-    except httpx.HTTPError as exc:
+    except (BridgeCallError, httpx.HTTPError) as exc:
         _die(str(exc), ExitCodes.EXTERNAL_ERROR)
     finally:
         client.close()
@@ -681,6 +758,7 @@ def inbox(limit: int, observer: bool, include_covered: bool, since: str | None) 
     # this point, so neither the direct cursor nor any role page moves.
     _flush_inbox_output()
     cursor_saved = save_direct_progress(cursor_path, reads[0].committed_cursor())
+    save_direct_shown(direct_shown_path(resolve_solet_name(), agent_session_id), reads[0].direct)
     _ack_role_pages(agent_session_id, reads[0].tokens)
     if not cursor_saved:
         raise SystemExit(int(ExitCodes.OS_ERROR))
@@ -778,9 +856,8 @@ def _flush_inbox_output() -> None:
 @click.option(
     "--agent-id",
     "agent_id",
-    default="claude_code",
-    show_default=True,
-    help="Peer kind this session registers as.",
+    default=None,
+    help=f"Peer kind (runtime) this session registers as (default: ${AGENT_IDENTITY_ENV}, which the current launchers export; with neither, watch refuses).",
 )
 @click.option(
     "--spool",
@@ -824,7 +901,7 @@ def _flush_inbox_output() -> None:
 @click.option("--operator-tmux-host", default="", help="Qualify this operator Codex tmux host before arming.")
 def watch(
     role: str | None,
-    agent_id: str,
+    agent_id: str | None,
     spool_path: Path | None,
     no_spool: bool,
     no_claim: bool,
@@ -846,7 +923,7 @@ def watch(
     separately established durable role binding remains, so role-addressed
     messages queue for the next start.
     """
-    identity = _resolve_watch_identity(role, agent_id, operator_tmux_host=operator_tmux_host)
+    identity = _resolve_watch_identity(role, _watch_agent_id(agent_id), operator_tmux_host=operator_tmux_host)
     try:
         solet_name = resolve_solet_name()
         # W1 (§34.3): become the session's singleton BEFORE any network traffic,
@@ -966,6 +1043,23 @@ def _parent_is_gone(parent_pid: int | None) -> bool:
     return False
 
 
+def _watch_agent_id(flag: str | None) -> str:
+    """The peer kind to register: the flag, else the launcher's ``AGENT_IDENTITY``.
+
+    With neither, watch refuses by name before anything registers: an unnamed
+    session is never registered as one runtime by default.
+    """
+    agent_id = (flag if flag is not None else os.environ.get(AGENT_IDENTITY_ENV, "")).strip()
+    if not agent_id:
+        _die(
+            f"agent_identity_missing: this session has no peer kind; pass --agent-id <runtime> or export {AGENT_IDENTITY_ENV}. "
+            f"A Claude Code session passes --agent-id {SESSION_IDENTITY_AGENT_ID}: a claude-<name> launcher or fleet function rendered before the launchers exported {AGENT_IDENTITY_ENV} sets none, "
+            "and re-running hydration Step 2 (Step 4a for fleet functions) renders one that does.",
+            ExitCodes.UNKNOWN_ERROR,
+        )
+    return agent_id
+
+
 def _resolve_watch_identity(
     role: str | None,
     agent_id: str,
@@ -996,9 +1090,10 @@ def _resolve_watch_identity(
         enforce_no_legacy_agent_env()
     except RuntimeError as exc:
         _die(str(exc), ExitCodes.UNKNOWN_ERROR)
-    file_identity = _env_less_identity() if agent_id == SESSION_IDENTITY_AGENT_ID else None
+    resolver = client_runtime(agent_id).env_less_identity
+    file_identity = _env_less_identity(resolver) if resolver is not None else None
     if file_identity is not None:
-        # Env-less Claude Code session: the persisted record is the identity.
+        # Env-less session: the persisted record is the identity.
         # Without --role its label is registered as presence and never claimed.
         return WatchIdentity(
             role=role or file_identity.session_label,
@@ -1800,7 +1895,7 @@ def _tick_codex_working(
     next_working: float,
 ) -> float:
     """Attempt a due working report and preserve the independent cadence."""
-    if identity.agent_id == "codex" and parent_pid is not None and time.monotonic() >= next_working:
+    if client_runtime(identity.agent_id).reports_working_from_parent_pane and parent_pid is not None and time.monotonic() >= next_working:
         _report_codex_working(client, identity, parent_pid)
         return time.monotonic() + WATCH_WORKING_INTERVAL_S
     return next_working
@@ -1878,7 +1973,7 @@ def _emit_line(payload: dict[str, Any], spool: Path | None = None) -> None:
     """
     line = json.dumps(payload, sort_keys=True)
     click.echo(line)
-    if spool is not None:
+    if spool is not None and not is_bridge_result(payload):
         spool_append(spool, line)
 
 

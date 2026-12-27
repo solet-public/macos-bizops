@@ -14,6 +14,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import solet_manager.cli as cli_module  # noqa: E402
+from solet_manager import host_platform  # noqa: E402
 from solet_manager.decision_prompt import (  # noqa: E402
     prompt_discovered_decisions,
 )
@@ -24,6 +25,8 @@ from solet_manager.errors import (  # noqa: E402
 from solet_manager.models import CommandResult, ExitCode, JsonValue  # noqa: E402
 
 _REPO = Path(__file__).resolve().parents[2]
+# This module drives the LM Studio path, so it says this Mac has LM Studio.
+host_platform.lm_studio_cli_present = lambda home: True
 _CONTRACTS = _REPO / "plugins" / "github_midwife_plugin" / "knowledge_base"
 _CHECKS = 0
 

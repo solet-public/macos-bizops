@@ -72,7 +72,8 @@ from .schema import (
     TABLE_SESSION_TRANSITION,
 )
 from .session_end_reason import UNKNOWN, require_end_reason
-from .session_hosts import DEFAULT_AGENT_RUNTIME, OPERATOR_HOST
+from .session_hosts import OPERATOR_HOST, AgentRuntimeMissingError
+from .tmux_launch_fault import fault_text
 
 if TYPE_CHECKING:
     from ananta.core.services.call_context import CallContext
@@ -170,7 +171,7 @@ class ManagedSessionSpec:
 
     agent_instance_id: str
     host: str
-    agent_runtime: str = DEFAULT_AGENT_RUNTIME
+    agent_runtime: str
     spawned_by_instance_id: str = ""
     spawned_by_role: str = ""
     role_name: str = ""
@@ -181,6 +182,7 @@ class ManagedSessionSpec:
     # W4A item 3: an EXPLICIT operator choice to spawn onto a host whose
     # preflight found worker hooks unable to run. Default off.
     degraded_hooks_acknowledged: bool = False
+    ends_when_done: bool = False
     visibility: str = SESSION_VISIBILITY_HEADLESS
     model: str = ""
     effort: str = ""
@@ -222,7 +224,15 @@ def insert_managed_session(
 
 def managed_session_record(spec: ManagedSessionSpec) -> dict[str, Any]:
     """The ``spawning`` ledger row :func:`insert_managed_session` writes, built
-    without writing it, so a caller can insert it inside its own transaction."""
+    without writing it, so a caller can insert it inside its own transaction.
+
+    Every insert of a session row is built here, so a missing or blank runtime
+    is refused here, before any row exists: a reader that refuses a row with no
+    runtime (session_limits.read_room) then fails on one bad write, never on
+    every later start under a limit.
+    """
+    if not spec.agent_runtime or not spec.agent_runtime.strip():
+        raise AgentRuntimeMissingError(spec.agent_instance_id)
     now = _now_iso()
     record: dict[str, Any] = {
         _COL_AGENT_INSTANCE_ID: spec.agent_instance_id,
@@ -237,6 +247,7 @@ def managed_session_record(spec: ManagedSessionSpec) -> dict[str, Any]:
         "role_name": spec.role_name,
         "local_name": spec.local_name or spec.role_name,
         "degraded_hooks_acknowledged": spec.degraded_hooks_acknowledged,
+        "ends_when_done": spec.ends_when_done,
         "visibility": spec.visibility,
         "model": spec.model,
         "effort": spec.effort,
@@ -799,7 +810,7 @@ def _write_lifecycle_change(
                 updates,
             )
     except Exception as exc:
-        raise StateOperationError(f"state update managed_session failed: {exc}") from exc
+        raise StateOperationError(f"state update managed_session failed: {fault_text(exc)}") from exc
     if row is None:
         return False
     # The transaction has committed. The independent audit may still fail.

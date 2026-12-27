@@ -6,7 +6,7 @@ semantics (2026-08-04, fix slice following acceptance Test C).
 by 10+ smoke files across this plugin. Before this fix it equality-matched
 a bare ``None`` filter value against a ``None`` cell — the real postgres
 provider does not: a bare ``None`` compiles to SQL ``col = NULL``, always
-UNKNOWN/false, matching ZERO rows (``provider.py::_build_filter_clauses``;
+UNKNOWN/false, matching ZERO rows (``statement_filters.py::build_filter_clauses``;
 the documented NULL form is ``{"op": "is_null"}``). That divergence hid a
 real production bug (session_dependency rows armed with ``fired_at=NULL``
 were never found by the sweep's own bare-``None`` filter) behind a false
@@ -104,7 +104,7 @@ def test_id_stamped_on_insert_supports_a_later_is_null_guarded_update() -> None:
     """End-to-end regression guard for the compound bug: arm (insert,
     fired_at=NULL) -> query by is_null -> predicated update keyed on the
     read-back id, guarded by is_null again -- the exact shape
-    _fire_armed_dependencies/_fire_session_terminal_dependencies use."""
+    _fire_armed_dependencies/_fire_session_terminal_dependencies used."""
     state = RealShapeState()
     state.write_state(_NAMESPACE, {"table": _TABLE, "record": {"marker": "edge-1", "fired_at": None}})
     found = state.query_state(_NAMESPACE, {"table": _TABLE, "filters": {"fired_at": {"op": "is_null"}}})

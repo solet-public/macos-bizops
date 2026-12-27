@@ -9,7 +9,7 @@ and never the verb that follows the binding.  The declared return schema also na
 ``action_status`` and ``data``, and the Core AI failure envelope carried no ``data`` key.
 
 This smoke pins the fix through the real act-time entrypoint
-(``ActionProcessor._execute_service_interface_action``) over registry entries built from the
+(``ServiceCalls.execute_service_interface_action``) over registry entries built from the
 live decorator metadata, with fake bound providers behind a REAL ``EventOrchestrator`` + ``ServiceBindings`` binding table:
 
   A. Declaration: both verbs discoverable, keyed on the service name (a ``ServiceName``, never a provider plugin), generation declares a job receipt,
@@ -46,7 +46,7 @@ sys.path.insert(0, str(_REPO_ROOT / "plugins" / "coreai_embeddings_plugin" / "sr
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from ananta.core.actions.action_processor import ActionProcessor  # noqa: E402
-from ananta.core.actions.action_queue_poller import QueuedAction  # noqa: E402
+from ananta.core.actions.action_queue_types import QueuedAction  # noqa: E402
 from ananta.core.domain.types import ActionResult, ErrorDetail  # noqa: E402
 from ananta.core.event_orchestrator import EventOrchestrator  # noqa: E402
 from ananta.core.orchestration.service_bindings import ServiceBindings, ServiceName  # noqa: E402
@@ -189,7 +189,7 @@ def _dispatch(processor: ActionProcessor, verb: str, arguments: dict[str, object
         session_id="sess-smoke",
         flow_id="flow-smoke",
     )
-    return dict(processor._execute_service_interface_action(_SERVICE, verb, arguments, action))  # noqa: SLF001
+    return dict(processor.service_calls.execute_service_interface_action(_SERVICE, verb, arguments, action))  # noqa: SLF001
 
 
 def _has_contract(envelope: dict[str, Any]) -> bool:

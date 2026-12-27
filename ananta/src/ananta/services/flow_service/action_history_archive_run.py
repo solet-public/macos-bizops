@@ -3,8 +3,9 @@
 History Project H4c (Change chg_ce1148b5, Problem prb_d339e702). The writer
 (``action_history_archive.archive_flows``) and the selector (``action_history_retention.select_flows``)
 are libraries; this module is the one entry point the deployed app has to them. It runs them and
-returns what they say. It writes only the files ``archive_flows`` writes, under
+returns what they say. ``run``, the archive, writes only the files ``archive_flows`` writes, under
 ``<APP_HOME>/data/history/action-history``, and deletes no database row and no file.
+``prune_batch`` is one batch of the removal of archived rows (``action_history_prune``).
 
 Dry run (``confirm=False``) scans the same pages, applies the same month filter, calls no writer
 function and creates no directory. The budget is checked between candidates and, above the floor,
@@ -34,10 +35,13 @@ import time
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
-from typing import Final, Protocol
+from typing import Any, Final, Protocol, cast
 
-from ananta.core.actions.action_history_archive import AGE_DAYS, archive_flows, receipt_for
+from ananta.core.actions.action_history_archive import AGE_DAYS, archive_flows, live_flow_digest, receipt_for
+from ananta.core.actions.action_history_prune import BATCH_FLOWS, PruneStore
+from ananta.core.actions.action_history_prune import run as prune_run
 from ananta.core.actions.action_history_retention import select_flows
 from ananta.core.actions.orphan_reaper import EVIDENCE_FLOOR_CREATED_AT
 from ananta.core.domain.enums import ActionStatus
@@ -399,3 +403,33 @@ def _report(tally: _Tally, written: dict[str, object], excluded: list[dict[str, 
         "complete": tally.complete,
         "next_after": None if tally.complete or last is None else [last[0].isoformat(), last[1]],
     }
+
+
+def prune_batch(
+    state: PruneStore,
+    root: Path,
+    *,
+    month: str | None,
+    confirm: bool,
+    budget_seconds: float,
+    after: Sequence[object] | None,
+    now: datetime,
+    on_refusal: Callable[[str, str], None] | None = None,
+) -> dict[str, object]:
+    """Preview (default) or remove one batch of receipt-verified history; ``now`` is naive UTC.
+
+    ``on_refusal`` is given the flow id and the reason of every refusal.
+    """
+    select_page = partial(select_flows, _Datetimes(cast("ArchiveStore", state)), now=now, page_size=BATCH_FLOWS)
+    return prune_run(
+        state,
+        partial(receipt_for, root),
+        partial(live_flow_digest, cast("Any", state)),
+        select_page,
+        now=now,
+        month=month,
+        confirm=confirm,
+        budget_seconds=budget_seconds,
+        after=after,
+        on_refusal=on_refusal,
+    )

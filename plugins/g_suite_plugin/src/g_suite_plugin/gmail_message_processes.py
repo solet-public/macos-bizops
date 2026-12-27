@@ -17,6 +17,7 @@ from ananta.core.actions.action_metadata import (
     platform_process,
 )
 from ananta.core.domain.enums import ProcessorPolicyCategory
+from ananta.file_locations.downloads import DOWNLOAD_PARAMETERS
 
 from .account_processes import ACCOUNT_PARAM
 
@@ -269,7 +270,7 @@ class GmailMessageProcesses:
     @platform_process(
         name="gmail_get_attachment",
         display_name="Gmail: Get Attachment",
-        description="Download one attachment's bytes (users.messages.attachments.get). With path (absolute; parent must exist; overwrite=true to replace) the bytes are written there; otherwise they are stored in blob storage and attachment_blob_key is returned. attachment_id comes from gmail_get_message's attachments list."
+        description="Download one attachment's bytes (users.messages.attachments.get) into the folder saved for file_kind gmail_attachment, or to path (absolute, inside an allowed folder; overwrite=true to replace). as_blob=true returns attachment_blob_key instead (pass it to an upload); so does a folder that cannot be written. attachment_id comes from gmail_get_message's attachments list."
         + _NOTE,
         processor_policy_category=ProcessorPolicyCategory.EDGE,
         is_async=True,
@@ -278,9 +279,8 @@ class GmailMessageProcesses:
             "account": ACCOUNT_PARAM,
             "message_id": ParameterMetadata(type=ParameterType.STRING, required=True, description="The message id carrying the attachment."),
             "attachment_id": ParameterMetadata(type=ParameterType.STRING, required=True, description="attachment_id from gmail_get_message's attachments list."),
-            "path": ParameterMetadata(type=ParameterType.STRING, required=False, description="Absolute local file path to write; omit to store in blob storage."),
-            "overwrite": ParameterMetadata(type=ParameterType.BOOLEAN, required=False, description="Replace an existing file at path (default false)."),
-            "filename": ParameterMetadata(type=ParameterType.STRING, required=False, description="Name for the stored blob (use the attachment's name)."),
+            **DOWNLOAD_PARAMETERS,
+            "filename": ParameterMetadata(type=ParameterType.STRING, required=False, description="Name for the saved file or blob (use the attachment's name)."),
             "mime_type": ParameterMetadata(type=ParameterType.STRING, required=False, description="MIME type for the stored blob (use the attachment's mime)."),
         },
         return_value_schema=_QUEUED,

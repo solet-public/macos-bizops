@@ -125,7 +125,7 @@ class _LiveStateAdapter:
     ``plugin.query_state`` → ``read_state`` → ``provider.select`` and
     ``plugin.query_ordered`` → ``parse_ordered_query`` → ``provider.select_ordered``
     paths verbatim, so a green run discriminates the REAL read path (raw bind,
-    ``_serialize_for_json``, the ``{records, count}`` envelope). ``transactional``
+    ``statement_values.serialize_for_json``, the ``{records, count}`` envelope). ``transactional``
     is present only so the concrete ``SessionLedgerRepository`` constructs cleanly.
     """
 

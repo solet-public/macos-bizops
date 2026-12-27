@@ -467,8 +467,8 @@ def test_the_default_runner_returns_the_process_result() -> None:
 
 
 def test_the_adapter_table() -> None:
-    _check(set(harness.RUNTIME_ADAPTERS) == {"claude_code", "codex"}, "two runtimes")
-    claude, codex = harness.RUNTIME_ADAPTERS["claude_code"], harness.RUNTIME_ADAPTERS["codex"]
+    _check(set(harness.installed_runtime_adapters()) == {"claude_code", "codex"}, "two runtimes")
+    claude, codex = harness.installed_runtime_adapters()["claude_code"], harness.installed_runtime_adapters()["codex"]
     _check((claude.provider, codex.provider) == ("anthropic", "openai"), "the provider comes from the table")
     _check(claude.read_harness is harness.read_claude_harness and codex.read_harness is harness.read_codex_harness, "each adapter holds its own reader")
     _check(harness.adapter_for_runtime("codex") is codex, "lookup by runtime")
@@ -486,7 +486,7 @@ def test_an_unknown_runtime_raises() -> None:
 
 
 def test_id_shapes_and_derivation() -> None:
-    claude, codex = harness.RUNTIME_ADAPTERS["claude_code"], harness.RUNTIME_ADAPTERS["codex"]
+    claude, codex = harness.installed_runtime_adapters()["claude_code"], harness.installed_runtime_adapters()["codex"]
     _check(claude.derive_id("Claude Sonnet 5.5") == "claude-sonnet-5-5" and codex.derive_id("GPT-6.1 Sol") == "gpt-6.1-sol", "Anthropic dots become hyphens; OpenAI dots are kept")
     _check(bool(claude.id_shape.match("claude-sonnet-5-5")) and not claude.id_shape.match("claude-sonnet-5.5"), "the Anthropic shape has no dots")
     _check(bool(codex.id_shape.match("gpt-6.1-sol")) and not codex.id_shape.match("gpt 6"), "the OpenAI shape keeps dots and rejects spaces")

@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -22,24 +23,30 @@ from .models import (
     AdapterRuntime,
     Clock,
     PostgresObservation,
+    RolePolicyObservation,
     Runner,
     Sleep,
     Which,
+    custom_target,
 )
 from .postgres import (
     apply_postgres_configuration,
+    password_repair,
     pgvector_package_available,
     postgres_configure_actions,
     postgres_evidence,
-    postgres_incompatibility,
     postgres_install_actions,
     postgres_observation,
+    profile_probe,
     psql_scalar,
+    reusable,
     role_policy_evidence,
     role_policy_observation,
+    scram_repair,
     unsafe_policy_error,
 )
-from .postgres_install import apply_postgres_install_actions
+from .postgres_compatibility import incompatibility_repair, postgres_incompatibility
+from .postgres_install import apply_postgres_install_actions, homebrew_carries_vector
 from .protocol import (
     Request,
     command_failure_result,
@@ -164,11 +171,15 @@ def _homebrew_failure_result(
 ) -> dict[str, Any]:
     """Retain Homebrew command evidence in the existing closed result fields."""
 
-    if isinstance(error, HomebrewInstallError) and error.unrecognized_line is not None:
+    if isinstance(error, HomebrewInstallError) and error.pgvector_upgrade:
+        repair = "To upgrade the existing formula, run brew upgrade pgvector and resume setup."
+    elif isinstance(error, HomebrewInstallError) and error.unrecognized_line is not None:
         excerpt = error.unrecognized_line[:160]
         if len(error.unrecognized_line) > 160:
             excerpt += "…"
         repair = f"Unrecognized Homebrew dry-run line {excerpt!r}; no package mutation ran. {repair}"
+    if isinstance(error, HomebrewInstallError) and error.plan_refused and not error.pgvector_upgrade:
+        repair = f"Review the Homebrew dry run, resolve unexpected actions independently and retry setup. {repair}"
     if isinstance(error, CommandExecutionError):
         return command_failure_result(
             request,
@@ -230,6 +241,8 @@ def _postgres_install_apply_result(
 
     if failed_start is None:
         return result(request, status="applied", evidence_items=evidence_items)
+    if failed_start.observation.repair:
+        return result(request, status="blocked", error_kind="postgres_data_conflict", evidence_items=postgres_evidence(runtime, failed_start.observation), repair=failed_start.observation.repair)
     evidence_items = postgres_evidence(runtime, failed_start.observation)
     error_kind = "postgres_service_not_ready" if failed_start.outcome.returncode == 0 and not failed_start.outcome.timed_out else "postgres_service_start_failed"
     return command_failure_result(
@@ -574,10 +587,78 @@ def _resolve_route(request: Request) -> tuple[str, str] | None:
     return declared
 
 
+def _plan_vector(runtime: AdapterRuntime, observed: PostgresObservation, actions: list[dict[str, Any]]) -> None:
+    brew = observed.brew_path
+    for item in actions:
+        if item["id"] == "postgres.install_pgvector_formula" and item["target"] != "homebrew:pgvector" and brew and homebrew_carries_vector(runtime, brew, observed.formula):
+            item["title"] = f"Install pgvector with Homebrew for {observed.formula}, then build from source if absent"
+            item["target"] = "homebrew:pgvector"
+
+
+def _server_error(observed: PostgresObservation) -> str | None:
+    if reusable(observed):
+        return None
+    return postgres_incompatibility(observed)
+
+
+def _profile_result(request: Request, runtime: AdapterRuntime) -> dict[str, Any] | None:
+    try:
+        target = custom_target(runtime)
+    except AdapterError as exc:
+        return result(request, status="blocked", error_kind="postgres_configuration_failed", repair=str(exc), retry_safe=False)
+    if target is None:
+        return None
+    operation = request["operation_id"]
+    if operation in ("install_postgresql", "configure_postgresql"):
+        return result(request, status="blocked", error_kind="postgres_configuration_failed", repair=target.description(), retry_safe=False)
+    valid = operation == "postgres_role_policy_valid" or profile_probe(runtime, target, operation)
+    summary = target.description()
+    if operation == "postgres_role_policy_valid":
+        summary += " Setup role and authentication lines do not apply."
+    item = evidence(
+        runtime,
+        evidence_id="postgres.profile",
+        kind="postgres_probe",
+        status="verified" if valid else "blocked",
+        summary=summary,
+        observed=valid,
+        expected=True,
+        source="postgres_state_management_plugin.json",
+    )
+    if valid:
+        return result(request, status="verified", evidence_items=[item])
+    return result(
+        request,
+        status="blocked",
+        error_kind="postgres_probe_not_verified",
+        evidence_items=[item],
+        repair=summary + " Check the configured connection and client.",
+        retry_safe=False,
+    )
+
+
+def _setup_server_error(runtime: AdapterRuntime, observed: PostgresObservation) -> tuple[str | None, PostgresObservation]:
+    incompatibility = _server_error(observed)
+    if incompatibility == "postgres_admin_connection_failed":
+        from .postgres_choice import agent_text
+        from .postgres_compatibility import refused_second
+
+        incompatibility = "postgres_choice_required"
+        observed = replace(observed, repair=agent_text(runtime.target, runtime.name, refusal=refused_second(runtime)))
+    return incompatibility, observed
+
+
 def _postgres_install_route(request: Request, runtime: AdapterRuntime) -> dict[str, Any]:
+    profile = _profile_result(request, runtime)
+    if profile is not None:
+        return profile
+    return _ordinary_install_route(request, runtime)
+
+
+def _ordinary_install_route(request: Request, runtime: AdapterRuntime) -> dict[str, Any]:
     observed = postgres_observation(runtime)
     evidence_items = postgres_evidence(runtime, observed)
-    incompatibility = postgres_incompatibility(observed)
+    incompatibility, observed = _setup_server_error(runtime, observed)
     if incompatibility is not None:
         return result(
             request,
@@ -585,10 +666,11 @@ def _postgres_install_route(request: Request, runtime: AdapterRuntime) -> dict[s
             error_kind=incompatibility,
             retry_safe=False,
             evidence_items=evidence_items,
-            repair="Resolve the existing PostgreSQL installation explicitly.",
+            repair=incompatibility_repair(incompatibility, "Resolve the existing PostgreSQL installation explicitly.", observed.repair),
         )
     actions = postgres_install_actions(observed)
     if observed.brew_path is not None:
+        _plan_vector(runtime, observed, actions)
         actions = _bind_homebrew_actions(actions, observed.brew_path)
     if request["phase"] == "probe":
         return result(
@@ -608,8 +690,11 @@ def _postgres_install_route(request: Request, runtime: AdapterRuntime) -> dict[s
             evidence_items=evidence_items,
             repair="Resolve Homebrew before applying the approved PostgreSQL actions.",
         )
+    profile = _profile_result(request, runtime)
+    if profile is not None:
+        return profile
     try:
-        applied = apply_postgres_install_actions(runtime, brew, actions)
+        applied = apply_postgres_install_actions(runtime, brew, actions, observed)
     except HomebrewInstallError as exc:
         return _homebrew_failure_result(
             request,
@@ -658,10 +743,23 @@ def _postgres_configuration_failure(request: Request, exc: AdapterError, evidenc
     )
 
 
+def _policy_repair(runtime: AdapterRuntime, policy: RolePolicyObservation) -> str:
+    if policy.error_kind == "postgres_password_rejection_unverified":
+        return password_repair(runtime.name, policy.hba_path)
+    return "Inspect and reconcile the PostgreSQL policy by hand, then resume."
+
+
 def _postgres_configure_route(request: Request, runtime: AdapterRuntime) -> dict[str, Any]:
+    profile = _profile_result(request, runtime)
+    if profile is not None:
+        return profile
+    return _ordinary_configure_route(request, runtime)
+
+
+def _ordinary_configure_route(request: Request, runtime: AdapterRuntime) -> dict[str, Any]:
     observed = postgres_observation(runtime)
     evidence_items = postgres_evidence(runtime, observed)
-    incompatibility = postgres_incompatibility(observed)
+    incompatibility, observed = _setup_server_error(runtime, observed)
     if incompatibility is not None:
         return result(
             request,
@@ -669,9 +767,9 @@ def _postgres_configure_route(request: Request, runtime: AdapterRuntime) -> dict
             error_kind=incompatibility,
             retry_safe=False,
             evidence_items=evidence_items,
-            repair="Resolve the incompatible PostgreSQL installation before configuration.",
+            repair=incompatibility_repair(incompatibility, "Resolve the incompatible PostgreSQL installation before configuration.", observed.repair),
         )
-    policy = role_policy_observation(runtime) if observed.ready else None
+    policy = role_policy_observation(runtime, observed) if observed.ready else None
     if policy is not None:
         evidence_items.extend(role_policy_evidence(runtime, policy))
         unsafe = unsafe_policy_error(policy)
@@ -682,7 +780,7 @@ def _postgres_configure_route(request: Request, runtime: AdapterRuntime) -> dict
                 error_kind=unsafe,
                 retry_safe=False,
                 evidence_items=evidence_items,
-                repair="Inspect and reconcile the PostgreSQL policy by hand, then resume.",
+                repair=_policy_repair(runtime, policy),
             )
     actions = postgres_configure_actions(observed, policy, runtime.name)
     if request["phase"] == "probe":
@@ -702,7 +800,7 @@ def _postgres_configure_route(request: Request, runtime: AdapterRuntime) -> dict
             repair="Complete the approved PostgreSQL install/start operation and re-probe.",
         )
     try:
-        apply_postgres_configuration(runtime, policy, actions)
+        apply_postgres_configuration(runtime, policy, actions, observed)
     except AdapterError as exc:
         return _postgres_configuration_failure(request, exc, evidence_items)
     return result(request, status="applied", evidence_items=evidence_items)
@@ -749,6 +847,10 @@ def _postgres_probe_status(
     )
 
 
+def _supported_server(observed: PostgresObservation) -> bool:
+    return reusable(observed) or (observed.homebrew_managed and (observed.major or 0) >= SUPPORTED_POSTGRES_MAJOR)
+
+
 def _postgres_non_pgvector_probe_status(
     operation_id: str,
     runtime: AdapterRuntime,
@@ -757,7 +859,7 @@ def _postgres_non_pgvector_probe_status(
 ) -> tuple[bool, str | None]:
     basic_statuses = {
         "postgres_binary_version_valid": (
-            observed.major == SUPPORTED_POSTGRES_MAJOR and observed.homebrew_managed,
+            _supported_server(observed),
             None,
         ),
         "postgres_ready": (observed.ready, None),
@@ -765,18 +867,27 @@ def _postgres_non_pgvector_probe_status(
     basic_status = basic_statuses.get(operation_id)
     if basic_status is not None:
         return basic_status
-    policy = role_policy_observation(runtime) if observed.ready else None
+    policy = role_policy_observation(runtime, observed) if observed.ready else None
     if policy is None:
         return False, None
     evidence_items.extend(role_policy_evidence(runtime, policy))
     unsafe = unsafe_policy_error(policy)
+    if not unsafe and not policy.scram_present and policy.hba_path and policy.hba_layout_recognized:
+        return False, "postgres_scram_missing"
     return not postgres_configure_actions(observed, policy, runtime.name), unsafe
 
 
 def _postgres_probe_route(request: Request, runtime: AdapterRuntime) -> dict[str, Any]:
+    profile = _profile_result(request, runtime)
+    if profile is not None:
+        return profile
+    return _ordinary_probe_route(request, runtime)
+
+
+def _ordinary_probe_route(request: Request, runtime: AdapterRuntime) -> dict[str, Any]:
     observed = postgres_observation(runtime)
     evidence_items = postgres_evidence(runtime, observed)
-    incompatibility = postgres_incompatibility(observed)
+    incompatibility, observed = _setup_server_error(runtime, observed)
     if incompatibility is not None:
         return result(
             request,
@@ -784,17 +895,20 @@ def _postgres_probe_route(request: Request, runtime: AdapterRuntime) -> dict[str
             error_kind=incompatibility,
             retry_safe=False,
             evidence_items=evidence_items,
-            repair="Repair the selected Homebrew PostgreSQL 17 runtime and resume.",
+            repair=incompatibility_repair(incompatibility, "Check Homebrew, the PostgreSQL client and administrator access to the existing server before resuming.", observed.repair),
         )
     valid, policy_error = _postgres_probe_status(request, runtime, observed, evidence_items)
     if policy_error is not None:
+        repair = "Reconcile the existing PostgreSQL policy explicitly."
+        if policy_error == "postgres_scram_missing":
+            repair = scram_repair(runtime, observed)
         return result(
             request,
             status="blocked",
             error_kind=policy_error,
             retry_safe=False,
             evidence_items=evidence_items,
-            repair="Reconcile the existing PostgreSQL policy explicitly.",
+            repair=repair,
         )
     if valid:
         return result(request, status="verified", evidence_items=evidence_items)

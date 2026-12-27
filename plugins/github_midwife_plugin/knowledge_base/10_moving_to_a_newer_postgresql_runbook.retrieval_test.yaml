@@ -1,0 +1,9 @@
+article_path: knowledge_bases/github_midwife_plugin/10_moving_to_a_newer_postgresql_runbook.md
+consumer_profile: both
+
+target_queries:
+  - "move solet data from PostgreSQL 17 to 18 on a Mac"
+  - "upgrade Homebrew PostgreSQL major without losing solet data"
+  - "new PostgreSQL server is empty after switching versions"
+  - "pg_upgrade solet pgvector and pg_hba on macOS"
+min_rank: 3

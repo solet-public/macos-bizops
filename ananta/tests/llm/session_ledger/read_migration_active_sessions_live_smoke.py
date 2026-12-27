@@ -27,12 +27,12 @@ Verifies:
   failed to drop them would surface at the FRONT of the desc-sorted result;
 * the datetime fields (``expires_at`` / ``last_seen_at`` / ``last_event_at``)
   read back as ISO STRINGS — the same type the old ``execute_sql`` path returned
-  (both run the shared ``_serialize_for_json``), proving the migration did not
+  (both run the shared ``statement_values.serialize_for_json``), proving the migration did not
   silently narrow the field type.
 
 The ``_LiveStateAdapter.query_state`` mirrors the production
 ``plugin.query_state`` → ``read_state`` → ``provider.select(serialize=None)``
-path exactly (raw bind, ``_serialize_for_json``, ``{records, count}`` envelope),
+path exactly (raw bind, ``statement_values.serialize_for_json``, ``{records, count}`` envelope),
 so a green run here discriminates the real read path.
 
 There are NO DB-level foreign keys (FKs are repository-enforced per schema.py),
@@ -60,7 +60,8 @@ from typing import Any, LiteralString, cast
 REPO_ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 sys.path.insert(
-    0, str(REPO_ROOT / "plugins" / "postgres_state_management_plugin" / "src"),
+    0,
+    str(REPO_ROOT / "plugins" / "postgres_state_management_plugin" / "src"),
 )
 
 from ananta.constants import SOLET_NAME_ENV_VAR  # noqa: E402
@@ -94,10 +95,7 @@ def _check(condition: object, label: str) -> None:
         print(f"  FAIL  {label}")
 
 
-_PROFILE_PG_CONFIG = (
-    REPO_ROOT / "profile" / "config" / "plugins"
-    / "postgres_state_management_plugin.json"
-)
+_PROFILE_PG_CONFIG = REPO_ROOT / "profile" / "config" / "plugins" / "postgres_state_management_plugin.json"
 
 
 def _load_pg_config() -> PostgresConfig:
@@ -228,65 +226,151 @@ def test_list_active_sessions(
     tracker: list[tuple[str, str]],
 ) -> None:
     # Two live leases on live sessions — the expected result set, desc by expiry.
-    s_live1 = _insert(provider, tracker, "session", _session_row(
-        row_id=f"les-live1-{_MARK}", label="label-1", project_path="/proj/one",
-    ))
-    l_live1 = _insert(provider, tracker, "active_lease", _lease_row(
-        row_id=f"lse-live1-{_MARK}", session_id=s_live1,
-        expires_at=_NOW + timedelta(hours=2),
-    ))
-    s_live2 = _insert(provider, tracker, "session", _session_row(
-        row_id=f"les-live2-{_MARK}", label="label-2", project_path="/proj/two",
-    ))
-    _insert(provider, tracker, "active_lease", _lease_row(
-        row_id=f"lse-live2-{_MARK}", session_id=s_live2,
-        expires_at=_NOW + timedelta(hours=1),
-    ))
+    s_live1 = _insert(
+        provider,
+        tracker,
+        "session",
+        _session_row(
+            row_id=f"les-live1-{_MARK}",
+            label="label-1",
+            project_path="/proj/one",
+        ),
+    )
+    l_live1 = _insert(
+        provider,
+        tracker,
+        "active_lease",
+        _lease_row(
+            row_id=f"lse-live1-{_MARK}",
+            session_id=s_live1,
+            expires_at=_NOW + timedelta(hours=2),
+        ),
+    )
+    s_live2 = _insert(
+        provider,
+        tracker,
+        "session",
+        _session_row(
+            row_id=f"les-live2-{_MARK}",
+            label="label-2",
+            project_path="/proj/two",
+        ),
+    )
+    _insert(
+        provider,
+        tracker,
+        "active_lease",
+        _lease_row(
+            row_id=f"lse-live2-{_MARK}",
+            session_id=s_live2,
+            expires_at=_NOW + timedelta(hours=1),
+        ),
+    )
 
     # Expired lease — excluded by expires_at > now.
-    s_exp = _insert(provider, tracker, "session", _session_row(
-        row_id=f"les-exp-{_MARK}", label="label-exp", project_path="/proj/exp",
-    ))
-    _insert(provider, tracker, "active_lease", _lease_row(
-        row_id=f"lse-exp-{_MARK}", session_id=s_exp,
-        expires_at=_NOW - timedelta(hours=1),
-    ))
+    s_exp = _insert(
+        provider,
+        tracker,
+        "session",
+        _session_row(
+            row_id=f"les-exp-{_MARK}",
+            label="label-exp",
+            project_path="/proj/exp",
+        ),
+    )
+    _insert(
+        provider,
+        tracker,
+        "active_lease",
+        _lease_row(
+            row_id=f"lse-exp-{_MARK}",
+            session_id=s_exp,
+            expires_at=_NOW - timedelta(hours=1),
+        ),
+    )
 
     # Lease expiring EXACTLY at now — excluded by the STRICT gt boundary.
-    s_bound = _insert(provider, tracker, "session", _session_row(
-        row_id=f"les-bound-{_MARK}", label="label-bound", project_path="/proj/bound",
-    ))
-    _insert(provider, tracker, "active_lease", _lease_row(
-        row_id=f"lse-bound-{_MARK}", session_id=s_bound, expires_at=_NOW,
-    ))
+    s_bound = _insert(
+        provider,
+        tracker,
+        "session",
+        _session_row(
+            row_id=f"les-bound-{_MARK}",
+            label="label-bound",
+            project_path="/proj/bound",
+        ),
+    )
+    _insert(
+        provider,
+        tracker,
+        "active_lease",
+        _lease_row(
+            row_id=f"lse-bound-{_MARK}",
+            session_id=s_bound,
+            expires_at=_NOW,
+        ),
+    )
 
     # The three INNER-JOIN/soft-delete discriminators, each with the LATEST
     # expiry so a missed exclusion would surface at the FRONT of the result.
 
     # Deleted session + live lease — excluded (session read filters is_deleted=0).
-    s_del = _insert(provider, tracker, "session", _session_row(
-        row_id=f"les-delsess-{_MARK}", label="label-del", project_path="/proj/del",
-        is_deleted=1,
-    ))
-    _insert(provider, tracker, "active_lease", _lease_row(
-        row_id=f"lse-delsess-{_MARK}", session_id=s_del,
-        expires_at=_NOW + timedelta(hours=3),
-    ))
+    s_del = _insert(
+        provider,
+        tracker,
+        "session",
+        _session_row(
+            row_id=f"les-delsess-{_MARK}",
+            label="label-del",
+            project_path="/proj/del",
+            is_deleted=1,
+        ),
+    )
+    _insert(
+        provider,
+        tracker,
+        "active_lease",
+        _lease_row(
+            row_id=f"lse-delsess-{_MARK}",
+            session_id=s_del,
+            expires_at=_NOW + timedelta(hours=3),
+        ),
+    )
 
     # Missing session row + live lease — excluded (inner-merge drops it).
-    _insert(provider, tracker, "active_lease", _lease_row(
-        row_id=f"lse-missing-{_MARK}", session_id=f"les-missing-{_MARK}",
-        expires_at=_NOW + timedelta(hours=4),
-    ))
+    _insert(
+        provider,
+        tracker,
+        "active_lease",
+        _lease_row(
+            row_id=f"lse-missing-{_MARK}",
+            session_id=f"les-missing-{_MARK}",
+            expires_at=_NOW + timedelta(hours=4),
+        ),
+    )
 
     # Deleted lease + live session — excluded (lease read filters is_deleted=0).
-    s_dl = _insert(provider, tracker, "session", _session_row(
-        row_id=f"les-dellease-{_MARK}", label="label-dl", project_path="/proj/dl",
-    ))
-    _insert(provider, tracker, "active_lease", _lease_row(
-        row_id=f"lse-dellease-{_MARK}", session_id=s_dl,
-        expires_at=_NOW + timedelta(hours=5), is_deleted=1,
-    ))
+    s_dl = _insert(
+        provider,
+        tracker,
+        "session",
+        _session_row(
+            row_id=f"les-dellease-{_MARK}",
+            label="label-dl",
+            project_path="/proj/dl",
+        ),
+    )
+    _insert(
+        provider,
+        tracker,
+        "active_lease",
+        _lease_row(
+            row_id=f"lse-dellease-{_MARK}",
+            session_id=s_dl,
+            expires_at=_NOW + timedelta(hours=5),
+            is_deleted=1,
+        ),
+    )
 
     rows = repo.list_active_sessions()
     mark_rows = [r for r in rows if str(r.get("id", "")).endswith(_MARK)]
@@ -299,8 +383,7 @@ def test_list_active_sessions(
     excluded = {s_exp, s_bound, s_del, s_dl, f"les-missing-{_MARK}"}
     _check(
         not (excluded & {str(r["id"]) for r in mark_rows}),
-        "expired / exact-now-boundary / deleted-session / deleted-lease / "
-        "missing-session leases are all excluded",
+        "expired / exact-now-boundary / deleted-session / deleted-lease / missing-session leases are all excluded",
     )
 
     if not mark_rows:
@@ -310,37 +393,23 @@ def test_list_active_sessions(
     top = mark_rows[0]
     _check(set(top.keys()) == _EXPECTED_KEYS, "row has exactly the 9 projected keys")
     _check(
-        top["id"] == s_live1
-        and top["source_id"] == f"src-{s_live1}"
-        and top["external_session_id"] == f"ext-{s_live1}"
-        and top["vendor"] == SourceVendor.CLAUDE_CODE.value
-        and top["vendor_session_label"] == "label-1"
-        and top["project_path"] == "/proj/one",
+        top["id"] == s_live1 and top["source_id"] == f"src-{s_live1}" and top["external_session_id"] == f"ext-{s_live1}" and top["vendor"] == SourceVendor.CLAUDE_CODE.value and top["vendor_session_label"] == "label-1" and top["project_path"] == "/proj/one",
         "session-sourced fields flow through from the session row",
     )
     _check(
-        isinstance(top["expires_at"], str)
-        and isinstance(top["last_seen_at"], str)
-        and isinstance(top["last_event_at"], str),
-        "datetime fields read back as ISO strings (return type unchanged vs the "
-        "old execute_sql path)",
+        isinstance(top["expires_at"], str) and isinstance(top["last_seen_at"], str) and isinstance(top["last_event_at"], str),
+        "datetime fields read back as ISO strings (return type unchanged vs the old execute_sql path)",
     )
     _check(
-        datetime.fromisoformat(str(top["expires_at"])) == _naive(_NOW + timedelta(hours=2))
-        and datetime.fromisoformat(str(top["last_seen_at"]))
-        == _naive(_NOW + timedelta(hours=2) - timedelta(minutes=5)),
-        "lease-sourced datetime values (expires_at/last_seen_at) come from the "
-        f"matching lease row ({l_live1})",
+        datetime.fromisoformat(str(top["expires_at"])) == _naive(_NOW + timedelta(hours=2)) and datetime.fromisoformat(str(top["last_seen_at"])) == _naive(_NOW + timedelta(hours=2) - timedelta(minutes=5)),
+        f"lease-sourced datetime values (expires_at/last_seen_at) come from the matching lease row ({l_live1})",
     )
 
 
 def main() -> int:
     if os.environ.get("LEDGER_READ_LIVE_SMOKE") != "1":
         print("=== read_migration_active_sessions_live_smoke ===")
-        print(
-            "  SKIP  set LEDGER_READ_LIVE_SMOKE=1 to run "
-            "(needs the live solet DB)"
-        )
+        print("  SKIP  set LEDGER_READ_LIVE_SMOKE=1 to run (needs the live solet DB)")
         return 0
 
     print("=== read_migration_active_sessions_live_smoke ===")

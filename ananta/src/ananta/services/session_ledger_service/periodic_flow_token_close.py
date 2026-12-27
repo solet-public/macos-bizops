@@ -33,13 +33,14 @@ from __future__ import annotations
 import json
 import logging
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from ananta.core.actions.orphan_reaper import EVIDENCE_FLOOR_CREATED_AT
 from ananta.core.state.flow_runtime_graph import NON_TERMINAL_STATES
 
 if TYPE_CHECKING:
     from ananta.interfaces.state_management_interface import StateManagementInterface
+    from ananta.interfaces.state_service_protocol import StateServiceProtocol
 
 logger = logging.getLogger(__name__)
 
@@ -71,7 +72,7 @@ def close_stale_periodic_flow_tokens(
     "plan_id"}`` where ``rows`` maps each flow id to the tokens it closed.
     Raises ``RuntimeError`` when a state call does not complete.
     """
-    if _completed_data(state.get_key_value(MARKER_NAMESPACE, MARKER_KEY), "read marker").get("found"):
+    if _completed_data(cast("StateServiceProtocol", state).key_values.get_key_value(MARKER_NAMESPACE, MARKER_KEY), "read marker").get("found"):
         return {"status": STATUS_ALREADY_DONE}
     at = now or datetime.now(UTC)
     # The token timestamps are naive UTC, the same form as the evidence floor.
@@ -94,7 +95,7 @@ def close_stale_periodic_flow_tokens(
         )
         rows[flow_id] = _updated(result, flow_id)
     marker: dict[str, object] = {"at": at.isoformat(), "rows": rows, "plan_id": PLAN_ID}
-    _completed_data(state.set_key_value(MARKER_NAMESPACE, MARKER_KEY, marker), "set marker")
+    _completed_data(cast("StateServiceProtocol", state).key_values.set_key_value(MARKER_NAMESPACE, MARKER_KEY, marker), "set marker")
     return {"status": STATUS_COMPLETED, **marker}
 
 

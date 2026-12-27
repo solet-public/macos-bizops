@@ -64,8 +64,8 @@ from quality_gates.smoke_read_store import Misses, ReadCapture, RecordedReadStor
 TRUNCATED_OUTPUT_MARKER = "OUTPUT-TRUNCATED:"
 
 # A run path's write follows a key that another writer moved. It lands whenever
-# fewer than five writers interleave on that key inside the one write (a campaign
-# and a landing are two); after five stale attempts the last error is raised.
+# fewer than five writers interleave on that key inside the one write.
+# After five stale attempts the last error is raised.
 _STALE_ATTEMPTS = 5
 
 
@@ -500,46 +500,6 @@ def _begin_proofs(proofs: SmokePassStore, selected: Sequence[dict[str, Any]], pr
 def _begin_current(proofs: SmokePassStore, row: Mapping[str, Any], principal: str) -> dict[str, Any]:
     identity = {"smoke": row["smoke"], "key_scope": row["key_scope"], "inputs_sha256": row["inputs_sha256"], "profile_sha256": row["profile_sha256"]}
     return _write_current(lambda version: proofs.begin(row["key"], identity, expected_version=version, principal=principal), row["proof_version"])
-
-
-def prepare_full_proofs(root: Path, commit: str, *, principal: str, attribution: Mapping[str, Any], capture_dir: Path | None = None) -> dict[str, Any]:
-    """Freeze every register row and begin attempts before scheduled Tier F.
-
-    Existing clean pointers and recorded certificates are deliberately ignored: this
-    is physical full sampling. The normal candidate/full-battery receipt remains
-    independent. A caller that runs the rows under the recorder's worker passes the
-    directory their traces go to; the context then carries the captures, and the
-    finish publishes a certificate for each clean row whose trace validates.
-    """
-    from quality_gates.smoke_identity import read_tree
-
-    tree = read_tree(root, commit)
-    sources = read_sources(root, tree)
-    names = _load_register_sources(sources, REGISTER_RELPATH).entries
-    request = freeze_request(root, tree.commit, tree.commit, repository_id="rep_7111540c-ac4a-468c-8f84-b67d8756d1d0", named_smokes=names, attribution=attribution)
-    selection = select_smokes(root, request, recorded=False)
-    runtime_rows = [{**row, "reusable": False} for row in selection["selected"]]
-    if {row["smoke"] for row in runtime_rows} != set(names):
-        raise ValueError("full register includes an unmeasurable smoke identity")
-    _begin_proofs(SmokePassStore(), runtime_rows, principal)
-    context: dict[str, Any] = {"request": request, "selection": selection, "runtime_rows": runtime_rows, "cache_ignored": True}
-    if capture_dir is not None:
-        context["capture"] = capture_plan(runtime_rows, capture_dir, selection["profile_sha256"], record=True)
-    return context
-
-
-def finish_full_proofs(root: Path, context: Mapping[str, Any], result: Mapping[str, Any], import_environment: Mapping[str, Any], *, principal: str) -> list[dict[str, Any]]:
-    """Publish measured full rows only after final bytes/profile revalidation."""
-    _, tree = validate_request(root, context["request"])
-    verify_worktree(root, tree, list(tree.entries))
-    profile = tool_profile(root, tree, read_sources(root, tree))
-    if digest(profile) != context["selection"]["profile_sha256"]:
-        raise ValueError("full campaign tool profile changed during execution")
-    observed = {"smoke_results": {row["smoke"]: row for row in result.get("smoke_results", [])}, "import_environment": dict(import_environment), "harness_defects": result.get("harness_defects")}
-    proofs = SmokePassStore()
-    rows = _publish_proofs(proofs, context["runtime_rows"], observed, context["request"], principal, RecordedReuse.open(proofs, root, tree, profile), context.get("capture"))
-    _end_of_proofs(proofs, root, principal)
-    return rows
 
 
 def main(argv: Sequence[str] | None = None) -> int:

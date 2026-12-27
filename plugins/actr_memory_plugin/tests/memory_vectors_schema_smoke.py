@@ -176,7 +176,7 @@ def test_t5_startup_appends_once() -> None:
     orch: Any = SimpleNamespace(
         plugin_manager=SimpleNamespace(plugins={}),
         get_service=lambda name: object(),
-        state_service=SimpleNamespace(set_schema_manager=lambda manager: None),
+        state_service=SimpleNamespace(fields=SimpleNamespace(set_schema_manager=lambda manager: None)),
     )
     _RecordingSchemaManager.received.clear()
     with (

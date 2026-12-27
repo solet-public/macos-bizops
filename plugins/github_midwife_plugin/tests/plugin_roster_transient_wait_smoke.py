@@ -16,6 +16,7 @@ import json
 import sys
 import tempfile
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -28,6 +29,7 @@ from ananta.services.lifecycle_management_service.service import (  # noqa: E402
     LifecycleManagementService,
 )
 from github_midwife_plugin import installation_plugin_doctor as doctor  # noqa: E402
+from github_midwife_plugin.llama_cpp_setup import load_registry  # noqa: E402
 from github_midwife_plugin.setup_adapter_contract import AdapterRequest, JsonObject, JsonValue  # noqa: E402
 from github_midwife_plugin.setup_adapter_runtime import CommandOutcome  # noqa: E402
 
@@ -62,8 +64,8 @@ def _output(inference: str | None, embeddings: str | None = None) -> CommandOutc
 class _Runtime:
     """Serves the scripted ``list_plugins`` answers in order, then repeats the last one."""
 
-    def __init__(self, *answers: CommandOutcome) -> None:
-        self.home = Path("/fixture/home")
+    def __init__(self, *answers: CommandOutcome, home: Path = Path("/fixture/home")) -> None:
+        self.home = home
         self.answers = list(answers)
         self.calls = 0
 
@@ -80,6 +82,7 @@ class _Clock:
     def __init__(self) -> None:
         self.now = 0.0
         self.sleeps: list[float] = []
+        self.on_sleep: Callable[[float], None] = lambda _now: None
 
     def monotonic(self) -> float:
         return self.now
@@ -87,9 +90,10 @@ class _Clock:
     def sleep(self, seconds: float) -> None:
         self.sleeps.append(seconds)
         self.now += seconds
+        self.on_sleep(self.now)
 
 
-def _roster(runtime: _Runtime, timeout_seconds: int) -> tuple[JsonObject, _Clock]:
+def _roster(runtime: _Runtime, timeout_seconds: int, grows_until: float | None = None) -> tuple[JsonObject, _Clock]:
     with tempfile.TemporaryDirectory() as raw:
         target = Path(raw)
         manifest = target / "profile" / "config" / "manifest.yaml"
@@ -112,7 +116,24 @@ def _roster(runtime: _Runtime, timeout_seconds: int) -> tuple[JsonObject, _Clock
             public_inputs={},
         )
         clock = _Clock()
+        if grows_until is not None:
+            partial = _partial(runtime.home)
+
+            def grow(now: float) -> None:
+                if now <= grows_until:
+                    with partial.open("ab") as stream:
+                        stream.write(b"x")
+
+            clock.on_sleep = grow
         return doctor.plugin_roster(request, runtime, monotonic=clock.monotonic, sleep=clock.sleep), clock  # type: ignore[arg-type]
+
+
+def _partial(home: Path) -> Path:
+    model = load_registry().roles["summaries"].model.path(home)
+    model.parent.mkdir(parents=True, exist_ok=True)
+    partial = model.with_name(f"{model.name}.partial")
+    partial.write_bytes(b"x")
+    return partial
 
 
 def _items(result: JsonObject) -> list[dict[str, object]]:
@@ -159,6 +180,32 @@ class RosterWaitsForTheInferencePlugin(unittest.TestCase):
                 result, clock = _roster(runtime, timeout)
                 self.assertEqual(result["error_kind"], "plugin_roster_unready")
                 self.assertEqual((runtime.calls, clock.sleeps), (1, []))
+
+    def test_t5_a_growing_download_is_a_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as home:
+            result, _ = _roster(_Runtime(_output(STARTING), home=Path(home)), 390, grows_until=10_000)
+        self.assertEqual(result["checkpoint_status"], "verified")
+        self.assertIsNone(result["error_kind"])
+        self.assertEqual(_evidence(result, "warning"), [f"{INFERENCE}: error: {STARTING}"])
+        self.assertIsNone(_evidence(result, "plugin_roster_unready"))
+        self.assertIn("Qwen3-8B-Q4_K_M.gguf is still downloading (", str(result["repair"]))
+        self.assertIn("of 5027783968 bytes", str(result["repair"]))
+
+    def test_t6_a_still_or_stalled_download_blocks_unchanged(self) -> None:
+        single, _ = _roster(_Runtime(_output(STARTING)), 30)
+        for label, grows_until in (("stands still", 0.0), ("grows, then stands still over 180 s", 100.0)):
+            with self.subTest(label), tempfile.TemporaryDirectory() as home:
+                result, _ = _roster(_Runtime(_output(STARTING), home=Path(home)), 390, grows_until=grows_until)
+                self.assertEqual(result["error_kind"], "plugin_roster_unready")
+                self.assertEqual(_items(result), _items(single))
+                self.assertEqual(result["repair"], single["repair"])
+
+    def test_t7_a_second_unready_plugin_blocks_at_once(self) -> None:
+        with tempfile.TemporaryDirectory() as home:
+            runtime = _Runtime(_output(STARTING, NONFINITE), home=Path(home))
+            result, clock = _roster(runtime, 390, grows_until=10_000)
+        self.assertEqual(result["error_kind"], "plugin_roster_unready")
+        self.assertEqual(clock.sleeps, [])
 
     def test_t4_the_producer_still_says_what_the_doctor_matches(self) -> None:
         if not PRODUCER.is_file():

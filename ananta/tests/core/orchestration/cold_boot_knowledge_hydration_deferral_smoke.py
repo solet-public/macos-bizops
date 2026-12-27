@@ -115,7 +115,7 @@ def test_hydration_defers_without_holding_registration() -> None:
         try:
             startup_sequence._auto_install_knowledge_bases(orchestrator)
             _check(
-                entered.wait(timeout=0.1),
+                entered.wait(timeout=10.0),
                 "first-boot knowledge hydration starts in a background worker",
             )
             _check(

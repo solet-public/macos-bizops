@@ -22,7 +22,9 @@ from .constants import (
 )
 from .kb_git import git_commit_file
 from .kb_indexing import (
+    delete_kb_chunks,
     delete_kb_chunks_for_file,
+    get_file_chunk_ids,
     index_files,
     now_iso,
     parse_memory_ids,
@@ -190,24 +192,25 @@ def reindex_file(
     memory_service: Any,
     *,
     budget: TokenBudget | None,
+    previous_path: str | None = None,
 ) -> None:
-    """Hard-delete old chunks for a file, re-chunk, remember new chunks, update record.
+    """Remember replacements before deleting old chunks and updating the record.
 
     Per W5.P §3.1.B (same shape as ``update_kb``) + the 2026-06-21 SQL-lockdown
     cohort: the chunk-delete now flows through the OWNING ``memory_service`` verb
-    (``delete_kb_chunks_for_file`` → ``delete_memories_by_ids``; no
-    foreign-namespace SQL), so only the install-record UPDATE runs inside a
+    (``delete_memories_by_ids``), so only the install-record UPDATE runs inside a
     ``state_service.transactional()`` block. ``index_files`` (new-chunk
     remember-path) runs outside the transaction; the narrow mid-indexing orphan
     window is a regenerable index, swept by the operator-fired
     ``purge_orphaned_chunks`` verb.
 
     SERIALIZATION: the bound provider encloses the whole operation in its
-    reentrant activity guard. Registered jobs share one existing serial owner
-    worker; synchronous Thinking/service calls and startup hydration enter the
-    same provider guard and retain final results. Nested provider composition
-    stays on the calling thread. Chunk replacement and its install-record write
-    therefore remain together even after the registered action returns a job.
+    reentrant activity guard. Registered jobs for guarded operations share one
+    serial worker; synchronous service calls and startup hydration take the
+    same guard and retain final results. Nested provider calls stay on the
+    calling thread. Chunk replacement and the install-record write stay
+    serialized against other guarded operations after the action returns a
+    job. Indexed search has its own worker and reads without the guard.
     This is a local provider-instance guarantee, not a cross-process lock.
     """
     if relative_path.startswith("processes/"):
@@ -215,16 +218,20 @@ def reindex_file(
     name = record["name"]
     manifest = resolve_manifest(kb_dir, name, None)
 
-    old_ids = parse_memory_ids(record.get("memory_ids", []))
-    deleted = delete_kb_chunks_for_file(name, relative_path, memory_service)
-    remaining_ids = [mid for mid in old_ids if mid not in deleted]
-
     file_path = kb_dir / relative_path
-    new_ids: list[str] = []
     if file_path.exists():
+        old_chunk_ids = get_file_chunk_ids(name, relative_path, memory_service)
+        if previous_path is not None:
+            old_chunk_ids.extend(get_file_chunk_ids(name, previous_path, memory_service))
         new_ids, _ = index_files(kb_dir, name, manifest, memory_service, [file_path], budget=budget)
+        delete_kb_chunks(old_chunk_ids, memory_service)
+    else:
+        old_chunk_ids = delete_kb_chunks_for_file(name, relative_path, memory_service)
+        new_ids = []
 
-    all_ids = remaining_ids + new_ids
+    obsolete_ids = set(old_chunk_ids)
+    old_ids = parse_memory_ids(record.get("memory_ids", []))
+    all_ids = [mid for mid in old_ids if mid not in obsolete_ids] + new_ids
     with state_service.transactional() as txn:
         txn.update_state(
             namespace=PLUGIN_NAME,
@@ -465,13 +472,8 @@ def archive_file_kb(
     or under ``.doc_history``, or a destination collision (never overwrites the
     forensic record).
 
-    Chunk re-key rides ``reindex_file`` for BOTH paths, never the bare
-    primitives, so the install record's ``memory_ids`` / ``chunk_count`` /
-    ``indexed_at`` stay consistent (orphan detection builds its active set from
-    the record). The record is RE-FETCHED between the two reindex calls: the
-    first (old path) prunes the moved-away chunks and rewrites the record, so
-    the second (new path) must read the pruned record — reusing the stale
-    in-memory record would reintroduce the just-deleted chunk ids.
+    ``reindex_file`` remembers the archived path before deleting the old
+    path's chunks. It then updates the install record once for both paths.
     """
     record = get_install_record(name, state_service)
     if record is None:
@@ -503,11 +505,7 @@ def archive_file_kb(
     dest.write_text(archived, encoding="utf-8")
     source.unlink()
 
-    reindex_file(record, kb_dir, path, state_service, memory_service, budget=budget)
-    fresh = get_install_record(name, state_service)
-    if fresh is None:
-        raise RuntimeError(f"Knowledge base '{name}' install record vanished mid-archive")
-    reindex_file(fresh, kb_dir, new_relative, state_service, memory_service, budget=budget)
+    reindex_file(record, kb_dir, new_relative, state_service, memory_service, budget=budget, previous_path=path)
 
     return {
         "status": "success",

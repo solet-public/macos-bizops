@@ -8,22 +8,15 @@ Tags: knowledge:tag:plugin_reference, knowledge:tag:agent_messaging, knowledge:t
 
 Article Tags: planning-stage:agent-to-agent-coordination, planning-stage:server-side-internals, evidence-category:identity-model, evidence-category:authorization-contract, domain:agent-messaging, domain:inter-agent-routing
 
-Embedding Description: The role-model v4 system-slot substrate — the reserved sys: keyspace that keeps platform capability slots disjoint from operator-chosen user role names, the slot-declaration registry (plugin-owned vs session-filled), and the peer_claim_role claim gate that rejects sys:* from user-facing callers, verifies a plugin-owned slot against the server-built CallContext principal, and hands session-filled slots (sys:autonomic) to the INF-01 auto-assignment lane.
+Embedding Description: The role-model v4 system-slot substrate — the reserved sys: keyspace that keeps platform capability slots disjoint from operator-chosen user role names, the slot-declaration registry (plugin-owned vs session-filled), and the peer_claim_role claim gate that rejects sys:* from user-facing callers, verifies a plugin-owned slot against the server-built CallContext principal, and reserves sys:autonomic for existing system-slot identities.
 
 ## Purpose
 
 A SYSTEM slot is a capability slot the *platform* declares — as opposed to a USER
 role name ("Coordinator-Day", "Architect"), which is operator-chosen and arbitrary.
-The first (and today only) system slot is `sys:autonomic`, the organism's
-inference-of-last-resort (INF-01). This article is the contract for how system
-slots are named, declared, and claimed — and specifically how the claim gate keeps
-a bridge session from hijacking a platform capability.
-
-Slice-C builds this substrate (§6/§6.1 of the first-class role model +
-`workbench/2026-07-02_inf01_autonomic_inference_spec.md` §D.2/§D.6). The
-auto-assignment *lifecycle* for `sys:autonomic` (vacancy-fill, succession) is
-INF-01's lane (§D.9), not this article — see
-`workbench/2026-07-03_inf01_slicec_seam_boundary.md`.
+The platform keeps `sys:autonomic` declared and reserved for existing binding
+records. The messaging plugin has no assignment or serve lifecycle for this
+slot. The claim gate protects the platform keyspace from ordinary role claims.
 
 ## The reserved `sys:` keyspace (why a prefix, not just an origin column)
 
@@ -35,7 +28,7 @@ reserved prefix, user identities and system identities occupy **disjoint
 `external_id` keyspaces** — a collision is structurally impossible. The
 no-role-name-literal rule (roles are never hardcoded in code) scopes to USER names
 only; a system slot's identity is deliberately a platform CODE CONSTANT
-(`SYS_AUTONOMIC_SLOT`), imported by both the declaration and its consumers.
+(`SYS_AUTONOMIC_SLOT`).
 
 `is_system_role(name)` is the one-line predicate (`name.startswith("sys:")`).
 
@@ -55,9 +48,8 @@ discriminator** — no separate `fill_kind` field is needed:
 - **plugin-owned** (`owner_plugin` set) — a future capability slot owned by a
   specific plugin. Only that plugin may claim it. (No production plugin-owned slot
   exists yet; the gate machinery is complete and smoke-covered via a fixture.)
-- **session-filled** (`owner_plugin=None`, e.g. `sys:autonomic`) — a slot filled by
-  a live bridge session, assigned by the INF-01 §D.9 auto-assignment policy, NEVER
-  the general claim verb.
+- **session-filled** (`owner_plugin=None`, e.g. `sys:autonomic`) — reserved
+  for a session holder. The general claim verb rejects these slots.
 
 ## The §6.1 claim gate (on `peer_claim_role`)
 
@@ -67,8 +59,7 @@ call_context)`:
 
 - **not a `sys:` name** → the claim proceeds normally (an ordinary user role).
 - **a `sys:` name not in the registry** → rejected (`system_slot_claim_denied`).
-- **session-filled** (`sys:autonomic`) → rejected: it is assigned by §D.9
-  auto-assignment, not claimable via this user-facing verb.
+- **session-filled** (`sys:autonomic`) → rejected (`system_slot_claim_denied`).
 - **plugin-owned** → allowed ONLY when the principal is the declared owner
   (`principal_kind == 'plugin'` AND `calling_plugin == owner_plugin`); any other
   principal (a different plugin, an operator, or a missing context) is rejected —
@@ -81,9 +72,9 @@ The gate's authority to allow a plugin-owned claim rests entirely on the
 caller's `params`; it is the SERVER-BUILT context the action processor lifts into
 `state`:
 
-`_execute_plugin_method` builds a fresh `state` dict server-side and lifts
-`state["call_context"] = self._build_call_context(action)` — reusing the same
-vault-hardened `_build_call_context` that derives the principal from the
+`PluginCalls.execute_plugin_method` builds a fresh `state` dict server-side and puts
+into it, under `call_context`, what `ActionCallContext.build_call_context` returns for
+the action. That is the same vault-hardened method that derives the principal from the
 routing-table-resolved `source_plugin` (a plugin caller → `for_plugin`) or the
 authenticated bridge principal (else operator/external). The verb reads
 `state.get("call_context")`, never `params`, so a caller cannot forge ownership of
@@ -99,49 +90,17 @@ property is identical; the mechanism matches the path it lives in.
 
 ## No-vacant-release
 
-`peer_release_role` rejects any `sys:` name (`system_slot_release_denied`). A system
-slot is only ever RE-BOUND (a claim that atomically replaces the holder), never
-released to vacant — a vacant system slot strands its capability (a vacant
-`sys:autonomic` strands the organism's inference-of-last-resort). The binding-STATE
-boot invariant (a session-filled slot LOUD-WARNs when zero sessions are live; a
-plugin-filled slot fails boot when unbindable) rides the INF-01 autonomic readiness
-lane (§D.9) — slice-C provides the declaration-INTEGRITY check that precedes it.
+`peer_release_role` rejects any `sys:` name (`system_slot_release_denied`).
 
-## Where INF-01 plugs in
+## Bound session inference
 
-INF-01 imports `SYS_AUTONOMIC_SLOT`, resolves the holder via
-`resolve_role_binding_v4` (typed — it discriminates a session holder from a provider
-holder off `holder_kind`), and its §D.9 register/unregister hooks call the slice-B
-`claim_role_binding_v4` compare-and-set primitive to fill/succeed the slot, selecting
-the newest LIVE session over the open bridge set (`BridgeSessionManager.list_active()`
-— never the stale-inclusive `peer_binding` row set). System slots are otherwise
-ordinary roles: same binding table, same predicated-CAS (§5.1), same both-party
-notifications (§5.4).
+The `/api/v1/bridge/{bridge_id}/peer/register` body accepts
+`provides_inference` (default `false`). When true, the route populates the
+per-instance `SessionInferenceProvider` sidecar for flows bound to the session.
 
-## The client half — `provides_inference` on every register POST
+The stdio MCP bridge declares the capability on initial registration,
+reconnect, and manual `peer_register` relabel. The server uses the declaration
+to rebuild its sidecar on reconnect and retain the capability on relabel.
 
-INF-01's server hooks only ever see a session as autonomic-eligible when its
-register POST carries `provides_inference: true`. The field lives on the
-`/api/v1/bridge/{bridge_id}/peer/register` body (default `false`,
-`http_routes.py`); when true, the route populates the per-instance
-`SessionInferenceProvider` sidecar and Trigger-1 runs its vacancy-fill. When
-absent or false, Trigger-1 short-circuits to `not_provider` and the register
-leaves the slot untouched — a fleet whose clients never send the field keeps
-`sys:autonomic` vacant forever and every organism turn DEFERs to the durable
-queue (the 2026-07-10 chronic boot signature; fixed that day).
-
-The stdio MCP bridge (`mcp_bridge/__main__.py` + `forwarder.py`) therefore
-declares the capability on EVERY register surface — the auto-registration at
-bridge open, the reconnect re-register (the sidecar entry does not survive a
-reconnect, so re-assertion is load-bearing, §D.9 reconnect-survival part 2),
-and the manual `peer_register` relabel (a relabel must not demote the session
-to non-provider).
-
-The declaration is capability-honest, keyed on the host agent kind: only
-`claude_code` bridges send `true`. A Codex holder would be deaf — the patched
-Codex CLI consumes ONLY `notifications/solet/peer_message`
-(`forwarder._notification_method_for`), so vertex forwards and
-`inference_completion_request` events emitted on the claude-channel method
-would never reach the Codex session, parking organism turns until the
-serve-timeout sweep requeues them. If Codex ever gains a channel-event sink,
-widen the predicate in `mcp_bridge/__main__.py::_run` deliberately.
+Claude Code advertises this capability because its bridge renders vertex
+events in-session. Codex leaves it disabled.

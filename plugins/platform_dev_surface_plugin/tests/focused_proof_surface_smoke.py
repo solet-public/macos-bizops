@@ -30,7 +30,7 @@ from platform_dev_surface_plugin.quality.operations import QualityGateError, Qua
 from quality_gates import run_smokes
 from quality_gates.smoke_proof import campaign_results
 
-VERBS = ("select_smokes", "run_selected_smokes", "get_smoke_proof", "list_smoke_proofs", "get_smoke_proof_history", "correct_smoke_proof", "clear_smoke_proof", "retire_smoke_proof", "reinstate_smoke_proof", "trigger_full_smoke_battery", "list_full_smoke_campaigns")
+VERBS = ("select_smokes", "run_selected_smokes", "get_smoke_proof", "list_smoke_proofs", "get_smoke_proof_history", "correct_smoke_proof", "clear_smoke_proof", "retire_smoke_proof", "reinstate_smoke_proof")
 
 
 class SurfaceTests(unittest.TestCase):
@@ -61,7 +61,7 @@ class SurfaceTests(unittest.TestCase):
         ops = QualityOperations(ROOT, "fixture-solet")
         budget = {"seconds": 1, "basis": "fixture estimate", "evidence": None, "advisory": "timing UNKNOWN"}
         child = SubprocessResult(exit_code=124, output="raw failure", truncated=False, output_chars_total=11, timed_out=False)
-        with patch.object(operations, "run_bounded", return_value=child) as runner, patch("quality_gates.full_smoke_campaign.campaign_budget", return_value=budget):
+        with patch.object(operations, "run_bounded", return_value=child) as runner, patch("quality_gates.smoke_budget.estimate_suite_budget", return_value=budget):
             result = ops.run_test()
         runner.assert_called_once()
         self.assertIsNone(runner.call_args.kwargs["timeout"])
@@ -92,7 +92,7 @@ class SurfaceTests(unittest.TestCase):
             campaign_results(Path(argv[argv.index("--results-output") + 1]), run_smokes._initial_smoke_results([smoke]), "passed", 0, run_smokes, harness=[smoke])
             return SubprocessResult(exit_code=0, output=output, truncated=False, output_chars_total=len(output), timed_out=False)
 
-        with patch.object(operations, "run_bounded", side_effect=physical), patch("quality_gates.full_smoke_campaign.campaign_budget", return_value=budget):
+        with patch.object(operations, "run_bounded", side_effect=physical), patch("quality_gates.smoke_budget.estimate_suite_budget", return_value=budget):
             result = ops.run_test()
         # Exit 124 never becomes a verdict, so the suite still passes, with the defect named.
         self.assertEqual((result["passed"], result["exit_code"], result["harness_failure"], result["harness_defects"]), (True, 0, True, [smoke]))

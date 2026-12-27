@@ -3,9 +3,8 @@
 
 Regression for the self-feeding loop where ``deliver_result`` /
 ``deliver_error`` returned ``bridge.no_active_bridge`` after the originating
-MCP bridge closed. The action poller treated that as an EDGE failure, invoked
-``process_error``, routed it to ``sys:autonomic``, and INF-06 persisted and
-re-drove the resulting forwarded vertex.
+MCP bridge closed. The action poller treated that as an EDGE failure, and tried
+to format the failure for a bridge that could no longer receive it.
 
 The transport fact is irreversible: a closed origin cannot receive the
 original payload or an inference-formatted explanation. Both EDGE_SINK verbs
@@ -100,7 +99,7 @@ def _drive(
 
 def main() -> int:
     handler = BufferingHandler(capacity=10)
-    logger = logging.getLogger("agent_messaging_plugin.plugin")
+    logger = logging.getLogger("agent_messaging_plugin.peer_delivery")
     previous_level = logger.level
     logger.setLevel(logging.WARNING)
     logger.addHandler(handler)

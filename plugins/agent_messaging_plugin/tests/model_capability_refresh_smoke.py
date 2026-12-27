@@ -42,6 +42,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _real_state_fake import RealShapeState  # noqa: E402
 from ananta.llm.agent_messaging.role_binding import AGENT_ROLE_BINDING_NAMESPACE  # noqa: E402
 
+from agent_messaging_plugin import fleet_qualification  # noqa: E402
 from agent_messaging_plugin import model_capability_fetch as fetch  # noqa: E402
 from agent_messaging_plugin import model_capability_verbs as verbs  # noqa: E402
 from agent_messaging_plugin.model_capability_store import read_cells  # noqa: E402
@@ -476,7 +477,7 @@ def _negative_control_inline_work() -> None:
 
     plugin = module.AgentMessagingPlugin()
     with patch.object(plugin, "_get_state_service", return_value=object()):
-        prove_queued_operation(plugin, "refresh_model_capability_catalog", {"trigger": "manual"}, module, "catalog_refresh", {"status": "ok"}, {"status": "ok"}, inline_work=True)
+        prove_queued_operation(plugin, "refresh_model_capability_catalog", {"trigger": "manual"}, fleet_qualification, "catalog_refresh", {"status": "ok"}, {"status": "ok"}, inline_work=True)
 
 
 def prove_queued_operation(plugin: Any, verb: str, params: dict[str, Any], boundary: Any, attribute: str, value: Any, expected: dict[str, Any] | None, *, failure: bool = False, inline_work: bool = False) -> dict[str, Any]:
@@ -507,7 +508,7 @@ def prove_queued_operation(plugin: Any, verb: str, params: dict[str, Any], bound
 
     def submit() -> Any:
         caller_thread.append(threading.get_ident())
-        return processor._execute_plugin_method(plugin, verb, params, cast(Any, action))  # pyright: ignore[reportPrivateUsage]
+        return processor.plugin_calls.execute_plugin_method(plugin, verb, params, cast(Any, action))  # pyright: ignore[reportPrivateUsage]
 
     def inline_submit(_plugin: Any, action_name: str, parameters: dict[str, Any], state: dict[str, Any], operation: Any) -> dict[str, Any]:
         receipt = manager.create_job(
@@ -558,9 +559,9 @@ def test_born_async_fleet_messaging_verbs() -> None:
     ):
         for failure in (False, True):
             plugin = module.AgentMessagingPlugin()
-            error = module.CatalogError("controlled_failure", "controlled failure")
+            error = fleet_qualification.CatalogError("controlled_failure", "controlled failure")
             with patch.object(plugin, "_get_state_service", return_value=object()):
-                prove_queued_operation(plugin, verb, params, module, attribute, error if failure else report, {} if failure else report, failure=failure)
+                prove_queued_operation(plugin, verb, params, fleet_qualification, attribute, error if failure else report, {} if failure else report, failure=failure)
 
 
 def _check(condition: object, label: str) -> None:

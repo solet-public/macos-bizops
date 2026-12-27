@@ -14,6 +14,7 @@ class PluginOperationalConfig(TypedDict, total=False):
     log_format: str
     log_max_size: int
     log_backup_count: int
+    log_retention_days: int
 
 
 class CoreFrameworkConfig(TypedDict):

@@ -34,15 +34,15 @@ from ananta.services.state_service.ordered_query import (  # noqa: E402
 )
 
 _FAILED: list[str] = []
-_PASSED = 0
+_passed = 0
 _INSTANCE = "agi-holder"
 _NOW = datetime(2026, 9, 8, tzinfo=UTC)
 
 
 def _check(condition: object, label: str) -> None:
-    global _PASSED
+    global _passed
     if condition:
-        _PASSED += 1
+        _passed += 1
         print(f"  PASS  {label}")
         return
     _FAILED.append(label)
@@ -67,11 +67,7 @@ class _State:
     def query_state(self, namespace: str, data: dict[str, object]) -> dict[str, Any]:
         table = cast(str, data["table"])
         filters = cast(dict[str, object], data.get("filters", {}))
-        records = [
-            dict(row)
-            for row in self._rows(namespace, table)
-            if all(row.get(key) == value for key, value in filters.items())
-        ]
+        records = [dict(row) for row in self._rows(namespace, table) if all(row.get(key) == value for key, value in filters.items())]
         return {"action_status": "completed", "data": {"records": records}}
 
     def query_ordered(self, namespace: str, data: dict[str, object]) -> dict[str, Any]:
@@ -151,7 +147,7 @@ def _row(
 def _ids(service: AgentMessagingService, *, limit: int) -> list[str]:
     return [
         str(row["id"])
-        for row in service.list_undelivered_for_instance(
+        for row in service.role_delivery.list_undelivered_for_instance(
             agent_instance_id=_INSTANCE,
             limit=limit,
             now=_NOW,
@@ -199,7 +195,7 @@ def main() -> int:
     test_capped_prefix_does_not_hide_newer_eligible_row()
     test_uncapped_control_preserves_oldest_first_limit()
     test_younger_capped_row_does_not_displace_older_eligible_row()
-    print(f"\\n{_PASSED} passed, {len(_FAILED)} failed")
+    print(f"\\n{_passed} passed, {len(_FAILED)} failed")
     if _FAILED:
         for label in _FAILED:
             print(f"  FAILED: {label}")

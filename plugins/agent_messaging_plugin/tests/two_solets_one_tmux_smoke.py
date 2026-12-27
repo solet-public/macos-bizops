@@ -26,7 +26,6 @@ from _real_state_fake import RealShapeState  # noqa: E402
 from ananta.llm.agent_messaging.role_binding import AGENT_ROLE_BINDING_NAMESPACE  # noqa: E402
 
 from agent_messaging_plugin.codex_tmux import CodexTmuxHostDriver  # noqa: E402
-from agent_messaging_plugin.ledger_tmux_reconciliation import collect_ledger_tmux_report  # noqa: E402
 from agent_messaging_plugin.schema import LIFECYCLE_LIVE, LIFECYCLE_SPAWNING, TABLE_MANAGED_SESSION  # noqa: E402
 from agent_messaging_plugin.session_lifecycle_store import (  # noqa: E402
     ManagedSessionSpec,
@@ -106,6 +105,7 @@ class TwoSoletsOneTmuxSmoke(unittest.TestCase):
                 label="shared-label",
                 session_origin="spawned",
                 host="tmux",
+                agent_runtime="claude_code",
             ),
         )
         state.update_state(
@@ -144,21 +144,6 @@ class TwoSoletsOneTmuxSmoke(unittest.TestCase):
                     self.assertEqual(self._sessions(), {REF_A, HAND, SIBLING}, self.calls)
                 finally:
                     self._restore_sessions()
-
-    def test_c2_reconcile_probes_only_its_ledger_references(self) -> None:
-        for own, foreign in ((REF_A, REF_B), (REF_B, REF_A)):
-            with self.subTest(own=own):
-                self.calls.clear()
-                report = collect_ledger_tmux_report(self._state(own), runner=self._metadata)
-                observations = report["observations"]
-                self.assertTrue(report["complete"], report)
-                self.assertEqual(len(observations), 1, report)
-                self.assertEqual(observations[0]["reason"], "matched_process_present", report)
-                self.assertEqual(observations[0]["ledger_row"]["host_ref"], own, report)
-                self.assertEqual([pane["session_name"] for pane in observations[0]["panes"]], [own], report)
-                self.assertEqual([call[3] for call in self.calls], [f"={own}:"], self.calls)
-                self.assertNotIn(foreign, str(report), self.calls)
-                self.assertNotIn(HAND, str(report), self.calls)
 
     def test_c3_hand_termination_preserves_prefix_sibling(self) -> None:
         for driver_type in (TmuxHostDriver, CodexTmuxHostDriver):

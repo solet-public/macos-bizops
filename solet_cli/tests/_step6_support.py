@@ -21,7 +21,7 @@ import json
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, cast
@@ -103,7 +103,7 @@ class GitArgvObserver:
 
 
 @contextlib.contextmanager
-def observe_git() -> Iterator[GitArgvObserver]:
+def observe_git() -> Generator[GitArgvObserver]:
     observer = GitArgvObserver()
     original = execution_module._run_git  # noqa: SLF001
 
@@ -367,7 +367,7 @@ def _counters(fixture: Fixture) -> dict[str, int]:
     host = fixture.host
     return {
         "launchctl": sum(1 for call in host.launchctl_calls if call[0] in {"bootout", "bootstrap"}),
-        "bridge": sum(1 for key, _ in host.bridge_calls if not key.endswith("attest_runtime_code") and not key.endswith("::search")),
+        "bridge": sum(1 for key, _ in host.bridge_calls if not key.endswith(("attest_runtime_code", "::search", "::describe_schema", "::count"))),
         "pip": len(host.pip_calls),
         "apply": sum(1 for _, phase, _ in host.adapter_calls if phase == "apply"),
     }
@@ -389,7 +389,7 @@ class _WriteCounter:
             raise SimulatedCrash(f"{boundary}#{self.count}")
 
     @contextlib.contextmanager
-    def counting(self) -> Iterator[None]:
+    def counting(self) -> Generator[None]:
         real_journal = journal_module.write_update_journal
         real_inventory = inventory_module.write_maintenance_inventory_v2
         real_doctor = doctor_journal_module.write_doctor_journal
@@ -429,7 +429,7 @@ class _ApplyCounter:
             raise SimulatedCrash(f"{boundary}#{self.count}")
 
     @contextlib.contextmanager
-    def counting(self, fixture: Fixture) -> Iterator[None]:
+    def counting(self, fixture: Fixture) -> Generator[None]:
         seams = cast(RuntimeSeams, fixture.request.runtime_seams)
         real_adapter, real_reconciliation, real_bridge, real_launchctl = seams.invoke_adapter, seams.invoke_reconciliation, seams.invoke_bridge, seams.launchctl
         real_git = execution_module._run_git  # noqa: SLF001

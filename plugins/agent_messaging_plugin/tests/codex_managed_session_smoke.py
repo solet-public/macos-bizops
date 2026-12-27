@@ -40,6 +40,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 sys.path.insert(0, str(REPO_ROOT / "plugins" / "agent_messaging_plugin" / "src"))
 
+from agent_messaging_plugin.bridge_runtime_config import _SessionLifecyclePolicyConfig  # noqa: E402
 from agent_messaging_plugin.codex_adapter import (  # noqa: E402
     CodexAppServerHostDriver,
     CodexTmuxHostDriver,
@@ -52,16 +53,18 @@ from agent_messaging_plugin.local_cli.cli import (  # noqa: E402
     WatchIdentity,
     _register_without_claim,
 )
-from agent_messaging_plugin.plugin import (  # noqa: E402
-    _SessionLifecyclePolicyConfig,
-    _spawn_session_request_from_params,
-)
 from agent_messaging_plugin.schema import get_managed_session_schema  # noqa: E402
 from agent_messaging_plugin.session_hosts import (  # noqa: E402
+    AgentRuntimeMissingError,
     DriverChannelSendError,
     HostCannotSpawnError,
     resolve_host_driver,
+    row_agent_runtime,
 )
+from agent_messaging_plugin.session_spawn_params import (  # noqa: E402
+    _spawn_session_request_from_params,
+)
+from agent_messaging_plugin.solet_cli import postgres_bin_directories  # noqa: E402
 
 # Hoisted out of codex_common to the runner-neutral solet_cli (2026-08-14):
 # the Claude adapters need the identical resolution, and the asymmetry was the
@@ -200,7 +203,17 @@ def test_runtime_is_schema_backed_and_carried_by_spawn() -> None:
     column = get_managed_session_schema().columns["agent_runtime"]
     _check(
         column.default == "claude_code" and column.not_null is not True,
-        "managed_session.agent_runtime is declarative nullable TEXT with claude_code default",
+        "managed_session.agent_runtime keeps the declared default the live table has, so the installer accepts it; the row builder, not the default, states the runtime",
+    )
+    try:
+        row_agent_runtime({"agent_instance_id": "agi-no-runtime", "agent_runtime": None})
+    except AgentRuntimeMissingError as exc:
+        refused = str(exc)
+    else:
+        refused = ""
+    _check(
+        refused.startswith("agent_runtime_missing") and "agi-no-runtime" in refused,
+        "a managed_session row with no agent_runtime is refused agent_runtime_missing, never read as claude_code",
     )
     generic = {
         "model": "fixture-model",
@@ -248,15 +261,15 @@ def test_headless_spawn_uses_codex_native_config_and_identity() -> None:
             "headless Codex launches persistent app-server with managed hook trust",
         )
         _check(
-            any('model_reasoning_effort="low"' == item for item in argv),
+            any(item == 'model_reasoning_effort="low"' for item in argv),
             "Codex effort is applied through Codex's own config surface",
         )
         _check(
-            any('mcp_servers.testhom.env.AGENT_INSTANCE_ID="agi-codex-1"' == item for item in argv),
+            any(item == 'mcp_servers.testhom.env.AGENT_INSTANCE_ID="agi-codex-1"' for item in argv),
             "MCP bridge identity is overridden per managed spawn",
         )
         _check(
-            any('mcp_servers.testhom.env.AGENT_ROLE_AUTOBIND="0"' == item for item in argv),
+            any(item == 'mcp_servers.testhom.env.AGENT_ROLE_AUTOBIND="0"' for item in argv),
             "managed MCP registration preserves label without binding it as a role",
         )
         _check(
@@ -799,9 +812,7 @@ def test_tmux_submission_requires_cleared_composer_and_safe_retry() -> None:  # 
             if argv[-1:] == ["Enter"]:
                 state["enters"] += 1
             if "capture-pane" in argv:
-                if not state["inserted"]:
-                    output = placeholder
-                elif state["enters"] and cleared and (not retry or state["enters"] == 2):
+                if not state["inserted"] or state["enters"] and cleared and (not retry or state["enters"] == 2):
                     output = placeholder
                 elif state["enters"]:
                     output = staged + "\nfooter redrawn"
@@ -987,8 +998,8 @@ def test_busy_pane_failure_says_busy_not_broken() -> None:
         failure = str(exc)
     _check("still mid-turn" in failure, "a busy pane is reported as busy, not as unreachable")
     _check(
-        "esc to interrupt" in failure,
-        "the busy report quotes the real status line it measured, so a steward can see WHAT the pane was doing",
+        "esc to interrupt" not in failure,
+        "the busy report carries none of the pane's own status line, which is process output",
     )
     _check(
         "retry" in failure,
@@ -1401,9 +1412,7 @@ def test_managed_path_preflight_and_host_parity() -> None:
                 "/opt/homebrew/bin",
                 "/usr/local/bin",
                 "/usr/sbin",
-                "/opt/homebrew/opt/postgresql@17/bin",
-                "/usr/local/opt/postgresql@17/bin",
-                "/usr/lib/postgresql/17/bin",
+                *postgres_bin_directories(),
             )
         )
         calls: list[list[str]] = []
@@ -1597,9 +1606,7 @@ def test_real_tmux_worker_overrides_shell_entry_path() -> None:
                 "/opt/homebrew/bin",
                 "/usr/local/bin",
                 "/usr/sbin",
-                "/opt/homebrew/opt/postgresql@17/bin",
-                "/usr/local/opt/postgresql@17/bin",
-                "/usr/lib/postgresql/17/bin",
+                *postgres_bin_directories(),
             )
         )
         sentinel = "/fixture-shell-entry:/usr/bin:/bin"
@@ -1796,8 +1803,17 @@ def test_real_tmux_parked_composer_requires_interrupt_before_drive() -> None:
             if not callable(interrupt_park):
                 _check(False, "RED proof: Codex tmux channel has no parked-pane interrupt seam")
                 return
-            interrupt_park()
-            channel.send("recovered parked drive")
+            # Only the refusal above needs the short budget. The recovery types into a real
+            # terminal, which a busy host answers late: it gets the channel's own budget.
+            recovery = _CodexTmuxDriverChannel(
+                tmux_bin=tmux_bin,
+                session=session,
+                run_fn=run_fn,
+                poll_interval_seconds=0.05,
+                stable_samples=1,
+            )
+            recovery.interrupt_park()
+            recovery.send("recovered parked drive")
             capture = subprocess.run(
                 [tmux_bin, "capture-pane", "-p", "-t", session],
                 check=True,

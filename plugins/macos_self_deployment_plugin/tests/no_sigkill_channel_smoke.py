@@ -60,8 +60,10 @@ from macos_self_deployment_plugin import (  # noqa: E402
     green_candidate,
     heartbeat_lifecycle,
     process_identity,
+    runtime_paths,  # noqa: E402
+    stand_by,  # noqa: E402
+    swap_completion,  # noqa: E402
 )
-from macos_self_deployment_plugin import plugin as plugin_module  # noqa: E402
 from macos_self_deployment_plugin.constants import (  # noqa: E402
     COLOR_BLUE,
     COLOR_GREEN,
@@ -96,6 +98,10 @@ from macos_self_deployment_plugin.swap_executor import (  # noqa: E402
     SetColorActiveFn,
     SwapExecutor,
 )
+
+# No test reaches the real launchd: the kickstart is recorded instead.
+_LAUNCHD_CALLS: list[list[str]] = []
+stand_by.run_launchctl = lambda command: _LAUNCHD_CALLS.append(command) or 0
 
 _LOGGER = logging.getLogger("no_sigkill_channel_smoke")
 _LOGGER.addHandler(logging.NullHandler())
@@ -435,19 +441,19 @@ def _run_complete_swap(
     if path.resolve().parent != runtime_dir.resolve():
         raise AssertionError("no-sigkill smoke record escaped its temporary runtime")
     plugin = MacosSelfDeploymentPlugin()
-    plugin._solet_name = solet  # noqa: SLF001
-    plugin._router_client = None  # noqa: SLF001 — unregister becomes a skip; the signal is the focus
+    plugin.self_runtime.solet_name = solet  # noqa: SLF001
+    plugin.self_runtime.router_client = None  # noqa: SLF001 — unregister becomes a skip; the signal is the focus
     child = spawn_child()
-    original_grace = plugin_module.DEFAULT_PRIOR_TERM_GRACE_SECONDS
-    plugin_module.DEFAULT_PRIOR_TERM_GRACE_SECONDS = _FINISHER_GRACE_SECONDS  # type: ignore[misc]
+    original_grace = swap_completion.DEFAULT_PRIOR_TERM_GRACE_SECONDS
+    swap_completion.DEFAULT_PRIOR_TERM_GRACE_SECONDS = _FINISHER_GRACE_SECONDS  # type: ignore[misc]
     try:
         token = process_identity.start_token(child.pid)
         write_pending_finisher(path, _record(child.pid, token, escalation))
         with (
             patch.object(core_drain_sentinel, "get_runtime_dir", return_value=runtime_dir),
-            patch.object(plugin_module, "_runtime_dir", return_value=runtime_dir),
+            patch.object(runtime_paths, "runtime_dir", return_value=runtime_dir),
         ):
-            if plugin_module._runtime_dir().resolve() != runtime_dir.resolve():
+            if runtime_paths.runtime_dir().resolve() != runtime_dir.resolve():
                 raise AssertionError("complete_swap resolved outside its temporary runtime")
             data = plugin.complete_swap(
                 prior_pid=child.pid,
@@ -457,7 +463,7 @@ def _run_complete_swap(
         child_alive = _settled_alive(child.pid)
         record_kept = read_pending_finisher(path) is not None
     finally:
-        plugin_module.DEFAULT_PRIOR_TERM_GRACE_SECONDS = original_grace  # type: ignore[misc]
+        swap_completion.DEFAULT_PRIOR_TERM_GRACE_SECONDS = original_grace  # type: ignore[misc]
         _reap(child)
         clear_pending_finisher(path)
     return {
@@ -520,7 +526,7 @@ def test_escalation_exit_observation(runtime_dir: Path) -> None:
     """Drive ordinary escalation with successful sends and controlled observations."""
     solet = "escalationproof"
     plugin = MacosSelfDeploymentPlugin()
-    plugin._solet_name = solet  # noqa: SLF001
+    plugin.self_runtime.solet_name = solet  # noqa: SLF001
     path = pending_finisher_path(runtime_dir, solet)
     record = _record(12345, "prior-token", FINISHER_ESCALATION_SIGKILL_AFTER_GRACE)
     for observed in (False, True):
@@ -529,10 +535,10 @@ def test_escalation_exit_observation(runtime_dir: Path) -> None:
         clock = SimpleNamespace(monotonic=ticks.__next__, sleep=lambda _seconds: None)
         with (
             patch.object(core_drain_sentinel, "get_runtime_dir", return_value=runtime_dir),
-            patch.object(plugin_module, "_runtime_dir", return_value=runtime_dir),
-            patch.object(plugin_module, "time", clock),
-            patch.object(plugin_module, "DEFAULT_PRIOR_TERM_GRACE_SECONDS", 1),
-            patch.object(plugin_module.os, "kill") as send,
+            patch.object(runtime_paths, "runtime_dir", return_value=runtime_dir),
+            patch.object(swap_completion, "time", clock),
+            patch.object(swap_completion, "DEFAULT_PRIOR_TERM_GRACE_SECONDS", 1),
+            patch.object(swap_completion.os, "kill") as send,
             patch.object(process_identity, "start_token", return_value=record.prior_start_token),
             patch.object(process_identity, "process_exited", side_effect=(False, observed)) as exited,
         ):

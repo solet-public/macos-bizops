@@ -3,14 +3,14 @@
 2026-07-16 live incident (register D4 / LIF-02, Coordinator-Dusk): a color
 whose ``prepare_for_readiness`` had not yet reached the router-client
 assignment received an ``apply_manifest``-delegated ``restart_with_manifest``
-call. ``_require_orchestrator`` raised ``RuntimeError("router client not
+call. ``swaps.require_orchestrator`` raised ``RuntimeError("router client not
 initialized — prepare_for_readiness not called?")`` before the swap machinery
 ever ran. Recovery required SIGKILL (SIGTERM ignored 180s) plus a manual
 ``python -m ananta.cli`` relaunch — apply_manifest wrote the new manifest to
 disk but left the color stuck, unable to either complete or cleanly refuse
 its own restart.
 
-Root cause: ``self._router_client`` is a pure ordering flag, set only at one
+Root cause: ``self.self_runtime.router_client`` is a pure ordering flag, set only at one
 specific line inside ``prepare_for_readiness``. ``RouterClient.__init__`` does
 no I/O (see its own docstring: "no connection cached") — building one needs
 only the solet name, which is in the launch environment (``SOLET_NAME``) long
@@ -19,9 +19,9 @@ bookkeeping assignment yet?" instead of "can a router client actually be
 built?" — the wrong question for a self-deployment verb whose whole point is
 to run against a color that may not be fully up.
 
-The fix (``_lazy_router_client``, used by both ``_require_client`` and
-``_require_orchestrator``): build a ``RouterClient`` on demand from
-``self._solet_name or os.environ[SOLET_NAME]`` when ``self._router_client``
+The fix (``self_runtime.lazy_router_client``, used by both ``self_runtime.require_client`` and
+``swaps.require_orchestrator``): build a ``RouterClient`` on demand from
+``self.self_runtime.solet_name or os.environ[SOLET_NAME]`` when ``self.self_runtime.router_client``
 is still ``None``, instead of raising. This lets the call reach
 ``SwapOrchestrator._prepare_swap``, whose own first step (``router.status()``
 to confirm self is the active color) already has a clean, typed FAILED path
@@ -31,21 +31,21 @@ into the same graceful refusal every other pre-activate failure already gets.
 
 Four scenarios:
 
-1. **Half-booted color still gets an orchestrator.** ``_router_client=None``,
-   ``_solet_name`` set, ``action_factory`` set → ``_require_orchestrator()``
+1. **Half-booted color still gets an orchestrator.** ``self_runtime.router_client=None``,
+   ``self_runtime.solet_name`` set, ``action_factory`` set → ``swaps.require_orchestrator()``
    does not raise, and the orchestrator's router client points at the right
    socket path. Reverting the fix (restoring the old unconditional raise on
-   ``self._router_client is None``) fails this scenario.
-2. **Same for ``_require_client``** (the ``swap_status`` / ``swap_rollback``
+   ``self.self_runtime.router_client is None``) fails this scenario.
+2. **Same for ``self_runtime.require_client``** (the ``swap_status`` / ``swap_rollback``
    verb path) — no raise, correct socket path.
-3. **Lazy build never mutates ``self._router_client``.** The heartbeat-thread
-   spawn guard (``plugin.py``: ``if ... or self._router_client is None:
+3. **Lazy build never mutates ``self.self_runtime.router_client``.** The heartbeat-thread
+   spawn guard (``plugin.py``: ``if ... or self.self_runtime.router_client is None:
    return``) depends on that field staying ``None`` until real readiness sets
-   it; a lazy build that cached its result onto ``self._router_client`` would
+   it; a lazy build that cached its result onto ``self.self_runtime.router_client`` would
    silently defeat that guard and let the heartbeat thread spawn against an
    unready environment.
 4. **Truly unresolvable case still raises, with the RIGHT message.** No
-   ``_solet_name``, no ``SOLET_NAME`` env var → both helpers still raise
+   ``self_runtime.solet_name``, no ``SOLET_NAME`` env var → both helpers still raise
    ``RuntimeError``, but the message names the actual unresolvable
    dependency (``SOLET_NAME`` unset) instead of the misleading "readiness"
    framing — the one case where nothing lazy can help.
@@ -68,10 +68,10 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 os.environ.setdefault("APP_HOME", str(_PROJECT_ROOT / "profile"))
 
+from macos_self_deployment_plugin import runtime_paths  # noqa: E402
 from macos_self_deployment_plugin.constants import ENV_SOLET_NAME  # noqa: E402
 from macos_self_deployment_plugin.plugin import (  # noqa: E402
     MacosSelfDeploymentPlugin,
-    _router_socket_path,
 )
 
 
@@ -93,17 +93,17 @@ def _expect(condition: bool, message: str) -> None:
 
 
 def _build_half_booted_plugin(*, solet_name: str) -> MacosSelfDeploymentPlugin:
-    """A color stuck BEFORE prepare_for_readiness sets ``_router_client``.
+    """A color stuck BEFORE prepare_for_readiness sets ``self_runtime.router_client``.
 
     Unlike ``task19``'s ``_build_plugin_post_readiness`` (router client
     already a MagicMock, matching production AFTER readiness), this leaves
-    ``_router_client`` at its ``__init__`` default of ``None`` — the exact
+    ``self_runtime.router_client`` at its ``__init__`` default of ``None`` — the exact
     field state the register's live incident measured.
     """
     plugin = MacosSelfDeploymentPlugin()
-    plugin._solet_name = solet_name
-    plugin._self_color = "blue"
-    plugin._self_instance_id = "example-blue-lif02"
+    plugin.self_runtime.solet_name = solet_name
+    plugin.self_runtime.color = "blue"
+    plugin.self_runtime.instance_id = "example-blue-lif02"
     plugin.orchestrator_ref = SimpleNamespace(  # type: ignore[assignment]
         create_session=lambda namespace, context_type, metadata: (  # noqa: ARG005
             "sess-lif02-mock"
@@ -115,45 +115,44 @@ def _build_half_booted_plugin(*, solet_name: str) -> MacosSelfDeploymentPlugin:
 def _scenario_orchestrator_survives_half_boot() -> None:
     print("Scenario 1: half-booted color still gets an orchestrator")
     plugin = _build_half_booted_plugin(solet_name="lif02-smoke")
-    _expect(plugin._router_client is None, "precondition: router client unset (half-booted)")
+    _expect(plugin.self_runtime.router_client is None, "precondition: router client unset (half-booted)")
     plugin.set_action_factory(_MockActionFactory())  # type: ignore[arg-type]
 
     try:
-        orchestrator = plugin._require_orchestrator()
+        orchestrator = plugin.swaps.require_orchestrator()
     except RuntimeError as exc:
-        _expect(False, f"_require_orchestrator raised on a half-booted color: {exc!r}")
+        _expect(False, f"swaps.require_orchestrator raised on a half-booted color: {exc!r}")
         return
     _expect(
-        orchestrator._router.socket_path == _router_socket_path("lif02-smoke"),
+        orchestrator._router.socket_path == runtime_paths.router_socket_path("lif02-smoke"),
         "orchestrator's router client points at the solet's own socket path",
     )
 
 
 def _scenario_require_client_survives_half_boot() -> None:
-    print("Scenario 2: swap_status/swap_rollback path (_require_client) survives half-boot")
+    print("Scenario 2: swap_status/swap_rollback path (self_runtime.require_client) survives half-boot")
     plugin = _build_half_booted_plugin(solet_name="lif02-smoke")
 
     try:
-        client = plugin._require_client()
+        client = plugin.self_runtime.require_client()
     except RuntimeError as exc:
-        _expect(False, f"_require_client raised on a half-booted color: {exc!r}")
+        _expect(False, f"self_runtime.require_client raised on a half-booted color: {exc!r}")
         return
     _expect(
-        client.socket_path == _router_socket_path("lif02-smoke"),
+        client.socket_path == runtime_paths.router_socket_path("lif02-smoke"),
         "lazily-built client points at the solet's own socket path",
     )
 
 
 def _scenario_lazy_build_does_not_mutate_field() -> None:
-    print("Scenario 3: lazy build never caches onto self._router_client")
+    print("Scenario 3: lazy build never caches onto self.self_runtime.router_client")
     plugin = _build_half_booted_plugin(solet_name="lif02-smoke")
     plugin.set_action_factory(_MockActionFactory())  # type: ignore[arg-type]
-    plugin._require_client()
-    plugin._require_orchestrator()
+    plugin.self_runtime.require_client()
+    plugin.swaps.require_orchestrator()
     _expect(
-        plugin._router_client is None,
-        "self._router_client still None after two lazy builds — heartbeat "
-        "spawn guard (`... or self._router_client is None: return`) is untouched",
+        plugin.self_runtime.router_client is None,
+        "self.self_runtime.router_client still None after two lazy builds — heartbeat spawn guard (`... or self.self_runtime.router_client is None: return`) is untouched",
     )
 
 
@@ -163,7 +162,7 @@ def _scenario_truly_unresolvable_still_raises() -> None:
     try:
         plugin = _build_half_booted_plugin(solet_name="")
         try:
-            plugin._require_client()
+            plugin.self_runtime.require_client()
         except RuntimeError as exc:
             _expect(
                 ENV_SOLET_NAME in str(exc),
@@ -174,7 +173,7 @@ def _scenario_truly_unresolvable_still_raises() -> None:
                 f"message no longer blames readiness ordering (got {exc!r})",
             )
         else:
-            _expect(False, "_require_client should have raised with no solet_name resolvable")
+            _expect(False, "self_runtime.require_client should have raised with no solet_name resolvable")
     finally:
         if saved is not None:
             os.environ[ENV_SOLET_NAME] = saved

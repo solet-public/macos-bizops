@@ -32,7 +32,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path, PurePosixPath
-from typing import Final
+from typing import Final, cast
 
 STANDARD_INDEXED: Final = frozenset({"id", "external_id"})
 ANN_METHODS: Final = frozenset({"hnsw", "ivfflat"})
@@ -57,6 +57,7 @@ GROWS: Final = "grows"
 BOUNDED: Final = "bounded"
 UNCLASSIFIED: Final = "unclassified"
 
+_IDENTIFIER: Final = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _GROWTH_ROW: Final = re.compile(r"(?P<namespace>[A-Za-z0-9_-]+)\.(?P<table>[A-Za-z0-9_]+)\s+(?P<shape>grows|bounded)\s+(?P<rows>\d+)\s+(?P<measured>\S+)")
 
 
@@ -281,11 +282,16 @@ def source_text(node: ast.AST) -> str:
 
 @dataclass(frozen=True, slots=True)
 class IndexDecl:
-    """One readable IndexDefinition: its columns in order, its method (``using``) and partial predicate."""
+    """One readable IndexDefinition: its columns in order, its method (``using``) and partial predicate.
+
+    An expression key (``expression_columns``) is recorded in ``columns`` as its source column, the one
+    declared column its expression names; ``expression_sources`` holds those source columns.
+    """
 
     columns: tuple[str, ...]
     using: str | None
     where: str | None
+    expression_sources: frozenset[str] = frozenset()
 
 
 @dataclass(slots=True)
@@ -295,7 +301,8 @@ class TableDecl:
     ``namespace`` is None when no single SchemaDefinition namespace resolves in its function or module;
     its growth class is then unclassified. ``index_set_known`` is False when an index input was not
     readable (index-unresolved): S4a and S4d then skip the table. ``key`` is ``<namespace>.<table>``,
-    the growth record's key.
+    the growth record's key. ``columns`` holds every readable column key, so an expression index key
+    can be mapped to the column it is built on.
     """
 
     table: str
@@ -303,6 +310,7 @@ class TableDecl:
     path: str
     line: int
     unique_columns: set[str] = field(default_factory=set[str])
+    columns: set[str] = field(default_factory=set[str])
     indexes: list[IndexDecl] = field(default_factory=list[IndexDecl])
     vector_columns: list[tuple[str, int]] = field(default_factory=list[tuple[str, int]])
     index_set_known: bool = True
@@ -316,6 +324,16 @@ class TableDecl:
 
     def ann_indexed_columns(self) -> frozenset[str]:
         return frozenset(column for index in self.indexes if index.using in ANN_METHODS for column in index.columns)
+
+    def json_indexed_columns(self) -> frozenset[str]:
+        """The source columns of GIN expression keys: the columns a JSON containment index serves."""
+        return frozenset(column for index in self.indexes if index.using == "gin" for column in index.expression_sources)
+
+
+def _source_column(columns: set[str], expression: str | None) -> str | None:
+    """The one column of ``columns`` that ``expression`` names, else None."""
+    named = {word for word in _IDENTIFIER.findall(expression or "") if word in columns}
+    return named.pop() if len(named) == 1 else None
 
 
 def _schema_namespaces(view: ModuleView) -> tuple[dict[int, set[str | None]], set[str | None]]:
@@ -426,6 +444,8 @@ class _DeclarationReader:
     def _column(self, decl: TableDecl, key: ast.expr, value: ast.expr) -> None:
         shape = _column_shape(value)
         name = self.view.resolve(key)
+        if name is not None:
+            decl.columns.add(name)
         if shape is None or (name is None and shape.decides_index):
             self._columns_unresolved(decl, value.lineno, _column_text(key, value))
             return
@@ -476,10 +496,28 @@ class _DeclarationReader:
         columns = self._index_columns(decl, call, argument(call, "columns", 1))
         using_known, using = self._optional_text(decl, call, "using")
         where_known, where = self._optional_text(decl, call, "where")
-        if columns is None or not using_known or not where_known:
+        sources = self._expression_sources(decl, call)
+        if columns is None or not using_known or not where_known or sources is None:
             decl.index_set_known = False
             return
-        decl.indexes.append(IndexDecl(columns, using, where))
+        decl.indexes.append(IndexDecl(tuple(sources.get(column, column) for column in columns), using, where, frozenset(sources.values())))
+
+    def _expression_sources(self, decl: TableDecl, call: ast.Call) -> dict[str, str] | None:
+        """``expression_columns`` as ``{key: source column}``, the one declared column each expression names.
+
+        {} when absent. None, with one index-unresolved advisory, when it is not a readable dict literal or an
+        expression names no declared column or several (its key then maps to no single column).
+        """
+        node = keyword(call, "expression_columns")
+        if node is None:
+            return {}
+        texts = {self.view.resolve(key): self.view.resolve(value) for key, value in zip(node.keys, node.values, strict=True)} if isinstance(node, ast.Dict) else {None: None}
+        sources = {key: _source_column(decl.columns, text) for key, text in texts.items()}
+        if None in sources or None in sources.values():
+            detail = f"table {decl.table}: IndexDefinition expression_columns={source_text(node)} is not a readable dict whose every expression names exactly one declared column; this table's index set is unknown, S4a, S4d and S4e skip it"
+            self.sink.add(Advisory(INDEX_UNRESOLVED, self.view.path, call.lineno, detail), f"{decl.table}::{source_text(node)}")
+            return None
+        return cast(dict[str, str], sources)
 
 
 # ---------------------------------------------------------------------------
@@ -492,7 +530,7 @@ class TypedQuery:
     """One readable typed query, as the detectors' reader found it.
 
     ``filter_keys`` are the filter columns (with ``query_membership_chunked``'s column and extra filters),
-    ``ops`` the ``{"op": ...}`` operators among them, ``order`` the ORDER BY columns, ``namespace`` the
+    ``ops`` the ``{"op": ...}`` operators among them, ``op_columns`` each ``(column, op)`` pair, ``order`` the ORDER BY columns, ``namespace`` the
     resolved namespace argument of the call that receives it (None when not resolvable), and ``node`` the
     dict or call, so S4b can find the loops around it.
     """
@@ -503,6 +541,7 @@ class TypedQuery:
     namespace: str | None
     filter_keys: tuple[str, ...]
     ops: tuple[str, ...]
+    op_columns: tuple[tuple[str, str], ...]
     order: tuple[str | None, ...]  # None: an ORDER BY column that is not readable
     has_limit: bool
     unbounded: bool | None  # True: literal True; None: present but not a literal; False: absent or False
@@ -575,12 +614,16 @@ def load_growth(path: Path, shown: str, sink: AdvisorySink) -> GrowthRecord:
 
 @dataclass(frozen=True, slots=True)
 class Target:
-    """The declared table(s) a query or declaration is judged against."""
+    """The declared table(s) a query or declaration is judged against.
+
+    ``json_indexed`` holds the columns a GIN expression index serves for JSON containment.
+    """
 
     leading: frozenset[str]
     index_set_known: bool
     shape: str
     label: str
+    json_indexed: frozenset[str]
 
 
 @dataclass(slots=True)
@@ -612,7 +655,7 @@ class ProjectIndex:
 
     def target_of_declaration(self, decl: TableDecl) -> Target:
         shape, description = self.growth_of(decl)
-        return Target(decl.leading_columns(), decl.index_set_known, shape, f"{decl.key} [{description}]")
+        return Target(decl.leading_columns(), decl.index_set_known, shape, f"{decl.key} [{description}]", decl.json_indexed_columns())
 
     def target(self, query: TypedQuery) -> Target:
         """Judge a query against the declarations of its namespace, else every declaration of its bare name."""
@@ -630,7 +673,8 @@ class ProjectIndex:
         keys = sorted({decl.key for decl in candidates})
         leading = frozenset[str]().union(*(decl.leading_columns() for decl in candidates))
         known = all(decl.index_set_known for decl in candidates)
-        return Target(leading, known, shape, f"{'|'.join(keys)} [declared in {len(keys)} namespaces and the query's namespace is not determined: judged against all of them; {shape}]")
+        json_indexed = frozenset[str]().union(*(decl.json_indexed_columns() for decl in candidates))
+        return Target(leading, known, shape, f"{'|'.join(keys)} [declared in {len(keys)} namespaces and the query's namespace is not determined: judged against all of them; {shape}]", json_indexed)
 
 
 def _judge_tables(found: Iterable[TypedQuery], tables: Mapping[str, list[TableDecl]], sink: AdvisorySink) -> dict[str, list[TypedQuery]]:

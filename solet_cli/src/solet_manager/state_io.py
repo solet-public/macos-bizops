@@ -6,6 +6,7 @@ import fcntl
 import json
 import os
 import stat
+import threading
 import uuid
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -235,6 +236,14 @@ def _acquire_lock_handle(path: Path, *, create: bool, directory_fd: int) -> IO[s
     raise StateError(f"instance lock basename changed repeatedly: {path}")
 
 
+class _HeldLocks(threading.local):
+    def __init__(self) -> None:
+        self.handles: dict[tuple[int, Path], IO[str]] = {}
+
+
+_held_locks = _HeldLocks()
+
+
 @contextmanager
 def instance_lock(path: Path, *, create: bool = True) -> Generator[IO[str] | None]:
     """Serialize mutation for one normalized instance name.
@@ -247,10 +256,19 @@ def instance_lock(path: Path, *, create: bool = True) -> Generator[IO[str] | Non
     if not create and not path.exists():
         yield None
         return
+
+    # The instance named registry shares its lock with the inventory.
+    key = (os.getpid(), path)
+    existing = _held_locks.handles.get(key)
+    if existing is not None:
+        yield existing
+        return
     with _lock_parent_descriptor(path, create=create) as directory_fd:
         handle = _acquire_lock_handle(path, create=create, directory_fd=directory_fd)
+    _held_locks.handles[key] = handle
     try:
         yield handle
     finally:
+        del _held_locks.handles[key]
         fcntl.flock(handle, fcntl.LOCK_UN)
         handle.close()

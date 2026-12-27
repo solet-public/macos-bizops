@@ -65,6 +65,7 @@ class SelfDeploymentServiceInterface(ABC):
         expected_etag: str,
         reason: str,
         dry_run: bool = False,
+        allow_dirty: bool = False,
     ) -> RestartResult:
         """Trigger a restart of this solet with the new manifest active.
 

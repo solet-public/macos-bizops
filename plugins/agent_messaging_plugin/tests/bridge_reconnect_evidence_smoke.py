@@ -9,6 +9,7 @@ import io
 import json
 import multiprocessing
 import sys
+from collections.abc import AsyncGenerator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -30,11 +31,9 @@ from agent_messaging_plugin.bridge_lifecycle import BridgeLifecycleSweeper  # no
 from agent_messaging_plugin.bridge_sessions import BridgeSessionManager  # noqa: E402
 from agent_messaging_plugin.http_routes import register_routes  # noqa: E402
 from agent_messaging_plugin.mcp_bridge import __main__ as entry  # noqa: E402
-from agent_messaging_plugin.mcp_bridge.forwarder import (  # noqa: E402
-    POLL_RETRY_DELAY_S,
-    BridgeHTTPError,
-    Forwarder,
-)
+from agent_messaging_plugin.mcp_bridge.bridge_transport import BridgeHTTPError  # noqa: E402
+from agent_messaging_plugin.mcp_bridge.event_poll import POLL_RETRY_DELAY_S  # noqa: E402
+from agent_messaging_plugin.mcp_bridge.forwarder import Forwarder  # noqa: E402
 from agent_messaging_plugin.mcp_streamable.auth import BearerClaim  # noqa: E402
 from agent_messaging_plugin.mcp_streamable.session import StreamableSessionManager  # noqa: E402
 from agent_messaging_plugin.peer_registry import PeerRegistry  # noqa: E402
@@ -90,7 +89,6 @@ class World:
             agent_messaging_service=object(),
             config={"long_poll_timeout_seconds": 1},
             inference_provider_clear=lambda _bid: (self.calls.append("clear"), 1)[1],
-            autonomic_on_close=lambda _bid: (self.calls.append("autonomic"), "not_holder")[1],
         )
         self.client = TestClient(app)
         unregister = self.registry.unregister
@@ -101,7 +99,7 @@ class World:
 
         self.registry.unregister = tracked_unregister
         self.forwarder = Forwarder("http://fixture", "example", agent_id="codex", agent_instance_id="agi-evidence", session_label="", parent_pid=123, provides_inference=False, diagnostics=self.sink)
-        self.forwarder._post = self.post  # noqa: SLF001
+        self.forwarder._transport.post = self.post  # noqa: SLF001
 
     async def post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
         response = self.client.post(path, json=body)
@@ -109,8 +107,8 @@ class World:
         return cast("dict[str, Any]", response.json())
 
     async def open(self) -> str:
-        await self.forwarder._open_with_retry()  # noqa: SLF001
-        assert await self.forwarder._register_identity() is not None  # noqa: SLF001
+        await self.forwarder._connection.open_with_retry()  # noqa: SLF001
+        assert await self.forwarder._identity.register_identity() is not None  # noqa: SLF001
         assert self.forwarder.bridge_id is not None
         return self.forwarder.bridge_id
 
@@ -123,7 +121,7 @@ async def test_stdio_drop_evidence() -> None:
         world = World(root)
         bridge_id = await world.open()
         with patch("asyncio.sleep", new_callable=AsyncMock) as sleep:
-            result = await world.forwarder._handle_poll_failure(  # noqa: SLF001
+            result = await world.forwarder._poll.handle_poll_failure(  # noqa: SLF001
                 BridgeHTTPError(_SENTINEL, status_code=503), 0, request_bridge_id=bridge_id, request_generation=1, request_lifecycle_id=world.manager.server_lifecycle_id
             )
             assert result == 1 and sleep.call_args.args == (POLL_RETRY_DELAY_S,)
@@ -132,7 +130,7 @@ async def test_stdio_drop_evidence() -> None:
         assert len(close_rows) == 1, "missing server close diagnostic"
         _assert_close(root, close_rows[0], bridge_id, world.manager.server_lifecycle_id)
         _assert_failed_poll(root, bridge_id, world.manager.server_lifecycle_id)
-        assert world.calls == ["clear", "autonomic", "unregister"]
+        assert world.calls == ["clear", "unregister"]
         _assert_private(root)
         assert not world.manager.list_active()
 
@@ -187,11 +185,12 @@ async def _stdio_entry_case(raises: bool, reason: str) -> None:
                     raise RuntimeError(_SENTINEL)
 
         @contextlib.asynccontextmanager
-        async def stdio() -> Any:
+        async def stdio() -> AsyncGenerator[tuple[object, object]]:
             yield (object(), object())
 
         with contextlib.ExitStack() as stack:
-            stack.enter_context(patch.dict("os.environ", {"SOLET_NAME": "example"}))
+            # The bridge's peer kind: a bridge that states none is refused by name (chg_cc341da9).
+            stack.enter_context(patch.dict("os.environ", {"SOLET_NAME": "example", "AGENT_IDENTITY": "claude_code"}))
             for name, value in {
                 "enforce_no_legacy_agent_env": lambda: None,
                 "_enforce_session_id_for_managed_registration": lambda **_kw: None,
@@ -221,6 +220,22 @@ async def test_stdio_entry() -> None:
     await _stdio_entry_case(True, "stdio_error")
 
 
+async def test_missing_identity_refused_before_any_bridge() -> None:
+    """A bridge with no AGENT_IDENTITY is refused by name before it looks for a solet or opens a bridge."""
+    discover = AsyncMock(return_value=1)
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(patch.dict("os.environ", {"SOLET_NAME": "example", "AGENT_IDENTITY": ""}))
+        stack.enter_context(patch.object(entry, "enforce_no_legacy_agent_env", lambda: None))
+        stack.enter_context(patch.object(entry, "_discover_port", discover))
+        try:
+            await entry._run()  # noqa: SLF001
+        except RuntimeError as exc:
+            assert str(exc).startswith("agent_identity_missing"), exc
+        else:
+            raise AssertionError("a bridge with no AGENT_IDENTITY started")
+    assert discover.await_count == 0, "the refused bridge looked for a solet"
+
+
 # An older server omits additive metadata. It must remain usable, and the
 # resulting unknown lifecycle is explicit rather than an invented identity.
 # The refusal fixture reaches the existing pre-registration cache assignment
@@ -235,7 +250,7 @@ async def test_unknown_and_refused_identity() -> None:
             payload.pop("server_lifecycle_id", None)
             return payload
 
-        world.forwarder._post = old_server  # noqa: SLF001
+        world.forwarder._transport.post = old_server  # noqa: SLF001
         await world.open()
         assert _matching(root, event="lifecycle_unknown", server_lifecycle_id=None)
         bridge = world.manager.open("example")
@@ -318,11 +333,13 @@ async def test_reconnect_and_sink_failure() -> None:
         old = await world.open()
         old_lifecycle = world.manager.server_lifecycle_id
         with patch("asyncio.sleep", new_callable=AsyncMock) as sleep:
-            for count in range(3):
-                result = await world.forwarder._handle_poll_failure(BridgeHTTPError(_SENTINEL, status_code=503), count, request_bridge_id=old, request_generation=1, request_lifecycle_id=old_lifecycle)  # noqa: SLF001
-            assert result == 0 and sleep.call_count == 3
+            results = [
+                await world.forwarder._poll.handle_poll_failure(BridgeHTTPError(_SENTINEL, status_code=503), count, request_bridge_id=old, request_generation=1, request_lifecycle_id=old_lifecycle)  # noqa: SLF001
+                for count in range(3)
+            ]
+            assert results[-1] == 0 and sleep.call_count == 3
             assert all(call.args == (POLL_RETRY_DELAY_S,) for call in sleep.call_args_list)
-            await world.forwarder._handle_poll_failure(BridgeHTTPError(_SENTINEL), 0, request_bridge_id=old, request_generation=1, request_lifecycle_id=old_lifecycle)  # noqa: SLF001
+            await world.forwarder._poll.handle_poll_failure(BridgeHTTPError(_SENTINEL), 0, request_bridge_id=old, request_generation=1, request_lifecycle_id=old_lifecycle)  # noqa: SLF001
         failed = _matching(root, event="failed_poll")[-1]
         assert failed["request_bridge_id"] == old and failed["bridge_id"] != old
         _expect(failed, request_generation=1, generation=2)
@@ -335,7 +352,7 @@ async def test_reconnect_and_sink_failure() -> None:
                 raise BridgeHTTPError(_SENTINEL, status_code=404, path=f"/api/v1/bridge/{world.forwarder.bridge_id}/process/call", response_code="bridge_not_found")
             return {"ok": True}
 
-        assert await world.forwarder._call_with_reconnect("fixture", tool) == {"ok": True}  # noqa: SLF001
+        assert await world.forwarder._connection.call_with_reconnect("fixture", tool) == {"ok": True}  # noqa: SLF001
         assert {"reconnect_poll", "reconnect_tool", "reconnected"} <= {row["event"] for row in _rows(root)}
         await _assert_sink_failure(root, world, attempts)
 
@@ -346,17 +363,17 @@ async def _assert_sink_failure(root: Path, world: World, attempts: int) -> None:
     # A filesystem failure only drops evidence; HTTP and cleanup still run.
     blocked = root / "blocked"
     blocked.write_text("fixture")
-    world.forwarder._diagnostics = BridgeDiagnostics("example", directory=blocked)  # noqa: SLF001
-    world.manager._diagnostics = world.forwarder._diagnostics  # noqa: SLF001
+    world.forwarder._transport._diagnostics = BridgeDiagnostics("example", directory=blocked)  # noqa: SLF001
+    world.manager._diagnostics = world.forwarder._transport._diagnostics  # noqa: SLF001
     stderr = io.StringIO()
     with patch.object(sys, "__stderr__", stderr):
         try:
-            await world.forwarder._reconnect()  # noqa: SLF001
+            await world.forwarder._connection.reconnect()  # noqa: SLF001
             await world.forwarder.close()
         except Exception as exc:
             raise AssertionError("sink failure changed transport") from exc
     assert "diagnostic evidence unavailable; record dropped" in stderr.getvalue(), "missing safe sink advisory"
-    assert attempts == 2 and world.calls[-3:] == ["clear", "autonomic", "unregister"], "sink failure changed transport"
+    assert attempts == 2 and world.calls[-2:] == ["clear", "unregister"], "sink failure changed transport"
     _assert_private(root)
 
 
@@ -417,11 +434,12 @@ def _assert_files(root: Path) -> list[Path]:
 async def main() -> None:
     await test_stdio_drop_evidence()
     await test_stdio_entry()
+    await test_missing_identity_refused_before_any_bridge()
     await test_unknown_and_refused_identity()
     test_server_lifecycle()
     await test_reconnect_and_sink_failure()
     test_retention()
-    print("PASS bridge reconnect evidence: six fixture groups")
+    print("PASS bridge reconnect evidence: seven fixture groups")
 
 
 if __name__ == "__main__":

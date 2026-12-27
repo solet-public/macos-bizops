@@ -97,7 +97,7 @@ class Backend:
         _check(condition, f"{self.label}: {name}")
 
     def on_disk(self, table: str) -> bool:
-        return bool(self.provider.table_exists(NAMESPACE, table))
+        return bool(self.provider.tables.table_exists(NAMESPACE, table))
 
     def owned(self) -> dict[str, str]:
         return {name: row["status"] for name, row in self.lifecycle.get_installed_schema(NAMESPACE)["tables"].items()}

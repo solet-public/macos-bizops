@@ -9,7 +9,7 @@ Verbs (all EDGE):
   - create_issue / update_issue / delete_issue      — write
   - add_comment / list_comments                     — comment
   - list_transitions / transition_issue             — workflow
-  - download_attachment / add_attachment            — queued attachments (blob-bridged)
+  - download_attachment / add_attachment            — queued attachments (download to a file, upload from a blob)
   - test_connection                                 — diagnostic
 
 Security posture (umbrella design §2; process_export deny retired by operator
@@ -42,6 +42,8 @@ from ananta.core.actions.action_metadata import (
 from ananta.core.config.config_provider import ConfigProvider
 from ananta.core.domain.enums import ActionStatus, ProcessorPolicyCategory
 from ananta.core.plugins.plugin_base import PluginBase
+from ananta.file_locations.containment import PathRefusedError
+from ananta.file_locations.downloads import DOWNLOAD_PARAMETERS, Download, save_download
 from ananta.interfaces.edge_process_provider import (
     EdgeProcessDefinition,
     EdgeProcessProvider,
@@ -64,6 +66,7 @@ from .constants import (
     ERROR_BLOB_STORAGE_NOT_AVAILABLE,
     ERROR_INVALID_PARAMS,
     ERROR_NOT_CONFIGURED,
+    ERROR_PATH_REFUSED,
     MAX_INTERNAL_CALLS,
     PARAM_ACKNOWLEDGE_OVERRIDE,
     PARAM_ROW_LIMIT,
@@ -91,7 +94,7 @@ from .sites import INDEX_KEY, PREFIX, SITE_PREFIX, SiteStore, authorization
 # description/body/comments 0.6; attachment/export blob keys 0.3; ids/keys/counts
 # /flags 0.0; metadata lists 0.1). Every returned *_blob_key MUST appear in its
 # verb's tuple (the edge_process_mismatch FATAL, Authoring Traps §3).
-# WORKED BLOB EXAMPLE: download_attachment returns attachment_blob_key (0.3 SaaS).
+# WORKED BLOB EXAMPLE: download_attachment with as_blob returns attachment_blob_key (0.3 SaaS).
 
 
 class JiraPlugin(FamilyProcesses, PluginBase, EdgeProcessProvider):
@@ -273,6 +276,15 @@ class JiraPlugin(FamilyProcesses, PluginBase, EdgeProcessProvider):
             mime_type=str(metadata.get("mime_type") or "application/octet-stream"),
             content=bytes.fromhex(str(data.get("content") or "")),
         )
+
+    def _save_download(self, params: dict[str, Any], download: Download, store_blob: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+        """Put downloaded bytes in the user's folder; a refused path becomes this plugin's error."""
+        if self.orchestrator_ref is None:
+            raise RuntimeError(f"{PLUGIN_NAME}: orchestrator_ref not injected")
+        try:
+            return save_download(self.orchestrator_ref, params, download, store_blob)
+        except PathRefusedError as exc:
+            raise JiraServiceError(ERROR_PATH_REFUSED, str(exc)) from exc
 
     def _blob_service(self) -> Any | None:
         """Resolve blob_storage_service lazily at point of use (cached once found).
@@ -517,7 +529,8 @@ class JiraPlugin(FamilyProcesses, PluginBase, EdgeProcessProvider):
             "validation-shaped single-item reads are not the mass-exposure risk the business-data "
             "limits migration targets). When the goal is only confirming an issue exists or "
             "checking its status, jql_search's trimmed rows (key/status) may already answer that "
-            "without fetching the full description and people fields."
+            "without fetching the full description and people fields. "
+            "Formatted descriptions are read through the issues verb."
         ),
         processor_policy_category=ProcessorPolicyCategory.EDGE,
         parameters=site_parameters(
@@ -553,7 +566,8 @@ class JiraPlugin(FamilyProcesses, PluginBase, EdgeProcessProvider):
             "labels, custom fields, ...). Returns immediately with a job_id and status 'queued' "
             "(D0.3 deferred-completion shape) — the dispatch returning is NOT the same as the "
             "issue being created; the new issue's key and id are delivered when the job "
-            "completes. This is a write action."
+            "completes. This is a write action. "
+            "Formatted descriptions (task lists, tables) go through the issues verb."
         ),
         processor_policy_category=ProcessorPolicyCategory.EDGE,
         parameters=site_parameters(
@@ -608,7 +622,8 @@ class JiraPlugin(FamilyProcesses, PluginBase, EdgeProcessProvider):
             "fields, ...) to an existing issue by key. Returns immediately with a job_id and "
             "status 'queued' (D0.3 deferred-completion shape) — the dispatch returning is NOT "
             "the same as the update being applied; the confirmation is delivered when the job "
-            "completes. This is a write action."
+            "completes. This is a write action. "
+            "Formatted descriptions (task lists, tables) go through the issues verb."
         ),
         processor_policy_category=ProcessorPolicyCategory.EDGE,
         parameters=site_parameters(
@@ -860,13 +875,13 @@ class JiraPlugin(FamilyProcesses, PluginBase, EdgeProcessProvider):
         return self._dispatch_async("transition_issue", params, state)
 
     # ------------------------------------------------------------------
-    # @platform_process implementations — attachments (blob-bridged)
+    # @platform_process implementations — attachments
     # ------------------------------------------------------------------
 
     @platform_process(
         name="download_attachment",
         display_name="Jira: Download Attachment",
-        description=("Download a Jira attachment (by attachment id, from get_issue's attachment metadata) into blob storage and return its attachment_blob_key, namespace, filename, mime, and size."),
+        description=("Download a Jira attachment (by attachment id, from get_issue's attachment metadata) into the folder saved for file_kind jira_attachment, or to path, and return path, saved_by, filename, mime, and size. as_blob=true returns attachment_blob_key instead, as does a folder that cannot be written."),
         processor_policy_category=ProcessorPolicyCategory.EDGE,
         parameters=site_parameters(
             {
@@ -875,6 +890,7 @@ class JiraPlugin(FamilyProcesses, PluginBase, EdgeProcessProvider):
                     required=True,
                     description="The attachment id (from get_issue).",
                 ),
+                **DOWNLOAD_PARAMETERS,
             }
         ),
         return_value_schema=async_jobs.JOB_RETURN_SCHEMA,

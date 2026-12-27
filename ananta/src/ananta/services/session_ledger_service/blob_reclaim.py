@@ -86,6 +86,29 @@ def _validated_budget(budget_seconds: object) -> float:
     return float(budget_seconds)
 
 
+def _new_counts(started_at: datetime, cursor: list[str] | None, *, confirm: bool) -> dict[str, Any]:
+    return {
+        "confirmed": confirm,
+        "scanned_count": 0,
+        "candidate_count": 0,
+        "candidate_bytes": 0,
+        "deleted_count": 0,
+        "deleted_bytes": 0,
+        "unlinked_after_tombstone": 0,
+        "failed_count": 0,
+        "ambiguous_count": 0,
+        "skipped_locked": 0,
+        "excluded_count": 0,
+        "started_at": started_at.isoformat(),
+        "elapsed_seconds": 0.0,
+        "complete": False,
+        # A failed delete reports the last row that finished: resume there.
+        "next_after": cursor,
+        "position_created_at": None if cursor is None else cursor[0],
+        "slowest_row_seconds": 0.0,
+    }
+
+
 class EventTextBlobReclaimer:
     """Page metadata and probe references without loading the event corpus.
 
@@ -133,26 +156,7 @@ class EventTextBlobReclaimer:
         started_at = self._clock()
         start = self._monotonic()
         cutoff = started_at - MINIMUM_BLOB_AGE
-        counts: dict[str, Any] = {
-            "confirmed": confirm,
-            "scanned_count": 0,
-            "candidate_count": 0,
-            "candidate_bytes": 0,
-            "deleted_count": 0,
-            "deleted_bytes": 0,
-            "unlinked_after_tombstone": 0,
-            "failed_count": 0,
-            "ambiguous_count": 0,
-            "skipped_locked": 0,
-            "excluded_count": 0,
-            "started_at": started_at.isoformat(),
-            "elapsed_seconds": 0.0,
-            "complete": False,
-            # A failed delete reports the last row that finished: resume there.
-            "next_after": cursor,
-            "position_created_at": None if cursor is None else cursor[0],
-            "slowest_row_seconds": 0.0,
-        }
+        counts = _new_counts(started_at, cursor, confirm=confirm)
         for row in self._rows(cursor):
             row_start = self._monotonic()
             counts["scanned_count"] += 1
@@ -178,6 +182,17 @@ class EventTextBlobReclaimer:
         counts["next_after"] = None
         counts["position_created_at"] = None
         counts["elapsed_seconds"] = round(self._monotonic() - start, 3)
+        return counts
+
+    def reclaim(self, blob_ids: list[str]) -> dict[str, Any]:
+        """Delete the texts among ``blob_ids`` that no event refers to any more, by the rules of ``run``."""
+        now = self._clock()
+        counts = _new_counts(now, None, confirm=True)
+        query: dict[str, object] = {"table": "metadata", "filters": {"plugin_namespace": _LEDGER_NAMESPACE, "blob_id": blob_ids}, "order_by": [["created_at", "asc"], ["id", "asc"]], "limit": self._page_size}
+        for row in _records(self._state.query_ordered(_BLOB_NAMESPACE, query)):
+            with blob_write_guard(self._root, timeout=self._lock_timeout) as acquired:
+                if acquired:
+                    self._consider(row, now - MINIMUM_BLOB_AGE, counts, confirm=True)
         return counts
 
     def _rows(self, after: list[str] | None) -> Iterator[dict[str, Any]]:

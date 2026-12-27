@@ -32,41 +32,10 @@ sys.path.insert(0, str(_ROOT))
 from quality_gates import run_smokes, smoke_proof
 from quality_gates.smoke_identity import FrozenTree, digest, freeze_request, recorded_key
 from quality_gates.smoke_pass_store import CAP_SECONDS, SmokePassStore
-from quality_gates.smoke_proof import execute_registered, finish_full_proofs, main, prepare_full_proofs, run_selected_smokes, select_smokes
+from quality_gates.smoke_proof import main, run_selected_smokes, select_smokes
 from quality_gates.smoke_read_store import MAX_CERTIFICATES, Context, Misses, RecordedReadStore, RecordedReuse
 from quality_gates.tests._focused_smoke_selector_fixture import FrozenProofFixture, git_environment
 
-# A stand-in for the solet's work-folder verbs, so scratch-folder custody (the runner's and the worker's) completes
-# quietly: a registration failure prints a line with a random path, which the worker's root probe reads as a difference.
-_BRIDGE = """#!/usr/bin/env python3
-import hashlib, json, os, shutil, sys
-from pathlib import Path
-
-verb, args = sys.argv[2].rsplit('::', 1)[1], json.loads(sys.argv[3])
-records = Path(__file__).parent / 'work-folder-records'
-records.mkdir(exist_ok=True)
-if verb == 'read_work_folders' and args['mode'] == 'list':
-    data = {'folders': [], 'next': None}
-elif verb == 'open_work_folder':
-    info = Path(args['path']).lstat()
-    identity = 'wkf_' + hashlib.sha256(os.fsencode(args['path'])).hexdigest()
-    data = dict(folder_id=identity, path=args['path'], state='open', version=1, dev=str(info.st_dev), ino=str(info.st_ino), harvest_kind=args['harvest'])
-    (records / (identity + '.json')).write_text(json.dumps(data))
-else:
-    identity = args['folder_id']
-    data = json.loads((records / (identity + '.json')).read_text())
-    if verb == 'read_work_folders':
-        data = {'folders': [data]}
-    elif verb == 'transition_work_folder':
-        data['version'] += 1
-        data['state'] = 'due' if args['action'] == 'close' else data['state']
-        data['harvest_kind'] = args.get('harvest_kind', data['harvest_kind'])
-        (records / (identity + '.json')).write_text(json.dumps(data))
-    elif verb == 'sweep_work_folders':
-        shutil.rmtree(data['path'])
-        data = {'advisories': []}
-print(json.dumps({'status': 'completed', 'result': {'success': True, 'data': data}}))
-"""
 _REPOSITORY = "fixture-repository"
 _A, _B, _STAMP = "suite/read_a_smoke.py", "suite/read_b_smoke.py", "suite/stamp_smoke.py"
 _FIRST = "suite/check_smoke.py"  # the static fixture's own smoke
@@ -171,9 +140,6 @@ class _ReuseCase(unittest.TestCase):
         self.store = SmokePassStore(self.area / "proofs")
         self.variant = 0
         self.stderr = io.StringIO()
-        self.bridge = self.area / "bridge"
-        self.bridge.write_text(_BRIDGE)
-        self.bridge.chmod(0o700)
         self.after_run: Callable[[], None] = lambda: None
         self.first = self.repo.commit(dict(self.seed), links={"data/link.txt": "a.txt"})
 
@@ -182,7 +148,7 @@ class _ReuseCase(unittest.TestCase):
         """The real runner, launch path and worker, aimed at the scratch root."""
 
         def child_environment(python: Path) -> dict[str, str]:
-            return {**_CHILD_ENVIRONMENT(python), "PYTHONPATH": _PYTHONPATH, "PYTHONDONTWRITEBYTECODE": "1", "SOLET_BRIDGE": str(self.bridge)}
+            return {**_CHILD_ENVIRONMENT(python), "PYTHONPATH": _PYTHONPATH, "PYTHONDONTWRITEBYTECODE": "1"}
 
         def suite(entries: list[str], args: Any, serial_only: frozenset[str], *, smoke_results: Any = None, harness: Any = None) -> Any:
             args.import_environment = {"state": "verified"}
@@ -190,7 +156,7 @@ class _ReuseCase(unittest.TestCase):
             self.after_run()
             return ran
 
-        environment = {"RUN_SMOKES_BATTERY_RECEIPT_DIR": str(self.area / "receipts"), "SOLET_NAME": os.environ.get("SOLET_NAME", "fixture-solet"), "SOLET_BRIDGE": str(self.bridge), "AGENT_WAKE_CLI": str(self.bridge)}
+        environment = {"RUN_SMOKES_BATTERY_RECEIPT_DIR": str(self.area / "receipts"), "SOLET_NAME": os.environ.get("SOLET_NAME", "fixture-solet")}
         with ExitStack() as stack:
             stack.enter_context(patch.dict(os.environ, environment))
             stack.enter_context(patch.object(run_smokes, "_REPO_ROOT", root))
@@ -438,21 +404,14 @@ class RaceTests(_ReuseCase):
             self.run_tree(self.first, self.repo.commit({"notes.txt": "again\n"}), named=(_A,), executor=operator_retires)
 
 
-class FullSamplingTests(_ReuseCase):
+class FocusedRecordingTests(_ReuseCase):
     seed = _seed(_A, _B)
 
-    def test_physical_full_sampling_executes_every_row_and_a_captured_row_certifies(self) -> None:
-        self.run_tree(self.first, self.first)
-        moved = self.repo.commit({"notes.txt": "moved\n"})
-        with self.runner(self.repo.root), patch("quality_gates.smoke_proof.SmokePassStore", return_value=self.store), redirect_stdout(io.StringIO()), redirect_stderr(self.stderr):
-            context = prepare_full_proofs(self.repo.root, moved, principal="campaign", attribution={}, capture_dir=self.area / "capture")
-            self.assertEqual([(row["reusable"], row["key_scope"]) for row in context["runtime_rows"]], [(False, "tree"), (False, "tree")])
-            self.assertEqual(sorted(context["capture"]), [_A, _B])
-            ran = execute_registered(Misses([_A, _B], context["capture"]), run_smokes)
-            rows = [{**row, "smoke": smoke} for smoke, row in ran["smoke_results"].items()]
-            published = finish_full_proofs(self.repo.root, context, {"smoke_results": rows}, {"state": "verified"}, principal="campaign")
-        self.assertEqual(sorted(ran["smoke_results"]), [_A, _B])
-        self.assertEqual([row["recorded"]["status"] for row in published], ["certified", "certified"])
+    def test_a_focused_run_can_certify_multiple_recorded_rows(self) -> None:
+        result = self.run_tree(self.first, self.first)
+        self.assertEqual(self.counts(result), (2, 0))
+        self.assertEqual(sorted(result["run"]["smoke_results"]), [_A, _B])
+        self.assertEqual([row["recorded"]["status"] for row in result["proofs"]], ["certified", "certified"])
 
 
 def _trace_digest(trace: Mapping[str, Any]) -> str:
@@ -503,18 +462,11 @@ class ForgedCertificateTests(_ReuseCase):
             self.assertEqual((self.counts(result), self.selected(result, _A)["recorded"]["reasons"]), ((1, 0), ["recorded-key-mismatch"]))
 
 
-@contextmanager
-def _plain_directory(_record: bool) -> Generator[Path]:
-    """A directory for traces without work-folder custody, for cases whose runner records nothing."""
-    with tempfile.TemporaryDirectory() as directory:
-        yield Path(directory)
-
-
 class RecordedScopeTests(unittest.TestCase):
     """What recorded reads add to a selection, a run and a claim on the static fixture; the reads themselves are measured by the real worker above."""
 
     def test_recording_is_a_choice_and_an_executor_gets_the_misses_as_a_plain_list_that_carries_the_capture(self) -> None:
-        with tempfile.TemporaryDirectory() as directory, patch("quality_gates.smoke_proof.capture_directory", _plain_directory):
+        with tempfile.TemporaryDirectory() as directory:
             fixture = FrozenProofFixture(Path(directory))
             seen: list[Any] = []
 

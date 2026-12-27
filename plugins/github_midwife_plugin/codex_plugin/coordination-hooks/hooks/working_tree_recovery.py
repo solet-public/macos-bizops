@@ -55,7 +55,7 @@ from recovery_git import Git
 from recovery_journal import record_edits
 from recovery_metadata import append_event, prepare_root
 from recovery_packets import Recovery
-from recovery_retention import prune, storage_bytes
+from recovery_retention import load_state, prune, storage_bytes
 from recovery_types import _EVENTS, HookEvent, HookResult, Json, RecoveryError, command_text
 
 
@@ -108,12 +108,21 @@ def _failure(event: HookEvent, exc: BaseException) -> HookResult:
     return HookResult()
 
 
+def _over_limit_text(size: int, limit: int, state: Json, config: Path) -> str:
+    tool = Path(__file__).resolve()
+    if state["cycle_ended"] and state["cycle_bytes"] is not None and state["cycle_bytes"] > limit:
+        ended = time.strftime("%Y-%m-%d %H:%M", time.localtime(state["cycle_ended"]))
+        return f"Recovery holds {size} bytes, above its limit of {limit}; a full clean-up ended {ended}. What is left is not proven delivered or is protected. Saving continues. Either raise store_bytes in {config}, or run {tool} list --undelivered and forget the saves you do not need."
+    return f"Recovery holds {size} bytes including undelivered work. Saving continues. Use {tool} list --undelivered, forget, or prune to inspect it."
+
+
 def _session_start(recovery: Recovery, event: HookEvent, advisories: tuple[str, ...]) -> HookResult:
-    size = storage_bytes(recovery)
+    state, _advisory = load_state(recovery)
+    size = state["size"] if state["size"] is not None else storage_bytes(recovery, time.monotonic() + 2.0)
     seen = any(row.get("kind") == "over_cap_notice" for row in recovery.journal(event))
-    if size > recovery.limits.store_bytes and not seen:
+    if size is not None and size > recovery.limits.store_bytes and not seen:
         append_event(recovery.root, ("sessions", recovery.session_key(event), "edits.jsonl"), {"kind": "over_cap_notice", "at": time.time()})
-        return HookResult(context=f"Recovery holds {size} bytes including undelivered work. Saving continues. Use {Path(__file__).resolve()} list --undelivered, forget, or prune to inspect it.", advisories=advisories)
+        return HookResult(context=_over_limit_text(size, recovery.limits.store_bytes, state, recovery.root / "config.json"), advisories=advisories)
     return HookResult(advisories=advisories)
 
 

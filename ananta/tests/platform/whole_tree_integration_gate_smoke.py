@@ -85,11 +85,22 @@ sys.path.insert(0, str(REPO_ROOT / "quality_gates"))
 import whole_tree_integration_gate as wint  # noqa: E402  # pyright: ignore[reportMissingImports]
 from ananta.core.actions.action_metadata import (  # noqa: E402
     ActionMetadata,
+    ParameterType,
+    ReturnValueSchema,
     platform_process,
 )
 from ananta.core.plugins.action_discovery import discover_actions  # noqa: E402
+from ananta.core.process_registry.invocation_schema_generator import (  # noqa: E402
+    InvocationSchemaGenerator,
+)
 from ananta.core.process_registry.plugin_process_scanner import (  # noqa: E402
     PluginProcessScanner,
+)
+from ananta.core.process_registry.service_interface_scanner import (  # noqa: E402
+    ServiceInterfaceScanner,
+)
+from ananta.core.services.service_interface_decorator import (  # noqa: E402
+    service_interface_process,
 )
 from ananta.error_handling import PluginError  # noqa: E402
 from whole_tree_integration_gate import (  # noqa: E402  # pyright: ignore[reportMissingImports]
@@ -918,14 +929,30 @@ def check_payload_key() -> None:
     _check("plugins/alpha_plugin/knowledge_base/processes/verb.json" in duplicate and "plugins/beta_plugin/knowledge_base/processes/verb.json" in duplicate, f"duplicate_names_both_paths ({duplicate})")
 
 
+_EXAMPLE_RETURN = ReturnValueSchema(type=ParameterType.OBJECT, description="Example result")
+
+
+class _ExampleInterface:
+    """One function switched off and one not, for the real scanner."""
+
+    @service_interface_process(name="switched_off", provider="wint_example", is_enabled=False, parameters={}, return_value_schema=_EXAMPLE_RETURN)
+    def switched_off(self) -> dict[str, object]:
+        return {}
+
+    @service_interface_process(name="switched_on", provider="wint_example", parameters={}, return_value_schema=_EXAMPLE_RETURN)
+    def switched_on(self) -> dict[str, object]:
+        return {}
+
+
 def check_disabled() -> None:
     print("\nCase 25: a disabled service action is not registrable (real scanner, real tree)")
-    from ananta.services.io_interface_service.interfaces.public import IOInterfaceServiceAPI
-
-    disabled = sorted(name for name, member in vars(IOInterfaceServiceAPI).items() if getattr(getattr(member, "_service_interface_metadata", None), "is_enabled", True) is False)
+    disabled = sorted(name for name, member in vars(_ExampleInterface).items() if getattr(getattr(member, "_service_interface_metadata", None), "is_enabled", True) is False)
+    processes: dict[str, object] = {}
+    ServiceInterfaceScanner(InvocationSchemaGenerator())._scan_class_methods(_ExampleInterface, processes)  # pyright: ignore[reportPrivateUsage]
+    registered = sorted(processes)
     catalog = catalog_mod.build_service_catalog(REPO_ROOT)
-    registered = sorted(key for key in catalog.entries if key.startswith("service_interface::io_interface_service::"))
-    _check(bool(disabled) and registered == [] and catalog.is_complete(), f"disabled_action_absent (disabled {disabled}, registered {registered}, advisories {catalog.advisories})")
+    expected = ["service_interface::wint_example::switched_on"]
+    _check(disabled == ["switched_off"] and registered == expected and catalog.is_complete(), f"disabled_action_absent (disabled {disabled}, registered {registered}, advisories {catalog.advisories})")
 
 
 def check_coverage() -> None:

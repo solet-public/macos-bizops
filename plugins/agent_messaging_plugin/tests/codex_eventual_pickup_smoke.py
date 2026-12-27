@@ -47,13 +47,18 @@ from ananta.llm.agent_messaging.role_binding import AGENT_ROLE_BINDING_NAMESPACE
 from ananta.llm.agent_messaging.service import AgentMessagingConfig  # noqa: E402
 from ananta.llm.agent_messaging.state_results import require_completed, require_updated  # noqa: E402
 
+import agent_messaging_plugin.bridge_http_server as bridge_http_server  # noqa: E402
 import agent_messaging_plugin.delivery_drive as drives  # noqa: E402
 import agent_messaging_plugin.plugin as plugin_module  # noqa: E402
 import agent_messaging_plugin.session_lifecycle_control as control  # noqa: E402
+from agent_messaging_plugin import plugin_startup  # noqa: E402
+from agent_messaging_plugin.bridge_http_server import BridgeServers  # noqa: E402
 from agent_messaging_plugin.bridge_lifecycle import BridgeLifecycleSweeper  # noqa: E402
+from agent_messaging_plugin.bridge_runtime_config import _BridgeRuntimeConfig  # noqa: E402
 from agent_messaging_plugin.codex_tmux import _CodexTmuxDriverChannel  # noqa: E402
 from agent_messaging_plugin.composer_preservation import DrainReceipt  # noqa: E402
 from agent_messaging_plugin.role_binding_store import resolve_role_binding  # noqa: E402
+from agent_messaging_plugin.session_lifecycle_store import backfill_registration  # noqa: E402
 
 IDLE = "› \x1b[2mAsk Codex to do anything\x1b[0m\n? for shortcuts"
 BUSY = "• Working (1s · esc to interrupt)\n" + IDLE
@@ -106,6 +111,7 @@ class _State(RealShapeState):
                 "created_at",
                 "updated_at",
             }
+        self.fields = self
 
     @contextmanager
     def transactional(self) -> Generator[_Transaction]:
@@ -299,7 +305,7 @@ class _PickupFixture(unittest.TestCase):
     def _persist_role(self, message: str, role: str = "R") -> None:
         """The production store's idempotent role envelope upsert."""
         body = (TextPart(type="text", text="exact role body"),)
-        self._service([]).persist_role_message(recipient_kind="role", recipient_key=role, message_id=message, sender_agent_id="codex", sender_agent_instance_id="agi-sender", sender_session_label="Sender", important=True, content=body)  # pyright: ignore[reportArgumentType]
+        self._service([]).role_delivery.persist_role_message(recipient_kind="role", recipient_key=role, message_id=message, sender_agent_id="codex", sender_agent_instance_id="agi-sender", sender_session_label="Sender", important=True, content=body)  # pyright: ignore[reportArgumentType]
 
 
 class _ClaudeChannel:
@@ -449,9 +455,9 @@ class ClaudePickupTests(_PickupFixture):
         self.fake.update_state(NAMESPACE, {"table": "managed_session", "filters": {}}, {"lifecycle_state": "parked"})
         self.fake.update_state(NAMESPACE, {"table": "role_binding", "filters": {}}, {"agent_instance_id": "agi-b", "agent_session_id": "ases-b"})
         self.store = drives.CodexPickupStore(self.state)
-        rider: Any = SimpleNamespace(_get_state_service=lambda: self.state, _autonomic_assignment=None, _run_session_lifecycle_sweep=lambda: None)
+        rider: Any = SimpleNamespace(_get_state_service=lambda: self.state, _run_session_lifecycle_sweep=lambda: None)
         for _tick in range(5):
-            plugin_module.AgentMessagingPlugin._on_sweep_tick(rider)  # noqa: SLF001 -- actual plugin-owned sweep composition
+            plugin_startup._on_sweep_tick(rider._get_state_service, rider._run_session_lifecycle_sweep)
             self.executor.flush()
         self.fake.update_state(NAMESPACE, {"table": "role_binding", "filters": {}}, {"agent_instance_id": "agi-watch-b"})
         self.assertEqual(control.drive_on_delivery(self.state, recipient_agent_instance_id="agi-watch-b", recipient_agent_session_id="ases-b", sender_label="automatic rider"), "driver_pending")
@@ -521,6 +527,178 @@ class ClaudePickupTests(_PickupFixture):
         self.assertEqual(self.channels["pane-a"].calls + self.channels["pane-b"].calls, [])
 
 
+class EndedRecipientSweepTests(_PickupFixture):
+    """Exercise retry decisions against the same managed rows that route doorbells.
+
+    The sweeper observes a pickup projection, the recipient it resolves to,
+    and a managed-session lifecycle. Those facts can diverge: a role pickup
+    records the original assignment, and bridge EOF can terminate an operator
+    record without ending the harness. The pane capture is a fixture, but the
+    cursor, pickup changes, lifecycle backfill and inbox reader are real.
+    """
+
+    def _seed_ended_backlog(self) -> dict[str, list[AgentMessageRow]]:
+        """Span four pages without relying on the fixture's insertion clock.
+
+        Give all the old pickups the same timestamp so the production
+        secondary key has to carry the cursor through the backlog. Distinct
+        instances cover both irreversible lifecycle states.
+        """
+        messages: dict[str, list[AgentMessageRow]] = {}
+        for lifecycle in ("terminated", "retired"):
+            instance = f"agi-{lifecycle}"
+            self._managed(instance, instance, "")
+            self.fake.update_state(NAMESPACE, {"table": "managed_session", "filters": {"agent_instance_id": instance}}, {"lifecycle_state": lifecycle})
+            messages[instance] = [self._message(f"old-{lifecycle}-{index}") for index in range(100)]
+            for message in messages[instance]:
+                self.store.remember(message.id, instance, instance, "")
+            self.fake.update_state(
+                NAMESPACE,
+                {"table": drives.TABLE_DELIVERY_PICKUP, "filters": {"recipient_instance": instance}},
+                {"created_at": "2020-01-01T00:00:00+00:00"},
+            )
+        return messages
+
+    def test_one_tick_reaches_idle_codex_behind_ended_backlog(self) -> None:
+        """The original busy send leaves a real pickup for the rider.
+
+        Turn observation comes from the pane fixture after its composer is
+        idle. A queued drive or a still-pending row alone cannot pass.
+        """
+        pane = self.panes["pane-a"]
+        pane.visible = BUSY
+        self._send()
+        self.executor.flush()
+        self.assertIn("pending_busy", self._read("arm-direct")["reason"])
+        self._seed_ended_backlog()
+
+        pane.visible = CAPTURED_IDLE
+        drives.sweep_codex_pickups(self.state)
+        self.executor.flush()
+        self.assertEqual(pane.enters, 1)
+
+    def test_ended_pickups_settle_without_consuming_mail(self) -> None:
+        """Read the mail as an observer after measuring the page's lookup cost.
+
+        The fixture supplies the direct-message repository, so this asserts
+        what the inbox surfaces and leaves acknowledgement out of the test.
+        Pickup assertions below require a terminal projection for every row.
+        """
+        messages = self._seed_ended_backlog()
+        with patch.object(self.fake, "query_state", wraps=self.fake.query_state) as query:
+            drives.sweep_codex_pickups(self.state)
+        managed_reads = [call for call in query.call_args_list if call.args[1]["table"] == "managed_session"]
+        self.assertEqual(len(managed_reads), 4)
+        self.executor.flush()
+        for instance, original in messages.items():
+            inbox = self._service(original).peer_inbox(PeerInboxRequest(recipient_agent_id="codex", recipient_agent_instance_id=instance, observer=True, limit=100))
+            self.assertEqual([entry.message for entry in inbox.entries], original)
+            for message in original:
+                row = self._read(message.id)
+                self.assertFalse(row["pending"], message.id)
+                self.assertEqual(row["phase"], "recipient_ended")
+                self.assertIn(instance, row["reason"])
+
+    def test_live_and_unknown_sessions_keep_pending_pickups(self) -> None:
+        """Neither a busy pane nor an absent managed row proves termination.
+
+        Seed both without a successful initial doorbell so the test observes
+        only the decisions made by the retry rider.
+        """
+        self.panes["pane-a"].visible = BUSY
+        self.store.remember("arm-live", "agi-a", "ases-a", "")
+        self.store.remember("arm-unknown", "agi-unknown", "ases-unknown", "")
+        drives.sweep_codex_pickups(self.state)
+        self.executor.flush()
+        self.assertTrue(self._read("arm-live")["pending"])
+        self.assertTrue(self._read("arm-unknown")["pending"])
+
+    def test_ended_role_pickups_read_each_binding_once_per_page(self) -> None:
+        """Measure the binding cost of settling one full terminal page.
+
+        Half the pickups reference each role. Both roles happen to point to
+        the same ended instance, so the count also confirms that the sweep
+        resolves each role name rather than grouping by recorded instance.
+        Inspect the state-interface calls so the assertion counts actual
+        reads, including any second lookup before the terminal write.
+
+        The pickups are all due and terminal. A full page also exercises
+        the empty look-ahead page at the end of the round, where there is
+        no role to resolve. The pending projection confirms that each of
+        the 64 rows was processed.
+
+        The original sweep read each binding twice per row, once to find
+        the managed session and again immediately before settling.
+        """
+        self.fake.update_state(NAMESPACE, {"table": "managed_session", "filters": {"agent_instance_id": "agi-a"}}, {"lifecycle_state": "terminated"})
+        for role in ("R", "Second"):
+            self._role(role, "agi-a", "ases-a")
+            for index in range(drives.PICKUP_PAGE_LIMIT // 2):
+                self.store.remember(f"arm-{role}-{index}", "agi-a", "ases-a", role)
+
+        with patch.object(self.fake, "query_state", wraps=self.fake.query_state) as query:
+            self.assertEqual(drives.sweep_codex_pickups(self.state), 0)
+
+        binding_reads = [call.args[1]["filters"]["external_id"] for call in query.call_args_list if call.args[1]["table"] == "role_binding"]
+        self.assertEqual(len(binding_reads), 2)
+        self.assertCountEqual(binding_reads, ["role:R", "role:Second"])
+        self.assertEqual(self.store.pending(), [])
+
+    def test_role_pickup_rings_live_holder_instead_of_ended_addressee(self) -> None:
+        self._persist_role("arm-successor")
+        self.store.remember("arm-successor", "agi-a", "ases-a", "R")
+        self.fake.update_state(NAMESPACE, {"table": "managed_session", "filters": {"agent_instance_id": "agi-a"}}, {"lifecycle_state": "terminated"})
+        self._role("R", "agi-b", "ases-b")
+        self.panes["pane-b"].visible = CAPTURED_IDLE
+        drives.sweep_codex_pickups(self.state)
+        self.executor.flush()
+        self.assertEqual((self.panes["pane-a"].enters, self.panes["pane-b"].enters), (0, 1))
+
+    def test_successor_reads_role_mail_after_ended_pickup_settles(self) -> None:
+        """Read the real role mailbox as a successor after both settlements.
+
+        The role is first still bound to an ended session, then vacant. The
+        ordinary role reader selects durable mail from the new binding. This
+        is the read that matters for a holder taking over a vacant mailbox.
+        """
+        self._persist_role("arm-ended-holder")
+        self.store.remember("arm-ended-holder", "agi-a", "ases-a", "R")
+        self.fake.update_state(NAMESPACE, {"table": "managed_session", "filters": {"agent_instance_id": "agi-a"}}, {"lifecycle_state": "terminated"})
+        drives.sweep_codex_pickups(self.state)
+        self.assertFalse(self._read("arm-ended-holder")["pending"])
+        # Set up a separate open pickup after the old assignment was released.
+        self.fake.update_state(NAMESPACE, {"table": "role_binding", "filters": {"role": "R"}}, {"is_deleted": 1})
+        self._persist_role("arm-unheld")
+        self.store.remember("arm-unheld", "agi-a", "ases-a", "R")
+        drives.sweep_codex_pickups(self.state)
+        self.assertFalse(self._read("arm-unheld")["pending"])
+        self._role("R", "agi-b", "ases-b")
+        self.fake.update_state(NAMESPACE, {"table": "role_binding", "filters": {"role": "R"}}, {"is_deleted": 0})
+        page = self._service([]).peer_inbox(PeerInboxRequest(recipient_agent_id="codex", recipient_agent_instance_id="agi-b", recipient_agent_session_id="ases-b"))
+        self.assertEqual({entry.message.id for entry in page.role_entries}, {"arm-ended-holder", "arm-unheld"})
+
+    def test_bridge_closed_pickup_remains_available_after_same_instance_revival(self) -> None:
+        """Reopen the same operator identity through the registration hook.
+
+        Bridge EOF is temporary for this row. The fixture changes the host to
+        tmux after revival to model successful operator qualification, then
+        uses the old pickup to deliver the first automatic wake.
+        """
+        target = {"table": "managed_session", "filters": {"agent_instance_id": "agi-a"}}
+        self.fake.update_state(NAMESPACE, target, {"host": "operator", "lifecycle_state": "terminated", "directed_by": "bridge_close"})
+        self.store.remember("arm-after-reconnect", "agi-a", "ases-a", "")
+        drives.sweep_codex_pickups(self.state)
+        self.executor.flush()
+        self.assertTrue(self._read("arm-after-reconnect")["pending"])
+        self.assertEqual(self.panes["pane-a"].enters, 0)
+        self.assertTrue(backfill_registration(self.state, agent_instance_id="agi-a", agent_id="codex", agent_session_id="ases-a"))
+        self.fake.update_state(NAMESPACE, target, {"host": "tmux"})
+        self.panes["pane-a"].visible = CAPTURED_IDLE
+        drives.sweep_codex_pickups(self.state)
+        self.executor.flush()
+        self.assertEqual(self.panes["pane-a"].enters, 1)
+
+
 class EventualPickupTests(_PickupFixture):
     def _seed_stationary_page(self) -> list[dict[str, object]]:
         self.fake.update_state(NAMESPACE, {"table": "managed_session", "filters": {"agent_instance_id": "agi-b"}}, {"agent_runtime": "claude_code"})
@@ -547,10 +725,9 @@ class EventualPickupTests(_PickupFixture):
         self.assertEqual(len(first_page), drives.PICKUP_PAGE_LIMIT)
         self.assertTrue(all(row["recipient_instance"] == "agi-b" for row in first_page))
         pane.visible = CAPTURED_IDLE
-        for _ in range(2):
-            drives.sweep_codex_pickups(self.state)
-            self.executor.flush()
-            self.assertEqual(self.store.pending(), first_page)
+        drives.sweep_codex_pickups(self.state)
+        self.executor.flush()
+        self.assertEqual(self.store.pending(), first_page)
         self.assertEqual(pane.enters, 1, "idle Codex wake behind a stationary page gets one retry")
         self.assertEqual([argv[-1] for argv in pane.keys() if "-l" in argv], [drives._pickup_notice(pending)])  # noqa: SLF001
         self.assertEqual([cast("dict[str, object]", row["evidence"])["phase"] for row in self.store.history("arm-direct")][-2:], ["driver_scheduled", "driver_turn_observed"])
@@ -654,7 +831,7 @@ class EventualPickupTests(_PickupFixture):
         for message, role in (("arm-direct", ""), ("arm-role", "R"), ("arm-unreturned", "")):
             self._send(message, role)
         service = self._service([self._message("arm-direct")])
-        service.persist_role_message(
+        service.role_delivery.persist_role_message(
             recipient_kind="role",
             recipient_key="R",
             message_id="arm-role",
@@ -741,14 +918,13 @@ class PickupLifecycleTests(_PickupFixture):
         seen: list[str] = []
         fake_plugin = SimpleNamespace(
             _get_state_service=lambda: self.state,
-            _autonomic_assignment=None,
             _run_session_lifecycle_sweep=lambda: seen.append("sessions"),
         )
-        plugin_module.AgentMessagingPlugin._on_sweep_tick(cast(Any, fake_plugin))  # noqa: SLF001
+        plugin_startup._on_sweep_tick(fake_plugin._get_state_service, fake_plugin._run_session_lifecycle_sweep)
         self.executor.flush()
         self.assertEqual(self.panes["pane-a"].enters, 1)
         self.assertEqual(seen, ["sessions"])
-        interval = plugin_module._BridgeRuntimeConfig().bridge_sweep_interval_seconds  # noqa: SLF001
+        interval = _BridgeRuntimeConfig().bridge_sweep_interval_seconds  # noqa: SLF001
         self.assertEqual(interval, 300)
         sweeper = BridgeLifecycleSweeper(
             bridge_manager=cast(Any, SimpleNamespace(sweep_idle=lambda: [])),
@@ -788,6 +964,11 @@ class PickupLifecycleTests(_PickupFixture):
         self.assertEqual(row["phase"], "pending_retry_limit")
         self.assertTrue(row["pending"])
         self.assertEqual(self.panes["pane-a"].enters, 6, "bounded retry never floods a missed composer")
+        history = self.store.history("arm-direct")
+        drives.sweep_codex_pickups(self.state)
+        self.executor.flush()
+        self.assertEqual(self._read("arm-direct")["version"], row["version"])
+        self.assertEqual(self.store.history("arm-direct"), history)
         self.assertTrue(self.store.reopen("arm-direct", int(str(row["version"]))))
         self.assertFalse(self.store.reopen("arm-direct", int(str(row["version"]))))
         self.panes["pane-a"].lost_enters = 0
@@ -868,7 +1049,7 @@ class PickupLifecycleTests(_PickupFixture):
     def test_plugin_start_stop_uses_configured_cadence_and_owns_executor(self) -> None:
         seen: list[str] = []
         config = replace(
-            plugin_module._BridgeRuntimeConfig(),  # noqa: SLF001
+            _BridgeRuntimeConfig(),  # noqa: SLF001
             bridge_sweep_interval_seconds=7,
             streamable_enabled=False,
         )
@@ -876,45 +1057,44 @@ class PickupLifecycleTests(_PickupFixture):
         event = SimpleNamespace(clear=lambda: None, wait=lambda **_kw: True)
         fake: Any = SimpleNamespace(
             name="pickup-fixture",
-            _server_thread=None,
-            _server_started_event=event,
-            _build_bridge_runtime_config=lambda: config,
-            _mint_session_id=lambda: "fixture",
-            _resolve_oauth_session_policy=lambda *_a, **_kw: None,
-            _build_peer_registry=lambda: registry,
-            _run_startup_backfills=lambda: None,
+            _resolve_config_provider=lambda: None,
+            _peer_delivery=lambda: None,
+            _flow_manager=None,
+            _compilation_context_builder=None,
+            _memory_service=None,
             _get_state_service=lambda: self.state,
-            _has_live_inference_provider=lambda *_a: False,
-            _send_handover_notice=lambda *_a: None,
-            _forward_completion_request=lambda *_a: None,
-            _resubmit_vertex=lambda *_a: None,
-            _full_bridge_cleanup=lambda _id: 0,
-            _build_platform_surface=lambda **_kw: None,
-            _build_fastapi_app=lambda **_kw: None,
-            _run_server=lambda: None,
-            _router_is_declared=lambda: True,
-            _teardown_streamable_server=lambda: seen.append("streamable-stop"),
-            _teardown_bridge_server=lambda: seen.append("bridge-stop"),
-            _run_session_lifecycle_sweep=lambda: None,
+            _inference=SimpleNamespace(),
         )
-        fake._on_sweep_tick = lambda: plugin_module.AgentMessagingPlugin._on_sweep_tick(fake)  # noqa: SLF001
+        servers = BridgeServers(owner=fake)
+        servers._server_started_event = cast(Any, event)  # noqa: SLF001
+        fake._servers = servers
         fake._shutdown_server = lambda: plugin_module.AgentMessagingPlugin._shutdown_server(fake)  # noqa: SLF001
         thread = SimpleNamespace(start=lambda: None, is_alive=lambda: False, join=lambda **_kw: None)
         with (
-            patch.object(plugin_module.threading, "Thread", return_value=thread),
-            patch.object(plugin_module, "find_available_port", return_value=0),
+            patch.object(plugin_startup, "_build_peer_registry", return_value=registry),
+            patch.object(plugin_startup, "_run_startup_backfills", return_value=None),
+            patch.object(plugin_startup, "_build_platform_surface", return_value=None),
+            patch.object(plugin_startup, "_router_is_declared", return_value=True),
+            patch.object(plugin_startup, "_run_session_lifecycle_sweep", return_value=None),
+            patch.object(plugin_startup, "_full_bridge_cleanup", return_value=0),
+            patch.object(bridge_http_server.threading, "Thread", return_value=thread),
+            patch.object(plugin_module, "_build_bridge_runtime_config", return_value=config),
+            patch.object(bridge_http_server, "find_available_port", return_value=0),
+            patch.object(servers, "_build_fastapi_app", return_value=None),
+            patch.object(servers.streamable, "_teardown_streamable_server", side_effect=lambda: seen.append("streamable-stop")),
+            patch.object(servers, "_teardown_bridge_server", side_effect=lambda: seen.append("bridge-stop")),
             patch.object(plugin_module, "start_delivery_drives", side_effect=lambda: seen.append("executor-start")),
             patch.object(plugin_module, "stop_delivery_drives", side_effect=lambda: seen.append("executor-stop")),
         ):
             result = plugin_module.AgentMessagingPlugin.start_interface(fake, {}, {})
             self.assertEqual(result["action_status"], "completed")
-            self.assertEqual(fake._bridge_sweeper._interval_seconds, 7)  # noqa: SLF001
+            self.assertEqual(cast(Any, servers._bridge_sweeper)._interval_seconds, 7)  # noqa: SLF001
             self._send()
-            fake._bridge_sweeper.sweep_once()  # noqa: SLF001
+            cast(Any, servers._bridge_sweeper).sweep_once()  # noqa: SLF001
             self.executor.flush()
             self.assertEqual(self.panes["pane-a"].enters, 1, "startup-owned rider drives pending mail")
             plugin_module.AgentMessagingPlugin.stop_interface(fake, {}, {})
-            self.assertIsNone(fake._bridge_sweeper)  # noqa: SLF001
+            self.assertIsNone(servers._bridge_sweeper)  # noqa: SLF001
         self.assertEqual(seen, ["executor-start", "executor-stop", "streamable-stop", "bridge-stop"])
 
 
@@ -941,7 +1121,7 @@ class RealPostgresPickupTests(unittest.TestCase):
         schema = live.SchemaStandardizer().standardize_schema(drives.get_delivery_pickup_schema())
         ops = [op for table in schema.tables.values() for op in live.emit_create_table_ops(NAMESPACE, table, self.schema_name)]
         with self.provider.get_transactional_connection() as conn, conn.cursor() as cur:
-            self.provider.apply_schema_change_ops(cur, schema, ops)
+            self.provider.tables.apply_schema_change_ops(cur, schema, ops)
         self.state = cast(StateManagementInterface, live._LiveStateAdapter(self.provider))  # noqa: SLF001
         self.store = drives.CodexPickupStore(self.state)
 
@@ -1005,7 +1185,7 @@ class RealPostgresPickupTests(unittest.TestCase):
 
 
 def run_checks() -> bool:
-    suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(test_class) for test_class in (EventualPickupTests, PickupLifecycleTests, ClaudePickupTests))
+    suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(test_class) for test_class in (EndedRecipientSweepTests, EventualPickupTests, PickupLifecycleTests, ClaudePickupTests))
     if os.environ.get("CODEX_PICKUP_TEST_PG_CONFIG"):
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(RealPostgresPickupTests))
     else:

@@ -41,7 +41,9 @@ ROOT = Path(__file__).resolve().parents[3]
 for source in ("ananta/src", "plugins/actr_memory_plugin/src"):
     sys.path.insert(0, str(ROOT / source))
 
-from actr_memory_plugin import backend, memory_store, vector_segments  # noqa: E402
+from actr_memory_plugin import memory_store, recall, records, vector_segments, vector_upkeep  # noqa: E402
+from actr_memory_plugin.backend import ACTRMemoryBackend  # noqa: E402
+from actr_memory_plugin.embedder import MemoryEmbedder  # noqa: E402
 from ananta.services.memory_service.actr.constants import VECTOR_NAMESPACE  # noqa: E402
 from ananta.services.memory_service.actr.vector_schema import MEMORY_VECTOR_NAMESPACE  # noqa: E402
 
@@ -123,12 +125,7 @@ def _memory(memory_id: str) -> dict[str, Any]:
 class MemoryVectorFlipTests(unittest.TestCase):
     def setUp(self) -> None:
         self.vectors = FakeVectors()
-        service = backend.ACTRMemoryBackend.__new__(backend.ACTRMemoryBackend)
-        service.actr_enabled = True
-        service.vector_service = self.vectors
-        service.embedding_service = NoBudgetEmbedder()
-        service.state_service = None
-        self.service = service
+        self.service = ACTRMemoryBackend(None, self.vectors, NoBudgetEmbedder())
 
     def _assert_only_new(self) -> None:
         self.assertTrue(self.vectors.calls, "the path made at least one vector call")
@@ -144,9 +141,9 @@ class MemoryVectorFlipTests(unittest.TestCase):
         self.assertEqual(vector_segments.missing_external_ids(self.vectors, ["mem-a", "mem-x"]), {"mem-x"})
         self.assertEqual(vector_segments.stored_vector_ids(self.vectors, ["mem-a"]), ["mem-a", "mem-a:1"])
         self.assertEqual(vector_segments.uncovered_memory_ids(self.vectors, ["mem-a", "mem-x"], lambda _id: "text", lambda: None), ["mem-x"])
-        self.assertEqual(self.service._memory_ids_without_vector({"mem-a": _memory("mem-a"), "mem-x": _memory("mem-x")}), ["mem-x"])
-        self.assertEqual(self.service._current_vector_count(), 2)
-        self.service._replace_memory_vectors("mem-b", [[3.0]], "2026-12-02T00:00:00+00:00")
+        self.assertEqual(self.service.vector_upkeep._memory_ids_without_vector({"mem-a": _memory("mem-a"), "mem-x": _memory("mem-x")}), ["mem-x"])
+        self.assertEqual(self.service.vector_upkeep._current_vector_count(), 2)
+        self.service.vector_upkeep._replace_memory_vectors("mem-b", [[3.0]], "2026-12-02T00:00:00+00:00")
         self.assertEqual(sorted(self.vectors.spaces.get(NEW, {})), ["mem-a", "mem-a:1", "mem-b"], "the reindex replaces in the new namespace")
         deleted = vector_segments.delete_memory_vectors(self.vectors, ["mem-a"])
         self.assertEqual(deleted["action_status"], OK)
@@ -157,7 +154,7 @@ class MemoryVectorFlipTests(unittest.TestCase):
     def test_t3_recall_searches_the_new_namespace(self) -> None:
         self.vectors.spaces[NEW] = {"mem-a": _vector("mem-a")}
         self.vectors.spaces[OLD] = {"mem-old": _vector("mem-old")}
-        hits = self.service._search_recall_vectors([0.1, 0.2], 5, {}, False)
+        hits = self.service.recall._search_recall_vectors([0.1, 0.2], 5, {}, False)
         self.assertEqual([hit["external_id"] for hit in hits], ["mem-a"], "the hits come from the new namespace only")
         self.assertEqual(self.vectors.calls, [("search_similar", NEW)])
 
@@ -167,8 +164,8 @@ class MemoryVectorFlipTests(unittest.TestCase):
         for i, memory in enumerate(memories.values()):
             memory["tags"] = ["excluded"] if i < 6 else []
         self.vectors.spaces[NEW] = {key: _vector(key) for key in memories}
-        with patch.object(self.service, "_generate_embedding", return_value=[0.1, 0.2]), patch.object(backend, "get_recall_memories", return_value=memories), patch.object(self.vectors, "search_similar", wraps=self.vectors.search_similar) as search:
-            result = self.service._execute_recall("query", 2, "all", False, None, None, True, ["excluded"])
+        with patch.object(MemoryEmbedder, "generate_embedding", return_value=[0.1, 0.2]), patch.object(recall, "get_recall_memories", return_value=memories), patch.object(self.vectors, "search_similar", wraps=self.vectors.search_similar) as search:
+            result = self.service.recall._execute_recall("query", 2, "all", False, None, None, True, ["excluded"])
         self.assertEqual(search.call_args.kwargs["top_k"], 100)
         self.assertEqual([m["id"] for m in result["memories"]], ["mem-06", "mem-07"])
         self.assertEqual(result["count"], 2)
@@ -176,16 +173,16 @@ class MemoryVectorFlipTests(unittest.TestCase):
     def test_recall_candidate_budgets_for_other_filters(self) -> None:
         for tags, excluded_ids, expected in ((None, None, 6), (["wanted"], None, 100), (None, ["mem-x"], 100)):
             with self.subTest(tags=tags, excluded_ids=excluded_ids), patch.object(self.vectors, "search_similar", wraps=self.vectors.search_similar) as search:
-                self.service._get_recall_matches([0.1, 0.2], 2, "all", False, tags, excluded_ids, None)
+                self.service.recall._get_recall_matches([0.1, 0.2], 2, "all", False, tags, excluded_ids, None)
                 self.assertEqual(search.call_args.kwargs["top_k"], expected)
 
     def test_t4_the_repair_rebuild_clears_and_reindexes_the_new_namespace(self) -> None:
         self.vectors.spaces[NEW] = {"mem-a": _vector("mem-a")}
         self.vectors.spaces[OLD] = {"mem-old": _vector("mem-old")}
-        with patch.object(backend, "get_all_memories", return_value=[]):
-            dry = self.service.cleanup_orphaned_vectors(dry_run=True)
+        with patch.object(vector_upkeep, "get_all_memories", return_value=[]):
+            dry = self.service.vector_upkeep.cleanup_orphaned_vectors(dry_run=True)
             self.assertEqual(dry["cleared"], 1, "the would-clear count is the new namespace's")
-            report = self.service.cleanup_orphaned_vectors(confirm=True)
+            report = self.service.vector_upkeep.cleanup_orphaned_vectors(confirm=True)
         self.assertEqual(report, {"dry_run": False, "cleared": 1, "reindexed": 0})
         self.assertIn(("delete_all_in_namespace", NEW), self.vectors.calls)
         self._assert_only_new()
@@ -212,18 +209,18 @@ class MemoryVectorFlipTests(unittest.TestCase):
     def test_t7_a_memory_without_a_vector_and_an_empty_namespace(self) -> None:
         # Seeded in the namespace the platform uses (VECTOR_NAMESPACE): the states hold on either side of the flip.
         self.vectors.spaces[VECTOR_NAMESPACE] = {"mem-a": _vector("mem-a"), "mem-b": _vector("mem-b")}
-        matches = self.service._search_recall_vectors([0.1, 0.2], 5, {}, False)
+        matches = self.service.recall._search_recall_vectors([0.1, 0.2], 5, {}, False)
         memories = {"mem-a": _memory("mem-a"), "mem-b": _memory("mem-b")}
-        with patch.object(backend, "get_recall_memories", return_value=memories):
-            results = self.service._process_recall_matches(matches, set(), None, datetime.now(UTC), True)
+        with patch.object(recall, "get_recall_memories", return_value=memories):
+            results = self.service.recall._process_recall_matches(matches, set(), None, datetime.now(UTC), True)
         self.assertEqual(sorted(result["id"] for result in results), ["mem-a", "mem-b"], "recall returns the memories that have vectors; mem-c has none and is not an error")
         saved: list[dict[str, Any]] = []
-        with patch.object(backend, "get_memory", return_value=_memory("mem-c")), patch.object(backend, "save_memory", side_effect=lambda _state, memory: saved.append(dict(memory))):
-            self.assertEqual(self.service.forget("mem-c"), {"message": "Archived memory: mem-c"})
+        with patch.object(records, "get_memory", return_value=_memory("mem-c")), patch.object(records, "save_memory", side_effect=lambda _state, memory: saved.append(dict(memory))):
+            self.assertEqual(self.service.records.forget("mem-c"), {"message": "Archived memory: mem-c"})
         self.assertEqual([memory["status"] for memory in saved], ["archived"], "forget archives the memory")
         self.assertEqual(sorted(self.vectors.spaces[VECTOR_NAMESPACE]), ["mem-a", "mem-b"], "the delete of an absent vector removed nothing else")
         self.vectors.spaces.clear()
-        self.assertEqual(self.service._search_recall_vectors([0.1, 0.2], 5, {}, False), [], "an empty namespace searches to []")
+        self.assertEqual(self.service.recall._search_recall_vectors([0.1, 0.2], 5, {}, False), [], "an empty namespace searches to []")
 
 
 def _function_source(text: str, name: str) -> str:
@@ -234,5 +231,5 @@ def _function_source(text: str, name: str) -> str:
 
 
 if __name__ == "__main__":
-    print("flip module:", backend.__file__, flush=True)
+    print("flip module:", vector_upkeep.__file__, flush=True)
     unittest.main(verbosity=2)

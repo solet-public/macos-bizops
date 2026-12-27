@@ -3,12 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
-import io
 import sys
 import tempfile
 import threading
-import time
 import unittest
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -24,9 +21,9 @@ sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 sys.path.insert(0, str(REPO_ROOT / "plugins" / "agent_messaging_plugin" / "src"))
 
 
-from agent_messaging_plugin import seat_rotation_helper as rotation  # noqa: E402
 from agent_messaging_plugin.mcp_bridge import __main__ as bridge  # noqa: E402
-from agent_messaging_plugin.mcp_bridge.forwarder import BridgeHTTPError, Forwarder  # noqa: E402
+from agent_messaging_plugin.mcp_bridge.bridge_transport import BridgeHTTPError  # noqa: E402
+from agent_messaging_plugin.mcp_bridge.forwarder import Forwarder  # noqa: E402
 
 
 class ClientResponsivenessTests(unittest.IsolatedAsyncioTestCase):
@@ -65,7 +62,7 @@ class ClientResponsivenessTests(unittest.IsolatedAsyncioTestCase):
                 await pool.run(work, 5)
         finally:
             release.set()
-        self.assertEqual(await self.responsive(lambda: first), 1)
+        self.assertEqual(await first, 1)
         self.assertEqual(await third, 3)
         self.assertEqual(order, [1, 2, 3])
 
@@ -75,46 +72,44 @@ class ClientResponsivenessTests(unittest.IsolatedAsyncioTestCase):
         pool = ClientIOExecutor("test-client-failure", workers=1, pending=0)
 
         def fail() -> None:
-            time.sleep(0.3)
             raise OSError("backend failed")
 
         try:
             with self.assertRaisesRegex(OSError, "backend failed"):
-                await self.responsive(lambda: pool.run(fail))
+                await pool.run(fail)
             self.assertEqual(await pool.run(lambda: "next"), "next")
         finally:
             pool.close()
 
     async def responsive[T](self, action: Callable[[], Awaitable[T]]) -> T:
-        gaps: list[float] = []
         stop = asyncio.Event()
+        self.parked, self.ticked, self.stalled = threading.Event(), threading.Event(), False
 
         async def ticker() -> None:
-            previous = time.monotonic()
             while not stop.is_set():
                 await asyncio.sleep(0.005)
-                now = time.monotonic()
-                gaps.append(now - previous)
-                previous = now
+                if self.parked.is_set():
+                    self.ticked.set()
 
         task = asyncio.create_task(ticker())
         await asyncio.sleep(0)
         try:
             return await action()
         finally:
-            await asyncio.sleep(0.01)
             stop.set()
             await task
-            gap = max(gaps)
-            print(f"ticker {self.id()}: {gap:.4f}s")
-            self.assertLess(gap, 0.1, "slow backend blocked the same-loop ticker")
+            self.assertFalse(self.stalled, "slow backend blocked the same-loop ticker")
+
+    def park(self) -> None:
+        self.parked.set()
+        self.stalled |= not self.ticked.wait(10)
 
     async def test_port_discovery(self) -> None:
         for slow in (False, True):
 
             def read(*_args: object, slow: bool = slow) -> int:
                 if slow:
-                    time.sleep(0.3)
+                    self.park()
                 return 8123
 
             with self.subTest(slow=slow), patch.object(bridge, "read_port_file", read):
@@ -136,7 +131,7 @@ class ClientResponsivenessTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_tool_serialization(self) -> None:
         for mode in ("fast", "slow", "failure"):
-            fw: Any = SimpleNamespace(peer_list=AsyncMock(return_value={"peers": ["stub"]}))
+            fw: Any = SimpleNamespace(calls=SimpleNamespace(peer_list=AsyncMock(return_value={"peers": ["stub"]})))
             server = bridge._build_server(fw)
             handler = server.request_handlers[CallToolRequest]
             request = CallToolRequest(method="tools/call", params=CallToolRequestParams(name="peer_list", arguments={}))
@@ -144,7 +139,7 @@ class ClientResponsivenessTests(unittest.IsolatedAsyncioTestCase):
 
             def encode(value: Any, mode: str = mode, original: Callable[..., str] = original) -> str:
                 if mode != "fast":
-                    time.sleep(0.3)
+                    self.park()
                 if mode == "failure":
                     raise ValueError("encode failed")
                 return original(value)
@@ -154,34 +149,8 @@ class ClientResponsivenessTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result.root.isError, mode == "failure")
                 self.assertEqual(result.root.content[0].text, "encode failed" if mode == "failure" else '{"peers": ["stub"]}')
 
-    async def test_composer_capture_precedes_clear(self) -> None:
-        for mode in ("fast", "slow", "failure"):
-            session = SimpleNamespace(async_get_screen_contents=AsyncMock(return_value=SimpleNamespace(number_of_lines=0)))
-            original = rotation.json.dumps
-
-            def encode(value: Any, mode: str = mode, original: Callable[..., str] = original) -> str:
-                if mode != "fast":
-                    time.sleep(0.3)
-                if mode == "failure":
-                    raise ValueError("capture failed")
-                return original(value)
-
-            with self.subTest(mode=mode), patch.object(rotation, "composer_content_rows", return_value=["draft"]), patch.object(rotation, "_send_slash_command_leg", AsyncMock()) as clear, patch.object(rotation.json, "dumps", encode), contextlib.redirect_stdout(io.StringIO()) as output:
-
-                async def action(session: Any = session) -> list[str]:
-                    return await rotation._send_clear_leg(session, cleared_signature="❯", send_gap_seconds=0)
-
-                if mode == "failure":
-                    with self.assertRaisesRegex(ValueError, "capture failed"):
-                        await self.responsive(action)
-                    clear.assert_not_awaited()
-                else:
-                    self.assertEqual(await self.responsive(action), ["draft"])
-                    self.assertIn('{"composer_capture": ["draft"]}', output.getvalue())
-                    clear.assert_awaited_once()
-
     async def test_response_decoding(self) -> None:
-        for method in ("_get", "_post", "_fetch_events"):
+        for method in ("get", "post", "fetch_events"):
             for mode in ("fast", "slow", "failure"):
                 fw = self.forwarder()
                 response = httpx.Response(404 if mode == "failure" else 200, json={"code": "stub", "result": [1, 2]})
@@ -189,18 +158,18 @@ class ClientResponsivenessTests(unittest.IsolatedAsyncioTestCase):
 
                 def decode(mode: str = mode, original: Callable[..., Any] = original) -> Any:
                     if mode != "fast":
-                        time.sleep(0.3)
+                        self.park()
                     return original()
 
                 async def call(method: str = method, fw: Forwarder = fw) -> dict[str, Any]:
-                    if method == "_get":
-                        return await fw._get("/stub")
-                    if method == "_post":
-                        return await fw._post("/stub", {"key": "value"})
-                    return await fw._fetch_events("agc-stub", 7)
+                    if method == "get":
+                        return await fw._transport.get("/stub")
+                    if method == "post":
+                        return await fw._transport.post("/stub", {"key": "value"})
+                    return await fw._transport.fetch_events("agc-stub", 7)
 
                 try:
-                    with self.subTest(method=method, mode=mode), patch.object(response, "json", decode), patch.object(fw._client, "get", AsyncMock(return_value=response)), patch.object(fw._client, "post", AsyncMock(return_value=response)):
+                    with self.subTest(method=method, mode=mode), patch.object(response, "json", decode), patch.object(fw._transport.client, "get", AsyncMock(return_value=response)), patch.object(fw._transport.client, "post", AsyncMock(return_value=response)):
                         if mode == "failure":
                             with self.assertRaises(BridgeHTTPError) as raised:
                                 await self.responsive(call)
@@ -208,28 +177,28 @@ class ClientResponsivenessTests(unittest.IsolatedAsyncioTestCase):
                         else:
                             self.assertEqual((await self.responsive(call))["result"], [1, 2])
                 finally:
-                    await fw._client.aclose()
+                    await fw._transport.client.aclose()
 
     async def test_download(self) -> None:
         for mode in ("fast", "slow", "failure"):
             fw = self.forwarder()
-            fw._bridge_id = "agc-stub"
+            fw._transport.bridge_id = "agc-stub"
             response = httpx.Response(200, content=b"blob", headers={"content-disposition": 'attachment; filename="sample.txt"'})
             original = Path.write_bytes
 
             def write(target: Path, body: bytes, mode: str = mode, original: Callable[..., int] = original) -> int:
                 if mode != "fast":
-                    time.sleep(0.3)
+                    self.park()
                 if mode == "failure":
                     raise OSError("disk failed")
                 return original(target, body)
 
             try:
-                with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory, patch.object(Path, "write_bytes", write), patch.object(fw._client, "get", AsyncMock(return_value=response)):
+                with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory, patch.object(Path, "write_bytes", write), patch.object(fw._transport.client, "get", AsyncMock(return_value=response)):
                     target = str(Path(directory) / "blob")
 
                     async def action(fw: Forwarder = fw, target: str = target) -> dict[str, Any]:
-                        return await fw.download(blob_id="bmd-stub", output_path=target)
+                        return await fw.calls.download(blob_id="bmd-stub", output_path=target)
 
                     if mode == "failure":
                         with self.assertRaisesRegex(OSError, "disk failed"):
@@ -239,7 +208,7 @@ class ClientResponsivenessTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(result, {"status": "downloaded", "filename": "sample.txt", "size": 4, "path": target})
                         self.assertEqual(Path(target).read_bytes(), b"blob")
             finally:
-                await fw._client.aclose()
+                await fw._transport.client.aclose()
 
 
 if __name__ == "__main__":

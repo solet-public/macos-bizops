@@ -28,10 +28,14 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 
-from ananta.core.actions.action_queue_poller import (  # noqa: E402
-    ActionQueuePoller,
-    QueuedAction,
-)
+from ananta.core.actions.action_execution import ActionExecution  # noqa: E402
+from ananta.core.actions.action_failure import ActionFailure  # noqa: E402
+from ananta.core.actions.action_queue_poller import ActionQueuePoller  # noqa: E402
+from ananta.core.actions.action_queue_types import QueuedAction  # noqa: E402
+from ananta.core.actions.action_records import ActionRecords  # noqa: E402
+from ananta.core.actions.action_status_writes import ActionStatusWrites  # noqa: E402
+from ananta.core.actions.detached_deploys import DetachedDeploys  # noqa: E402
+from ananta.core.actions.queue_reader import QueueReader  # noqa: E402
 
 _passed = 0
 _failed: list[str] = []
@@ -94,14 +98,30 @@ def _action(action_id: str) -> QueuedAction:
 def _poller(state: _QueueState, actions: list[QueuedAction]) -> ActionQueuePoller:
     """Real poller with only queue-read and handler seams replaced."""
     poller = object.__new__(ActionQueuePoller)
+    poller.deploys = object.__new__(DetachedDeploys)
+    poller.execution = object.__new__(ActionExecution)
+    poller.failure = object.__new__(ActionFailure)
+    poller.queue_reader = object.__new__(QueueReader)
+    poller.status_writes = object.__new__(ActionStatusWrites)
+    poller.status_writes.records = object.__new__(ActionRecords)
+    poller.execution.failure = poller.failure
+    poller.failure.status_writes = poller.status_writes
+    poller.failure.records = poller.status_writes.records
+    poller.queue_reader.deploys = poller.deploys
+    poller.queue_reader.records = poller.status_writes.records
+    poller.queue_reader.failure = poller.failure
+    poller.deploys.records = poller.status_writes.records
     poller.state_service = state
+    poller.queue_reader.state_service = poller.state_service
+    poller.status_writes.state_service = poller.state_service
+    poller.status_writes.records.state_service = poller.state_service
     poller.total_actions_processed = 0
-    poller._last_observed_queue_depth = len(actions)
+    poller.queue_reader.last_observed_queue_depth = len(actions)
 
     async def get_queued_actions() -> list[QueuedAction]:
         return actions
 
-    poller._get_queued_actions = get_queued_actions
+    poller.queue_reader.get_queued_actions = get_queued_actions
     return poller
 
 
@@ -118,7 +138,7 @@ def test_stalled_first_handler_leaves_later_actions_queued() -> None:
         entered.append(action.id)
         await never.wait()
 
-    poller._process_action = stall_first
+    poller.execution.process_action = stall_first
 
     async def drive() -> bool:
         try:
@@ -151,17 +171,12 @@ def test_lost_compare_and_set_claim_is_never_executed() -> None:
     async def record(action: QueuedAction) -> None:
         entered.append(action.id)
 
-    poller._process_action = record
+    poller.execution.process_action = record
     asyncio.run(poller._poll_once())  # noqa: SLF001
 
     _check(entered == ["ours"], f"lost CAS row was not executed: {entered}")
     _check(
-        all(
-            query.get("filters") == {"id": action_id, "status": "queued"}
-            for query, action_id in zip(
-                state.claim_queries, ["already-claimed", "ours"], strict=True
-            )
-        ),
+        all(query.get("filters") == {"id": action_id, "status": "queued"} for query, action_id in zip(state.claim_queries, ["already-claimed", "ours"], strict=True)),
         "every claim carries both id and queued-status predicates",
     )
 
@@ -182,8 +197,8 @@ def test_raised_handler_is_failed_before_the_next_action_runs() -> None:
     def mark_failed(action_id: str, _message: str, *_args: Any, **_kwargs: Any) -> None:
         state.statuses[action_id] = "failed"
 
-    poller._process_action = raises_once
-    poller._mark_action_failed = mark_failed
+    poller.execution.process_action = raises_once
+    poller.failure.mark_action_failed = mark_failed
     asyncio.run(poller._poll_once())  # noqa: SLF001
 
     _check(state.statuses["raises"] == "failed", "raised action was marked failed")

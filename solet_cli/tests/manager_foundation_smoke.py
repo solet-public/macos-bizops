@@ -34,6 +34,7 @@ from operation_probe_adapter_checks import (  # noqa: E402
 from solet_manager import (  # noqa: E402
     cli_commands,
     config_loading,
+    host_platform,
     preview_engine,
 )
 from solet_manager.adapters import (  # noqa: E402
@@ -81,6 +82,8 @@ from solet_manager.transaction import (  # noqa: E402
 )
 
 _REPO = Path(__file__).resolve().parents[2]
+# This module drives the LM Studio path, so it says this Mac has LM Studio.
+host_platform.lm_studio_cli_present = lambda home: True
 _CONTRACTS = _REPO / "plugins" / "github_midwife_plugin" / "knowledge_base"
 _CHECKS = 0
 

@@ -10,7 +10,7 @@ SelfDeploymentServiceInterface, paired with the cloud sibling):
   spawner with a request naming the current pid, its start-time
   identity token and the owned-deploy lock descriptor the watchdog
   inherits. The spawner is patched via
-  ``set_watchdog_spawner_for_smoke`` so the smoke records the call
+  ``watchdog_spawner`` so the smoke records the call
   without actually killing the test runner. The sentinel PERSISTS
   beyond the verb's return (distinct from drain_sentinel.held() in
   Slice 4 which auto-cleans on context exit).
@@ -53,9 +53,9 @@ from macos_self_deployment_plugin.stop_self_watchdog import WatchdogRequest  # n
 
 def _build_plugin() -> MacosSelfDeploymentPlugin:
     plugin = MacosSelfDeploymentPlugin()
-    plugin._solet_name = "smoketest"
-    plugin._self_color = "blue"
-    plugin._self_instance_id = "smoketest-blue-test0001"
+    plugin.self_runtime.solet_name = "smoketest"
+    plugin.self_runtime.color = "blue"
+    plugin.self_runtime.instance_id = "smoketest-blue-test0001"
     return plugin
 
 
@@ -84,7 +84,7 @@ def _scenario_live_path_writes_sentinel_and_spawns_watchdog() -> None:
                 requests.append(request)
                 return 99999  # synthetic watchdog pid
 
-            plugin.set_watchdog_spawner_for_smoke(fake_spawner)
+            plugin.watchdog_spawner = fake_spawner
 
             _expect(
                 not sentinel.exists(),
@@ -141,9 +141,7 @@ def _scenario_idempotent_already_stopped() -> None:
         try:
             plugin = _build_plugin()
             recorded_calls: list[int] = []
-            plugin.set_watchdog_spawner_for_smoke(
-                lambda request: (recorded_calls.append(request.target_pid), 88888)[1],
-            )
+            plugin.watchdog_spawner = lambda request: (recorded_calls.append(request.target_pid), 88888)[1]
 
             first = plugin.stop_self(reason="first")
             _expect(

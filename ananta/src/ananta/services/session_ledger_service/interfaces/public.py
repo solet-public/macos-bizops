@@ -28,6 +28,8 @@ removed by the 2026-06-14 content-scan-gate eradication campaign.
 * :class:`SessionLedgerSearchAPI` — M6 caller-side summarizer push +
   semantic search (push_session_summary_chunk, search_sessions,
   list_events_by_source_window).
+* :class:`SessionLedgerOldConversationsAPI` — deletion of old
+  conversations on request (delete_old_conversations).
 
 Process keys unchanged across the split (every verb keeps its
 ``service_interface::session_ledger_service::<name>`` key because the
@@ -597,7 +599,7 @@ class SessionLedgerQualificationAPI(ABC):
         },
         return_value_schema=registered_job_return_schema(
             ReturnValueSchema(
-                description=("Bounded per-source setup facts from the manager transaction and source-local ledger observations; never returns answer or event content."),
+                description=("Bounded per-source setup facts from the manager transaction and the source rows; never returns answer or event content."),
                 type=ParameterType.OBJECT,
                 properties={
                     "record_source": ParameterMetadata(
@@ -618,7 +620,7 @@ class SessionLedgerQualificationAPI(ABC):
                     ),
                     "sources": ParameterMetadata(
                         type=ParameterType.LIST,
-                        description=("At most codex_local and claude_code_local rows: selected, consented, registered, backfill_count, retrieval_ok. Empty when answers are untrusted."),
+                        description=("At most codex_local and claude_code_local rows: selected, consented, registered (an enabled source row exists). Empty when answers are untrusted."),
                     ),
                 },
             )
@@ -626,7 +628,7 @@ class SessionLedgerQualificationAPI(ABC):
         result_processor_customizations=MergeResultProcessorCustomizations(
             action_label="Qualify Selected Session Sources",
             result_type="selected_session_sources_qualification",
-            result_description="Bounded selected-source registration, backfill, and retrieval proof.",
+            result_description="Whether each source selected in setup is switched on.",
         ),
         error_processor_customizations=MergeErrorProcessorCustomizations(retryable=True),
     )
@@ -2844,6 +2846,10 @@ class SessionLedgerSearchAPI(ABC):
                             "is fresh within the five-minute ingestion cadence, lagging beyond it, or unknown."
                         ),
                     ),
+                    "recency": ParameterMetadata(
+                        type=ParameterType.OBJECT,
+                        description="How recent the searched history is, also when nothing matched: {last_import_at, messages_waiting_for_index, searchable_up_to, note}. Messages written after searchable_up_to may not be found yet.",
+                    ),
                 },
             )
         ),
@@ -2997,6 +3003,10 @@ class SessionLedgerSearchAPI(ABC):
                         type=ParameterType.LIST,
                         description=("Per-match envelope: {event_id, session_id, sequence, event_at, role, content_text, vendor, source_kind, chunk_index, score}."),
                     ),
+                    "recency": ParameterMetadata(
+                        type=ParameterType.OBJECT,
+                        description="How recent the searched history is, also when nothing matched: {last_import_at, messages_waiting_for_index, searchable_up_to, note}. Messages written after searchable_up_to may not be found yet.",
+                    ),
                 },
             )
         ),
@@ -3080,6 +3090,10 @@ class SessionLedgerSearchAPI(ABC):
                     "estimated_hours_remaining": ParameterMetadata(
                         type=ParameterType.FLOAT,
                         description="Remaining candidates (past the sweep, else past the cursor) divided by the measured scan rate; None when the rate is unknown.",
+                    ),
+                    "history_health": ParameterMetadata(
+                        type=ParameterType.OBJECT,
+                        description="Verdict on the history: healthy, problems (sentences), index_stalled (no page for a day while messages waited for a day; None without an index), last_index_progress_at, failed_sessions, failed_import_batches.",
                     ),
                 },
             )
@@ -3330,6 +3344,56 @@ class SessionLedgerEmbeddingDrainAPI(ABC):
         """
 
 
+class SessionLedgerOldConversationsAPI(ABC):
+    """Deletion of old conversations, on request only."""
+
+    @service_interface_process(
+        is_async=True,
+        name="delete_old_conversations",
+        is_discoverable=False,  # deletes for good; the owner calls it by name
+        provider=_PROVIDER,
+        # EDGE_SINK, so that an owner can put it on a schedule of their own.
+        processor_policy_category=ProcessorPolicyCategory.EDGE_SINK,
+        parameters={
+            "older_than_days": ParameterMetadata(
+                type=ParameterType.INTEGER,
+                required=False,
+                description="Conversations whose newest event is older than this many days, 1 or more. Without it nothing is deleted.",
+            ),
+            "confirm": ParameterMetadata(
+                type=ParameterType.BOOLEAN,
+                required=False,
+                description="False only counts; true deletes for good.",
+            ),
+        },
+        return_value_schema=registered_job_return_schema(
+            ReturnValueSchema(
+                description="What was counted or deleted.",
+                type=ParameterType.OBJECT,
+                properties={
+                    "status": ParameterMetadata(type=ParameterType.STRING, description="keeps_everything (no days given), preview, done, goes_on (time used up or a source was being read; call again) or kept_by_archive."),
+                    "cutoff": ParameterMetadata(type=ParameterType.STRING, description="ISO 8601 UTC time; older conversations are meant."),
+                    "conversations": ParameterMetadata(type=ParameterType.INTEGER),
+                    "being_read": ParameterMetadata(type=ParameterType.INTEGER, description="Deleting only: conversations left because a source of theirs was being read; call again."),
+                    "events": ParameterMetadata(type=ParameterType.INTEGER),
+                    "texts": ParameterMetadata(type=ParameterType.INTEGER, description="Long texts deleted from the file store; always 0 in a preview."),
+                    "text_bytes": ParameterMetadata(type=ParameterType.INTEGER),
+                    "counted_all": ParameterMetadata(type=ParameterType.BOOLEAN, description="Preview only: false when the time ran out before the last conversation."),
+                    "archive": ParameterMetadata(type=ParameterType.STRING, description="With kept_by_archive: the archive folder."),
+                },
+            )
+        ),
+        requires_call_context=True,
+    )
+    @abstractmethod
+    def delete_old_conversations(self, older_than_days: int | None = None, confirm: bool = False, *, call_context: CallContext | None = None) -> dict[str, Any]:
+        """Count, or delete for good, the conversations nobody continued for ``older_than_days`` days.
+
+        Operator-only. Without ``older_than_days`` everything is kept. A solet that keeps a
+        history archive deletes nothing here, because that archive holds no conversations.
+        """
+
+
 __all__ = [
     "SessionLedgerCanonicalPointerRepairAPI",
     "SessionLedgerDeploymentAPI",
@@ -3338,6 +3402,7 @@ __all__ = [
     "SessionLedgerEventSourceDenormBackfillAPI",
     "SessionLedgerIngestAPI",
     "SessionLedgerInvertedBoundsRepairAPI",
+    "SessionLedgerOldConversationsAPI",
     "SessionLedgerPollingDriverAPI",
     "SessionLedgerReadAPI",
     "SessionLedgerSearchAPI",

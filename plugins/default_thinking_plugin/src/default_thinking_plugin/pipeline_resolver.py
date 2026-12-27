@@ -52,8 +52,7 @@ def _parse_db(value: str | float | int) -> float:
     """
     if isinstance(value, bool):
         raise ValueError(
-            f"level_db must be a number or '<n>dB' string; got "
-            f"bool {value!r}",
+            f"level_db must be a number or '<n>dB' string; got bool {value!r}",
         )
     if isinstance(value, str):
         stripped = value.strip()
@@ -65,8 +64,7 @@ def _parse_db(value: str | float | int) -> float:
             return float(stripped)
         except ValueError as exc:
             raise ValueError(
-                f"level_db value {value!r} is not a number or "
-                f"'<n>dB' string",
+                f"level_db value {value!r} is not a number or '<n>dB' string",
             ) from exc
     return float(value)
 
@@ -93,8 +91,12 @@ class _LookupContext:
     """
 
     __slots__ = (
-        "section", "parameter_group", "layer_config", "override",
-        "section_arcs", "current_window",
+        "section",
+        "parameter_group",
+        "layer_config",
+        "override",
+        "section_arcs",
+        "current_window",
     )
 
     def __init__(
@@ -119,13 +121,15 @@ _NamespaceLookup = Callable[[str, "_LookupContext"], tuple[bool, Any]]
 
 def _ns_segment_layer(key: str, ctx: _LookupContext) -> tuple[bool, Any]:
     return _dict_lookup(
-        ctx.override.properties if ctx.override else None, key,
+        ctx.override.properties if ctx.override else None,
+        key,
     )
 
 
 def _ns_layer_config(key: str, ctx: _LookupContext) -> tuple[bool, Any]:
     return _dict_lookup(
-        ctx.layer_config.properties if ctx.layer_config else None, key,
+        ctx.layer_config.properties if ctx.layer_config else None,
+        key,
     )
 
 
@@ -149,13 +153,11 @@ def _ns_computed(key: str, ctx: _LookupContext) -> tuple[bool, Any]:
 def _ns_event_schedule_entry(key: str, ctx: _LookupContext) -> tuple[bool, Any]:
     if not key:
         raise ValueError(
-            "event_schedule_entry source path is malformed "
-            "(field name is empty after the dot)",
+            "event_schedule_entry source path is malformed (field name is empty after the dot)",
         )
     if ctx.current_window is None:
         raise ValueError(
-            f"event_schedule_entry.{key} referenced outside of "
-            f"scheduled-window resolution scope",
+            f"event_schedule_entry.{key} referenced outside of scheduled-window resolution scope",
         )
     return _dict_lookup(ctx.current_window.overrides, key)
 
@@ -197,8 +199,7 @@ def _lookup_source(
     if "." not in source_path:
         if source_path == "event_schedule_entry":
             raise ValueError(
-                "event_schedule_entry source path is malformed "
-                "(no '.<field>' suffix)",
+                "event_schedule_entry source path is malformed (no '.<field>' suffix)",
             )
         return False, None
     namespace, key = source_path.split(".", 1)
@@ -206,8 +207,12 @@ def _lookup_source(
     if handler is None:
         return False, None
     ctx = _LookupContext(
-        section, parameter_group, layer_config, override,
-        section_arcs, current_window,
+        section,
+        parameter_group,
+        layer_config,
+        override,
+        section_arcs,
+        current_window,
     )
     return handler(key, ctx)
 
@@ -260,21 +265,24 @@ def _resolve_param(
     override_path = spec_value.get("override")
 
     found, value = _resolve_with_override(
-        primary, override_path,
-        section, parameter_group, layer_config, override, section_arcs,
+        primary,
+        override_path,
+        section,
+        parameter_group,
+        layer_config,
+        override,
+        section_arcs,
         schema,
         current_window=current_window,
     )
     if not found:
         raise ValueError(
-            f"Source path {primary!r} did not resolve "
-            f"for section {section.name!r} field {field_name!r}",
+            f"Source path {primary!r} did not resolve for section {section.name!r} field {field_name!r}",
         )
     if "map" in spec_value and isinstance(spec_value["map"], dict):
         if value not in spec_value["map"]:
             raise ValueError(
-                f"Map for source {primary!r} (section {section.name!r}) "
-                f"has no entry for value {value!r}",
+                f"Map for source {primary!r} (section {section.name!r}) has no entry for value {value!r}",
             )
         return spec_value["map"][value]
     return value
@@ -295,8 +303,13 @@ def _resolve_with_override(
     """Resolve primary source with optional per-section override."""
     if override_path is not None:
         ov_found, ov_value = _lookup_source(
-            override_path, section, parameter_group, layer_config,
-            override, section_arcs, current_window,
+            override_path,
+            section,
+            parameter_group,
+            layer_config,
+            override,
+            section_arcs,
+            current_window,
         )
         if ov_found:
             return True, ov_value
@@ -304,8 +317,13 @@ def _resolve_with_override(
         name = primary_path.split(".", 1)[1]
         return True, _compute_value(name, section, schema)
     return _lookup_source(
-        primary_path, section, parameter_group, layer_config,
-        override, section_arcs, current_window,
+        primary_path,
+        section,
+        parameter_group,
+        layer_config,
+        override,
+        section_arcs,
+        current_window,
     )
 
 
@@ -324,8 +342,14 @@ def _resolve_param_dict(
     out: dict[str, Any] = {}
     for key, spec_value in spec_params.items():
         out[key] = _resolve_param(
-            spec_value, section, parameter_group, layer_config,
-            override, section_arcs, schema, field_name=key,
+            spec_value,
+            section,
+            parameter_group,
+            layer_config,
+            override,
+            section_arcs,
+            schema,
+            field_name=key,
             current_window=current_window,
         )
     return out
@@ -370,9 +394,7 @@ def _evaluate_contains_layer_type(
     target = condition.get("contains_layer_type")
     if not isinstance(target, str) or not target:
         raise ValueError(
-            f"Predicate with property={prop!r} declares "
-            f"'contains_layer_type' but value is missing or not a "
-            f"non-empty string: {condition!r}",
+            f"Predicate with property={prop!r} declares 'contains_layer_type' but value is missing or not a non-empty string: {condition!r}",
         )
     entries = section.properties.get(prop, [])
     if not isinstance(entries, list):
@@ -384,13 +406,13 @@ def _evaluate_contains_layer_type(
 
 
 _PREDICATE_OPS: dict[str, Callable[[Any, Any], bool]] = {
-    "in":     lambda value, target: value in target,
+    "in": lambda value, target: value in target,
     "not_in": lambda value, target: value not in target,
-    "eq":     lambda value, target: value == target,
-    "gt":     lambda value, target: value is not None and value > target,
-    "lt":     lambda value, target: value is not None and value < target,
-    "gte":    lambda value, target: value is not None and value >= target,
-    "lte":    lambda value, target: value is not None and value <= target,
+    "eq": lambda value, target: value == target,
+    "gt": lambda value, target: value is not None and value > target,
+    "lt": lambda value, target: value is not None and value < target,
+    "gte": lambda value, target: value is not None and value >= target,
+    "lte": lambda value, target: value is not None and value <= target,
 }
 
 
@@ -449,7 +471,8 @@ def _compute_ir_dry_from_wet(
 
 
 _COMPUTED_VALUES: dict[
-    str, Callable[[Segment, dict[str, Any]], Any],
+    str,
+    Callable[[Segment, dict[str, Any]], Any],
 ] = {
     "envelope_breakpoints": _compute_envelope_breakpoints,
     "stereo_delay_from_width": _compute_stereo_delay_from_width,
@@ -489,7 +512,8 @@ def resolve_pipeline(
     new_sections: list[Segment] = []
     for section in spec.sections:
         promoted = _promote_arcs_to_properties(
-            section, section_arcs_by_name.get(section.name, {}),
+            section,
+            section_arcs_by_name.get(section.name, {}),
         )
         merged_overrides = _merge_overrides_by_layer(promoted.layer_overrides)
         section_arcs = section_arcs_by_name.get(section.name, {})
@@ -565,8 +589,7 @@ def _select_parameter_group(
     pg = pg_by_label.get(str(label))
     if pg is None:
         raise ValueError(
-            f"Section {section.name!r} references parameter_group "
-            f"{label!r} which is not defined in spec.parameter_groups",
+            f"Section {section.name!r} references parameter_group {label!r} which is not defined in spec.parameter_groups",
         )
     return pg
 
@@ -596,12 +619,20 @@ def _resolve_section_layers(
         layer_config = layer_config_by_type.get(layer_type)
         override = overrides_by_layer.get(layer_type)
         layer = _resolve_one_layer(
-            layer_type, layer_def, section,
-            parameter_group, layer_config, override,
-            section_arcs, schema,
+            layer_type,
+            layer_def,
+            section,
+            parameter_group,
+            layer_config,
+            override,
+            section_arcs,
+            schema,
         )
         _attach_modulation(
-            layer, section.name, modulation_assignments, schema,
+            layer,
+            section.name,
+            modulation_assignments,
+            schema,
         )
         out.append(layer)
     return out
@@ -629,14 +660,18 @@ def _resolve_scheduled_layers(
         if not _layer_active(layer_def, section, section_arcs):
             continue
         windows = _collect_scheduled_windows(
-            section, str(scheduling_key), str(layer_type),
+            section,
+            str(scheduling_key),
+            str(layer_type),
         )
         if not windows:
             continue
-        out.append(ResolvedScheduledLayer(
-            layer_type=str(layer_type),
-            windows=windows,
-        ))
+        out.append(
+            ResolvedScheduledLayer(
+                layer_type=str(layer_type),
+                windows=windows,
+            )
+        )
     return tuple(out)
 
 
@@ -661,15 +696,15 @@ def _collect_scheduled_windows(
             t_end = float(entry["t_end_s"])
         except (KeyError, TypeError, ValueError):
             continue
-        overrides = {
-            k: v for k, v in entry.items() if k not in base_keys
-        }
-        out.append(ScheduledWindow(
-            index=index,
-            t_start_s=t_start,
-            t_end_s=t_end,
-            overrides=overrides,
-        ))
+        overrides = {k: v for k, v in entry.items() if k not in base_keys}
+        out.append(
+            ScheduledWindow(
+                index=index,
+                t_start_s=t_start,
+                t_end_s=t_end,
+                overrides=overrides,
+            )
+        )
     return tuple(out)
 
 
@@ -710,12 +745,8 @@ def _layer_active(
 
 _CADENCE_CARRIER_LAYER_TYPE = "cadence_carrier"
 _PROSODIC_PHRASE_MODE = "prosodic_phrase"
-_GENERATE_CADENCE_PHRASES_PROCESS = (
-    "plugin::generative_composition_plugin::generate_cadence_phrases"
-)
-_RENDER_MIDI_FILE_PROCESS = (
-    "plugin::musical_synthesis_plugin::render_midi_file"
-)
+_GENERATE_CADENCE_PHRASES_PROCESS = "plugin::generative_composition_plugin::generate_cadence_phrases"
+_RENDER_MIDI_FILE_PROCESS = "plugin::musical_synthesis_plugin::render_midi_file"
 
 
 def _resolve_one_layer(
@@ -745,28 +776,38 @@ def _resolve_one_layer(
     the generative breath-phrase mode without duplicating the
     layer_types declaration.
     """
-    if (
-        layer_type == _CADENCE_CARRIER_LAYER_TYPE
-        and _phrase_pattern_type(layer_config, override) == _PROSODIC_PHRASE_MODE
-    ):
+    if layer_type == _CADENCE_CARRIER_LAYER_TYPE and _phrase_pattern_type(layer_config, override) == _PROSODIC_PHRASE_MODE:
         return _resolve_prosodic_cadence_layer(
-            layer_def, section, parameter_group, layer_config, override,
-            section_arcs, schema,
+            layer_def,
+            section,
+            parameter_group,
+            layer_config,
+            override,
+            section_arcs,
+            schema,
         )
 
     source_type = str(layer_def.get("source_type", "generate"))
     params = _resolve_param_dict(
         layer_def.get("params", {}),
-        section, parameter_group, layer_config, override,
-        section_arcs, schema,
+        section,
+        parameter_group,
+        layer_config,
+        override,
+        section_arcs,
+        schema,
     )
     post_processing: list[tuple[str, dict[str, Any]]] = []
     for step in layer_def.get("post_processing", []):
         try:
             step_params = _resolve_param_dict(
                 step.get("params", {}),
-                section, parameter_group, layer_config, override,
-                section_arcs, schema,
+                section,
+                parameter_group,
+                layer_config,
+                override,
+                section_arcs,
+                schema,
             )
         except ValueError:
             # Optional post-processing whose source the spec did not
@@ -812,15 +853,13 @@ def _resolve_prosodic_cadence_layer(
     """Build the SegmentLayer for cadence_carrier prosodic_phrase mode."""
     if layer_config is None:
         raise ValueError(
-            f"cadence_carrier prosodic_phrase mode requires a "
-            f"layer_configs entry for {_CADENCE_CARRIER_LAYER_TYPE!r}",
+            f"cadence_carrier prosodic_phrase mode requires a layer_configs entry for {_CADENCE_CARRIER_LAYER_TYPE!r}",
         )
     phrase_params = _phrase_generation_params(layer_config, override)
     duration_s = section.properties.get("duration_s")
     if duration_s is None:
         raise ValueError(
-            f"section {section.name!r} missing duration_s; required "
-            f"for cadence_carrier prosodic_phrase mode",
+            f"section {section.name!r} missing duration_s; required for cadence_carrier prosodic_phrase mode",
         )
     generation_args: dict[str, Any] = {
         "scale_root": phrase_params["scale_root"],
@@ -854,8 +893,12 @@ def _resolve_prosodic_cadence_layer(
         try:
             step_params = _resolve_param_dict(
                 step.get("params", {}),
-                section, parameter_group, layer_config, override,
-                section_arcs, schema,
+                section,
+                parameter_group,
+                layer_config,
+                override,
+                section_arcs,
+                schema,
             )
         except ValueError:
             continue
@@ -873,9 +916,13 @@ def _resolve_prosodic_cadence_layer(
 
 
 _PHRASE_REQUIRED_KEYS: tuple[str, ...] = (
-    "scale_root", "scale_type", "pitch_range",
-    "phrase_duration_range_s", "inter_phrase_rest_s",
-    "motif_cell", "velocity_contour",
+    "scale_root",
+    "scale_type",
+    "pitch_range",
+    "phrase_duration_range_s",
+    "inter_phrase_rest_s",
+    "motif_cell",
+    "velocity_contour",
 )
 
 
@@ -895,8 +942,7 @@ def _phrase_generation_params(
     missing = [k for k in _PHRASE_REQUIRED_KEYS if k not in base]
     if missing:
         raise ValueError(
-            f"cadence_carrier phrase_generation_params missing required "
-            f"keys: {missing!r}",
+            f"cadence_carrier phrase_generation_params missing required keys: {missing!r}",
         )
     return base
 
@@ -914,9 +960,7 @@ def _attach_modulation(
             continue
         if allowed and ma.layer_type not in allowed:
             raise ValueError(
-                f"Modulation assigned to layer {ma.layer_type!r} "
-                f"in section {section_name!r}, but schema "
-                f"modulation.applies_to does not list it",
+                f"Modulation assigned to layer {ma.layer_type!r} in section {section_name!r}, but schema modulation.applies_to does not list it",
             )
         layer.post_processing.append((ma.process, dict(ma.params)))
 
@@ -925,10 +969,12 @@ def _attach_modulation(
 
 
 _FFMPEG_VOLUME_PROCESS = "plugin::audio_processing_plugin::ffmpeg_volume"
-_DELAY_PROCESS_KEYS: frozenset[str] = frozenset({
-    "plugin::pedalboard_effects_plugin::apply_tempo_synced_delay",
-    "plugin::pedalboard_effects_plugin::apply_delay",
-})
+_DELAY_PROCESS_KEYS: frozenset[str] = frozenset(
+    {
+        "plugin::pedalboard_effects_plugin::apply_tempo_synced_delay",
+        "plugin::pedalboard_effects_plugin::apply_delay",
+    }
+)
 
 
 def _apply_audibility_caps(
@@ -991,28 +1037,19 @@ def _enforce_volume_cap(
         value = _parse_db(params["volume"])
     except ValueError as exc:
         raise FrameworkError(
-            message=(
-                f"layer {layer_type!r} ffmpeg_volume.volume "
-                f"{params['volume']!r}: {exc}"
-            ),
+            message=(f"layer {layer_type!r} ffmpeg_volume.volume {params['volume']!r}: {exc}"),
             error_code=ErrorCode.PARAMETER_ERROR,
         ) from exc
     lo = role_caps.get("level_db_min")
     hi = role_caps.get("level_db_max")
     if isinstance(lo, (int, float)) and value < float(lo):
         raise FrameworkError(
-            message=(
-                f"layer {layer_type!r} ffmpeg_volume.volume "
-                f"{value} dB is below the role floor {lo} dB"
-            ),
+            message=(f"layer {layer_type!r} ffmpeg_volume.volume {value} dB is below the role floor {lo} dB"),
             error_code=ErrorCode.PARAMETER_ERROR,
         )
     if isinstance(hi, (int, float)) and value > float(hi):
         raise FrameworkError(
-            message=(
-                f"layer {layer_type!r} ffmpeg_volume.volume "
-                f"{value} dB is above the role ceiling {hi} dB"
-            ),
+            message=(f"layer {layer_type!r} ffmpeg_volume.volume {value} dB is above the role ceiling {hi} dB"),
             error_code=ErrorCode.PARAMETER_ERROR,
         )
     out = dict(params)
@@ -1032,19 +1069,13 @@ def _enforce_delay_caps(
             value = float(params[arg])
         except (TypeError, ValueError) as exc:
             raise FrameworkError(
-                message=(
-                    f"layer {layer_type!r} delay.{arg} "
-                    f"{params[arg]!r} is not numeric"
-                ),
+                message=(f"layer {layer_type!r} delay.{arg} {params[arg]!r} is not numeric"),
                 error_code=ErrorCode.PARAMETER_ERROR,
             ) from exc
         cap = role_caps.get(cap_key)
         if isinstance(cap, (int, float)) and value > float(cap):
             raise FrameworkError(
-                message=(
-                    f"layer {layer_type!r} delay.{arg} {value} "
-                    f"exceeds the role cap {cap}"
-                ),
+                message=(f"layer {layer_type!r} delay.{arg} {value} exceeds the role cap {cap}"),
                 error_code=ErrorCode.PARAMETER_ERROR,
             )
 
@@ -1060,7 +1091,7 @@ def _process_short_name(process_key: str) -> str:
     last = process_key.rsplit("::", 1)[-1]
     for prefix in _SHORT_NAME_PREFIXES:
         if last.startswith(prefix):
-            return last[len(prefix):]
+            return last[len(prefix) :]
     return last
 
 
@@ -1087,9 +1118,7 @@ def render_segment_table(
     """
     arc_names = list(schema.get("arcs", {}).keys())
     layer_params = _collect_layer_param_columns(spec)
-    headers = ["section"] + arc_names + [
-        f"{layer_type}.{key}" for layer_type, key in layer_params
-    ]
+    headers = ["section"] + arc_names + [f"{layer_type}.{key}" for layer_type, key in layer_params]
     rows = [_render_table_row(section, arc_names, layer_params) for section in spec.sections]
     _ = schema  # schema columns are derived from spec; arg kept for symmetry
     return _render_markdown_table(headers, rows)
@@ -1273,7 +1302,7 @@ def _collect_params(
         if not isinstance(source, str):
             continue
         if source.startswith("layer_config."):
-            lc_key = source[len("layer_config."):]
+            lc_key = source[len("layer_config.") :]
             result.append((layer_type, process, str(arg_key), lc_key))
 
 
@@ -1323,7 +1352,7 @@ def _collect_pg_params(
             continue
         source = param_def.get("source", "")
         if isinstance(source, str) and source.startswith("parameter_group."):
-            pg_key = source[len("parameter_group."):]
+            pg_key = source[len("parameter_group.") :]
             result.append((layer_type, process, str(arg_key), pg_key))
 
 
@@ -1336,10 +1365,7 @@ def _check_array_item(
 ) -> str | None:
     """Validate one array element; return an error string or None."""
     if item_type and not _json_type_matches(item, item_type):
-        return (
-            f"{path}[{index}]: expected item type {item_type!r}, "
-            f"got {type(item).__name__} = {item!r}"
-        )
+        return f"{path}[{index}]: expected item type {item_type!r}, got {type(item).__name__} = {item!r}"
     if item_type == "object" and isinstance(item, dict):
         for req in required_props:
             if req not in item:
@@ -1362,10 +1388,7 @@ def check_json_schema_value(
     if not expected_type:
         return None
     if not _json_type_matches(value, expected_type):
-        return (
-            f"{path}: expected JSON type {expected_type!r}, "
-            f"got {type(value).__name__} = {value!r}"
-        )
+        return f"{path}: expected JSON type {expected_type!r}, got {type(value).__name__} = {value!r}"
     if expected_type == "array" and isinstance(value, list):
         items_schema = arg_schema.get("items")
         if isinstance(items_schema, dict):
@@ -1393,6 +1416,7 @@ def _json_type_matches(value: Any, expected: str) -> bool:
         return isinstance(value, bool)
     return True
 
+
 # ── Re-exports from sub-modules ─────────────────────────────────────
 # Public symbols moved to coherence-focused sub-modules; re-exported here
 # so external callers can keep `from .pipeline_resolver import ...` paths.
@@ -1401,4 +1425,3 @@ from .pipeline_validators import (  # noqa: E402,F401
     validate_pipeline_spec_dict_against_schema,
     validate_pipeline_spec_raw_and_loaded,
 )
-from .wbs_generation import ProcessIOMap, generate_wbs  # noqa: E402,F401

@@ -54,7 +54,7 @@ class RestartStatus(StrEnum):
     probe rejected the just-committed manifest BEFORE any spawn/cutover
     (GTE-06). The system is unchanged and the caller-side
     ``lifecycle_management_service`` reacts by rolling the on-disk
-    manifest bytes back (``_probe_failed_rollback_envelope``); the
+    manifest bytes back (``manifest_outcomes.probe_failed_rollback_envelope``); the
     rejection detail rides ``RestartResult.probe``.
     """
 

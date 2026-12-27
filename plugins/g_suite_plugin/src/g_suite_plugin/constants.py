@@ -109,6 +109,8 @@ CALENDAR_OAUTH_SCOPES: Final[tuple[str, ...]] = (
 # connect time. Full read/write per operator decision (2026-07-08). Docs +
 # Slides scopes are included now so Phase 2 needs no re-consent.
 OAUTH_SCOPES: Final[tuple[str, ...]] = (
+    # Google adds openid to a userinfo grant, and oauthlib refuses a grant that differs from the request.
+    "openid",
     GMAIL_MODIFY_SCOPE,
     "https://www.googleapis.com/auth/drive.apps.readonly",
     "https://www.googleapis.com/auth/contacts",
@@ -230,7 +232,7 @@ DRIVE_SHARE_ALLOWED_ROLES: Final[frozenset[str]] = frozenset({DRIVE_SHARE_ROLE_R
 
 # ---------------------------------------------------------------------------
 # Export mime types — Google-native docs export via Drive's export_media, not
-# get_media (see drive_actions.export_media_to_blob). One format->mime map per
+# get_media (see drive_actions.save_export). One format->mime map per
 # product; each map's keys are the only accepted `format` values for that verb.
 # ---------------------------------------------------------------------------
 MIME_CSV: Final[str] = "text/csv"
@@ -310,6 +312,7 @@ ERROR_RATE_LIMITED: Final[str] = "gsuite.rate_limited"
 ERROR_NOT_FOUND: Final[str] = "gsuite.not_found"
 ERROR_INVALID_PARAMS: Final[str] = "gsuite.invalid_params"
 ERROR_API_ERROR: Final[str] = "gsuite.api_error"
+ERROR_PATH_REFUSED: Final[str] = "gsuite.path_refused"
 # 403 insufficientPermissions / ACCESS_TOKEN_SCOPE_INSUFFICIENT: the connected
 # grant lacks a scope the call needs; the message names the scope and the
 # connect_account step instead of an opaque 403.

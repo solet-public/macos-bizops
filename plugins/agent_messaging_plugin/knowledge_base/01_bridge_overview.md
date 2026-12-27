@@ -68,7 +68,7 @@ The lowest layer hosts the durable schema and the live peer-messaging
 surface:
 
 - durable schema `core__agent_thread` (per-thread state) and
-  `core__agent_message` (append-only cursor-addressable messages),
+  `core__agent_message` (cursor-addressable messages),
 - `peer_send`/`peer_inbox` — live agent-to-agent talk between MCP
   sessions, documented in `03_inter_agent_messaging.md`,
 - `list_threads`/`read_thread_messages` — the unscoped GAP-5/D1
@@ -107,8 +107,7 @@ one filename, read the same way.
 The MCP client caches this subprocess and its tool descriptors for the
 life of the Codex session. If the solet restarts or a bridge source edit needs
 to be loaded, refresh the live session with `/mcp reconnect` when
-available, or restart through the configured Codex launcher. The local
-patched-Codex runbook covers stale `agc-*` bridge ids and update procedure.
+available, or restart through the configured Codex launcher.
 
 ## Where to go next
 
@@ -118,3 +117,9 @@ patched-Codex runbook covers stale `agc-*` bridge ids and update procedure.
 - HTTP route table behind every MCP tool → `05_http_reference.md`.
 - Per-process schemas, error tokens, recovery guidance →
   `processes/*.json`.
+# Clone root for skills
+
+`<name> clone-root` prints the owning solet's clone folder, using the CLI's
+installed location rather than the caller's working directory. It works without
+a running solet. If the installed location has no manifest ancestor, or the
+manifest is unreadable or malformed, it reports an error instead of a folder.

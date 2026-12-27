@@ -79,7 +79,7 @@ _INTERFACES_PUBLIC_SUFFIX = ".interfaces.public"
 # The one L1 failure class with a demonstrated FALSE-REJECT mode: the live
 # process's importlib.metadata scan can miss a dist-info installed after
 # boot (the 2026-07-06 "L1.1 boot-stale" specimen). The L1 CALL SITE
-# (``service._preflight_apply_manifest``) defers this class to the L2
+# (``ManifestApply._preflight_apply_manifest``) defers this class to the L2
 # probe (GTE-06 A2); this function itself stays context-free and fully
 # rejecting so the probe context still rejects a genuinely-missing entry
 # point.
@@ -128,36 +128,36 @@ def check_imports(
         for plugin_name in sorted(wanted):
             ep = entry_points_by_name.get(plugin_name)
             if ep is None:
-                failures.append(PreflightFailure(
-                    check="L1.1_import",
-                    plugin=plugin_name,
-                    message=(
-                        f"no installed entry point for {plugin_name!r} "
-                        f"in group {_ENTRY_POINT_GROUP!r}"
-                    ),
-                    error_class=ENTRY_POINT_MISSING_ERROR_CLASS,
-                ))
+                failures.append(
+                    PreflightFailure(
+                        check="L1.1_import",
+                        plugin=plugin_name,
+                        message=(f"no installed entry point for {plugin_name!r} in group {_ENTRY_POINT_GROUP!r}"),
+                        error_class=ENTRY_POINT_MISSING_ERROR_CLASS,
+                    )
+                )
                 continue
             try:
                 plugin_class = ep.load()
             except Exception as exc:  # noqa: BLE001 — surface ANY load failure
-                failures.append(PreflightFailure(
-                    check="L1.1_import",
-                    plugin=plugin_name,
-                    message=str(exc),
-                    error_class=type(exc).__name__,
-                ))
+                failures.append(
+                    PreflightFailure(
+                        check="L1.1_import",
+                        plugin=plugin_name,
+                        message=str(exc),
+                        error_class=type(exc).__name__,
+                    )
+                )
                 continue
             if not isinstance(plugin_class, type):
-                failures.append(PreflightFailure(
-                    check="L1.1_import",
-                    plugin=plugin_name,
-                    message=(
-                        f"entry point did not resolve to a class; got "
-                        f"{type(plugin_class).__name__}"
-                    ),
-                    error_class="EntryPointResolutionError",
-                ))
+                failures.append(
+                    PreflightFailure(
+                        check="L1.1_import",
+                        plugin=plugin_name,
+                        message=(f"entry point did not resolve to a class; got {type(plugin_class).__name__}"),
+                        error_class="EntryPointResolutionError",
+                    )
+                )
                 continue
             plugin_classes[plugin_name] = plugin_class
 
@@ -178,15 +178,18 @@ def _check_service_interface_modules() -> list[PreflightFailure]:
     try:
         services_pkg = importlib.import_module(_SERVICES_PACKAGE)
     except Exception as exc:  # noqa: BLE001
-        failures.append(PreflightFailure(
-            check="L1.1_import",
-            plugin=None,
-            message=f"could not import {_SERVICES_PACKAGE}: {exc}",
-            error_class=type(exc).__name__,
-        ))
+        failures.append(
+            PreflightFailure(
+                check="L1.1_import",
+                plugin=None,
+                message=f"could not import {_SERVICES_PACKAGE}: {exc}",
+                error_class=type(exc).__name__,
+            )
+        )
         return failures
     for _, mod_name, ispkg in pkgutil.iter_modules(
-        services_pkg.__path__, prefix=f"{_SERVICES_PACKAGE}.",
+        services_pkg.__path__,
+        prefix=f"{_SERVICES_PACKAGE}.",
     ):
         if not ispkg:
             continue
@@ -197,12 +200,14 @@ def _check_service_interface_modules() -> list[PreflightFailure]:
             # No interfaces/public.py for this service; legitimate.
             continue
         except Exception as exc:  # noqa: BLE001 — surface any other failure
-            failures.append(PreflightFailure(
-                check="L1.1_import",
-                plugin=None,
-                message=f"{public_name}: {exc}",
-                error_class=type(exc).__name__,
-            ))
+            failures.append(
+                PreflightFailure(
+                    check="L1.1_import",
+                    plugin=None,
+                    message=f"{public_name}: {exc}",
+                    error_class=type(exc).__name__,
+                )
+            )
     return failures
 
 
@@ -225,36 +230,44 @@ def check_instantiation_and_decorators(
         try:
             instance = plugin_class()
         except Exception as exc:  # noqa: BLE001
-            failures.append(PreflightFailure(
-                check="L1.2_instantiate",
-                plugin=plugin_name,
-                message=f"plugin __init__ raised: {exc}",
-                error_class=type(exc).__name__,
-            ))
+            failures.append(
+                PreflightFailure(
+                    check="L1.2_instantiate",
+                    plugin=plugin_name,
+                    message=f"plugin __init__ raised: {exc}",
+                    error_class=type(exc).__name__,
+                )
+            )
             continue
 
         try:
             actions = instance.get_available_actions()
         except Exception as exc:  # noqa: BLE001
-            failures.append(PreflightFailure(
-                check="L1.2_decorator_scan",
-                plugin=plugin_name,
-                message=f"get_available_actions raised: {exc}",
-                error_class=type(exc).__name__,
-            ))
+            failures.append(
+                PreflightFailure(
+                    check="L1.2_decorator_scan",
+                    plugin=plugin_name,
+                    message=f"get_available_actions raised: {exc}",
+                    error_class=type(exc).__name__,
+                )
+            )
             continue
 
         try:
             validator.validate_edge_process_provider(
-                plugin_name, instance, actions,
+                plugin_name,
+                instance,
+                actions,
             )
         except Exception as exc:  # noqa: BLE001
-            failures.append(PreflightFailure(
-                check="L1.2_registration_validator",
-                plugin=plugin_name,
-                message=str(exc),
-                error_class=type(exc).__name__,
-            ))
+            failures.append(
+                PreflightFailure(
+                    check="L1.2_registration_validator",
+                    plugin=plugin_name,
+                    message=str(exc),
+                    error_class=type(exc).__name__,
+                )
+            )
             continue
 
         plugin_instances[plugin_name] = instance
@@ -284,22 +297,26 @@ def check_kb_overlay_and_collisions(
     try:
         overlay.apply(registry)
     except Exception as exc:  # noqa: BLE001
-        failures.append(PreflightFailure(
-            check="L1.2_kb_overlay",
-            plugin=None,
-            message=str(exc),
-            error_class=type(exc).__name__,
-        ))
+        failures.append(
+            PreflightFailure(
+                check="L1.2_kb_overlay",
+                plugin=None,
+                message=str(exc),
+                error_class=type(exc).__name__,
+            )
+        )
 
     try:
         PluginRegistrationValidator().validate_all_embedding_descriptions(registry)
     except Exception as exc:  # noqa: BLE001
-        failures.append(PreflightFailure(
-            check="L1.3_merge_validation",
-            plugin=None,
-            message=str(exc),
-            error_class=type(exc).__name__,
-        ))
+        failures.append(
+            PreflightFailure(
+                check="L1.3_merge_validation",
+                plugin=None,
+                message=str(exc),
+                error_class=type(exc).__name__,
+            )
+        )
 
     return failures
 
@@ -358,7 +375,8 @@ def _merge_service_interface_processes(
     except Exception:  # noqa: BLE001
         return
     for _, mod_name, ispkg in pkgutil.iter_modules(
-        services_pkg.__path__, prefix=f"{_SERVICES_PACKAGE}.",
+        services_pkg.__path__,
+        prefix=f"{_SERVICES_PACKAGE}.",
     ):
         if not ispkg:
             continue
@@ -377,7 +395,8 @@ def _merge_service_interface_processes(
 
 
 def _emit_service_interface_entries(
-    cls: type, processes: dict[str, dict[str, Any]],
+    cls: type,
+    processes: dict[str, dict[str, Any]],
 ) -> None:
     for _name, member in inspect.getmembers(cls):
         metadata = getattr(member, "_service_interface_metadata", None)
@@ -392,22 +411,17 @@ def _emit_service_interface_entries(
             "function_name": metadata.name,
             "name": metadata.name,
             "is_discoverable": metadata.is_discoverable,
-            "processor_policy_category": (
-                metadata.processor_policy_category.value
-                if metadata.processor_policy_category is not None
-                else None
-            ),
-            "result_processor_customizations": (
-                metadata.result_processor_customizations
-            ),
-            "error_processor_customizations": (
-                metadata.error_processor_customizations
-            ),
+            "processor_policy_category": (metadata.processor_policy_category.value if metadata.processor_policy_category is not None else None),
+            "result_processor_customizations": (metadata.result_processor_customizations),
+            "error_processor_customizations": (metadata.error_processor_customizations),
         }
 
 
 def _entry_from_action(
-    *, provider_type: str, provider: str, action: ActionMetadata,
+    *,
+    provider_type: str,
+    provider: str,
+    action: ActionMetadata,
 ) -> dict[str, Any]:
     policy = getattr(action, "processor_policy_category", None)
     return {
@@ -418,10 +432,14 @@ def _entry_from_action(
         "is_discoverable": getattr(action, "is_discoverable", True),
         "processor_policy_category": policy.value if policy is not None else None,
         "result_processor_customizations": getattr(
-            action, "result_processor_customizations", None,
+            action,
+            "result_processor_customizations",
+            None,
         ),
         "error_processor_customizations": getattr(
-            action, "error_processor_customizations", None,
+            action,
+            "error_processor_customizations",
+            None,
         ),
     }
 
@@ -463,12 +481,7 @@ def _extract_plugin_names(new_manifest: Mapping[str, Any]) -> tuple[str, ...]:
 
 def format_failure_reasons(result: PreflightResult) -> list[str]:
     """Render a flat ``rejection_reasons`` list for the apply_manifest envelope."""
-    return [
-        f"{failure.check}: "
-        f"{failure.plugin or 'platform'}: "
-        f"{failure.error_class}: {failure.message}"
-        for failure in result.failures
-    ]
+    return [f"{failure.check}: {failure.plugin or 'platform'}: {failure.error_class}: {failure.message}" for failure in result.failures]
 
 
 __all__ = [

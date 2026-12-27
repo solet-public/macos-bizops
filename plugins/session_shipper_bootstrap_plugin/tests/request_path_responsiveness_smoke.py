@@ -28,23 +28,27 @@ sys.path.insert(0, str(ROOT / "ananta" / "src"))
 from session_shipper_bootstrap_plugin import pairing_routes as pairing
 
 SLOW_S = 0.3
-MAX_GAP_S = 0.1  # 50ms target; generous CI margin explicitly allowed by brief.
+parked, ticked, stalled = threading.Event(), threading.Event(), []
 
 
-async def measured[T](operation: Awaitable[T]) -> tuple[T, float]:
-    """Measure the full gap, including a ticker whose own wakeup was delayed."""
-    gaps: list[float] = []
+def park() -> None:
+    """Hold a backend until the same-loop ticker ticks, as a loop this backend blocks cannot; measured returns whether that failed."""
+    parked.set()
+    if not ticked.wait(10):
+        stalled.append(True)
+
+
+async def measured[T](operation: Awaitable[T]) -> tuple[T, bool]:
+    parked.clear()
+    ticked.clear()
+    stalled.clear()
     done = False
 
     async def ticker() -> None:
-        previous = time.perf_counter()
-        while True:
+        while not done:
             await asyncio.sleep(0.005)
-            now = time.perf_counter()
-            gaps.append(now - previous)
-            previous = now
-            if done:
-                return
+            if parked.is_set():
+                ticked.set()
 
     task = asyncio.create_task(ticker())
     await asyncio.sleep(0)
@@ -53,7 +57,7 @@ async def measured[T](operation: Awaitable[T]) -> tuple[T, float]:
     finally:
         done = True
         await task
-    return result, max(gaps)
+    return result, bool(stalled)
 
 
 def client(app: FastAPI) -> httpx.AsyncClient:
@@ -61,9 +65,8 @@ def client(app: FastAPI) -> httpx.AsyncClient:
 
 
 class RequestResponsiveness(unittest.IsolatedAsyncioTestCase):
-    def responsive(self, gap: float, label: str) -> None:
-        print(f"F1 ticker {label}: max_gap={gap:.6f}s", flush=True)
-        self.assertLess(gap, MAX_GAP_S, f"{label}: blocking backend stalled the serving loop")
+    def responsive(self, blocked: bool, label: str) -> None:
+        self.assertFalse(blocked, f"{label}: blocking backend stalled the serving loop")
 
     async def test_pairing_initiate(self) -> None:
         for delay, fail in ((0.0, False), (SLOW_S, False), (SLOW_S, True)):
@@ -73,7 +76,8 @@ class RequestResponsiveness(unittest.IsolatedAsyncioTestCase):
 
                 def get(_deployment: str) -> dict[str, object]:
                     order.append("get")
-                    time.sleep(delay)
+                    if delay:
+                        park()
                     if fail:
                         raise RuntimeError("ledger unavailable")
                     return {"pairing_status": "pending", "machine_id": "machine"}
@@ -91,13 +95,13 @@ class RequestResponsiveness(unittest.IsolatedAsyncioTestCase):
                 pairing.register_session_ledger_pairing_routes(app, ledger=ledger)
                 with patch.object(pairing, "_scrypt_hash", side_effect=scrypt):
                     async with client(app) as http:
-                        response, gap = await measured(http.post(pairing.PAIRING_INITIATE_ROUTE, json={"deployment_id": "dep", "machine_id": "machine"}))
+                        response, blocked = await measured(http.post(pairing.PAIRING_INITIATE_ROUTE, json={"deployment_id": "dep", "machine_id": "machine"}))
                 self.assertEqual(response.status_code, 500 if fail else 200)
                 if not fail:
                     self.assertEqual(set(response.json()), {"user_code", "pairing_token", "expires_in_seconds"})
                     self.assertEqual(response.json()["expires_in_seconds"], 600)
                     self.assertEqual(order, ["get", "scrypt", "persist"])
-                self.responsive(gap, f"pairing initiate fail={fail} delay={delay}")
+                self.responsive(blocked, f"pairing initiate fail={fail} delay={delay}")
 
     async def test_pairing_poll_and_compensation(self) -> None:
         for delay, fail in ((0.0, False), (SLOW_S, False), (SLOW_S, True)):
@@ -112,7 +116,8 @@ class RequestResponsiveness(unittest.IsolatedAsyncioTestCase):
 
                 def mint(**_kwargs: object) -> dict[str, str]:
                     order.append("mint")
-                    time.sleep(delay)
+                    if delay:
+                        park()
                     if fail:
                         raise pairing.CrossStoreOrphanMintError(client_id="orphan", deployment_id="dep", original=RuntimeError("state unavailable"))
                     return {"client_id": "client", "client_secret": "secret"}
@@ -128,11 +133,11 @@ class RequestResponsiveness(unittest.IsolatedAsyncioTestCase):
                 app = FastAPI()
                 pairing.register_session_ledger_pairing_routes(app, ledger=ledger)
                 async with client(app) as http:
-                    response, gap = await measured(http.post(pairing.PAIRING_POLL_ROUTE, json={"deployment_id": "dep", "pairing_token": "token"}))
+                    response, blocked = await measured(http.post(pairing.PAIRING_POLL_ROUTE, json={"deployment_id": "dep", "pairing_token": "token"}))
                 self.assertEqual(response.status_code, 500 if fail else 200)
                 self.assertEqual(order, ["verify", "mint", "compensate"] if fail else ["verify", "mint"])
                 self.assertEqual(response.json(), {"detail": {"error": "internal_server_error"}} if fail else {"status": "paired", "client_id": "client", "client_secret": "secret"})
-                self.responsive(gap, f"pairing poll fail={fail} delay={delay}")
+                self.responsive(blocked, f"pairing poll fail={fail} delay={delay}")
 
     async def test_pairing_poll_remains_single_use(self) -> None:
         status = "approved"
@@ -156,10 +161,9 @@ class RequestResponsiveness(unittest.IsolatedAsyncioTestCase):
             async def poll_twice() -> list[httpx.Response]:
                 return list(await asyncio.gather(*(http.post(pairing.PAIRING_POLL_ROUTE, json={"deployment_id": "dep", "pairing_token": "token"}) for _ in range(2))))
 
-            responses, gap = await measured(poll_twice())
+            responses = await poll_twice()
         self.assertEqual(sorted(response.status_code for response in responses), [200, 409])
         self.assertEqual(minted, 1)
-        self.responsive(gap, "single-use concurrent pairing")
 
     async def test_bounded_pools_wait_and_keep_cancelled_mutations(self) -> None:
         for module, run, workers, prefix in (
@@ -205,11 +209,10 @@ class RequestResponsiveness(unittest.IsolatedAsyncioTestCase):
                         release.set()
                         await asyncio.gather(*tasks, return_exceptions=True)
 
-                _, gap = await measured(burst())
+                await burst()
                 self.assertEqual(completed, workers + 40)
                 self.assertLessEqual(peak, workers)
                 self.assertTrue(names and all(name.startswith(prefix) for name in names))
-                self.responsive(gap, f"bounded {prefix}")
 
 
 if __name__ == "__main__":

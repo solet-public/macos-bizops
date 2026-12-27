@@ -12,6 +12,7 @@ from dataclasses import dataclass, field, replace
 from .models import INSTALL_TIMEOUT_SECONDS, AdapterError, AdapterRuntime
 
 _HOMEBREW_GUARD_ENV = {
+    "HOMEBREW_NO_ENV_HINTS": "1",
     "HOMEBREW_NO_AUTO_UPDATE": "1",
     "HOMEBREW_NO_COLOR": "1",
     "HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK": "1",
@@ -27,6 +28,7 @@ _KNOWN_PLAN_INFORMATION = frozenset(
     {
         "Warning: `$HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK` is set: not checking for outdated",
         "dependents or dependents with broken linkage!",
+        "dependents or dependents with broken linkage.",
     }
 )
 _KNOWN_PLAN_INFORMATION_PATTERNS = (
@@ -70,6 +72,8 @@ class HomebrewInstallError(CommandExecutionError):
         *,
         outcome: CommandOutcome,
         unrecognized_line: str | None = None,
+        plan_refused: bool = False,
+        pgvector_upgrade: bool = False,
     ) -> None:
         if unrecognized_line is not None:
             excerpt = unrecognized_line[:160]
@@ -78,6 +82,8 @@ class HomebrewInstallError(CommandExecutionError):
             message = f"{message}; unrecognized dry-run line {excerpt!r}"
         super().__init__(message, outcome=outcome)
         self.unrecognized_line = unrecognized_line
+        self.plan_refused = plan_refused
+        self.pgvector_upgrade = pgvector_upgrade
 
 
 class _UnrecognizedPlanLineError(ValueError):
@@ -241,10 +247,13 @@ def _plan_block_header(line: str, *, kind: str) -> tuple[list[str], int, str | N
     return [], int(dependency_header["count"]), dependency_header["parent"]
 
 
-def _known_plan_information(line: str) -> bool:
-    """Allow blanks and informational lines observed in reviewed dry-run receipts."""
-
-    return not line or line in _KNOWN_PLAN_INFORMATION or any(pattern.fullmatch(line) is not None for pattern in _KNOWN_PLAN_INFORMATION_PATTERNS)
+def _plan_actions(output: str) -> str:
+    actions: list[str] = []
+    for raw in output.split("\n"):
+        line = raw.strip().removeprefix("==> ").strip()
+        if _has_plan_control_characters(raw) or (line and line not in _KNOWN_PLAN_INFORMATION and not any(pattern.fullmatch(line) for pattern in _KNOWN_PLAN_INFORMATION_PATTERNS)):
+            actions.append(raw)
+    return "\n".join(actions)
 
 
 def _homebrew_install_items(lines: list[str], *, kind: str, package: str, reviewed_dependencies: frozenset[str]) -> _PlanAccumulator | None:
@@ -257,8 +266,6 @@ def _homebrew_install_items(lines: list[str], *, kind: str, package: str, review
             continue
         if line.startswith("Would upgrade"):
             state.begin_upgrade(line, package=package, reviewed=reviewed_dependencies)
-            continue
-        if _known_plan_information(line):
             continue
         state.add_item(line, package=package, reviewed=reviewed_dependencies)
     if any(len(items) != declared_count for items, declared_count in state.block_counts):
@@ -291,8 +298,9 @@ def _inspect_homebrew_plan(output: str, *, kind: str, package: str, reviewed_dep
     if unsafe_line is not None:
         return _PlanInspection(False, unsafe_line)
     try:
+        actions = _plan_actions(output)
         parsed = _homebrew_install_items(
-            _normalized_plan_lines(output),
+            _normalized_plan_lines(actions) if actions else [],
             kind=kind,
             package=package,
             reviewed_dependencies=reviewed_dependencies if kind == "formula" else frozenset(),
@@ -330,6 +338,8 @@ def _unsafe_plan_line(output: str) -> str | None:
     for raw_line in output.split("\n"):
         line = raw_line.strip()
         normalized = line.removeprefix("==> ")
+        if re.match(r"(?:cleanup\b|cleaning up\b|running `?brew cleanup\b)", normalized, re.IGNORECASE):
+            return line
         if _UPGRADE_DEPENDENCY_HEADER.fullmatch(normalized) is not None:
             continue
         if re.search(r"\bwould\b", normalized, flags=re.IGNORECASE) and not normalized.startswith("Would install "):
@@ -365,6 +375,31 @@ def _dry_run_is_verified_noop(outcome: CommandOutcome, *, installed: bool) -> bo
     return outcome.returncode == 0 and outcome.output_complete and outcome.stdout == "" and outcome.stderr == "" and installed
 
 
+def _pgvector_upgrade_only(outcome: CommandOutcome) -> bool:
+    """Recognize the two captured upgrade receipts solely for owner guidance."""
+
+    if outcome.returncode != 0 or not outcome.output_complete:
+        return False
+    stdout = _plan_actions(outcome.stdout)
+    stderr = _plan_actions(outcome.stderr)
+    if not stdout:
+        return (
+            re.fullmatch(
+                r"Error: pgvector [0-9.]+(?:_[0-9]+)? is already installed\nTo upgrade to [0-9.]+(?:_[0-9]+)?, run:\n  brew upgrade pgvector\n?",
+                stderr,
+            )
+            is not None
+        )
+    return (
+        not stderr
+        and re.fullmatch(
+            r"(?:==> )?Would upgrade 1 formula:\npgvector +[0-9.]+(?:_[0-9]+)? +-> +[0-9.]+(?:_[0-9]+)?(?: \([0-9.]+[KMGT]?B\))?\n?",
+            stdout,
+        )
+        is not None
+    )
+
+
 def _inspect_dry_run(
     outcome: CommandOutcome,
     output: str,
@@ -377,7 +412,13 @@ def _inspect_dry_run(
 
     if outcome.returncode != 0 or not outcome.output_complete:
         return _PlanInspection(False)
-    return _inspect_homebrew_plan(output, kind=kind, package=package, reviewed_dependencies=reviewed_dependencies)
+    if _has_plan_control_characters(outcome.stderr):
+        return _PlanInspection(False, _unsafe_plan_line(outcome.stderr))
+    for line in _normalized_plan_lines(_plan_actions(outcome.stderr)):
+        if re.search(r"\bwould\b|^(?:cleanup|cleaning up|running `?brew cleanup|removing|uninstalling|upgrading|installing|unlinking|linking)\b", line, re.IGNORECASE):
+            return _PlanInspection(False, line)
+    inspection = _inspect_homebrew_plan(output, kind=kind, package=package, reviewed_dependencies=reviewed_dependencies)
+    return replace(inspection, advisory_lines=inspection.advisory_lines + tuple(outcome.stderr.splitlines()))
 
 
 def _formula_dependency_closure(
@@ -438,7 +479,7 @@ def run_homebrew_install_required(
         environment=environment,
     )
     _require_homebrew_command_outcome(dry_run_outcome, label=label, phase="dry-run")
-    plan_output = f"{dry_run_outcome.stdout}\n{dry_run_outcome.stderr}"
+    plan_output = dry_run_outcome.stdout
     # A leaf-only plan authorizes only the requested package. Dependency blocks
     # require fresh recursive metadata, never a hand-maintained transitive pin.
     reviewed_dependencies = frozenset[str]()
@@ -464,7 +505,9 @@ def run_homebrew_install_required(
         raise HomebrewInstallError(
             f"{label} dry-run proposed an unapproved package mutation",
             outcome=dry_run_outcome,
+            plan_refused=True,
             unrecognized_line=inspection.unrecognized_line,
+            pgvector_upgrade=kind == "formula" and package == "pgvector" and _pgvector_upgrade_only(dry_run_outcome),
         )
     outcome = _run_homebrew_command(
         runtime,

@@ -153,6 +153,7 @@ def test_first_registration_fires_spawning_to_live_and_backfills() -> None:
             agent_instance_id="agi-hook-1",
             session_origin="spawned",
             host="headless",
+            agent_runtime="claude_code",
         ),
     )
     client = _client(manager, registry, state)
@@ -185,6 +186,7 @@ def test_reconnect_does_not_refire_edge_or_clobber_later_state() -> None:
         ManagedSessionSpec(
             agent_instance_id="agi-hook-2",
             host="headless",
+            agent_runtime="claude_code",
         ),
     )
     client = _client(manager, registry, state)

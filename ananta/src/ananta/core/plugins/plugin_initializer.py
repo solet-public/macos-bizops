@@ -50,13 +50,16 @@ class PluginInitializer:
     ) -> None:
         self._plugins = plugins
         self._validation_registry = validation_registry
+        self._initialization_failures: dict[str, tuple[PluginBase, str]] = {}
 
     # ------------------------------------------------------------------
     # Instance construction
     # ------------------------------------------------------------------
 
     def create_plugin_instance(
-        self, plugin_class: type[PluginBase], plugin_name: str,
+        self,
+        plugin_class: type[PluginBase],
+        plugin_name: str,
     ) -> PluginBase:
         """Initialize a plugin instance - bootstrap compatible."""
         try:
@@ -101,26 +104,18 @@ class PluginInitializer:
                 else:
                     readiness_results[plugin_name] = False
                     error_msg = plugin.readiness_error or "Unknown readiness failure"
-                    logger.error(
-                        f"❌ READINESS_PLUGIN_FAILED: {plugin_name} failed readiness - {error_msg}"
-                    )
+                    logger.error(f"❌ READINESS_PLUGIN_FAILED: {plugin_name} failed readiness - {error_msg}")
 
             except Exception as e:
                 readiness_results[plugin_name] = False
-                logger.error(
-                    f"💥 READINESS_PLUGIN_EXCEPTION: {plugin_name} threw exception during readiness preparation: {e}"
-                )
+                logger.error(f"💥 READINESS_PLUGIN_EXCEPTION: {plugin_name} threw exception during readiness preparation: {e}")
                 import traceback
 
-                logger.error(
-                    f"💥 READINESS_PLUGIN_TRACEBACK: {plugin_name} traceback: {traceback.format_exc()}"
-                )
+                logger.error(f"💥 READINESS_PLUGIN_TRACEBACK: {plugin_name} traceback: {traceback.format_exc()}")
 
         ready_count = sum(readiness_results.values())
         total_count = len(readiness_results)
-        logger.debug(
-            f"🏁 READINESS_COMPLETE: Plugin readiness preparation completed: {ready_count}/{total_count} plugins ready"
-        )
+        logger.debug(f"🏁 READINESS_COMPLETE: Plugin readiness preparation completed: {ready_count}/{total_count} plugins ready")
 
         return readiness_results
 
@@ -140,8 +135,11 @@ class PluginInitializer:
                 # Non-lifecycle plugins: mark as ready immediately
                 readiness_results[plugin_name] = "no_preparation_needed"
 
-                # Mark plugin as ready after successful preparation
-                plugin.set_ready()
+                failure = self._initialization_failures.get(plugin_name)
+                if failure is not None and failure[0] is plugin:
+                    plugin.set_ready(warning=failure[1])
+                else:
+                    plugin.set_ready()
 
             except Exception as e:
                 logger.error(f"Failed to prepare plugin {plugin_name}: {e}")
@@ -151,7 +149,8 @@ class PluginInitializer:
         return readiness_results
 
     def initialize_all_plugins(
-        self, config_manager: ConfigManagerProtocol | None = None,
+        self,
+        config_manager: ConfigManagerProtocol | None = None,
     ) -> dict[str, bool]:
         """
         Initialize all loaded plugins after services are ready.
@@ -168,10 +167,7 @@ class PluginInitializer:
 
         # Fail-fast: Verify config_manager implements the required protocol
         if not hasattr(config_manager, "get_plugin_config"):
-            error_msg = (
-                f"config_manager must implement ConfigManagerProtocol with get_plugin_config method. "
-                f"Got type: {type(config_manager).__name__}"
-            )
+            error_msg = f"config_manager must implement ConfigManagerProtocol with get_plugin_config method. Got type: {type(config_manager).__name__}"
             raise FrameworkError(
                 message=error_msg,
                 error_code=ErrorCode.CONFIGURATION_ERROR,
@@ -182,18 +178,18 @@ class PluginInitializer:
         results: dict[str, bool] = {}
 
         for plugin_name, plugin_instance in self._plugins.items():
+            self._initialization_failures.pop(plugin_name, None)
             # Per the 2026-05-30 plugin-config-defaults unification, yaml's
             # ``config:`` block is the authoritative source of declared
             # defaults; load them per plugin and pass as the lowest merge
             # layer of get_plugin_config.
             yaml_defaults = _load_yaml_defaults_for_instance(plugin_instance)
             plugin_config = config_manager.get_plugin_config(
-                plugin_name, default_config=yaml_defaults,
+                plugin_name,
+                default_config=yaml_defaults,
             )
             if plugin_config.get("enabled") is False:
-                logger.info(
-                    f"Skipping initialization of plugin '{plugin_name}': enabled=false in config"
-                )
+                logger.info(f"Skipping initialization of plugin '{plugin_name}': enabled=false in config")
                 results[plugin_name] = False
                 continue
 
@@ -210,7 +206,10 @@ class PluginInitializer:
                 # but the unconditional call is the correctness fix.
                 plugin_instance.initialize(plugin_config)
                 results[plugin_name] = True
-            except Exception:
+            except Exception as exc:
+                logger.exception("Failed to initialize plugin %s", plugin_name)
+                warning = f"initialize failed: {type(exc).__name__}: {exc}"
+                self._initialization_failures[plugin_name] = (plugin_instance, warning)
                 results[plugin_name] = False
 
         return results
@@ -221,15 +220,10 @@ class PluginInitializer:
 
     def get_plugin_readiness_status(self) -> dict[str, PluginReadiness]:
         """Get readiness status for all plugins."""
-        return {
-            plugin_name: PluginReadiness.READY if plugin.is_ready() else PluginReadiness.ERROR
-            for plugin_name, plugin in self._plugins.items()
-        }
+        return {plugin_name: PluginReadiness.READY if plugin.is_ready() else PluginReadiness.ERROR for plugin_name, plugin in self._plugins.items()}
 
     def get_unready_plugins(self) -> list[str]:
-        return [
-            plugin_name for plugin_name, plugin in self._plugins.items() if not plugin.is_ready()
-        ]
+        return [plugin_name for plugin_name, plugin in self._plugins.items() if not plugin.is_ready()]
 
     def are_all_plugins_ready(self) -> bool:
         """Check if all plugins are ready for action processing."""

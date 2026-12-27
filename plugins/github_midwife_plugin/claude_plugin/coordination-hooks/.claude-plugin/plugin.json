@@ -1,5 +1,5 @@
 {
   "name": "coordination-hooks",
-  "version": "0.10.6",
+  "version": "0.10.12",
   "description": "Fleet coordination hooks: knowledge-base-first reminder and live session context with principles and peer inbox; idle-wake; context gauge reporting; memory-passthrough capture and utilities; spawn-injected worker tool allowlist and session mapping; rotation-due and session-cron observation; owner-qualified coordination receipts; and working-tree recovery saves."
 }

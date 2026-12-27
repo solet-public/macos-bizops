@@ -251,10 +251,10 @@ def main() -> int:
         os.environ["SOLET_RELEASE_ID"] = "rel-smoke"
         try:
             plugin = MacosSelfDeploymentPlugin()
-            plugin._release_manager = _Manager(releases)  # noqa: SLF001
-            plugin._router_client = _Router()  # noqa: SLF001
-            plugin._self_instance_id = "instance-smoke"  # noqa: SLF001
-            plugin._self_color = "blue"  # noqa: SLF001
+            plugin.releases.release_manager = _Manager(releases)  # noqa: SLF001
+            plugin.self_runtime.router_client = _Router()  # noqa: SLF001
+            plugin.self_runtime.instance_id = "instance-smoke"  # noqa: SLF001
+            plugin.self_runtime.color = "blue"  # noqa: SLF001
             result = plugin.attest_runtime_code(
                 reconciliation_id="rec-smoke",
                 verification_modules=("example.loaded", "example.unimported"),
@@ -290,7 +290,7 @@ def main() -> int:
                     ),
                 ]
             )
-            plugin._router_client = type("_WrongRouter", (), {"status": lambda self: {"active_instance_id": "other", "active_color": "green"}})()  # noqa: E501, SLF001
+            plugin.self_runtime.router_client = type("_WrongRouter", (), {"status": lambda self: {"active_instance_id": "other", "active_color": "green"}})()  # noqa: E501, SLF001
             checks.append((plugin.attest_runtime_code(reconciliation_id="", verification_modules=())["served_by_self"] is False, "non-self route is exposed"))
         finally:
             sys.modules.pop("example.loaded", None)

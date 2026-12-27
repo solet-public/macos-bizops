@@ -17,11 +17,18 @@ consumer_profile: both
 #   - "refresh a plugin's knowledge base process registry after editing
 #     process json" -> developer_operations + ananta_platform process-registry
 #     reference articles own the how-to (ranks 1-3); the card ranks 4.
+#   - "a session is full, hand its work over to a new session" (2026-12-25) ->
+#     rotate_own_context_by_delegated_drive.md owns it (rank 1); this article
+#     ranks 3.
+#   - "record where a full session stands and start its replacement"
+#     (2026-12-25) -> rotate_own_context_by_delegated_drive.md owns it
+#     (rank 1); this article ranks 8.
+#   - "check how close a session is to its context window ceiling" (2026-12-25)
+#     -> 05_seed_update_runbook.md ranks 1; this article ranks 2.
 target_queries:
-  - "joseki card rotate a worker session clear and drive"
-  - "seat self-rotation delegated helper drives the seat terminal"
   - "hydrate or drain the local memory passthrough projection"
-  - "check how close a session is to its context window ceiling"
+  - "context gauge check of a session"
+  - "refresh a plugin's processes plural never singular"
 
 # forbidden_min_rank is 2, not the platform-conventional 4, for the same reason
 # as 06_fleet_launcher_session_configuration.retrieval_test.yaml: the delegated
@@ -42,4 +49,4 @@ min_rank: 1
 forbidden_min_rank: 2
 
 process_key_assertions:
-  - "plugin::agent_messaging_plugin::peer_send_by_name" # Worker rotation pickup
+  - "plugin::agent_messaging_plugin::spawn_session" # Worker restart

@@ -13,8 +13,10 @@ from ananta.constants import (
     DEFAULT_LOG_OUTPUTS,
     DEFAULT_LOG_RETENTION_DAYS,
 )
+from ananta.core.config.config_manager import deletion_hold_reason, get_config
 from ananta.core.config.config_provider import ConfigProvider
 from ananta.core.plugins.plugin_contracts import ErrorCode, ErrorSeverity
+from ananta.core.runtime.stack_dump import STACK_DUMP_FILENAME
 from ananta.error_handling import FrameworkError
 
 # Silence noisy third-party library loggers at module load time
@@ -177,6 +179,11 @@ def create_app_log_directory(app_home: str) -> str:
     return create_log_directory(log_dir)
 
 
+def configured_log_retention_days() -> int:
+    """``log_retention_days`` of the framework's logger (``config/plugins/ananta.json``)."""
+    return get_config().get_plugin_config_provider("ananta").get_log_retention_days()
+
+
 def purge_old_logs(log_dir: str, retention_days: int = DEFAULT_LOG_RETENTION_DAYS) -> tuple[int, int]:
     """Delete every file under ``log_dir`` (recursively) whose mtime is older
     than ``retention_days``.
@@ -196,7 +203,8 @@ def purge_old_logs(log_dir: str, retention_days: int = DEFAULT_LOG_RETENTION_DAY
     files_deleted = 0
     bytes_freed = 0
     for path in root.rglob("*"):
-        if not path.is_file():
+        # faulthandler holds its file open; deleting it would lose later dumps.
+        if not path.is_file() or path.name == STACK_DUMP_FILENAME:
             continue
         try:
             stat_result = path.stat()
@@ -379,6 +387,9 @@ def setup_logging(
         backup_count = config_provider.get_log_backup_count(default=DEFAULT_LOG_BACKUP_COUNT)
         # FRAMEWORK ARCHITECTURE: Plugins can only control log LEVEL, not OUTPUTS
         # Log outputs are controlled exclusively by framework via enabled_outputs parameter
+
+    if deletion_hold_reason() is not None:
+        backup_count = 0  # No rotation: a full log grows, and no old copy is pushed out.
 
     if enabled_outputs is None:
         enabled_outputs = DEFAULT_LOG_OUTPUTS.copy()

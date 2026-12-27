@@ -26,7 +26,6 @@ from pathlib import Path
 from types import FrameType, TracebackType
 from typing import Protocol, cast
 
-from ananta.work_folders import WorkFolder, process_binding, register_work_folder
 from contention_signal import holder_pid_is_alive
 
 
@@ -124,7 +123,6 @@ class BatteryRuntime:
         self._handlers: dict[int, signal.Handlers | Callable[[int, FrameType | None], object] | None] = {}
         self._warned = False
         self._aborting = False
-        self._work_folder: WorkFolder | None = None
 
     def advisory(self, error: object) -> None:
         if not self._warned:
@@ -197,7 +195,6 @@ class BatteryRuntime:
                 if re.fullmatch(r"b-[a-z0-9_]{8}", candidate.name):
                     self._sweep_one(candidate)
             self.root = Path(tempfile.mkdtemp(prefix="b-", dir=parent)).resolve()
-            self._work_folder = register_work_folder(self.root, purpose="smoke_battery", bound=process_binding())
             if len(os.fsencode(self.root)) > 40:
                 self.advisory(f"resolved root exceeds 40 bytes; socket headroom is reduced: {self.root}")
             record = {"schema": 1, "pid": os.getpid(), "uid": os.getuid(), "start_time_ns": time.time_ns()}
@@ -224,9 +221,6 @@ class BatteryRuntime:
 
     def close_root(self) -> None:
         if self.root is not None:
-            if self._work_folder is not None:
-                self._work_folder.close()
-                self._work_folder = None
             self._remove(self.root)
             self.root = None
 

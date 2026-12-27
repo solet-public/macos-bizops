@@ -16,11 +16,11 @@ smokes' docs; this is what would have caught BLOCKER-2).
   list/tuple (``= ANY``) filters: Codex's gating re-review found the first fix
   threaded the serializer to the scalar branch only, leaving the array branch
   raw, so an array of tz-aware datetimes never matched the naive-UTC stored
-  values. Proven with a unit guard on ``_build_filter_clauses`` (element-wise
+  values. Proven with a unit guard on ``build_filter_clauses`` (element-wise
   + raw-when-no-serializer, both providers) plus autocommit-update and typed-txn
   array-datetime round-trips on local AND RDS.
 * **BLOCKER-2 (NUL parity).** RDS ``serialize_value_for_txn`` /
-  ``_serialize_value_for_sql`` must strip NULs like local; an RDS txn
+  ``serialize_value_for_sql`` must strip NULs like local; an RDS txn
   ``write_state`` of NUL-bearing text must store it stripped, not raise.
 * **BLOCKER-2b (NUL strip must not mangle a literal escape).** The NUL strip
   must remove ACTUAL chr(0) bytes from Python strings BEFORE ``json.dumps`` --
@@ -60,7 +60,8 @@ from typing import Any, LiteralString, cast
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(_REPO_ROOT / "ananta" / "src"))
 sys.path.insert(
-    0, str(_REPO_ROOT / "plugins" / "postgres_state_management_plugin" / "src"),
+    0,
+    str(_REPO_ROOT / "plugins" / "postgres_state_management_plugin" / "src"),
 )
 sys.path.insert(
     0,
@@ -76,7 +77,9 @@ from postgres_state_management_plugin.postgres_backend.config import (  # noqa: 
 from postgres_state_management_plugin.postgres_backend.provider import (  # noqa: E402
     PostgresProvider,
 )
-from postgres_state_management_plugin.postgres_backend.provider import (  # noqa: E402
+from postgres_state_management_plugin.postgres_backend.statement_filters import build_conflict_predicate as pg_build_conflict_predicate  # noqa: E402
+from postgres_state_management_plugin.postgres_backend.statement_filters import build_filter_clauses as pg_build_filter_clauses  # noqa: E402
+from postgres_state_management_plugin.postgres_backend.statement_values import (  # noqa: E402
     serialize_value_for_txn as pg_serialize_txn,
 )
 from rds_postgres_state_management_plugin.postgres_backend.config import (  # noqa: E402
@@ -85,7 +88,8 @@ from rds_postgres_state_management_plugin.postgres_backend.config import (  # no
 from rds_postgres_state_management_plugin.postgres_backend.provider import (  # noqa: E402
     PostgresProvider as RdsProvider,
 )
-from rds_postgres_state_management_plugin.postgres_backend.provider import (  # noqa: E402
+from rds_postgres_state_management_plugin.postgres_backend.statement_filters import build_filter_clauses as rds_build_filter_clauses  # noqa: E402
+from rds_postgres_state_management_plugin.postgres_backend.statement_values import (  # noqa: E402
     serialize_value_for_txn as rds_serialize_txn,
 )
 from rds_postgres_state_management_plugin.rds_crud import (  # noqa: E402
@@ -109,10 +113,7 @@ def _check(condition: object, label: str) -> None:
         print(f"  FAIL  {label}")
 
 
-_PROFILE_PG_CONFIG = (
-    _REPO_ROOT / "profile" / "config" / "plugins"
-    / "postgres_state_management_plugin.json"
-)
+_PROFILE_PG_CONFIG = _REPO_ROOT / "profile" / "config" / "plugins" / "postgres_state_management_plugin.json"
 
 _NS = "fixprobe"
 _TABLE = "row"
@@ -128,19 +129,14 @@ def _create_probe_table(provider: PostgresProvider | RdsProvider, schema: str) -
         cur.execute(
             cast(
                 LiteralString,
-                f'CREATE TABLE "{schema}"."{_PHYSICAL}" ('
-                "id text PRIMARY KEY, val text, counter integer NOT NULL DEFAULT 0, "
-                "status text, ts timestamp, meta jsonb, "
-                "is_deleted integer NOT NULL DEFAULT 0)",
+                f'CREATE TABLE "{schema}"."{_PHYSICAL}" (id text PRIMARY KEY, val text, counter integer NOT NULL DEFAULT 0, status text, ts timestamp, meta jsonb, is_deleted integer NOT NULL DEFAULT 0)',
             )
         )
 
 
 def _drop_schema(provider: PostgresProvider | RdsProvider, schema: str) -> None:
     with provider.get_transactional_connection() as conn, conn.cursor() as cur:
-        cur.execute(
-            cast(LiteralString, f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-        )
+        cur.execute(cast(LiteralString, f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
 
 
 # --- BLOCKER-1: scalar-filter serializer parity (autocommit update) ---------
@@ -148,21 +144,17 @@ def _drop_schema(provider: PostgresProvider | RdsProvider, schema: str) -> None:
 
 def case_b1_autocommit_update_datetime(provider: PostgresProvider) -> None:
     aware = datetime(2026, 3, 1, 12, 0, 0, tzinfo=timezone(timedelta(hours=5)))
-    _, params = provider.build_update_sql(
-        _NS, _TABLE, {"ts": aware}, {"val": "x"}
-    )
+    _, params = provider.statements.build_update_sql(_NS, _TABLE, {"ts": aware}, {"val": "x"})
     _check(
         aware.isoformat() in params and aware not in params,
-        "autocommit build_update_sql serializes the WHERE datetime (isoformat, "
-        f"not raw) (params={params!r})",
+        f"autocommit build_update_sql serializes the WHERE datetime (isoformat, not raw) (params={params!r})",
     )
     provider.insert(_NS, _TABLE, {"id": "b1a", "ts": aware, "val": "before"})
     n = provider.update(_NS, _TABLE, conditions={"ts": aware}, updates={"val": "after"})
     rows = provider.select(_NS, _TABLE, conditions={"id": "b1a"})
     _check(
         n == 1 and rows[0]["val"] == "after",
-        f"autocommit UPDATE WHERE ts=<aware> matches 1 row (n={n}); raw-bind "
-        "regression matched 0",
+        f"autocommit UPDATE WHERE ts=<aware> matches 1 row (n={n}); raw-bind regression matched 0",
     )
 
 
@@ -182,16 +174,11 @@ def case_b1_txn_filter_datetime(
             {"table": _TABLE, "record": {"id": "b1t", "ts": aware, "counter": 1}},
         )
         q = txn.query_state(_NS, {"table": _TABLE, "filters": {"ts": aware}})
-        u = txn.update_state(
-            _NS, {"table": _TABLE, "filters": {"ts": aware}}, {"val": "upd"}
-        )
-        inc = txn.increment_and_return(
-            _NS, {"table": _TABLE, "filters": {"ts": aware}, "column": "counter"}
-        )
+        u = txn.update_state(_NS, {"table": _TABLE, "filters": {"ts": aware}}, {"val": "upd"})
+        inc = txn.increment_and_return(_NS, {"table": _TABLE, "filters": {"ts": aware}, "column": "counter"})
     _check(
         len(q) == 1 and u == 1 and inc == 2,
-        f"[{label}] txn query_state/update_state/increment WHERE aware-dt all "
-        f"match via the seam (q={len(q)}, u={u}, inc={inc}); raw-filter matched 0",
+        f"[{label}] txn query_state/update_state/increment WHERE aware-dt all match via the seam (q={len(q)}, u={u}, inc={inc}); raw-filter matched 0",
     )
 
 
@@ -199,7 +186,7 @@ def case_b1_txn_filter_datetime(
 # Codex's gating re-review: the original fix threaded the serializer to the
 # SCALAR filter branch only; the list/tuple (``= ANY``) branch still bound the
 # array RAW, so an array of tz-aware datetimes never matched the naive-UTC
-# values the typed-txn write path stored. Fix: ``_build_filter_clauses`` applies
+# values the typed-txn write path stored. Fix: ``build_filter_clauses`` applies
 # the serializer ELEMENT-WISE when one is provided (raw otherwise).
 
 
@@ -207,45 +194,33 @@ def case_b1b_filter_clauses_array_serialized() -> None:
     """Unit guard: the ``= ANY`` array branch serializes element-wise."""
     aware = datetime(2026, 3, 5, 6, 0, 0, tzinfo=timezone(timedelta(hours=3)))
     expected = pg_serialize_txn(aware)  # tz-aware -> naive UTC datetime
-    _, pg_params = PostgresProvider._build_filter_clauses(
-        {"ts": [aware]}, serialize=pg_serialize_txn
-    )
-    _, rds_params = RdsProvider._build_filter_clauses(
-        {"ts": [aware]}, serialize=rds_serialize_txn
-    )
+    _, pg_params = pg_build_filter_clauses({"ts": [aware]}, serialize=pg_serialize_txn)
+    _, rds_params = rds_build_filter_clauses({"ts": [aware]}, serialize=rds_serialize_txn)
     _check(
         pg_params == [[expected]] and rds_params == [[expected]],
-        f"_build_filter_clauses serializes =ANY array element-wise, RDS<->local "
-        f"parity (pg={pg_params!r}, rds={rds_params!r}, expected={[[expected]]!r})",
+        f"build_filter_clauses serializes =ANY array element-wise, RDS<->local parity (pg={pg_params!r}, rds={rds_params!r}, expected={[[expected]]!r})",
     )
-    _, raw_params = PostgresProvider._build_filter_clauses({"ts": [aware]})
+    _, raw_params = pg_build_filter_clauses({"ts": [aware]})
     _check(
         raw_params == [[aware]],
-        f"_build_filter_clauses leaves =ANY array RAW when no serializer (the "
-        f"autocommit select path) (params={raw_params!r})",
+        f"build_filter_clauses leaves =ANY array RAW when no serializer (the autocommit select path) (params={raw_params!r})",
     )
 
 
 def case_b1b_autocommit_update_array_datetime(provider: PostgresProvider) -> None:
     aware = datetime(2026, 3, 3, 8, 0, 0, tzinfo=timezone(timedelta(hours=2)))
-    _, params = provider.build_update_sql(
-        _NS, _TABLE, {"ts": [aware]}, {"val": "x"}
-    )
+    _, params = provider.statements.build_update_sql(_NS, _TABLE, {"ts": [aware]}, {"val": "x"})
     arr = next((p for p in params if isinstance(p, list)), None)
     _check(
         arr is not None and aware.isoformat() in arr and aware not in arr,
-        "autocommit build_update_sql serializes the WHERE =ANY array element "
-        f"(isoformat, not raw) (params={params!r})",
+        f"autocommit build_update_sql serializes the WHERE =ANY array element (isoformat, not raw) (params={params!r})",
     )
     provider.insert(_NS, _TABLE, {"id": "b1ba", "ts": aware, "val": "before"})
-    n = provider.update(
-        _NS, _TABLE, conditions={"ts": [aware]}, updates={"val": "after"}
-    )
+    n = provider.update(_NS, _TABLE, conditions={"ts": [aware]}, updates={"val": "after"})
     rows = provider.select(_NS, _TABLE, conditions={"id": "b1ba"})
     _check(
         n == 1 and rows[0]["val"] == "after",
-        f"autocommit UPDATE WHERE ts = ANY([<aware>]) matches 1 row (n={n}); "
-        "raw-array regression matched 0",
+        f"autocommit UPDATE WHERE ts = ANY([<aware>]) matches 1 row (n={n}); raw-array regression matched 0",
     )
 
 
@@ -262,17 +237,11 @@ def case_b1b_txn_filter_array_datetime(
             {"table": _TABLE, "record": {"id": "b1tb", "ts": aware, "counter": 1}},
         )
         q = txn.query_state(_NS, {"table": _TABLE, "filters": {"ts": [aware]}})
-        u = txn.update_state(
-            _NS, {"table": _TABLE, "filters": {"ts": [aware]}}, {"val": "upd"}
-        )
-        inc = txn.increment_and_return(
-            _NS, {"table": _TABLE, "filters": {"ts": [aware]}, "column": "counter"}
-        )
+        u = txn.update_state(_NS, {"table": _TABLE, "filters": {"ts": [aware]}}, {"val": "upd"})
+        inc = txn.increment_and_return(_NS, {"table": _TABLE, "filters": {"ts": [aware]}, "column": "counter"})
     _check(
         len(q) == 1 and u == 1 and inc == 2,
-        f"[{label}] txn query/update/increment WHERE ts = ANY([aware-dt]) all "
-        f"match via element-wise seam (q={len(q)}, u={u}, inc={inc}); raw-array "
-        "matched 0",
+        f"[{label}] txn query/update/increment WHERE ts = ANY([aware-dt]) all match via element-wise seam (q={len(q)}, u={u}, inc={inc}); raw-array matched 0",
     )
 
 
@@ -284,29 +253,24 @@ def case_b2_nul_parity() -> None:
     nul_json = {"k": "x\x00y"}
     _check(
         pg_serialize_txn(nul_str) == "ab" and rds_serialize_txn(nul_str) == "ab",
-        f"serialize_value_for_txn strips NUL in str, both providers "
-        f"(pg={pg_serialize_txn(nul_str)!r}, rds={rds_serialize_txn(nul_str)!r})",
+        f"serialize_value_for_txn strips NUL in str, both providers (pg={pg_serialize_txn(nul_str)!r}, rds={rds_serialize_txn(nul_str)!r})",
     )
     pg_j = cast(str, pg_serialize_txn(nul_json))
     rds_j = cast(str, rds_serialize_txn(nul_json))
     _check(
         pg_j == rds_j and "\\u0000" not in rds_j and "\x00" not in rds_j,
-        f"serialize_value_for_txn strips NUL in JSON, RDS↔local parity "
-        f"(pg={pg_j!r}, rds={rds_j!r})",
+        f"serialize_value_for_txn strips NUL in JSON, RDS↔local parity (pg={pg_j!r}, rds={rds_j!r})",
     )
 
 
 def case_b2_rds_nul_behavioral(rds_provider: RdsProvider) -> None:
     with rds_provider.get_transactional_connection() as conn:
         txn = RdsPostgresStateManagementTransaction(conn, rds_provider)
-        txn.write_state(
-            _NS, {"table": _TABLE, "record": {"id": "nul1", "val": "a\x00b"}}
-        )
+        txn.write_state(_NS, {"table": _TABLE, "record": {"id": "nul1", "val": "a\x00b"}})
         rows = txn.query_state(_NS, {"table": _TABLE, "filters": {"id": "nul1"}})
     _check(
         rows[0]["val"] == "ab",
-        f"RDS txn write_state of NUL-bearing text stored stripped 'ab' "
-        f"(got {rows[0]['val']!r}); pre-fix raised DataError + rolled back",
+        f"RDS txn write_state of NUL-bearing text stored stripped 'ab' (got {rows[0]['val']!r}); pre-fix raised DataError + rolled back",
     )
 
 
@@ -320,8 +284,8 @@ def case_b2_rds_nul_behavioral(rds_provider: RdsProvider) -> None:
 # strip actual chr(0) from Python strings BEFORE json.dumps; never touch output.
 # Source strings built via chr(0)/chr(92) so this test file stays escape-free.
 
-_NUL_VALUE = "a" + chr(0) + "b"          # actual NUL byte -> "ab" after strip
-_ESC_VALUE = "x" + chr(92) + "u0000y"    # x \ u 0 0 0 0 y -> PRESERVED intact
+_NUL_VALUE = "a" + chr(0) + "b"  # actual NUL byte -> "ab" after strip
+_ESC_VALUE = "x" + chr(92) + "u0000y"  # x \ u 0 0 0 0 y -> PRESERVED intact
 
 
 def case_b2b_json_escape_preservation() -> None:
@@ -341,8 +305,7 @@ def case_b2b_json_escape_preservation() -> None:
             esc_round = None  # pre-fix: textual strip produced INVALID JSON
         _check(
             esc_round == {"k": _ESC_VALUE},
-            f"{name}: literal backslash-u0000 PRESERVED + valid JSON "
-            f"(json={esc_json!r}, parsed={esc_round!r}); pre-fix corrupted it",
+            f"{name}: literal backslash-u0000 PRESERVED + valid JSON (json={esc_json!r}, parsed={esc_round!r}); pre-fix corrupted it",
         )
 
 
@@ -354,19 +317,13 @@ def case_b2b_jsonb_escape_behavioral(
     payload = {"k_normal": _NUL_VALUE, "k_literal": _ESC_VALUE}
     with provider.get_transactional_connection() as conn:
         txn = txn_cls(conn, provider)  # type: ignore[arg-type]
-        txn.write_state(
-            _NS, {"table": _TABLE, "record": {"id": "b2b", "meta": payload}}
-        )
+        txn.write_state(_NS, {"table": _TABLE, "record": {"id": "b2b", "meta": payload}})
         rows = txn.query_state(_NS, {"table": _TABLE, "filters": {"id": "b2b"}})
     raw = rows[0]["meta"]
-    meta: dict[str, Any] = (
-        json.loads(raw) if isinstance(raw, str) else cast(dict[str, Any], raw)
-    )
+    meta: dict[str, Any] = json.loads(raw) if isinstance(raw, str) else cast(dict[str, Any], raw)
     _check(
         meta.get("k_normal") == "ab" and meta.get("k_literal") == _ESC_VALUE,
-        f"[{label}] live JSONB write: actual NUL stripped ('ab') AND literal "
-        f"backslash-u0000 PRESERVED (got {meta!r}); pre-fix raised "
-        "InvalidTextRepresentation on the corrupted literal escape",
+        f"[{label}] live JSONB write: actual NUL stripped ('ab') AND literal backslash-u0000 PRESERVED (got {meta!r}); pre-fix raised InvalidTextRepresentation on the corrupted literal escape",
     )
 
 
@@ -376,20 +333,13 @@ def case_b2b_jsonb_escape_behavioral(
 def case_live_rds_behavioral(rds_provider: RdsProvider) -> None:
     with rds_provider.get_transactional_connection() as conn:
         txn = RdsPostgresStateManagementTransaction(conn, rds_provider)
-        rid = txn.write_state(
-            _NS, {"table": _TABLE, "record": {"id": "r1", "val": "x", "counter": 5}}
-        )
+        rid = txn.write_state(_NS, {"table": _TABLE, "record": {"id": "r1", "val": "x", "counter": 5}})
         rows = txn.query_state(_NS, {"table": _TABLE, "filters": {"id": "r1"}})
-        n = txn.update_state(
-            _NS, {"table": _TABLE, "filters": {"id": "r1"}}, {"val": "y"}
-        )
-        inc = txn.increment_and_return(
-            _NS, {"table": _TABLE, "filters": {"id": "r1"}, "column": "counter"}
-        )
+        n = txn.update_state(_NS, {"table": _TABLE, "filters": {"id": "r1"}}, {"val": "y"})
+        inc = txn.increment_and_return(_NS, {"table": _TABLE, "filters": {"id": "r1"}, "column": "counter"})
     _check(
         rid == "r1" and len(rows) == 1 and n == 1 and inc == 6,
-        f"live RDS typed-txn ops round-trip against local PG "
-        f"(rid={rid!r}, rows={len(rows)}, n={n}, inc={inc})",
+        f"live RDS typed-txn ops round-trip against local PG (rid={rid!r}, rows={len(rows)}, n={n}, inc={inc})",
     )
 
 
@@ -408,9 +358,7 @@ def case_major1_provider_raises(provider: PostgresProvider | RdsProvider) -> Non
     for bad in _MALFORMED:
         raised = False
         try:
-            provider.upsert_conditional(
-                _NS, _TABLE, {"id": "mp"}, ["id"], conflict_predicate=bad
-            )
+            provider.upsert_conditional(_NS, _TABLE, {"id": "mp"}, ["id"], conflict_predicate=bad)
         except ValueError:
             raised = True
         _check(raised, f"malformed predicate {bad!r} -> upsert_conditional ValueError")
@@ -432,8 +380,7 @@ def case_major1_facade_error_result(rds_provider: RdsProvider) -> None:
     err = result.get("error")
     _check(
         err is not None,
-        "malformed predicate via facade (state_upsert) -> error ActionResult, "
-        f"not a crash (action_status={result.get('action_status')!r}, error={err!r})",
+        f"malformed predicate via facade (state_upsert) -> error ActionResult, not a crash (action_status={result.get('action_status')!r}, error={err!r})",
     )
 
 
@@ -446,8 +393,7 @@ def case_live_index_introspection(provider: PostgresProvider) -> None:
         cur.execute(
             cast(
                 LiteralString,
-                "SELECT indexdef FROM pg_indexes "
-                "WHERE indexdef ILIKE %s AND indexname LIKE %s",
+                "SELECT indexdef FROM pg_indexes WHERE indexdef ILIKE %s AND indexname LIKE %s",
             ),
             ("%canonical_external_session_id IS NULL%", "%session_ledger__session%"),
         )
@@ -456,7 +402,7 @@ def case_live_index_introspection(provider: PostgresProvider) -> None:
         _check(False, "live session_ledger__session partial-unique index found")
         return
     indexdef = str(dict(rows[0])["indexdef"])
-    rendered = PostgresProvider._build_conflict_predicate(
+    rendered = pg_build_conflict_predicate(
         [
             {"column": "canonical_external_session_id", "op": "is_null"},
             {"column": "is_deleted", "op": "eq", "value": 0},
@@ -465,11 +411,8 @@ def case_live_index_introspection(provider: PostgresProvider) -> None:
     with provider.get_connection() as conn:
         predicate_sql = rendered.as_string(conn)
     _check(
-        "canonical_external_session_id IS NULL" in indexdef
-        and "is_deleted = 0" in indexdef
-        and predicate_sql == '"canonical_external_session_id" IS NULL AND "is_deleted" = 0',
-        f"conflict predicate matches the LIVE index (live={indexdef!r}; "
-        f"mine={predicate_sql!r})",
+        "canonical_external_session_id IS NULL" in indexdef and "is_deleted = 0" in indexdef and predicate_sql == '"canonical_external_session_id" IS NULL AND "is_deleted" = 0',
+        f"conflict predicate matches the LIVE index (live={indexdef!r}; mine={predicate_sql!r})",
     )
 
 
@@ -492,8 +435,7 @@ def _make_rds(schema: str) -> RdsProvider:
 def main() -> int:
     if os.environ.get("CONSOLIDATED_FIX_SMOKE") != "1":
         print(
-            "  SKIP  CONSOLIDATED_FIX_SMOKE != 1; "
-            "creates/drops sandbox schemas in the live DB.",
+            "  SKIP  CONSOLIDATED_FIX_SMOKE != 1; creates/drops sandbox schemas in the live DB.",
         )
         return 0
     case_b2_nul_parity()  # pure, no DB
@@ -517,12 +459,8 @@ def main() -> int:
         case_live_index_introspection(local)
         # RDS (real RDS provider + txn class, against local PG)
         case_b1_txn_filter_datetime(rds, RdsPostgresStateManagementTransaction, "rds")
-        case_b1b_txn_filter_array_datetime(
-            rds, RdsPostgresStateManagementTransaction, "rds"
-        )
-        case_b2b_jsonb_escape_behavioral(
-            rds, RdsPostgresStateManagementTransaction, "rds"
-        )
+        case_b1b_txn_filter_array_datetime(rds, RdsPostgresStateManagementTransaction, "rds")
+        case_b2b_jsonb_escape_behavioral(rds, RdsPostgresStateManagementTransaction, "rds")
         case_b2_rds_nul_behavioral(rds)
         case_live_rds_behavioral(rds)
         case_major1_provider_raises(rds)

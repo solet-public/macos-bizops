@@ -56,11 +56,6 @@ class _RecordedProvider:
     def get_inference_defaults(self) -> object:
         raise AssertionError("not used by qualify")
 
-    def propose_name(
-        self, params: dict[str, object], state: dict[str, object],
-    ) -> dict[str, object]:
-        raise AssertionError("not used by qualify")
-
     def generate_completion(self, request: Any) -> dict[str, object]:
         self.requests.append(request)
         return {
@@ -92,12 +87,16 @@ def _success_case() -> None:
     result = _service(provider).qualify(state={})
     data = result.get("data", {})
     _check(result.get("action_status") == "completed", "Q1 request completes")
-    _check(data == {
-        "provider": "recorded_provider",
-        "model": "recorded-model",
-        "completed": True,
-        "structured_result_valid": True,
-    }, "Q2 response is the bounded public shape only")
+    _check(
+        data
+        == {
+            "provider": "recorded_provider",
+            "model": "recorded-model",
+            "completed": True,
+            "structured_result_valid": True,
+        },
+        "Q2 response is the bounded public shape only",
+    )
     _check(len(provider.requests) == 1, "Q3 exactly one provider request")
     request = provider.requests[0]
     _check(request.max_tokens <= 16 and request.temperature == 0.0, "Q4 request is bounded")
@@ -106,9 +105,9 @@ def _success_case() -> None:
 
 def _bare_dispatch_shape_case() -> None:
     """Q0: qualify is EDGE with parameters={}; the real dispatcher's bare
-    ``execute_service`` path (ActionExecutionEngine.execute_service ->
-    _execute_service_function) calls ``function(**filtered_params)`` where
-    filtered_params is exactly the caller's schema-declared arguments — an
+    ``ServiceCalls.execute_standard_service_method`` calls the method with
+    ``method(**filtered_args)`` where
+    filtered_args is exactly the caller's schema-declared arguments — an
     empty dict here, never a positional ``params``/``state`` pair (iss_64999dbe).
     """
     provider = _RecordedProvider()
@@ -121,9 +120,7 @@ def _invalid_structure_case() -> None:
     result = _service(_RecordedProvider('{"unexpected":true}')).qualify(state={})
     data = result.get("data", {})
     _check(
-        result.get("action_status") == "completed"
-        and data.get("completed") is True
-        and data.get("structured_result_valid") is False,
+        result.get("action_status") == "completed" and data.get("completed") is True and data.get("structured_result_valid") is False,
         "Q6 invalid structured response is reported without provider payload",
     )
 

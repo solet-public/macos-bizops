@@ -391,7 +391,7 @@ def _exercise_cas(open_txn: OpenTransaction, label: str) -> None:
 
 
 def _create_cas_table(provider: PostgresProvider | RdsProvider) -> None:
-    provider.create_table(
+    provider.tables.create_table(
         _NS,
         _TABLE,
         {

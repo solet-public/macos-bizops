@@ -116,10 +116,7 @@ SESSION_CONTEXT_STATUS_HISTORY_ID_PREFIX = "scxh"
 # already relied upon by every existing reporter -- loosening that contract
 # to make an unrelated field optional would be a breaking change to a proven
 # surface for a caller (the new consumer hook) that has no reason to have
-# computed a token measurement at all. `report_inbox_consumption` is a plain
-# upsert on this table, same shape as report_context_status. Its read surface
-# resolves watcher-held identities through the GAU-07 ledger/watch-id join,
-# using the stable agent_session_id already captured by the writer.
+# computed a token measurement at all.
 TABLE_INBOX_CONSUMPTION_STATUS = "inbox_consumption_status"
 INBOX_CONSUMPTION_STATUS_ID_PREFIX = "ics"
 
@@ -819,7 +816,9 @@ def get_managed_session_schema() -> TableSchema:
             "agent_runtime": ColumnDefinition(
                 type=ColumnType.TEXT,
                 default="claude_code",
-                description=("Exact peer-registry agent_id vocabulary for the worker runtime: claude_code | codex. Orthogonal to host topology; nullable for declarative migration of pre-runtime rows, whose read floor is claude_code."),
+                description=(
+                    "Exact peer-registry agent_id vocabulary for the worker runtime: any runtime a registered host driver serves (claude_code, codex, qualification, or a provider plugin's). Orthogonal to host topology. The default only matches the live table: every row names its runtime through managed_session_record, and a row without one is read as agent_runtime_missing, never as a runtime. Removing the default needs an installer path that has served for one release first."
+                ),
             ),
             "hook_absence_checked_at": ColumnDefinition(
                 type=ColumnType.DATETIME,
@@ -943,6 +942,12 @@ def get_managed_session_schema() -> TableSchema:
                 default=0,
                 description=("W4A item 3: this spawn EXPLICITLY opted to proceed on a host whose preflight found worker hooks unable to run. Default 0 — running degraded is a stated operator choice recorded at spawn, never something discovered later from the silence."),
             ),
+            "ends_when_done": ColumnDefinition(
+                type=ColumnType.BOOLEAN,
+                not_null=True,
+                default=0,
+                description="Spawn opted in to end an idle Claude session after it reads its job and has no pending mail.",
+            ),
             "directed_by": ColumnDefinition(
                 type=ColumnType.TEXT,
                 description=("Server-built principal (CallContext, never caller-supplied) that made the most recent mutating transition; full audit trail is session_transition, this is the fast-read mirror."),
@@ -1001,6 +1006,8 @@ def get_managed_session_schema() -> TableSchema:
             # rather than a fleet scan on every spawn.
             IndexDefinition(name="idx_managed_session_local_name", columns=["local_name"]),
             IndexDefinition(name="idx_managed_session_agent_session", columns=["agent_session_id"]),
+            # Label-filtered lifecycle reads walk rows in created_at, id order.
+            IndexDefinition(name="idx_managed_session_label_created", columns=["label", "created_at", "id"]),
         ],
     )
 
@@ -1131,9 +1138,7 @@ def get_inbox_consumption_status_schema() -> TableSchema:
     ``session_context_status`` rather than new columns on it."""
     return TableSchema(
         table_name=TABLE_INBOX_CONSUMPTION_STATUS,
-        description=(
-            "Latest known inbox-consumption-check state per agent_instance_id -- the cache session_inbox_consumption_status reads, fed by report_inbox_consumption. Absence of a row is the honest, expected shape for a session whose runtime has no consumer hook (or has not ticked yet), never a synonym for 'consumed'."
-        ),
+        description=("Latest known inbox-consumption-check state per agent_instance_id. Absence of a row is the honest, expected shape for a session whose runtime has no consumer hook (or has not ticked yet), never a synonym for 'consumed'."),
         id_prefix=INBOX_CONSUMPTION_STATUS_ID_PREFIX,
         columns={
             COL_AGENT_INSTANCE_ID: ColumnDefinition(
@@ -1169,15 +1174,7 @@ def get_inbox_consumption_status_schema() -> TableSchema:
             "agent_session_id": ColumnDefinition(
                 type=ColumnType.TEXT,
                 not_null=False,
-                description=(
-                    "The reporting session's STABLE agent_session_id, same "
-                    "routing-join semantics as "
-                    "session_context_status.agent_session_id. NULL means the "
-                    "reporter predates this column, NOT that the session has "
-                    "no bridge. session_inbox_consumption_status uses this "
-                    "stored value for its GAU-07-style read-side resolution, "
-                    "so no backfill is needed."
-                ),
+                description=("The reporting session's STABLE agent_session_id, same routing-join semantics as session_context_status.agent_session_id. NULL means the reporter predates this column, NOT that the session has no bridge."),
             ),
         },
         indexes=[

@@ -46,19 +46,12 @@ from ananta.core.result_processing.enums import ResultProcessorKind  # noqa: E40
 # Process keys used by the fixture WBS — REAL registered thinking_service verbs
 # ---------------------------------------------------------------------------
 
-OUTLINE_KEY = (
-    "service_interface::thinking_service::register_authored_work_breakdown_structure"
-)
-RECORD_STEP_KEY = (
-    "service_interface::thinking_service::record_work_breakdown_structure_step_state"
-)
+OUTLINE_KEY = "service_interface::thinking_service::register_authored_work_breakdown_structure"
+RECORD_STEP_KEY = "service_interface::thinking_service::record_work_breakdown_structure_step_state"
 GRAFT_KEY = "service_interface::thinking_service::graft_work_breakdown_structure_segment"
 RECORD_PHASE_KEY = "service_interface::thinking_service::record_work_manifest_phase_state"
 
-_ACTIVE_WBS_HEADER = (
-    "ACTIVE_WBS: phase0-contract-fixture\n"
-    "WORK_ITEM: Record WBS state across a deterministic two-step chain\n\n"
-)
+_ACTIVE_WBS_HEADER = "ACTIVE_WBS: phase0-contract-fixture\nWORK_ITEM: Record WBS state across a deterministic two-step chain\n\n"
 
 
 # ---------------------------------------------------------------------------
@@ -243,11 +236,7 @@ def _load_pg_result_helpers() -> Any:
     By path, not by package import, so the plugin's ``__init__`` (psycopg,
     connection pools) never loads in an offline smoke.
     """
-    path = (
-        _REPO_ROOT
-        / "plugins/postgres_state_management_plugin/src/postgres_state_management_plugin"
-        / "result_helpers.py"
-    )
+    path = _REPO_ROOT / "plugins/postgres_state_management_plugin/src/postgres_state_management_plugin" / "result_helpers.py"
     spec = importlib.util.spec_from_file_location("_substrate_pg_result_helpers", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -345,7 +334,7 @@ def build_offline_poller(state_service: object) -> Any:
 
     ``__init__`` requires the full collaborator graph and fails fast without a
     blob store, but the Phase 0 status / self-completion seams touch only
-    ``state_service`` (and ``_async_process_cache``). Bypass ``__init__`` with
+    ``state_service`` through their owning components. Bypass ``__init__`` with
     ``object.__new__`` and set exactly what those methods read.
 
     (The former ``ananta.core.config`` pre-warm here was removed once SUB-04(a)
@@ -354,11 +343,44 @@ def build_offline_poller(state_service: object) -> Any:
     ``ananta.core.domain.enums`` instead of ``core.plugins.plugin_contracts``,
     so a cold poller import no longer re-enters ``ananta.utils`` mid-init.)
     """
+    from ananta.core.actions.action_attachments import ActionAttachments
+    from ananta.core.actions.action_completion import ActionCompletion  # noqa: E402
+    from ananta.core.actions.action_execution import ActionExecution  # noqa: E402
+    from ananta.core.actions.action_failure import ActionFailure  # noqa: E402
     from ananta.core.actions.action_queue_poller import ActionQueuePoller
+    from ananta.core.actions.action_records import ActionRecords
+    from ananta.core.actions.action_status_writes import ActionStatusWrites  # noqa: E402
+    from ananta.core.actions.flow_error_routing import FlowErrorRouting  # noqa: E402
+    from ananta.core.actions.result_templates import ResultTemplates
 
     poller: Any = object.__new__(ActionQueuePoller)
     poller.state_service = state_service
-    poller._async_process_cache = {}
+    records = object.__new__(ActionRecords)
+    records.state_service = state_service
+    poller.status_writes = object.__new__(ActionStatusWrites)
+    poller.status_writes.records = records
+    poller.status_writes.state_service = state_service
+    poller.status_writes.total_double_executions_detected = 0
+    poller.execution = object.__new__(ActionExecution)
+    poller.execution.attachments = object.__new__(ActionAttachments)
+    poller.execution.flow_errors = object.__new__(FlowErrorRouting)
+    poller.execution.flow_errors.records = records
+    poller.execution.flow_errors.state_service = state_service
+    poller.execution.flow_errors.status_writes = poller.status_writes
+    poller.failure = object.__new__(ActionFailure)
+    poller.failure.records = records
+    poller.failure.status_writes = poller.status_writes
+    poller.failure.flow_errors = poller.execution.flow_errors
+    poller.execution.failure = poller.failure
+    completion = object.__new__(ActionCompletion)
+    completion.status_writes = poller.status_writes
+    completion.records = records
+    completion.attachments = poller.execution.attachments
+    completion.result_templates = object.__new__(ResultTemplates)
+    completion.flow_errors = poller.execution.flow_errors
+    completion.state_service = state_service
+    completion.failure = poller.failure
+    poller.execution.completion = completion
     return poller
 
 

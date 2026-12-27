@@ -21,6 +21,7 @@ smoke):
   [13] progress stamps the cursor and resets attempts (delta-2 N)
   [14] reconciler filter columns are core-schema-true (live-proof fix 2)
   [15] terminal complete_joseki_run declares error customizations (§16)
+  [16] a run calls the plugin's two queued functions
 
 The test card's step targets ``service_interface::knowledge_service::search``
 — a REAL registered verb (whole-tree integration C3.1 requires referenced
@@ -37,6 +38,8 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from typing import Any
 
 _ROOT = Path(__file__).resolve().parents[3]
@@ -58,6 +61,7 @@ from default_thinking_plugin.joseki_instantiation import (  # noqa: E402
 )
 from default_thinking_plugin.joseki_run_gateway import JosekiRunGateway  # noqa: E402
 from default_thinking_plugin.joseki_run_store import JosekiRunStore  # noqa: E402
+from default_thinking_plugin.plugin import DefaultThinkingPlugin  # noqa: E402
 
 _STEP_PROCESS_KEY = "service_interface::knowledge_service::search"
 
@@ -611,6 +615,46 @@ def _check_deploy_completion(instantiated: InstantiatedWbs) -> None:
     )
 
 
+def _case_queued_functions_pass_the_plugin() -> None:
+    """[16] a run on a prepared plugin reaches its two queued functions."""
+    calls: list[str] = []
+
+    def register(**kwargs: Any) -> dict[str, Any]:
+        calls.append("register_authored_work_breakdown_structure")
+        return {"wbs_id": kwargs["wbs_id"]}
+
+    def upsert(content: str, *, session_id: str) -> dict[str, Any]:
+        del content, session_id
+        calls.append("upsert_plan")
+        return {}
+
+    services: dict[str, Any] = {
+        "state_service": _MemState(),
+        "memory_service": SimpleNamespace(get_focused=lambda **_kwargs: {"memories": []}),
+        "knowledge_service": SimpleNamespace(read_file=lambda **_kwargs: {"content": _CARD}),
+    }
+    with TemporaryDirectory(prefix="joseki-queue-") as app_home:
+        plugin: Any = DefaultThinkingPlugin()
+        plugin.register_authored_work_breakdown_structure = register
+        plugin.upsert_plan = upsert
+        plugin.orchestrator_ref = SimpleNamespace(APP_HOME=app_home, get_service=services.get)
+        plugin.prepare_for_readiness()
+        plugin._parts.joseki._authored_joseki_lifecycle = _Lifecycle
+        gateway = plugin.get_joseki_run_gateway()
+        engine = JosekiRunEngine(
+            plugin=gateway,
+            sessions=_Sessions(),
+            plans=FocusBufferPlanInstaller(plans=gateway.plan_buffer),
+            flows=_Flows(),
+            run_manifest_id="wmf-joseki-runs",
+        )
+        engine.run_joseki(joseki_key="smoke_gate_run", bindings={"g": "ruff"})
+    _check(
+        calls == ["register_authored_work_breakdown_structure", "upsert_plan"],
+        f"[16] the run called both queued functions through the plugin ({calls})",
+    )
+
+
 def main() -> int:
     print("Joseki run driver smoke")
     shared = _Rig()
@@ -629,6 +673,7 @@ def main() -> int:
     _case_reconciler_columns_schema_true()
     _case_terminal_verb_carries_error_block()
     _case_deploy_card_instantiates()
+    _case_queued_functions_pass_the_plugin()
 
     print(f"\n{_passed} passed, {len(_failed)} failed")
     if _failed:

@@ -2,10 +2,8 @@
 
 This module is the integration boundary between
 :mod:`ananta.core.result_processing` and
-:mod:`ananta.core.actions.action_queue_poller`.  Each adapter
-implements one collaborator Protocol and delegates to the existing AQP
-behavior so the coordinator pattern can land without rewriting the
-established INFERENCE result-processing path.
+:mod:`ananta.core.actions`. Each adapter implements one collaborator
+Protocol and delegates to the corresponding action queue part.
 
 The factory :func:`build_result_processing_coordinator` wires the four
 collaborators into a :class:`SuccessfulResultCoordinator` instance.
@@ -14,7 +12,7 @@ Assignment 4 will replace
 :class:`_ContractViolationErrorDispatcherAdapter` with a real
 process-level error-handler dispatcher.  Until then, contract
 violations are routed through the existing
-``_route_failed_edge_to_inference`` path used for execution failures.
+``FlowErrorRouting.route_failed_edge_to_inference`` path used for execution failures.
 """
 
 from __future__ import annotations
@@ -65,12 +63,17 @@ from ananta.core.result_processing.error_dispatch import (
 from ananta.core.state.flow_runtime_graph import TokenState
 
 if TYPE_CHECKING:
-    from ananta.core.actions.action_queue_poller import ActionQueuePoller
+    from ananta.core.actions.action_queue_types import ActionFactoryProtocol, MemoryServiceProtocol
+    from ananta.core.actions.flow_error_routing import FlowErrorRouting
+    from ananta.core.actions.result_templates import ResultTemplates
+    from ananta.core.state.flow_runtime_graph import FlowRuntimeGraph
+    from ananta.interfaces.state_service_protocol import StateServiceProtocol
 
 logger = logging.getLogger(__name__)
 
 _ACTIVE_WORK_PRODUCT_RUN_RE = re.compile(
-    r"^ACTIVE_WORK_PRODUCT_RUN:\s*(\S+)", re.MULTILINE,
+    r"^ACTIVE_WORK_PRODUCT_RUN:\s*(\S+)",
+    re.MULTILINE,
 )
 
 
@@ -89,7 +92,9 @@ class _ThinkingServiceAdvancer(Protocol):
     """``advance_current_plan_step`` accessor used by the advancer adapter."""
 
     def advance_current_plan_step(
-        self, *, session_id: str,
+        self,
+        *,
+        session_id: str,
     ) -> dict[str, object] | None: ...
 
 
@@ -102,7 +107,7 @@ class _ThinkingServiceAdvancer(Protocol):
 class _InferenceDispatcherAdapter:
     """Delegate INFERENCE dispatch back to AQP's existing template path."""
 
-    aqp: ActionQueuePoller
+    result_templates: ResultTemplates
 
     def dispatch_inference(
         self,
@@ -112,11 +117,11 @@ class _InferenceDispatcherAdapter:
         flow_token_id: str | None,
     ) -> None:
         del flow_token_id  # ``result_processor_context`` is held by the caller
-        effective_result_processor = self.aqp._apply_result_processor_target_override(
+        effective_result_processor = self.result_templates.apply_result_processor_target_override(
             _coerce_optional_str(completed.result_processor),
             completed.result_processor_target,
         )
-        self.aqp._process_result_processor_template(
+        self.result_templates.process_result_processor_template(
             completed.action_id,
             dict(validated.result_data),
             completed.process_key,
@@ -216,7 +221,7 @@ def _extract_header(text: str, regex: re.Pattern[str]) -> str | None:
 class _AQPActionSubmissionService(ActionSubmissionService):
     """Submit the validated next action via AQP's action factory."""
 
-    aqp: ActionQueuePoller
+    action_factory: ActionFactoryProtocol
 
     def submit_action(
         self,
@@ -231,7 +236,7 @@ class _AQPActionSubmissionService(ActionSubmissionService):
         # ``submit_action_definition`` mutates the dict — pass a defensive copy.
         merged = dict(action_definition)
         merged["parent_id"] = parent_action_id
-        return self.aqp.action_factory.submit_action_definition(merged)
+        return self.action_factory.submit_action_definition(merged)
 
 
 @dataclass(frozen=True, slots=True)
@@ -258,11 +263,7 @@ class _AQPPlanAdvancer(PlanAdvancer):
     def advance(self, *, session_id: str) -> None:
         thinking_service = self.plan_lifecycle_resolver()
         if thinking_service is None:
-            raise RuntimeError(
-                "deterministic-continuation advancement: plan-lifecycle "
-                "service is not resolvable — the chain's next hop would "
-                "fail its step contract; refusing to continue silently"
-            )
+            raise RuntimeError("deterministic-continuation advancement: plan-lifecycle service is not resolvable — the chain's next hop would fail its step contract; refusing to continue silently")
         maybe_advance_plan(
             action_name="deterministic_continuation",
             is_continuation=True,
@@ -281,10 +282,10 @@ class _AQPPlanAdvancer(PlanAdvancer):
 class _AQPViolationRecorder(ViolationRecorder):
     """Persist a violation row via ``state_service.write_state``."""
 
-    aqp: ActionQueuePoller
+    state_service: StateServiceProtocol
 
     def record(self, *, row: Mapping[str, object]) -> str:
-        result = self.aqp.state_service.write_state(
+        result = self.state_service.write_state(
             namespace="core",
             data={
                 "table": "result_processing_violations",
@@ -315,8 +316,7 @@ def _extract_violation_id(result: object) -> str:
             if isinstance(generated, str) and generated:
                 return generated
     raise RuntimeError(
-        "result_processing_glue: StateService did not return a "
-        "generated_id for the violation row",
+        "result_processing_glue: StateService did not return a generated_id for the violation row",
     )
 
 
@@ -324,7 +324,7 @@ def _extract_violation_id(result: object) -> str:
 class _AQPProcessErrorInferenceSubmitter(ProcessErrorInferenceSubmitter):
     """Delegate process-error submission to AQP's existing inference path."""
 
-    aqp: ActionQueuePoller
+    flow_errors: FlowErrorRouting
 
     def submit_error_inference(
         self,
@@ -338,7 +338,7 @@ class _AQPProcessErrorInferenceSubmitter(ProcessErrorInferenceSubmitter):
         context_id: str | None,
         canonical_schema: Mapping[str, object] | None,
     ) -> bool:
-        return self.aqp._route_failed_edge_to_inference(
+        return self.flow_errors.route_failed_edge_to_inference(
             error_message=error_message,
             process_key=process_key,
             failed_arguments=dict(failed_arguments) if failed_arguments else None,
@@ -354,13 +354,14 @@ class _AQPProcessErrorInferenceSubmitter(ProcessErrorInferenceSubmitter):
 class _AQPTokenBlocker(TokenBlocker):
     """Mark the parent flow token as failed so continuation does not fire."""
 
-    aqp: ActionQueuePoller
+    flow_runtime_graph: FlowRuntimeGraph
 
     def block_token(self, *, flow_token_id: str | None) -> None:
         if not flow_token_id:
             return
-        self.aqp._flow_runtime_graph.update_token_state(
-            flow_token_id, TokenState.FAILED,
+        self.flow_runtime_graph.update_token_state(
+            flow_token_id,
+            TokenState.FAILED,
         )
 
 
@@ -368,10 +369,10 @@ class _AQPTokenBlocker(TokenBlocker):
 class _AQPFlowTriggerDataReader(FlowTriggerDataReader):
     """Read ``flow.trigger_data`` for a flow via ``state_service``."""
 
-    aqp: ActionQueuePoller
+    state_service: StateServiceProtocol
 
     def read_trigger_data(self, flow_id: str) -> Mapping[str, object] | None:
-        result = self.aqp.state_service.read_state(
+        result = self.state_service.read_state(
             namespace="core",
             query={"table": "flows", "filters": {"id": flow_id}},
         )
@@ -402,10 +403,10 @@ class _AQPFlowTriggerDataReader(FlowTriggerDataReader):
 class _AQPProcessRegistryProbe(ProcessRegistryProbe):
     """Check whether a process_key is registered with the platform."""
 
-    aqp: ActionQueuePoller
+    action_factory: ActionFactoryProtocol
 
     def is_process_registered(self, process_key: str) -> bool:
-        registry = getattr(self.aqp.action_factory, "process_registry", None)
+        registry = getattr(self.action_factory, "process_registry", None)
         if not isinstance(registry, Mapping):
             return False
         processes = registry.get("processes")
@@ -489,24 +490,30 @@ class _CoordinatorErrorDispatcherAdapter:
 
 
 def build_result_processing_coordinator(
-    aqp: ActionQueuePoller,
+    *,
+    state_service: StateServiceProtocol,
+    action_factory: ActionFactoryProtocol,
+    flow_runtime_graph: FlowRuntimeGraph,
+    memory_service: MemoryServiceProtocol | None,
+    result_templates: ResultTemplates,
+    flow_errors: FlowErrorRouting,
+    plan_lifecycle_resolver: Callable[[], object | None],
 ) -> SuccessfulResultCoordinator:
     """Wire the dispatch collaborators into a coordinator.
 
     Plan advancement resolves the plan-lifecycle service lazily through
-    the poller (wired by the orchestrator post-binding) and fails loud at
+    the resolver (wired by the orchestrator post-binding) and fails loud at
     advance time when unresolvable — see :class:`_AQPPlanAdvancer`.
     """
-    memory_provider = aqp.memory_service
+    memory_provider = memory_service
     if memory_provider is None:
         raise RuntimeError(
-            "result_processing_glue: memory_service is required to build "
-            "the deterministic-context resolver",
+            "result_processing_glue: memory_service is required to build the deterministic-context resolver",
         )
-    submission_service = _AQPActionSubmissionService(aqp=aqp)
+    submission_service = _AQPActionSubmissionService(action_factory=action_factory)
     advancer = _AQPPlanAdvancer(
         memory_provider=memory_provider,
-        plan_lifecycle_resolver=aqp.resolve_plan_lifecycle,
+        plan_lifecycle_resolver=plan_lifecycle_resolver,
     )
     deterministic_submitter = DeterministicContinuationProcessor(
         submission_service=submission_service,
@@ -515,16 +522,18 @@ def build_result_processing_coordinator(
     bridge_dispatcher = BridgeDeliveryDispatcher(
         submission_service=submission_service,
     )
-    trigger_reader = _AQPFlowTriggerDataReader(aqp=aqp)
-    process_probe = _AQPProcessRegistryProbe(aqp=aqp)
+    trigger_reader = _AQPFlowTriggerDataReader(state_service=state_service)
+    process_probe = _AQPProcessRegistryProbe(action_factory=action_factory)
     error_dispatcher = _build_error_dispatcher(
-        aqp=aqp,
+        state_service=state_service,
+        flow_runtime_graph=flow_runtime_graph,
+        flow_errors=flow_errors,
         bridge_dispatcher=bridge_dispatcher,
         trigger_reader=trigger_reader,
         process_probe=process_probe,
     )
     return SuccessfulResultCoordinator(
-        inference_dispatcher=_InferenceDispatcherAdapter(aqp=aqp),
+        inference_dispatcher=_InferenceDispatcherAdapter(result_templates=result_templates),
         deterministic_context_resolver=_DeterministicContextResolverAdapter(
             memory_provider=memory_provider,
         ),
@@ -539,7 +548,11 @@ def build_result_processing_coordinator(
 
 
 def build_error_dispatcher(
-    aqp: ActionQueuePoller,
+    *,
+    state_service: StateServiceProtocol,
+    action_factory: ActionFactoryProtocol,
+    flow_runtime_graph: FlowRuntimeGraph,
+    flow_errors: FlowErrorRouting,
 ) -> ResultProcessingErrorDispatcher:
     """Build the standalone error dispatcher for use by failure paths.
 
@@ -548,14 +561,16 @@ def build_error_dispatcher(
     dispatch_execution_failure` produces structurally identical
     process-level error-handler submissions.
     """
-    submission_service = _AQPActionSubmissionService(aqp=aqp)
+    submission_service = _AQPActionSubmissionService(action_factory=action_factory)
     bridge_dispatcher = BridgeDeliveryDispatcher(
         submission_service=submission_service,
     )
-    trigger_reader = _AQPFlowTriggerDataReader(aqp=aqp)
-    process_probe = _AQPProcessRegistryProbe(aqp=aqp)
+    trigger_reader = _AQPFlowTriggerDataReader(state_service=state_service)
+    process_probe = _AQPProcessRegistryProbe(action_factory=action_factory)
     return _build_error_dispatcher(
-        aqp=aqp,
+        state_service=state_service,
+        flow_runtime_graph=flow_runtime_graph,
+        flow_errors=flow_errors,
         bridge_dispatcher=bridge_dispatcher,
         trigger_reader=trigger_reader,
         process_probe=process_probe,
@@ -564,16 +579,18 @@ def build_error_dispatcher(
 
 def _build_error_dispatcher(
     *,
-    aqp: ActionQueuePoller,
+    state_service: StateServiceProtocol,
+    flow_runtime_graph: FlowRuntimeGraph,
+    flow_errors: FlowErrorRouting,
     bridge_dispatcher: BridgeDeliveryDispatcher,
     trigger_reader: FlowTriggerDataReader,
     process_probe: ProcessRegistryProbe,
 ) -> ResultProcessingErrorDispatcher:
     """Shared error-dispatcher factory used by both call paths."""
     return ResultProcessingErrorDispatcher(
-        violation_recorder=_AQPViolationRecorder(aqp=aqp),
-        inference_submitter=_AQPProcessErrorInferenceSubmitter(aqp=aqp),
-        token_blocker=_AQPTokenBlocker(aqp=aqp),
+        violation_recorder=_AQPViolationRecorder(state_service=state_service),
+        inference_submitter=_AQPProcessErrorInferenceSubmitter(flow_errors=flow_errors),
+        token_blocker=_AQPTokenBlocker(flow_runtime_graph=flow_runtime_graph),
         bridge_failure_submitter=bridge_dispatcher,
         bridge_failure_context_builder=_AQPBridgeDeliveryFailureContextBuilder(
             trigger_data_reader=trigger_reader,

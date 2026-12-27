@@ -36,8 +36,9 @@ Statuses (what a consumer may conclude):
 No status refuses anything here: every fault is returned as data with a
 ``detail`` and ``advisories``, and the consumer decides, loudly.
 
-``RUNTIME_ADAPTERS``, ``JOIN_ALIASES`` and ``join_key`` are the only places the
-catalog's join facts live. ``JOIN_ALIASES`` is the sole row that names a model:
+``installed_runtime_adapters()`` (the built-in ``BUILT_IN_RUNTIME_ADAPTERS`` plus
+the adapters loaded plugins provide, read at call time), ``JOIN_ALIASES`` and
+``join_key`` are the only places the catalog's join facts live. ``JOIN_ALIASES`` is the sole row that names a model:
 one reviewed alias for a leaderboard name whose word order differs from the
 harness id. Adding any other model needs no code change.
 """
@@ -53,7 +54,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
-from typing import Final, Literal
+from typing import Final, Literal, Protocol, runtime_checkable
 
 HarnessStatus = Literal["ok", "degraded", "unreadable", "empty"]
 
@@ -464,7 +465,7 @@ def _derive_dotted_id(base_name: str) -> str:
     return re.sub(r"[^a-z0-9.]+", "-", base_name.lower()).strip("-")
 
 
-RUNTIME_ADAPTERS: Final[Mapping[str, RuntimeAdapter]] = MappingProxyType(
+BUILT_IN_RUNTIME_ADAPTERS: Final[Mapping[str, RuntimeAdapter]] = MappingProxyType(
     {
         RUNTIME_CLAUDE_CODE: RuntimeAdapter(
             RUNTIME_CLAUDE_CODE,
@@ -486,18 +487,44 @@ RUNTIME_ADAPTERS: Final[Mapping[str, RuntimeAdapter]] = MappingProxyType(
 )
 
 
+@runtime_checkable
+class RuntimeAdapterProvider(Protocol):
+    """A loaded plugin that supplies the catalog adapter of each runtime it implements.
+
+    Collected with the host-driver providers (``session_hosts.collect_harness_providers``),
+    so a provided runtime's cells reach the catalog and the model-cell policy.
+    """
+
+    def runtime_adapters(self) -> Sequence[RuntimeAdapter]: ...
+
+
+_provided_adapters: Mapping[str, RuntimeAdapter] = MappingProxyType({})
+
+
+def install_runtime_adapters(provided: Mapping[str, RuntimeAdapter]) -> None:
+    """Replace the provider-supplied adapters; the caller has refused any key that collides."""
+    global _provided_adapters  # noqa: PLW0603 -- the one installed set, swapped whole
+    _provided_adapters = MappingProxyType(dict(provided))
+
+
+def installed_runtime_adapters() -> Mapping[str, RuntimeAdapter]:
+    """Every runtime's adapter: the built-ins and those loaded plugins provide, read at call time."""
+    return MappingProxyType({**BUILT_IN_RUNTIME_ADAPTERS, **_provided_adapters})
+
+
 def adapter_for_runtime(runtime: str) -> RuntimeAdapter:
     """The adapter for a runtime; an unknown runtime raises, it never defaults to a provider."""
-    adapter = RUNTIME_ADAPTERS.get(runtime)
+    adapters = installed_runtime_adapters()
+    adapter = adapters.get(runtime)
     if adapter is None:
-        raise HarnessError(f"unknown runtime {runtime!r}; known: {sorted(RUNTIME_ADAPTERS)}")
+        raise HarnessError(f"unknown runtime {runtime!r}; known: {sorted(adapters)}")
     return adapter
 
 
 def adapter_for_creator(creator_label: str) -> RuntimeAdapter | None:
     """The adapter serving a leaderboard creator label, or None: a creator with no runtime is listed, not dispatchable."""
     label = creator_label.strip().lower()
-    return next((adapter for adapter in RUNTIME_ADAPTERS.values() if label in adapter.creator_labels), None)
+    return next((adapter for adapter in installed_runtime_adapters().values() if label in adapter.creator_labels), None)
 
 
 # --------------------------------------------------------------------------- the join

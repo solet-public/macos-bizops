@@ -9,7 +9,10 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+from . import abandon_host
+from .abandon import run_abandon
 from .adapter_reconciliation import AdapterReconciliationManager
+from .adopted_instance import adopted_record, run_adopted
 from .attest import AttestRequest, run_attest
 from .cli_commands import (
     parse_decisions as _parse_decisions,
@@ -82,6 +85,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--seed",
         help="Use one named seed from this install's live seed set.",
     )
+    create.add_argument(
+        "--finish-recorded-create",
+        action="store_true",
+        help=("Finish a retained create on the release it recorded, when this Manager serves another one. The source already on disk must be at that release's commit; nothing new is fetched."),
+    )
     create.add_argument("--dry-run", action="store_true")
     create.add_argument("--yes", action="store_true")
     create.add_argument(
@@ -108,7 +116,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     list_command = commands.add_parser(
         "list",
-        help="List manager-created instances.",
+        help="List manager-created and adopted instances.",
     )
     list_command.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     list_seeds = commands.add_parser(
@@ -116,12 +124,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="List named seeds available from this install's live tap view.",
     )
     list_seeds.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
-    status = commands.add_parser("status", help="Inspect one manager-created instance.")
+    abandon = commands.add_parser("abandon", help="Remove an unfinished installation, after showing what goes and what stays, so that its name is free again.")
+    abandon.add_argument("name")
+    abandon_mode = abandon.add_mutually_exclusive_group()
+    abandon_mode.add_argument("--dry-run", action="store_true", help="Show the list and its fingerprint; changes nothing.")
+    abandon_mode.add_argument("--yes", action="store_true", help="With --approval-fingerprint: do what the list says.")
+    abandon.add_argument("--approval-fingerprint")
+    abandon.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    status = commands.add_parser("status", help="Inspect one created or adopted instance.")
     status.add_argument("name")
     status.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     start = commands.add_parser(
         "start",
-        help="Start one managed instance through its target adapter.",
+        help="Start one created or adopted instance.",
     )
     start.add_argument("name")
     start.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
@@ -211,20 +226,19 @@ def _reject_manager_only_verb(args: argparse.Namespace) -> None:
 def run(argv: Sequence[str] | None = None) -> CommandResult:
     args = build_parser().parse_args(argv)
     _reject_manager_only_verb(args)
-    if args.command in {"create", "reconcile-contract", "reconcile-adapter", "reconcile-identity"}:
+    if args.command in {"abandon", "create", "reconcile-contract", "reconcile-adapter", "reconcile-identity"}:
         _validate_approval_carrier(args)
     if args.command in {"inspect", "release-proof"}:
         return _run_read_only_command(args)
     paths = ManagerPaths.resolve(explicit_home=args.home)
     refuse_imported(paths, args.command, getattr(args, "name", None))
+    if args.command == "abandon":
+        return run_abandon(paths, abandon_host.real_host(), args.name, dry_run=args.dry_run, supplied=args.approval_fingerprint, as_json=getattr(args, "json", False))
     if args.command in {"list", "list-seeds"}:
         return _run_inventory_command(args, paths)
-    if args.command == "status":
-        candidate = Path.home() / "Solets" / args.name
-        return LifecycleManager(paths).status(args.name, candidate_target=candidate)
-    if args.command == "start":
-        return LifecycleManager(paths).start(args.name)
-    if args.command in {"doctor", "attest"}:
+    if args.command in {"status", "start", "doctor"}:
+        return _run_instance_command(args, paths)
+    if args.command == "attest":
         return _run_diagnostic_command(args, paths)
     if args.command == "repair":
         return RollbackRepairExecutor(paths).run(
@@ -236,6 +250,18 @@ def run(argv: Sequence[str] | None = None) -> CommandResult:
     if args.command == "create":
         return run_create_command(args, paths, CreateManager)
     raise AssertionError(f"unhandled command: {args.command}")
+
+
+def _run_instance_command(args: argparse.Namespace, paths: ManagerPaths) -> CommandResult:
+    adopted = adopted_record(paths, args.name)
+    if adopted is not None:
+        return run_adopted(args.command, paths, adopted)
+    if args.command == "status":
+        candidate = Path.home() / "Solets" / args.name
+        return LifecycleManager(paths).status(args.name, candidate_target=candidate)
+    if args.command == "start":
+        return LifecycleManager(paths).start(args.name)
+    return _run_diagnostic_command(args, paths)
 
 
 def _run_diagnostic_command(args: argparse.Namespace, paths: ManagerPaths) -> CommandResult:

@@ -5,7 +5,7 @@ the terminal mark (``escalated``, ``escalated_at``, ``escalation_reason=
 'cap_reached'``) in the same update, and the poll filters ``emit_count < cap``.
 Rows capped before that change have no mark: the poll skips them, but a read
 that counts unconsumed, unescalated rows still counts them as owed. This backfill marks them once, through
-:func:`~ananta.llm.agent_messaging.service.escalate_capped_role_messages`, in a
+:func:`~ananta.llm.agent_messaging.role_delivery.escalate_capped_role_messages`, in a
 single ``update_state`` statement. Nothing is deleted and ``consumed`` is never
 written, so the mail and its history are untouched.
 
@@ -25,14 +25,17 @@ Covered by ``plugins/agent_messaging_plugin/tests/role_message_capped_backfill_s
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
+from ananta.llm.agent_messaging.role_delivery import (
+    escalate_capped_role_messages,
+)
 from ananta.llm.agent_messaging.schema import NAMESPACE
-from ananta.llm.agent_messaging.service import escalate_capped_role_messages
 from ananta.llm.agent_messaging.state_results import require_completed
 
 if TYPE_CHECKING:
     from ananta.interfaces.state_management_interface import StateManagementInterface
+    from ananta.interfaces.state_service_protocol import StateServiceProtocol
 
 MARKER_KEY = "agent_role_message_capped_backfill_v1_complete"
 PLAN_ID = "upl_0965af16260043839098fc6b2202230d"
@@ -63,7 +66,7 @@ def backfill_role_message_capped(
         "plan_id": PLAN_ID,
     }
     require_completed(
-        state.set_key_value(NAMESPACE, MARKER_KEY, marker),
+        cast("StateServiceProtocol", state).key_values.set_key_value(NAMESPACE, MARKER_KEY, marker),
         "set role-message capped backfill marker",
     )
     return {"status": STATUS_COMPLETED, **marker}
@@ -71,7 +74,7 @@ def backfill_role_message_capped(
 
 def _already_complete(state: StateManagementInterface) -> bool:
     data = require_completed(
-        state.get_key_value(NAMESPACE, MARKER_KEY),
+        cast("StateServiceProtocol", state).key_values.get_key_value(NAMESPACE, MARKER_KEY),
         "get role-message capped backfill marker",
     )
     return bool(data.get("found"))

@@ -202,6 +202,7 @@ class RealShapeState:
         # outside the declared table schema (+ standardizer columns). The real
         # postgres providers reject these writes, so the fake must fail the same way.
         self._enforced_columns: dict[str, frozenset[str]] = _schema_enforcement()
+        self.key_values = self
 
     @contextmanager
     def transactional(self) -> Generator[_RealShapeTransaction]:
@@ -258,7 +259,7 @@ class RealShapeState:
     @staticmethod
     def _match_one(cell: Any, want: Any) -> bool:
         """One filter column's predicate, mirroring the REAL postgres
-        provider's ``_build_filter_clauses`` grammar (provider.py) —
+        provider's ``build_filter_clauses`` grammar (statement_filters.py) —
         fixed 2026-08-04 after acceptance Test C caught the divergence live:
         a bare ``None`` filter value used to equality-match a bare ``None``
         cell here, but the real provider compiles a bare ``None`` to SQL

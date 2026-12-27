@@ -295,7 +295,7 @@ class MemoryService(BootstrappableServiceInterface, MemoryServiceInterface):
     # ==========================================================================
     # Thin delegation wrappers for the cron-only EDGE_SINK siblings declared
     # on MemoryServiceInterface. The dispatcher reaches MemoryService via
-    # `provider_manager.get_service_instance("memory_service", ...)`, then
+    # `ServiceCalls.resolve_service("memory_service")`, then
     # calls the method by name; these wrappers forward to the bound backend
     # (ACTRMemoryPlugin). See `services/memory_service/interfaces/public.py`
     # for the @service_interface_process declarations + the canonical
@@ -447,16 +447,6 @@ class MemoryService(BootstrappableServiceInterface, MemoryServiceInterface):
             compacted_event_count=compacted_event_count,
             session_id=session_id,
         )
-
-    # ==========================================================================
-    # BOOTSTRAP INTERFACE
-    # ==========================================================================
-
-    def _capture_bootstrap_state(self) -> dict[str, Any]:
-        return {}
-
-    def _restore_bootstrap_data(self, data: dict[str, Any]) -> None:
-        del data  # Unused - bootstrap mode not supported
 
 
 __all__ = ["MemoryService"]

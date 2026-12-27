@@ -1,12 +1,12 @@
 {
   "process_key": "plugin::g_suite_plugin::drive_revisions_get",
   "display_name": "Drive Revisions Get",
-  "description": "drive.revisions.get: GET files/{fileId}/revisions/{revisionId}. Gets a revision's metadata or content by ID. For more information, see [Manage file revisions](https://developers.google.com/workspace/drive/api/guides/manage-revisions). Runs as a background job; completion preserves vendor response fields and names the selected account. Pass pageToken for the next page. Parameters use exact vendor names. See workspace_api_coverage.md for body schemas, scopes and lifecycle.",
+  "description": "drive.revisions.get: GET files/{fileId}/revisions/{revisionId}. Gets a revision's metadata or content by ID. For more information, see [Manage file revisions](https://developers.google.com/workspace/drive/api/guides/manage-revisions). With alt=media the bytes are saved in the folder the user saved for file_kind drive_file, or at path, and the reply names path and saved_by; as_blob=true returns file_blob_key instead, as does a folder that cannot be written. Runs as a background job; completion preserves vendor response fields and names the selected account. Pass pageToken for the next page. Parameters use exact vendor names. See workspace_api_coverage.md for body schemas, scopes and lifecycle.",
   "embedding_description": "Use Drive Revisions Get to gets a revision's metadata or content by id. Acts on the selected connected Google account and returns Google's complete response, including pagination tokens when available. Supply vendor field names for filters, request bodies and updates.",
   "result_processor_customizations": {
     "action_label": "Drive Revisions Get queued",
     "result_type": "g_suite_drive_revisions_get_result",
-    "result_description": "Job queued; completion includes account, method and full vendor response or media blob.",
+    "result_description": "Job queued; completion includes account, method and the vendor response; with alt=media the saved file's path and saved_by, or file_blob_key for a blob.",
     "presentation_guidance": "Show paging tokens so the caller can continue.",
     "output_action_guidance": "Return one short message through the active IO plugin."
   },

@@ -125,6 +125,7 @@ class _FakeState:
         self.update_calls: list[tuple[dict[str, Any], dict[str, Any]]] = []
         self.fail_update_for: str | None = None
         self.raise_on_kv_read = False
+        self.key_values = self
 
     def update_state(self, namespace: str, query: dict[str, Any], updates: dict[str, Any]) -> dict[str, Any]:
         filters = cast("dict[str, Any]", query["filters"])

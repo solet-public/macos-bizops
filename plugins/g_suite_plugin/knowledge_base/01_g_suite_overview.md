@@ -68,7 +68,8 @@ solet itself act on Workspace, including on cloud solets.
   except permanent delete and the settings writes), `gmail.settings.basic`
   (Gmail settings writes: vacation, filters, IMAP, POP, language, send-as
   signatures, S/MIME, client-side encryption), `drive`, `documents`,
-  `spreadsheets`, `presentations`. An account connected before
+  `spreadsheets`, `presentations`, and `openid` (Google adds it to a userinfo
+  grant; an account connected without it needs no reconnect). An account connected before
   `gmail.settings.basic` was added keeps working for every other verb and
   reconnects once for settings writes (`test_connection` lists it under
   `missing_default_scopes`). `connect_account gmail_permanent_delete=true` also requests
@@ -169,8 +170,7 @@ tokens are durable (no rotation), so this never needs re-running.
 
 Note for agent-driven setup: the connector verbs are export-denied on bridge
 surfaces (RATIFY-3), so a bridge session cannot `process_call` them directly —
-route dispatches through the solet (`submit`) or ask the current `sys:autonomic`
-holder session to dispatch and report the action id.
+route dispatches through the solet (`submit`).
 
 ### Recovery — failures seen in the field
 
@@ -220,7 +220,7 @@ only from method, path without query values, status, duration and correlation
 id, so they never carry headers, bodies or credential values.
 
 | `drive_list_files` | `query?`, `max?`, `acknowledge_default_limit_override?`, `row_limit?` (default 500, cap 1000) | `{files:[{id, name, mime, modified, size}], count}` |
-| `drive_download_file` | `id` | `{file_blob_key, name, mime}` |
+| `drive_download_file` | `id`, download arguments | `{path, saved_by, name, mime}` |
 | `drive_upload_file` | `name`, `blob_key`, `parent?`, `mime?` | `{id, web_view_link}` |
 | `drive_create_folder` | `name`, `parent?` | `{id}` |
 | `drive_share` | `id`, `email`, `role` | `{ok, permission_id}` |
@@ -230,15 +230,15 @@ id, so they never carry headers, bodies or credential values.
 | `sheets_update_values` | `id`, `range`, `values` | `{updated_cells}` |
 | `sheets_append_values` | `id`, `range`, `values` | `{updated_cells}` |
 | `sheets_batch_update` | `id`, `requests` | `{replies}` |
-| `sheets_export` | `id`, `format?` (csv\|xlsx) | *job* → `{sheet_blob_key, namespace, filename}` |
+| `sheets_export` | `id`, `format?` (csv\|xlsx), download arguments | *job* → `{path, saved_by, filename}` |
 | `docs_create` | `title`, `content?` | `{id}` |
 | `docs_get` | `id` | `{title, body_text}` |
 | `docs_batch_update` | `id`, `requests` | `{replies}` |
-| `docs_export` | `id`, `format?` (pdf\|docx\|txt) | *job* → `{doc_blob_key, namespace, filename}` |
+| `docs_export` | `id`, `format?` (pdf\|docx\|txt), download arguments | *job* → `{path, saved_by, filename}` |
 | `slides_create` | `title` | `{id}` |
 | `slides_get` | `id` | `{slides:[{object_id, element_count}], count}` |
 | `slides_batch_update` | `id`, `requests` | `{replies}` |
-| `slides_export` | `id`, `format?` (pdf\|pptx) | *job* → `{deck_blob_key, namespace, filename}` |
+| `slides_export` | `id`, `format?` (pdf\|pptx), download arguments | *job* → `{path, saved_by, filename}` |
 
 Errors are typed with the `gsuite.*` prefix: `gsuite.not_connected`,
 `gsuite.auth_expired`, `gsuite.permission_denied`, `gsuite.rate_limited`,
@@ -411,8 +411,8 @@ connectors where an override exists (`drive_list_files`): both-or-neither
 fails loud, naming which half was missing; a `row_limit` above the hard cap
 is refused, never silently clamped.
 
-`drive_download_file` is the **worked blob-export example**: it returns a
-`file_blob_key`, and its `get_edge_process_definitions()` entry declares
+`drive_download_file` is the **worked blob-export example**: with a blob it
+returns a `file_blob_key`, and its `get_edge_process_definitions()` entry declares
 `("file_blob_key", 0.3)`. Every export/download verb (`sheets_export`,
 `docs_export`, `slides_export`) replicates this: each declares
 `field_sensitivities` for its `*_blob_key`, or the process registry fails to
@@ -422,8 +422,33 @@ build (`edge_process_mismatch`, a FATAL trap — see
 Google-native docs (Sheets/Docs/Slides) cannot be fetched with
 `drive_download_file`'s `get_media` — they are rejected with a pointer to the
 matching export verb. All three export verbs share one implementation,
-`drive_actions.export_media_to_blob`, which calls Drive's `export_media` (not
+`drive_actions.save_export`, which calls Drive's `export_media` (not
 the product-specific service) regardless of which API created the file.
+
+## Where downloads go
+
+`drive_download_file`, `drive_files_export`, `drive_files_get` and
+`drive_revisions_get` with `alt=media`, `sheets_export`, `docs_export`,
+`slides_export` and `gmail_get_attachment` write a file and reply with `path`,
+`saved_by`, `address_name`, `file_kind` and `advisories`. The order:
+`as_blob=true` stores a blob; then `path` (a file, or an existing folder, inside
+an allowed folder); then the folder saved with the tag `project:<name>` or
+`file_kind:<kind>`, the folder the session was started in, and the solet home's
+`Exports.nosync`. A blob is also the result when no such folder can be written.
+An existing file is replaced only when `path` names it and `overwrite=true`.
+With a blob the reply carries the verb's blob key and `saved_by: blob`; pass
+`as_blob=true` when an upload consumes the result.
+
+The kinds are `drive_file`, `sheets_export`, `docs_export`, `slides_export` and
+`gmail_attachment`. To save a folder for one, register a path address with
+`default_address_book_plugin::register`:
+
+```json
+{"name": "mail_attachments", "address_type": "path",
+ "description": "Where mail attachments are saved",
+ "entries": [{"field_type": "path", "description": "folder", "value": "/absolute/folder"}],
+ "tags": ["file_kind:gmail_attachment"]}
+```
 
 ## Where created files land
 

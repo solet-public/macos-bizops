@@ -6,7 +6,7 @@ it is plugin-owned — the analog of ``peer_binding`` and the sole writable
 resolution + compare-and-set authority for role ownership (Control #2).
 
 But the v10 role-inbox section reads it from core:
-:meth:`AgentMessagingService.list_silent_for_roles` enumerates the roles a
+:meth:`RoleReading.read_role_section` enumerates the roles a
 holder currently holds via ``query_state`` on this table. The state interface
 is namespace-per-call, so core legitimately reads a plugin-namespaced table
 (one ``peer_inbox`` call touches both the ``core`` and the plugin namespace —
@@ -82,9 +82,7 @@ ROLE_ORIGIN_SYSTEM = "system"
 # prefix, so user and system identities occupy DISJOINT ``external_id`` keyspaces
 # (collision is structurally impossible). ``origin`` is set from the prefix check.
 SYSTEM_ROLE_PREFIX = "sys:"
-# The canonical session-filled system slot: the organism's inference-of-last-resort
-# (INF-01). ``holder_kind='session'``, ``owner_plugin=null`` → ungated, assigned by
-# the §D.9 auto-assignment policy (INF-01 lane), NOT the general ``peer_claim_role``.
+# Reserved system slot. The constant still identifies persisted role bindings.
 SYS_AUTONOMIC_SLOT = f"{SYSTEM_ROLE_PREFIX}autonomic"
 
 

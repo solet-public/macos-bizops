@@ -74,7 +74,7 @@ def _rows(state: Any, table: str) -> list[dict[str, object]]:
 
 
 def _ack(service: Any, token: str | None) -> None:
-    service.acknowledge_role_read_page(
+    service.page_acks.acknowledge_role_read_page(
         agent_session_id="sess-agi-holder",
         agent_instance_id=INSTANCE,
         token=token or "",
@@ -159,26 +159,22 @@ def test_late_lower_key_and_unsigned_cursor_do_not_suppress_work() -> None:
     page = service.peer_inbox(_request(unsigned_cursor))
     assert [entry.message.id for entry in page.role_entries] == ["msg-receipt-0"]
     _ack(service, page.role_read_page_token)
-    assert [row["role_row_id"] for row in _rows(state, TABLE_ROLE_READ_RECEIPT)] == [
-        "receipt-0"
-    ]
-    assert {
-        entry.message.id for entry in service.peer_inbox(_request()).role_entries
-    } == {"msg-receipt-1", "msg-receipt-2"}
+    assert [row["role_row_id"] for row in _rows(state, TABLE_ROLE_READ_RECEIPT)] == ["receipt-0"]
+    assert {entry.message.id for entry in service.peer_inbox(_request()).role_entries} == {"msg-receipt-1", "msg-receipt-2"}
 
 
 def test_watermark_cas_and_forged_page_token_do_not_regress_or_write() -> None:
     state = FakeState()
     _seed(state, 1)
     service = make_service(state, include_direct_inbox=True)
-    service._advance_role_read_watermark(  # noqa: SLF001
+    service.page_acks.advance_role_read_watermark(  # noqa: SLF001
         recipient_key="R1",
         agent_instance_id=INSTANCE,
         created_at="2026-09-12T00:00:02+00:00",
         row_id="high",
         message_id="m-high",
     )
-    service._advance_role_read_watermark(  # noqa: SLF001
+    service.page_acks.advance_role_read_watermark(  # noqa: SLF001
         recipient_key="R1",
         agent_instance_id=INSTANCE,
         created_at="2026-09-12T00:00:01+00:00",

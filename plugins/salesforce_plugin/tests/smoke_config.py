@@ -28,6 +28,8 @@ Exercises:
  12. run_rest() REST-level failure -> SalesforceCliCallError from the raw
      JSON error array
  13. EDGE parity: validate_edge_process_provider raises nothing, including provision_cli
+ 14. run_json() on a `Nonexistent flag` refusal or exit 127 says the installed
+     CLI does not take what the plugin passes
 
 Run:
     SOLET_NAME=<name> .venv/bin/python3 \
@@ -49,6 +51,7 @@ sys.path.insert(0, str(REPO_ROOT / "plugins" / "salesforce_plugin" / "src"))
 from salesforce_plugin.app_config import AppConfigError, AppConfigLoader  # noqa: E402
 from salesforce_plugin.client import SalesforceCliExecutor, _sf_install_plan_is_exact  # noqa: E402
 from salesforce_plugin.constants import (  # noqa: E402
+    ERROR_API_ERROR,
     ERROR_AUTH_FAILED,
     ERROR_NOT_CONFIGURED,
     ERROR_PROVISION_CONSENT_REQUIRED,
@@ -253,6 +256,24 @@ def test_run_json_rest_level_failure() -> None:
         _assert("REST-level failure -> message from data.message", message == "detail", message)
 
 
+def test_run_json_stale_cli_refusals() -> None:
+    flag_envelope = json.dumps({"name": "NonExistentFlagsError", "message": "Nonexistent flag: --async\nSee more help with --help"})
+    for label, completed, expected in (
+        ("an option the tool does not have", _completed(flag_envelope, returncode=2), "does not accept an option this plugin passes (Nonexistent flag: --async)."),
+        ("a command the tool does not have", _completed("", returncode=127), "does not have the command this plugin runs."),
+    ):
+        executor = _executor()
+        with patch("salesforce_plugin.client.subprocess.run") as run_mock:
+            run_mock.side_effect = [_completed(_org_display_envelope()), completed]
+            raised = None
+            try:
+                executor.run_json(["data", "import", "bulk"])
+            except SalesforceServiceError as exc:
+                raised = exc
+        message = str(raised)
+        _assert(f"{label} is named as such", raised is not None and raised.code == ERROR_API_ERROR and message.endswith(expected), message)
+
+
 def test_run_rest_happy_path_and_body_file() -> None:
     executor = _executor()
     with patch("salesforce_plugin.client.subprocess.run") as run_mock:
@@ -434,6 +455,7 @@ def main() -> int:
     test_non_json_output()
     test_org_binding_verified_once()
     test_run_json_rest_level_failure()
+    test_run_json_stale_cli_refusals()
     test_run_rest_happy_path_and_body_file()
     test_run_rest_no_content_on_empty_stdout()
     test_run_rest_error_array()

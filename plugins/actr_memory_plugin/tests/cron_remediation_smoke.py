@@ -51,6 +51,7 @@ from __future__ import annotations
 import inspect
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -87,6 +88,9 @@ class _RecordingBackend:
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.memorization = SimpleNamespace(process_memorization_queue=self.process_memorization_queue)
+        self.records = SimpleNamespace(recompute_strengths=self.recompute_strengths)
+        self.consolidation = SimpleNamespace(consolidate=self.consolidate)
 
     def process_memorization_queue(self) -> dict[str, Any]:
         self.calls.append(("process_memorization_queue", {}))
@@ -181,7 +185,7 @@ def test_all_memory_service_interface_implementers_are_concrete() -> None:
     affected subclass uninstantiable (TypeError at construction). The original
     Phase 2 IMPL added concrete impls only to ACTRMemoryPlugin, missing
     MemoryService (the service-wrapper that the dispatcher actually
-    instantiates via `provider_manager.get_service_instance("memory_service")`).
+    instantiates via `ServiceCalls.resolve_service("memory_service")`).
     Without this assertion, the breakage surfaces only at solet boot time.
 
     This smoke iterates every concrete MemoryServiceInterface subclass and
@@ -190,10 +194,7 @@ def test_all_memory_service_interface_implementers_are_concrete() -> None:
     for cls in (MemoryService, ACTRMemoryPlugin):
         _check(
             not cls.__abstractmethods__,
-            (
-                f"{cls.__name__} implements all MemoryServiceInterface abstracts "
-                f"(unimplemented: {sorted(cls.__abstractmethods__)})"
-            ),
+            (f"{cls.__name__} implements all MemoryServiceInterface abstracts (unimplemented: {sorted(cls.__abstractmethods__)})"),
         )
 
 
@@ -210,11 +211,7 @@ def test_cron_siblings_declared_on_service_interface_with_edge_sink() -> None:
         meta = _read_service_interface_metadata(MemoryServiceAPI, verb_name)
         _check(
             bool(meta),
-            (
-                f"{verb_name} @service_interface_process metadata probe found a non-empty "
-                f"meta dict on MemoryServiceAPI.{verb_name} (got {len(meta)} keys; "
-                "empty dict would mean the decorator attribute name has drifted)"
-            ),
+            (f"{verb_name} @service_interface_process metadata probe found a non-empty meta dict on MemoryServiceAPI.{verb_name} (got {len(meta)} keys; empty dict would mean the decorator attribute name has drifted)"),
         )
         if not meta:
             # Skip per-field checks; probe failure already reported above.
@@ -222,10 +219,7 @@ def test_cron_siblings_declared_on_service_interface_with_edge_sink() -> None:
         category = meta.get("processor_policy_category") or meta.get("processor_category")
         _check(
             category == ProcessorPolicyCategory.EDGE_SINK,
-            (
-                f"{verb_name} declares processor_policy_category=EDGE_SINK on service-interface "
-                f"(got {category!r}; meta_keys={sorted(meta.keys())[:10]!r}...)"
-            ),
+            (f"{verb_name} declares processor_policy_category=EDGE_SINK on service-interface (got {category!r}; meta_keys={sorted(meta.keys())[:10]!r}...)"),
         )
         _check(
             meta.get("is_discoverable") is False,
@@ -291,11 +285,7 @@ def test_consolidate_cron_shape_a_with_dry_run() -> None:
         )
     _check(
         result.get("candidates_found") == 5 and result.get("clusters_formed") == 2,
-        (
-            "Shape-A pass-through returns backend envelope "
-            f"(candidates_found={result.get('candidates_found')!r}, "
-            f"clusters_formed={result.get('clusters_formed')!r})"
-        ),
+        (f"Shape-A pass-through returns backend envelope (candidates_found={result.get('candidates_found')!r}, clusters_formed={result.get('clusters_formed')!r})"),
     )
 
 

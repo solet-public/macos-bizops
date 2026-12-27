@@ -12,7 +12,7 @@ Path layout (rooted at the ``ConfigManager`` instance):
 * platform-level config: ``<config_dir>/platform.json``
 
 The helpers never swallow IO errors -- callers are expected to surface
-failures through the lifecycle service's ``_error_result`` envelope.
+failures through the ``lifecycle_results.error_result`` envelope.
 """
 
 from __future__ import annotations
@@ -43,9 +43,7 @@ def platform_config_path(config_manager: ConfigManager) -> Path:
     return Path(config_manager.config_dir) / PLATFORM_CONFIG_FILENAME
 
 
-def read_plugin_config_file(
-    config_manager: ConfigManager, plugin_name: str
-) -> dict[str, Any]:
+def read_plugin_config_file(config_manager: ConfigManager, plugin_name: str) -> dict[str, Any]:
     """Read the on-disk per-plugin config, returning ``{}`` if no file exists."""
     path = plugin_config_path(config_manager, plugin_name)
     if not path.exists():
@@ -76,9 +74,7 @@ def read_platform_config_file(config_manager: ConfigManager) -> dict[str, Any]:
     return _read_json(path)
 
 
-def write_platform_config_file(
-    config_manager: ConfigManager, config: dict[str, Any]
-) -> Path:
+def write_platform_config_file(config_manager: ConfigManager, config: dict[str, Any]) -> Path:
     """Write the platform-level config to disk."""
     path = platform_config_path(config_manager)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -86,16 +82,10 @@ def write_platform_config_file(
     return path
 
 
-def diff_config_keys(
-    previous: dict[str, Any], current: dict[str, Any]
-) -> list[str]:
+def diff_config_keys(previous: dict[str, Any], current: dict[str, Any]) -> list[str]:
     """Return the keys whose values differ (or appeared / disappeared) between two configs."""
     all_keys = set(previous) | set(current)
-    return sorted(
-        key
-        for key in all_keys
-        if previous.get(key) != current.get(key)
-    )
+    return sorted(key for key in all_keys if previous.get(key) != current.get(key))
 
 
 def is_scope_key_allowlisted(scope: str, key: str) -> bool:
@@ -106,16 +96,11 @@ def is_scope_key_allowlisted(scope: str, key: str) -> bool:
     return key in allowed_keys
 
 
-def merge_platform_scope(
-    document: dict[str, Any], scope: str, key: str, value: Any
-) -> Any:
+def merge_platform_scope(document: dict[str, Any], scope: str, key: str, value: Any) -> Any:
     """Apply ``document[scope][key] = value`` in place; return the previous value."""
     scope_section = document.setdefault(scope, {})
     if not isinstance(scope_section, dict):
-        raise TypeError(
-            f"platform config scope '{scope}' must be a JSON object; "
-            f"found {type(scope_section).__name__}"
-        )
+        raise TypeError(f"platform config scope '{scope}' must be a JSON object; found {type(scope_section).__name__}")
     previous_value = scope_section.get(key)
     scope_section[key] = value
     return previous_value
@@ -125,10 +110,7 @@ def _read_json(path: Path) -> dict[str, Any]:
     with path.open("r", encoding="utf-8") as handle:
         payload = json.load(handle)
     if not isinstance(payload, dict):
-        raise TypeError(
-            f"config file '{path}' must contain a JSON object at the top level; "
-            f"found {type(payload).__name__}"
-        )
+        raise TypeError(f"config file '{path}' must contain a JSON object at the top level; found {type(payload).__name__}")
     return payload
 
 

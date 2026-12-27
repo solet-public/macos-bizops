@@ -237,14 +237,12 @@ class VaultServiceInterface(CredentialOperations, ABC):
     @abstractmethod
     def unlock(
         self,
-        passphrase: str,
         *,
         call_context: CallContext | None = None,
     ) -> ActionResult:
-        """Unlock the vault with passphrase.
+        """Unlock the vault using its configured credential source.
 
         Args:
-            passphrase: Vault passphrase
             call_context: Server-built caller context (see W-VAULT-INTERFACE-EXTEND).
 
         Returns:
@@ -280,11 +278,9 @@ class VaultServiceInterface(CredentialOperations, ABC):
     ) -> ActionResult:
         """Register a new operator-approved OAuth 2.1 client.
 
-        Mints ``(client_id, client_secret)``, stores an scrypt hash of
-        the secret in the OAuth client registry, sets
-        ``operator_approved=True`` on the row, and returns the
-        cleartext ``client_secret`` ONCE in the response (never
-        recoverable after registration).  Dynamic Client Registration
+        Mints a client and stores its credential in the solet's vault.
+        The OAuth registry stores an scrypt hash and sets
+        ``operator_approved=True`` on the row. Dynamic Client Registration
         is disabled at /register (Task #31); this is the only path to
         introduce a usable OAuth client.
 
@@ -308,8 +304,8 @@ class VaultServiceInterface(CredentialOperations, ABC):
             call_context: Server-built caller context (see W-VAULT-INTERFACE-EXTEND).
 
         Returns:
-            ActionResult with data containing client_id, client_secret
-            (cleartext, one-time), client_name, scopes, redirect_uris,
+            ActionResult with data containing client_id, client_secret_vault_key,
+            client_name, scopes, redirect_uris,
             grant_types, and operator_approved=True.
         """
         ...
@@ -321,7 +317,7 @@ class VaultServiceInterface(CredentialOperations, ABC):
         *,
         call_context: CallContext | None = None,
     ) -> ActionResult:
-        """Revoke a previously-registered OAuth client.
+        """Revoke a previously registered OAuth client and remove its vault credential.
 
         Idempotent: ``removed=0`` when the client_id is already absent.
 

@@ -251,7 +251,7 @@ class PruneSmoke(unittest.TestCase):
         self._check_registration(scoped)
 
     def _check_registration(self, scoped: dict[str, Any]) -> None:
-        from ananta.core.actions.action_processor import _REGISTERED_JOB_OPERATIONS
+        from ananta.core.actions.registered_operations import REGISTERED_JOB_OPERATIONS
         from ananta.core.services.call_context import CallContext
 
         store = _Store()
@@ -265,7 +265,7 @@ class PruneSmoke(unittest.TestCase):
         public = importlib.import_module("ananta.services.flow_service.interfaces.public")
         metadata = public.FlowServiceAPI.prune_archived_action_history._service_interface_metadata
         self.assertTrue(metadata.is_async and metadata.requires_call_context)
-        self.assertIn(_VERB, _REGISTERED_JOB_OPERATIONS["flow_service"])
+        self.assertIn(_VERB, REGISTERED_JOB_OPERATIONS["flow_service"])
         self.assertEqual(set(metadata.parameters), {"month", "confirm", "budget_seconds", "after"})
         self.assertEqual(set(public.PRUNE_RETURN_SCHEMA.properties), set(scoped))
         path = REPO_ROOT / f"ananta/knowledge_base/processes/flow_service/{_VERB}.json"

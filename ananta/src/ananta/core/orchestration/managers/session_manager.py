@@ -25,9 +25,7 @@ class SessionManager(ISessionManager):
         self.session_timeout_minutes = session_timeout_minutes
         self.current_session_id: str | None = None
 
-    def create_session(
-        self, namespace: str, context_type: str, metadata: dict[str, object] | None = None
-    ) -> str:
+    def create_session(self, namespace: str, context_type: str, metadata: dict[str, object] | None = None) -> str:
         now = datetime.now(UTC)
         session_data = {
             "namespace": namespace,
@@ -39,9 +37,7 @@ class SessionManager(ISessionManager):
             "expires_at": (now + timedelta(minutes=self.session_timeout_minutes)).isoformat(),
         }
 
-        result = self.state_service.write_state(
-            namespace="core", data={"table": "sessions", "record": session_data}
-        )
+        result = self.state_service.write_state(namespace="core", data={"table": "sessions", "record": session_data})
 
         if result.get("action_status") != "completed":
             raise FrameworkError(
@@ -76,15 +72,11 @@ class SessionManager(ISessionManager):
             )
 
         self.current_session_id = session_id
-        logger.debug(
-            f"Session created: id={session_id}, namespace={namespace}, context_type={context_type}"
-        )
+        logger.debug(f"Session created: id={session_id}, namespace={namespace}, context_type={context_type}")
         return session_id
 
     def get_session_metadata(self, session_id: str) -> dict[str, object]:
-        result = self.state_service.read_state(
-            namespace="core", query={"table": "sessions", "filters": {"id": session_id}}
-        )
+        result = self.state_service.read_state(namespace="core", query={"table": "sessions", "filters": {"id": session_id}})
 
         if result:
             metadata_str = result.get("metadata", "{}")
@@ -105,9 +97,7 @@ class SessionManager(ISessionManager):
         return {}
 
     def validate_session(self, session_id: str) -> bool:
-        result = self.state_service.read_state(
-            namespace="core", query={"table": "sessions", "filters": {"id": session_id}}
-        )
+        result = self.state_service.read_state(namespace="core", query={"table": "sessions", "filters": {"id": session_id}})
 
         if not result:
             return False
@@ -122,9 +112,7 @@ class SessionManager(ISessionManager):
                 # Ensure expires_at_str is a string before processing
                 if expires_at_str is None:
                     return False
-                expires_at_str_safe = (
-                    str(expires_at_str) if not isinstance(expires_at_str, str) else expires_at_str
-                )
+                expires_at_str_safe = str(expires_at_str) if not isinstance(expires_at_str, str) else expires_at_str
                 expires_at = datetime.fromisoformat(expires_at_str_safe.replace("Z", "+00:00"))
                 if datetime.now(UTC) > expires_at:
                     return False
@@ -157,10 +145,7 @@ class SessionManager(ISessionManager):
         updated = result_obj.get("updated") if isinstance(result_obj, dict) else None
         if not isinstance(updated, int):
             raise FrameworkError(
-                message=(
-                    "update_state did not report an integer 'updated' count at "
-                    "data.result.updated"
-                ),
+                message=("update_state did not report an integer 'updated' count at data.result.updated"),
                 error_code="session_manager.cleanup_expired_malformed_result",
                 details={"data": data},
             )
@@ -197,7 +182,7 @@ class SessionManager(ISessionManager):
                 "filters": {
                     "status": SessionStatus.ACTIVE.value,
                     # Gap-A range op, compiled to SQL ``<`` by the provider's
-                    # _build_filter_clauses. Restricting to ACTIVE keeps the
+                    # build_filter_clauses. Restricting to ACTIVE keeps the
                     # statement idempotent: an already-EXPIRED row is not
                     # rewritten (and not re-counted) on the next sweep.
                     "expires_at": {"op": "lt", "value": datetime.now(UTC).isoformat()},

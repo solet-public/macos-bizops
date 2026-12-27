@@ -58,9 +58,7 @@ class EmbeddingService(EmbeddingServiceAPI, BootstrappableServiceInterface):
     # Override plugin_manager with proper type annotation
     plugin_manager: PluginManager
 
-    def __init__(
-        self, plugin_manager: PluginManager | None = None, embedding_plugin_name: str | None = None
-    ):
+    def __init__(self, plugin_manager: PluginManager | None = None, embedding_plugin_name: str | None = None):
         """Initialize EmbeddingService.
 
         Args:
@@ -71,10 +69,7 @@ class EmbeddingService(EmbeddingServiceAPI, BootstrappableServiceInterface):
             FrameworkError: If plugin_manager is None
         """
         if plugin_manager is None:
-            raise FrameworkError(
-                "EmbeddingService requires plugin_manager. "
-                "Bootstrap mode not supported for embedding operations."
-            )
+            raise FrameworkError("EmbeddingService requires plugin_manager. Bootstrap mode not supported for embedding operations.")
 
         # Validation: plugin_manager is not None, so embedding_plugin_name must be provided
         if embedding_plugin_name is None:
@@ -84,10 +79,7 @@ class EmbeddingService(EmbeddingServiceAPI, BootstrappableServiceInterface):
             embedding_plugin_name = os.environ.get("ANANTA_EMBEDDING_PLUGIN")
 
         if embedding_plugin_name is None:
-            raise ValueError(
-                "embedding_plugin_name must be provided when using plugin mode. "
-                "Set ANANTA_EMBEDDING_PLUGIN environment variable or pass embedding_plugin_name parameter."
-            )
+            raise ValueError("embedding_plugin_name must be provided when using plugin mode. Set ANANTA_EMBEDDING_PLUGIN environment variable or pass embedding_plugin_name parameter.")
 
         # NO FALLBACK - fail fast if not provided
         # In bootstrap mode (plugin_manager=None), embedding_plugin_name can be None
@@ -105,10 +97,7 @@ class EmbeddingService(EmbeddingServiceAPI, BootstrappableServiceInterface):
         Raises:
             FrameworkError: Always (bootstrap mode not supported)
         """
-        raise FrameworkError(
-            "EmbeddingService does not support bootstrap mode. "
-            "Embedding operations require plugin provider."
-        )
+        raise FrameworkError("EmbeddingService does not support bootstrap mode. Embedding operations require plugin provider.")
 
     def _init_plugin(self) -> None:
         """Initialize plugin mode - validation deferred until first use."""
@@ -129,16 +118,10 @@ class EmbeddingService(EmbeddingServiceAPI, BootstrappableServiceInterface):
             plugin = self.plugin_manager.get_plugin(self._embedding_plugin_name)
 
             if not plugin:
-                raise FrameworkError(
-                    f"Embedding plugin '{self._embedding_plugin_name}' not found. "
-                    f"Ensure plugin is installed and configured."
-                )
+                raise FrameworkError(f"Embedding plugin '{self._embedding_plugin_name}' not found. Ensure plugin is installed and configured.")
 
             if not isinstance(plugin, EmbeddingServiceInterface):
-                raise FrameworkError(
-                    f"Embedding plugin '{self._embedding_plugin_name}' does not implement EmbeddingServiceInterface. "
-                    f"Plugin type: {type(plugin)}"
-                )
+                raise FrameworkError(f"Embedding plugin '{self._embedding_plugin_name}' does not implement EmbeddingServiceInterface. Plugin type: {type(plugin)}")
 
             # Initialize plugin if it supports deferred initialization and hasn't been initialized
             if isinstance(plugin, InitializablePluginProtocol):
@@ -150,9 +133,7 @@ class EmbeddingService(EmbeddingServiceAPI, BootstrappableServiceInterface):
             # CRITICAL: Notify plugin it's an active interface provider
             if isinstance(plugin, InitializablePluginProtocol):
                 plugin.set_as_active_provider("EmbeddingServiceInterface")
-                logger.debug(
-                    f"Notified {self._embedding_plugin_name} that it's active EmbeddingServiceInterface provider"
-                )
+                logger.debug(f"Notified {self._embedding_plugin_name} that it's active EmbeddingServiceInterface provider")
 
         return self._embedding_plugin
 
@@ -171,20 +152,13 @@ class EmbeddingService(EmbeddingServiceAPI, BootstrappableServiceInterface):
 
         # Find the plugin config file
         # Assuming APP_HOME structure: APP_HOME/config/plugins/{plugin_name}.json
-        config_path = (
-            Path(os.environ.get("ANANTA_APP_HOME", "."))
-            / "config"
-            / "plugins"
-            / f"{self._embedding_plugin_name}.json"
-        )
+        config_path = Path(os.environ.get("ANANTA_APP_HOME", ".")) / "config" / "plugins" / f"{self._embedding_plugin_name}.json"
 
         if config_path.exists():
             try:
                 with open(config_path) as f:
                     plugin_config = json.load(f)
-                logger.debug(
-                    f"Initializing {self._embedding_plugin_name} with config from {config_path}"
-                )
+                logger.debug(f"Initializing {self._embedding_plugin_name} with config from {config_path}")
                 plugin.initialize(plugin_config)
                 logger.debug(f"{self._embedding_plugin_name} initialized successfully")
             except Exception as e:
@@ -208,15 +182,11 @@ class EmbeddingService(EmbeddingServiceAPI, BootstrappableServiceInterface):
         # READINESS CONTRACT: Verify plugin is ready before use
         if not plugin.is_ready():
             error = plugin.readiness_error or "Unknown readiness error"
-            raise FrameworkError(
-                f"Embedding plugin '{self._embedding_plugin_name}' not ready: {error}"
-            )
+            raise FrameworkError(f"Embedding plugin '{self._embedding_plugin_name}' not ready: {error}")
 
         return plugin
 
-    def generate_embeddings(
-        self, inputs: list[str], model: str | None = None, input_type: str = "text"
-    ) -> ActionResult:
+    def generate_embeddings(self, inputs: list[str], model: str | None = None, input_type: str = "text") -> ActionResult:
         """Generate embeddings for text inputs via configured embedding provider.
 
         Args:
@@ -238,9 +208,7 @@ class EmbeddingService(EmbeddingServiceAPI, BootstrappableServiceInterface):
         # Call plugin with interface signature
         return plugin.generate_embeddings(inputs=inputs, model=model, input_type=input_type)
 
-    def _refuse_oversize(
-        self, plugin: EmbeddingServiceInterface, inputs: list[str], input_type: str
-    ) -> ActionResult | None:
+    def _refuse_oversize(self, plugin: EmbeddingServiceInterface, inputs: list[str], input_type: str) -> ActionResult | None:
         """Refuse, loudly and counted, a batch holding any input over the provider's budget.
 
         Callers split to :meth:`input_token_budget` first (iss_9166af93); an
@@ -256,11 +224,7 @@ class EmbeddingService(EmbeddingServiceAPI, BootstrappableServiceInterface):
             return None
         self.oversize_inputs_refused += len(oversize)
         detail = ", ".join(f"input {index}: {tokens} tokens" for index, tokens in oversize)
-        message = (
-            f"{len(oversize)} of {len(inputs)} embedding input(s) exceed the "
-            f"{self._embedding_plugin_name} ceiling of {budget.max_input_tokens} tokens ({detail}); "
-            "split with ananta.services.embedding_service.input_budget.split_to_fit before embedding"
-        )
+        message = f"{len(oversize)} of {len(inputs)} embedding input(s) exceed the {self._embedding_plugin_name} ceiling of {budget.max_input_tokens} tokens ({detail}); split with ananta.services.embedding_service.input_budget.split_to_fit before embedding"
         logger.warning(
             "embedding_input_too_long: %s [oversize_inputs_refused=%d]",
             message,
@@ -338,21 +302,7 @@ class EmbeddingService(EmbeddingServiceAPI, BootstrappableServiceInterface):
         """
         plugin = self.plugin_manager.get_plugin(self._embedding_plugin_name)
         if not plugin:
-            raise FrameworkError(
-                f"Embedding plugin '{self._embedding_plugin_name}' not found. "
-                f"Ensure plugin is installed and configured."
-            )
+            raise FrameworkError(f"Embedding plugin '{self._embedding_plugin_name}' not found. Ensure plugin is installed and configured.")
         if not isinstance(plugin, EmbeddingServiceInterface):
-            raise FrameworkError(
-                f"Embedding plugin '{self._embedding_plugin_name}' does not "
-                f"implement EmbeddingServiceInterface. Plugin type: {type(plugin)}"
-            )
+            raise FrameworkError(f"Embedding plugin '{self._embedding_plugin_name}' does not implement EmbeddingServiceInterface. Plugin type: {type(plugin)}")
         return plugin.get_default_dimensions()
-
-    def _capture_bootstrap_state(self) -> dict[str, object]:
-        """No bootstrap state to capture (bootstrap mode not supported)."""
-        return {}
-
-    def _restore_bootstrap_data(self, data: dict[str, object]) -> None:
-        """No bootstrap data to restore (bootstrap mode not supported)."""
-        pass

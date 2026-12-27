@@ -87,9 +87,7 @@ def _naive_utc(value: object) -> object:
     return value
 
 
-def count_rows(
-    state: StateManagementInterface, table: str, filters: dict[str, object]
-) -> int:
+def count_rows(state: StateManagementInterface, table: str, filters: dict[str, object]) -> int:
     """Scalar ``COUNT(*)`` under ``filters`` — the no-rows-shipped ledger read.
 
     The right primitive whenever a call site reads rows only to call ``len`` on
@@ -318,7 +316,10 @@ class SessionLedgerRepositoryBase:
     # ------------------------------------------------------------------
 
     def _records_from_result(
-        self, result: ActionResult, *, context: str,
+        self,
+        result: ActionResult,
+        *,
+        context: str,
     ) -> list[dict[str, object]]:
         """Extract dict rows from a typed state-primitive query envelope.
 
@@ -342,11 +343,7 @@ class SessionLedgerRepositoryBase:
         for row in records:
             if not isinstance(row, dict):
                 raise LedgerRepositoryError(
-                    f"state-service {context} returned a non-dict row "
-                    f"{type(row).__name__!r}; the typed query primitives must "
-                    "yield dict records — fail-fast (no silent skip / partial "
-                    "result) so an upstream contract violation cannot masquerade "
-                    "as an empty/short read",
+                    f"state-service {context} returned a non-dict row {type(row).__name__!r}; the typed query primitives must yield dict records — fail-fast (no silent skip / partial result) so an upstream contract violation cannot masquerade as an empty/short read",
                 )
             out.append(cast(dict[str, object], row))
         return out
@@ -388,7 +385,11 @@ class SessionLedgerRepositoryBase:
         return out
 
     def _query(
-        self, table: str, filters: dict[str, object], *, unbounded: bool = False,
+        self,
+        table: str,
+        filters: dict[str, object],
+        *,
+        unbounded: bool = False,
     ) -> list[dict[str, object]]:
         """Equality / ``= ANY`` / ``is_null`` / Gap-A range read via ``query_state``.
 
@@ -456,7 +457,8 @@ class SessionLedgerRepositoryBase:
         """
         normalized = {key: _naive_utc(value) for key, value in record.items()}
         result = self._state.write_state(
-            NAMESPACE, {"table": table, "record": normalized},
+            NAMESPACE,
+            {"table": table, "record": normalized},
         )
         if result.get("action_status") not in {"completed", "success", None}:
             raise LedgerRepositoryError(
@@ -467,8 +469,7 @@ class SessionLedgerRepositoryBase:
         row_id = inner.get("generated_id") if isinstance(inner, dict) else None
         if not isinstance(row_id, str):
             raise LedgerRepositoryError(
-                f"state-service write {table} returned no generated_id "
-                f"(got {row_id!r})",
+                f"state-service write {table} returned no generated_id (got {row_id!r})",
             )
         return row_id
 
@@ -499,15 +500,12 @@ class SessionLedgerRepositoryBase:
         inner = data.get("result") if isinstance(data, dict) else None
         affected = inner.get("updated") if isinstance(inner, dict) else None
         # Fail-fast (mirroring _write): a REAL integer 0 is the intended CAS miss,
-        # but an absent / non-int / bool 'updated' is a malformed envelope (e.g.
-        # StateService emits completed+empty mid-transition) and must NOT be
-        # silently coerced to 0 — a caller whose compensation only fires on an
-        # exception (the vault-first pairing flow) would otherwise mis-commit.
+        # but an absent / non-int / bool 'updated' is a malformed envelope
+        # and must NOT be silently coerced to 0 — a caller whose compensation only
+        # fires on an exception (the vault-first pairing flow) would otherwise mis-commit.
         if not isinstance(affected, int) or isinstance(affected, bool):
             raise LedgerRepositoryError(
-                f"state-service update {table} returned no integer 'updated' "
-                f"rows-affected (got {affected!r}); absent / non-int means a "
-                "malformed envelope, not a compare-and-set miss",
+                f"state-service update {table} returned no integer 'updated' rows-affected (got {affected!r}); absent / non-int means a malformed envelope, not a compare-and-set miss",
             )
         return affected
 
@@ -542,9 +540,7 @@ class SessionLedgerRepositoryBase:
         deleted = inner.get("deleted") if isinstance(inner, dict) else None
         if not isinstance(deleted, int) or isinstance(deleted, bool):
             raise LedgerRepositoryError(
-                f"state-service delete {table} returned no integer 'deleted' "
-                f"rows-affected (got {deleted!r}); absent / non-int means a "
-                "malformed envelope",
+                f"state-service delete {table} returned no integer 'deleted' rows-affected (got {deleted!r}); absent / non-int means a malformed envelope",
             )
         return deleted
 
@@ -588,8 +584,7 @@ class SessionLedgerRepositoryBase:
         acquired = inner.get("acquired") if isinstance(inner, dict) else None
         if not isinstance(acquired, bool):
             raise LedgerRepositoryError(
-                f"state-service acquire_lease {table} returned no bool 'acquired' "
-                f"(got {acquired!r})",
+                f"state-service acquire_lease {table} returned no bool 'acquired' (got {acquired!r})",
             )
         return acquired
 
@@ -635,8 +630,7 @@ class SessionLedgerRepositoryBase:
         inserted = inner.get("inserted") if isinstance(inner, dict) else None
         if not isinstance(inserted, bool):
             raise LedgerRepositoryError(
-                f"state-service upsert {table} returned no bool 'inserted' "
-                f"(got {inserted!r})",
+                f"state-service upsert {table} returned no bool 'inserted' (got {inserted!r})",
             )
         return inserted
 

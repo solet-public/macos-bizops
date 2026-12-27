@@ -3,7 +3,7 @@
 onto a ``result_processor_kind=None`` (terminal / EDGE_SINK / memory-tag
 heartbeat) action.
 
-Root cause: ``ActionFactory._validate_action_legacy`` attached a
+Root cause: ``ActionBuilder.validate_action_legacy`` attached a
 registry-default ``result_processor`` to ANY non-``bridge_delivery`` action —
 including ``kind=None`` cron actions — whenever the target process declared
 ``result_processor_customizations``. That non-None ``result_processor`` then
@@ -54,9 +54,9 @@ def _make_factory() -> ActionFactory:
     """ActionFactory over a minimal-but-real registry.
 
     The cron verb declares ``result_processor_customizations`` (so
-    ``_get_result_processor_from_customizations`` returns a truthy processor),
+    ``get_result_processor_from_customizations`` returns a truthy processor),
     and the inference base template exists (its precondition). No helper is
-    stubbed — the real ``_validate_action_legacy`` gate is exercised.
+    stubbed — the real ``validate_action_legacy`` gate is exercised.
     """
     registry: dict[str, object] = {
         "processes": {
@@ -80,16 +80,14 @@ def test_kind_none_action_is_left_terminal() -> None:
         "process_key": _CRON_VERB,
         "result_processor_kind": None,
     }
-    factory._validate_action_legacy(action_def)
+    factory.builder.validate_action_legacy(action_def)
     _check(
         "result_processor" not in action_def,
-        "kind=None action carries NO result_processor after validation "
-        "(EDGE_SINK/heartbeat stays terminal — the REL-12 fix)",
+        "kind=None action carries NO result_processor after validation (EDGE_SINK/heartbeat stays terminal — the REL-12 fix)",
     )
     # The poller's EDGE_SINK_SKIP fires only when BOTH are None; assert it holds.
     _check(
-        action_def.get("result_processor_kind") is None
-        and action_def.get("result_processor") is None,
+        action_def.get("result_processor_kind") is None and action_def.get("result_processor") is None,
         "kind=None action satisfies the poller both-None EDGE_SINK_SKIP condition",
     )
 
@@ -101,11 +99,10 @@ def test_inference_action_still_stamps_result_processor() -> None:
         "process_key": _CRON_VERB,
         "result_processor_kind": "inference",
     }
-    factory._validate_action_legacy(action_def)
+    factory.builder.validate_action_legacy(action_def)
     _check(
         action_def.get("result_processor") is not None,
-        "kind=inference action still receives its registry-default result_processor "
-        "(fix does not disturb normal stamping)",
+        "kind=inference action still receives its registry-default result_processor (fix does not disturb normal stamping)",
     )
 
 
@@ -116,7 +113,7 @@ def test_bridge_delivery_action_is_not_stamped() -> None:
         "process_key": _CRON_VERB,
         "result_processor_kind": "bridge_delivery",
     }
-    factory._validate_action_legacy(action_def)
+    factory.builder.validate_action_legacy(action_def)
     _check(
         "result_processor" not in action_def,
         "kind=bridge_delivery action carries NO result_processor (bridge owns routing)",

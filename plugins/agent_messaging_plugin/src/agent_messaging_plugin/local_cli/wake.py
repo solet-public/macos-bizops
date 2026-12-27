@@ -25,6 +25,7 @@ a live deployment).
 from __future__ import annotations
 
 import fcntl
+import json
 import os
 import time
 from dataclasses import dataclass
@@ -45,6 +46,8 @@ from .spool import (
     spool_lock_path,
     spool_offset_path,
     watch_pairing_path,
+    watch_singleton_lock_path,
+    watcher_is_running,
 )
 from .wake_role_receipts import reconcile_role_receipts
 
@@ -72,6 +75,7 @@ class WakeTarget:
     lock_file: Path
     agent_session_id: str = ""
     agent_instance_id: str = ""
+    watch_lock: Path | None = None
 
 
 @click.command(name="wake")
@@ -104,20 +108,10 @@ def wake(spool_override: Path | None, max_wait_s: float) -> None:
     if singleton is None:
         return
     with singleton:
-        delivery = _block_until_delivery(target, max_wait_s)
+        delivery = _wait_for_unread(target, max_wait_s)
         if delivery is None:
             return
         lines, new_offset = delivery
-        lines, warning = reconcile_role_receipts(
-            agent_session_id=target.agent_session_id,
-            agent_instance_id=target.agent_instance_id,
-            lines=lines,
-        )
-        if warning:
-            click.echo(f"solet-bridge wake: {warning}", err=True)
-        if not lines:
-            _write_offset(target.offset_file, new_offset)
-            return
         # D5 / REL-05 symmetry: EMIT FIRST, THEN COMMIT. The offset flip is this
         # path's `/peer/delivered`, and REL-05 already ruled emit-before-flip on
         # the MCP half -- so both delivery halves are now confirm-then-commit.
@@ -167,9 +161,7 @@ def _resolve_target(spool_override: Path | None) -> WakeTarget | None:
         missing = WATCH_SESSION_LABEL_ENV if not role else WATCH_SESSION_ID_ENV
         present = WATCH_SESSION_ID_ENV if not role else WATCH_SESSION_LABEL_ENV
         click.echo(
-            f"solet-bridge wake: ${present} is set but ${missing} is not, so this "
-            "session cannot be paired with its watcher and will never be woken. "
-            "A launcher that exports one must export both.",
+            f"solet-bridge wake: ${present} is set but ${missing} is not, so this session cannot be paired with its watcher and will never be woken. A launcher that exports one must export both.",
             err=True,
         )
         raise SystemExit(int(ExitCodes.UNKNOWN_ERROR))
@@ -194,7 +186,13 @@ def _resolve_target(spool_override: Path | None) -> WakeTarget | None:
         lock_file=spool_lock_path(spool),
         agent_session_id=session_id,
         agent_instance_id=instance_id,
+        watch_lock=_watch_lock(spool_override, name, instance_id),
     )
+
+
+def _watch_lock(spool_override: Path | None, name: str, instance_id: str) -> Path | None:
+    """The lock file of this session's watcher; ``None`` for an explicit ``--spool``, whose writer the caller chose."""
+    return None if spool_override else watch_singleton_lock_path(name, instance_id)
 
 
 def _paired_spool(name: str, instance_id: str) -> Path:
@@ -213,9 +211,7 @@ def _paired_spool(name: str, instance_id: str) -> Path:
     found, spool = read_watch_pairing(watch_pairing_path(name, instance_id))
     if found and spool is None:
         click.echo(
-            "solet-bridge wake: this session's watcher armed with --no-spool, so "
-            "no delivery can ever reach the wake hook. Re-arm `watch` without "
-            "--no-spool to restore waking.",
+            "solet-bridge wake: this session's watcher armed with --no-spool, so no delivery can ever reach the wake hook. Re-arm `watch` without --no-spool to restore waking.",
             err=True,
         )
         raise SystemExit(int(ExitCodes.UNKNOWN_ERROR))
@@ -237,23 +233,50 @@ def _acquire_singleton(lock_file: Path) -> IO[str] | None:
     return handle
 
 
+def _wait_for_unread(target: WakeTarget, max_wait_s: float) -> tuple[list[str], int] | None:
+    """Wait for lines the session has not read; ``None`` on idle expiry.
+
+    A batch that filters to nothing is committed and the wait goes on, against
+    the one deadline set here.
+    """
+    deadline = time.monotonic() + max_wait_s
+    while True:
+        delivery = _block_until_delivery(target, deadline)
+        if delivery is None:
+            return None
+        lines, new_offset = delivery
+        lines, warning = reconcile_role_receipts(
+            agent_session_id=target.agent_session_id,
+            agent_instance_id=target.agent_instance_id,
+            lines=lines,
+        )
+        if warning:
+            click.echo(f"solet-bridge wake: {warning}", err=True)
+        if lines:
+            return lines, new_offset
+        _write_offset(target.offset_file, new_offset)
+
+
 def _block_until_delivery(
-    target: WakeTarget, max_wait_s: float,
+    target: WakeTarget,
+    deadline: float,
 ) -> tuple[list[str], int] | None:
     """Poll the spool until complete new lines land; ``None`` on idle expiry.
 
-    Returns the lines PLUS the offset they end at, and deliberately does NOT
-    commit it. The commit belongs to the caller, after the packet has actually
-    been written -- see the emit-then-commit note there. Reading and committing
-    in one step is exactly what made the consumed offset advance for lines no
-    one had been shown.
+    A result-only batch can be consumed immediately. For a batch with mail,
+    return its lines and end offset so the caller can commit after emission.
     """
     offset = _reconcile_offset(target)
-    deadline = time.monotonic() + max_wait_s
     while True:
         lines, new_offset = _consume_complete_lines(target.spool, offset)
         if lines:
             return lines, new_offset
+        if new_offset != offset:
+            _write_offset(target.offset_file, new_offset)
+            offset = new_offset
+        if target.watch_lock is not None and not watcher_is_running(target.watch_lock):
+            click.echo("solet-bridge wake: no watcher is running for this session, so no message can wake it. Start one with the /rename skill or a new session.", err=True)
+            raise SystemExit(int(ExitCodes.UNKNOWN_ERROR))
         if time.monotonic() >= deadline:
             return None
         time.sleep(WAKE_POLL_INTERVAL_S)
@@ -288,6 +311,22 @@ def _truncate_consumed_spool(target: WakeTarget, offset: int) -> int:
     return 0
 
 
+def is_bridge_result(payload: object) -> bool:
+    """Identify the watcher's own call result in the watch stream."""
+    if not isinstance(payload, dict) or payload.get("watch") != "event":
+        return False
+    event = payload.get("event")
+    return isinstance(event, dict) and event.get("event_type") == "bridge_delivery_result"
+
+
+def _is_bridge_result_line(line: str) -> bool:
+    try:
+        payload = json.loads(line)
+    except json.JSONDecodeError:
+        return False
+    return is_bridge_result(payload)
+
+
 def _consume_complete_lines(spool: Path, offset: int) -> tuple[list[str], int]:
     """Read complete lines past ``offset``; a trailing partial line waits."""
     if not spool.exists():
@@ -300,9 +339,7 @@ def _consume_complete_lines(spool: Path, offset: int) -> tuple[list[str], int]:
     if boundary < 0:
         return [], offset
     complete = chunk[: boundary + 1]
-    lines = [
-        line for line in complete.decode("utf-8").splitlines() if line.strip()
-    ]
+    lines = [line for line in complete.decode("utf-8").splitlines() if line.strip() and not _is_bridge_result_line(line)]
     return lines, offset + len(complete)
 
 
@@ -315,8 +352,7 @@ def _read_offset(offset_file: Path) -> int:
         value = int(raw)
     except ValueError as exc:
         raise SystemExit(
-            f"solet-bridge wake: offset sidecar {offset_file} is corrupt "
-            f"({raw!r}) — delete it to resurface the spool from the start.",
+            f"solet-bridge wake: offset sidecar {offset_file} is corrupt ({raw!r}) — delete it to resurface the spool from the start.",
         ) from exc
     return max(value, 0)
 
@@ -339,19 +375,9 @@ def _compose_wake_packet(target: WakeTarget, lines: list[str]) -> str:
     """
     surfaced = lines[:WAKE_MAX_SURFACED_LINES]
     overflow = len(lines) - len(surfaced)
-    header = (
-        f"SOLET WAKE — {target.solet_name} watch delivered "
-        f"{len(lines)} new event(s) for role '{target.role}':"
-    )
+    header = f"SOLET WAKE — {target.solet_name} watch delivered {len(lines)} new event(s) for role '{target.role}':"
     body = list(surfaced)
     if overflow > 0:
         body.append(f"(+{overflow} more line(s) in {target.spool})")
-    footer = (
-        "Act on these now — they are durably persisted/transport-delivered, "
-        "not proof that any model consumed them. Durable copies: "
-        f"`{target.solet_name} call "
-        "plugin::agent_messaging_plugin::peer_inbox "
-        '\'{"agent_session_id": "\'"$AGENT_SESSION_ID"\'"}\'`. '
-        "Do not reply with bare acknowledgements."
-    )
+    footer = f'Act on these now — they are durably persisted/transport-delivered, not proof that any model consumed them. Durable copies: `{target.solet_name} call plugin::agent_messaging_plugin::peer_inbox \'{{"agent_session_id": "\'"$AGENT_SESSION_ID"\'"}}\'`. Do not reply with bare acknowledgements.'
     return "\n".join([header, *body, footer])

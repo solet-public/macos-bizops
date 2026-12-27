@@ -15,7 +15,7 @@ The cron fire path runs through the REAL platform classes (PluginProcessScanner
 plus the KB overlay merge, ActionExecutor, ActionFactory), whole-tree gate C5.1
 is run on the real module with a retargeted control, and the
 starting-action entry is submitted through the real
-``EventOrchestrator._submit_starting_actions``.
+``StartingActions.submit``.
 
 Run:
     PYTHONPATH=<linked worktree> .venv/bin/python3 plugins/platform_health_plugin/tests/model_capability_guard_smoke.py
@@ -57,6 +57,7 @@ from ananta.core.actions.action_factory import ActionFactory  # noqa: E402
 from ananta.core.config.environment_config import EnvironmentConfig  # noqa: E402
 from ananta.core.domain.enums import ProcessorPolicyCategory  # noqa: E402
 from ananta.core.event_orchestrator import EventOrchestrator  # noqa: E402
+from ananta.core.starting_actions import StartingActions  # noqa: E402
 from ananta.llm.agent_messaging.role_binding import AGENT_ROLE_BINDING_NAMESPACE  # noqa: E402
 from catalog_guard_test_support import (  # noqa: E402  # pyright: ignore[reportMissingImports]
     _BASE,
@@ -565,6 +566,10 @@ def test_registry_declares_the_three_verbs_with_the_right_shape() -> None:
         "plugin::platform_health_plugin::check_model_capability_catalog",
         "plugin::platform_health_plugin::check_model_capability_catalog_cron",
         "plugin::platform_health_plugin::ensure_model_capability_guard_schedule",
+        "plugin::platform_health_plugin::compact_logs",
+        "plugin::platform_health_plugin::ensure_log_compaction_schedule",
+        "plugin::platform_health_plugin::delete_old_records",
+        "plugin::platform_health_plugin::ensure_old_records_schedule",
     }
     _check(plugin_processes == expected_processes, f"registry exposes exactly the retained platform-health verbs: {plugin_processes!r}")
     cron = processes[CHECK_CRON_PROCESS_KEY]
@@ -633,7 +638,14 @@ def test_the_starting_action_installs_the_cron_after_startup() -> None:
     orch._process_registry = fixtures._real_registry()  # noqa: SLF001
     orch.current_flow_id = "flow-startup-smoke"
     orch.current_session_id = "sess-startup-smoke"
-    orch._submit_starting_actions([dict(entry)], {})  # noqa: SLF001 -- the real starting-action path
+    StartingActions().submit(  # the real starting-action path
+        [dict(entry)],
+        {},
+        orch.action_factory,
+        orch._process_registry,  # noqa: SLF001
+        orch.current_session_id,
+        orch.current_flow_id,
+    )
     stored = recorder.stored[0] if recorder.stored else {}
     _check(stored.get("process_key") == entry["process_key"] and stored.get("flow_id") == "flow-startup-smoke", "the starting action is submitted on the startup flow")
     fixtures._run_init_service_manager(orch, scheduling)  # noqa: SLF001

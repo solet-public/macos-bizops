@@ -1,18 +1,18 @@
 {
   "process_key": "plugin::jira_plugin::download_attachment",
   "display_name": "Jira: Download Attachment",
-  "description": "Download a Jira attachment (by attachment id, from get_issue's attachment metadata) into blob storage and return its attachment_blob_key, filename, mime, and size. Read action. Optional site selects a bound Atlassian site; omitted uses the default. Queued and completed results identify the site. Returns immediately with data {job_id, status: queued}. Retrieve service_interface::job_service::get_job by that exact id until terminal; the complete former response envelope is in job.result and failures are also in job.error. Proceed with dependent work only after successful completion.",
-  "embedding_description": "Fetch a Jira attachment by id into blob storage for the selected site. The finished result contains attachment_blob_key, namespace, filename, MIME and size. Returns data {job_id, status: queued}. Read service_interface::job_service::get_job until terminal; job.result retains the original response and job.error preserves failures.",
+  "description": "Download a Jira attachment (by attachment id, from get_issue's attachment metadata) and return its path, saved_by, filename, mime, and size. The bytes are saved in the folder the user saved for file_kind jira_attachment, or at path; as_blob=true returns attachment_blob_key in blob storage instead, as does a folder that cannot be written. Read action. Optional site selects a bound Atlassian site; omitted uses the default. Queued and completed results identify the site. Returns immediately with data {job_id, status: queued}. Retrieve service_interface::job_service::get_job by that exact id until terminal; the complete former response envelope is in job.result and failures are also in job.error. Proceed with dependent work only after successful completion.",
+  "embedding_description": "Fetch a Jira attachment by id from the selected site into a file, or on request into blob storage. The finished result contains path or attachment_blob_key, plus filename, MIME and size. Returns data {job_id, status: queued}. Read service_interface::job_service::get_job until terminal; job.result retains the original response and job.error preserves failures.",
   "result_processor_customizations": {
     "action_label": "Jira attachment downloaded",
     "result_type": "jira_download_attachment_result",
-    "result_description": "Queued receipt {job_id, status}; after terminal success, job.result.data contains: attachment_blob_key referencing the stored bytes, plus filename, mime, and size.",
-    "presentation_guidance": "Retrieve the job by its canonical id and distinguish queued/processing from terminal. After terminal success: Confirm the download and give the filename. The attachment_blob_key references potentially sensitive corporate content (sensitivity 0.3) — surface it for downstream use but do not treat it as public.",
+    "result_description": "Queued receipt {job_id, status}; after terminal success, job.result.data contains: path and saved_by (or with a blob attachment_blob_key), plus filename, mime, and size.",
+    "presentation_guidance": "Retrieve the job by its canonical id and distinguish queued/processing from terminal. After terminal success: Confirm the download and give the filename. The attachment holds potentially sensitive corporate content (sensitivity 0.3) — surface it for downstream use but do not treat it as public.",
     "output_action_guidance": "Read job_service.get_job until terminal; use job.result for the original result, and handle job.error on failure before dependent work."
   },
   "error_processor_customizations": {
-    "action_context": "Download a Jira attachment into blob storage.",
-    "error_interpretation": "jira.not_found: no attachment with that id exists. jira.permission_denied: the account cannot access the parent issue. jira.invalid_params: the attachment_id was missing. blob_storage_service_not_available: the platform blob store is not bound.",
-    "recovery_guidance": "jira.not_found: get the attachment id from get_issue. jira.permission_denied: grant the service account browse permission on the issue's project. blob_storage_service_not_available: ensure blob storage is configured."
+    "action_context": "Download a Jira attachment to a file.",
+    "error_interpretation": "jira.not_found: no attachment with that id exists. jira.permission_denied: the account cannot access the parent issue. jira.invalid_params: the attachment_id was missing. jira.path_refused: path is outside the allowed folders, its folder is missing or not writable, or the file exists. blob_storage_service_not_available: the platform blob store is not bound.",
+    "recovery_guidance": "jira.path_refused: choose a path in an allowed folder, pass overwrite=true, or omit path. jira.not_found: get the attachment id from get_issue. jira.permission_denied: grant the service account browse permission on the issue's project. blob_storage_service_not_available: ensure blob storage is configured."
   }
 }

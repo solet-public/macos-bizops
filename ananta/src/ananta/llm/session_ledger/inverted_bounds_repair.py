@@ -119,7 +119,7 @@ def _as_dt(value: object) -> datetime:
     The ledger stores timestamps as Postgres ``TIMESTAMP`` (no tz) holding the
     naive-UTC wall-clock (the 2026-06-12 F1 TZ-storage seam), so ``query_state`` /
     ``query_ordered`` surface them as **naive** datetimes (or naive ISO strings via
-    ``provider._serialize_for_json``); an aware ``datetime`` can still arrive from
+    ``statement_values.serialize_for_json``); an aware ``datetime`` can still arrive from
     an in-memory test double on a ``timestamptz`` column. Both normalize to an
     **aware UTC** ``datetime`` — naive cells are taken as UTC — so the cross-column
     and ``started_at < cutoff`` comparisons (the cutoff being an aware
@@ -134,8 +134,7 @@ def _as_dt(value: object) -> datetime:
         dt = datetime.fromisoformat(value)
     else:
         raise TypeError(
-            f"expected a datetime or ISO-8601 string timestamp cell, got "
-            f"{type(value).__name__!r}",
+            f"expected a datetime or ISO-8601 string timestamp cell, got {type(value).__name__!r}",
         )
     return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
 
@@ -223,12 +222,7 @@ class SessionLedgerInvertedBoundsRepairMixin(SessionLedgerRepositoryBase):
             TABLE_SESSION,
             {},
             ceiling=_SESSION_WALK_CEILING,
-            reason=(
-                "one row per ingested LLM session across every source "
-                "(measured 27,208 on 2026-08-16); these are one-shot operator "
-                "repairs, and past this size the repair belongs in a set-based "
-                "statement rather than a row loop."
-            ),
+            reason=("one row per ingested LLM session across every source (measured 27,208 on 2026-08-16); these are one-shot operator repairs, and past this size the repair belongs in a set-based statement rather than a row loop."),
         )
 
     def _walk_live_summaries(self) -> Iterator[dict[str, object]]:
@@ -238,10 +232,7 @@ class SessionLedgerInvertedBoundsRepairMixin(SessionLedgerRepositoryBase):
             TABLE_SUMMARY,
             {},
             ceiling=_SUMMARY_WALK_CEILING,
-            reason=(
-                "one row per summary chunk, a small multiple of the summarized "
-                "session count (measured 4,913 on 2026-08-16)."
-            ),
+            reason=("one row per summary chunk, a small multiple of the summarized session count (measured 4,913 on 2026-08-16)."),
         )
 
     # ── GAP-i: inverted first/last event_at bounds ───────────────────────────
@@ -289,8 +280,7 @@ class SessionLedgerInvertedBoundsRepairMixin(SessionLedgerRepositoryBase):
             new_last = self._extreme_event_at(session_id, direction="desc")
             if new_first is None or new_last is None:
                 logger.warning(
-                    "repair_inverted_first_last_event_at: session %s has no "
-                    "events; leaving inverted bounds in place",
+                    "repair_inverted_first_last_event_at: session %s has no events; leaving inverted bounds in place",
                     session_id,
                 )
                 continue
@@ -305,9 +295,7 @@ class SessionLedgerInvertedBoundsRepairMixin(SessionLedgerRepositoryBase):
             )
         return repaired
 
-    def _extreme_event_at(
-        self, session_id: str, *, direction: str
-    ) -> datetime | None:
+    def _extreme_event_at(self, session_id: str, *, direction: str) -> datetime | None:
         """Read the min (``asc``) or max (``desc``) ``event_at`` for a session.
 
         One ``query_ordered`` limit-1 read with an ``(event_at, id)`` composite so
@@ -389,9 +377,7 @@ class SessionLedgerInvertedBoundsRepairMixin(SessionLedgerRepositoryBase):
             external_id = _summary_external_id(row)
             if external_id is None:
                 logger.warning(
-                    "repair_summary_embedding_vector_ids: summary %s lacks "
-                    "session_id/chunk_index; cannot recompute external_id, "
-                    "leaving internal pointer in place",
+                    "repair_summary_embedding_vector_ids: summary %s lacks session_id/chunk_index; cannot recompute external_id, leaving internal pointer in place",
                     row.get("id"),
                 )
                 continue
@@ -460,11 +446,7 @@ class SessionLedgerInvertedBoundsRepairMixin(SessionLedgerRepositoryBase):
         total = self._running_batch_count(source_id)
         if total == 0:
             return _orphan_result(total=0, remaining=0)
-        stale_ids = [
-            str(row["id"])
-            for row in self._walk_running_batches(source_id)
-            if _started_before(row, cutoff)
-        ]
+        stale_ids = [str(row["id"]) for row in self._walk_running_batches(source_id) if _started_before(row, cutoff)]
         if stale_ids:
             self._update(
                 TABLE_IMPORT_BATCH,
@@ -476,9 +458,7 @@ class SessionLedgerInvertedBoundsRepairMixin(SessionLedgerRepositoryBase):
                 {
                     "status": ImportBatchStatus.FAILED.value,
                     "finished_at": now,
-                    "error_message": _strip_nuls(
-                        "orphan_repair: stale running batch repaired"
-                    ),
+                    "error_message": _strip_nuls("orphan_repair: stale running batch repaired"),
                     "error_kind": _strip_nuls("orphan_repair"),
                     "updated_at": now,
                 },

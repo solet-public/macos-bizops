@@ -4,7 +4,7 @@ Every verb is EDGE, dispatches in milliseconds through the plugin's D0.3
 deferred-completion worker, and runs exactly one vendor operation from
 ``workflow_actions.OPERATIONS``. The vendor role on the registered OAuth client
 (Workflow View, Manage or Run Access) decides what succeeds; a 403 completes
-the job with ``zuora.permission_denied`` and Zuora's own reason.
+the job with ``zuora.permission_denied`` and the vendor reason, except for credential writes.
 """
 
 from __future__ import annotations
@@ -47,7 +47,8 @@ _PAGE = ParameterMetadata(type=ParameterType.INTEGER, required=False, descriptio
 _DEFINITION = ParameterMetadata(type=ParameterType.OBJECT, required=False, description="An export document (workflow, tasks, linkages). Pass this or input_path.")
 _INPUT_PATH = ParameterMetadata(type=ParameterType.STRING, required=False, description="Absolute .json backup path under a registered path address. Pass this or definition.")
 _ACTIVATE = ParameterMetadata(type=ParameterType.BOOLEAN, required=False, description="Make the imported version active (Zuora default false).")
-_CREDENTIALS = ParameterMetadata(type=ParameterType.OBJECT, required=False, description="Credential fields for the auth_type.")
+_CREDENTIALS_ENTRY = ParameterMetadata(type=ParameterType.STRING, required=False, description="Address book entry name whose vault references supply the credential fields for the auth_type.")
+_AUTH_RESULT_NOTE: Final[str] = " Completion returns HTTP status and any returned provider id, name, service_name, auth_type, active, description and success."
 _READ: Final[MergeErrorProcessorCustomizations] = MergeErrorProcessorCustomizations(retryable=True)
 _WRITE: Final[MergeErrorProcessorCustomizations] = MergeErrorProcessorCustomizations(retryable=False)
 _EDGE: Final[ProcessorPolicyCategory] = ProcessorPolicyCategory.EDGE
@@ -341,14 +342,14 @@ class WorkflowProcesses:
     @platform_process(
         name="create_workflow_auth_provider",
         display_name="Zuora: Create Workflow Auth Provider",
-        description="Create a workflow callout authentication provider (POST /auth_providers) with name, service_name, auth_type (basic_auth, oauth_1.0, oauth_2.0, NetsuiteTBA, hmac, s3) and credentials." + _QUEUED_NOTE,
+        description="Create a workflow callout authentication provider (POST /auth_providers) with name, service_name, auth_type (basic_auth, oauth_1.0, oauth_2.0, NetsuiteTBA, hmac, s3) and credentials_entry." + _QUEUED_NOTE + _AUTH_RESULT_NOTE,
         processor_policy_category=_EDGE,
         parameters={
             **_headers("create_workflow_auth_provider"),
             "name": ParameterMetadata(type=ParameterType.STRING, required=True, description="Display name."),
             "service_name": ParameterMetadata(type=ParameterType.STRING, required=True, description="Logical service identifier."),
             "auth_type": ParameterMetadata(type=ParameterType.STRING, required=True, description="basic_auth, oauth_1.0, oauth_2.0, NetsuiteTBA, hmac or s3."),
-            "credentials": ParameterMetadata(type=ParameterType.OBJECT, required=True, description="Credential fields for the auth_type."),
+            "credentials_entry": ParameterMetadata(type=ParameterType.STRING, required=True, description=_CREDENTIALS_ENTRY.description),
             "description": ParameterMetadata(type=ParameterType.STRING, required=False, description="Description."),
             "active": ParameterMetadata(type=ParameterType.BOOLEAN, required=False, description="Whether the provider is active."),
         },
@@ -362,7 +363,7 @@ class WorkflowProcesses:
     @platform_process(
         name="update_workflow_auth_provider",
         display_name="Zuora: Update Workflow Auth Provider",
-        description="Correct a workflow authentication provider (PUT /auth_providers/{provider_id}): name, description (empty clears), active to deactivate or reactivate, or rotated credentials." + _QUEUED_NOTE,
+        description="Correct a workflow authentication provider (PUT /auth_providers/{provider_id}): name, description (empty clears), active to deactivate or reactivate, or replace credentials using credentials_entry." + _QUEUED_NOTE + _AUTH_RESULT_NOTE,
         processor_policy_category=_EDGE,
         parameters={
             **_headers("update_workflow_auth_provider"),
@@ -370,7 +371,7 @@ class WorkflowProcesses:
             "name": ParameterMetadata(type=ParameterType.STRING, required=False, description="New display name."),
             "description": ParameterMetadata(type=ParameterType.STRING, required=False, description="New description; empty string clears it."),
             "active": ParameterMetadata(type=ParameterType.BOOLEAN, required=False, description="False deactivates, true reactivates."),
-            "credentials": _CREDENTIALS,
+            "credentials_entry": _CREDENTIALS_ENTRY,
         },
         return_value_schema=QUEUED,
         error_processor_customizations=_WRITE,

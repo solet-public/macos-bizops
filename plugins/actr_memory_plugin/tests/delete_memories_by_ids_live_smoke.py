@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Live-Postgres behavioral smoke for memory_service delete_memories_by_ids.
 
-Pins ``ACTRMemoryBackend.delete_memories_by_ids`` — the id-list counterpart of
+Pins ``MemoryRecords.delete_memories_by_ids`` — the id-list counterpart of
 ``delete_memories_by_tag`` (GAP-5), for callers that already hold the exact ids
 (knowledge-base per-file + sweep deletes). Asserts the three behaviors that
 matter:
@@ -43,7 +43,7 @@ sys.path.insert(
 sys.path.insert(0, str(REPO_ROOT / "plugins" / "actr_memory_plugin" / "src"))
 
 importlib.import_module("ananta.core.config.config_manager")
-from actr_memory_plugin.backend import ACTRMemoryBackend  # noqa: E402
+from actr_memory_plugin.records import MemoryRecords  # noqa: E402
 from ananta.services.memory_service.actr.constants import VECTOR_NAMESPACE  # noqa: E402
 from postgres_state_management_plugin.postgres_backend.config import (  # noqa: E402
     PostgresConfig,
@@ -165,8 +165,8 @@ def _row_exists(provider: PostgresProvider, schema: str, mid: str) -> bool:
         return cur.fetchone() is not None
 
 
-def _backend(provider: PostgresProvider, vectors: _InMemVectorService) -> ACTRMemoryBackend:
-    backend = object.__new__(ACTRMemoryBackend)
+def _backend(provider: PostgresProvider, vectors: _InMemVectorService) -> MemoryRecords:
+    backend = object.__new__(MemoryRecords)
     backend.state_service = cast("Any", _LiveStateAdapter(provider))
     backend.vector_service = cast("Any", vectors)
     backend.embedding_service = cast("Any", object())  # unused by delete_memories_by_ids

@@ -52,6 +52,8 @@ from ananta.core.domain.enums import ActionStatus, ProcessorPolicyCategory
 from ananta.core.domain.types import ActionResult
 from ananta.core.plugins.decorators import service_lifecycle
 from ananta.core.plugins.plugin_base import ServicePlugin
+from ananta.file_locations.containment import PathRefusedError, job_location_session, location_session
+from ananta.file_locations.downloads import DOWNLOAD_PARAMETERS, Download, save_download
 from ananta.interfaces.edge_process_provider import (
     EdgeProcessDefinition,
     EdgeProcessProvider,
@@ -70,6 +72,7 @@ from .constants import (
     ERROR_API_ERROR,
     ERROR_BLOB_STORAGE_NOT_AVAILABLE,
     ERROR_INVALID_PARAMS,
+    ERROR_PATH_REFUSED,
     ERROR_VAULT_NOT_AVAILABLE,
     GMAIL_FULL_MAILBOX_SCOPE,
     JOB_ACTION_NAME,
@@ -434,7 +437,8 @@ class GSuitePlugin(GmailSettingsProcesses, CalendarProcesses, DriveAPIProcesses,
         manager.update_job(job_id, {"status": "processing"})
         try:
             verb, params = self._queued_request(manager.get_job_payload(job_id), verb)
-            data = self._execute_queued(verb, params)
+            with location_session(self._job_session(manager, job_id)):
+                data = self._execute_queued(verb, params)
         except VerbFailureError as failure:
             updates = {"status": "error", "error": {"code": failure.code, "message": str(failure)}}
         except Exception as exc:  # noqa: BLE001 — classified below, never re-raised
@@ -445,6 +449,14 @@ class GSuitePlugin(GmailSettingsProcesses, CalendarProcesses, DriveAPIProcesses,
                 self.logger.debug("%s: deferred success (job_id=%s)", verb, job_id)
             updates = {"status": "completed", "result": data}
         manager.update_job(job_id, updates)
+
+    @staticmethod
+    def _job_session(manager: Any, job_id: str) -> str | None:
+        """The session that queued the job, whose start folder a download may use."""
+        try:
+            return job_location_session(manager.get_job(job_id))
+        except Exception:  # noqa: BLE001 — an unknown origin must not fail the job
+            return None
 
     def _execute_queued(self, verb: str, params: dict[str, Any]) -> object:
         unbound = self._account_free_producers().get(verb)
@@ -467,7 +479,7 @@ class GSuitePlugin(GmailSettingsProcesses, CalendarProcesses, DriveAPIProcesses,
             **self._calendar_producers(),
             **{verb: self._gmail_settings_producer(verb) for verb in GMAIL_SETTINGS_VERBS},
             **self._queued_verb_producers(),
-            "drive_download_file": lambda params: drive_actions.download_file(self._require_factory().drive(), params, self._store_blob),
+            "drive_download_file": lambda params: drive_actions.download_file(self._require_factory().drive(), params, self._store_blob, self._save_download),
             "drive_upload_file": lambda params: drive_actions.upload_file(self._require_factory().drive(), params, self._load_attachment),
             "drive_list_files": lambda params: drive_actions.list_files(self._require_factory().drive(), params),
             "drive_create_folder": lambda params: drive_actions.create_folder(self._require_factory().drive(), params),
@@ -582,7 +594,16 @@ class GSuitePlugin(GmailSettingsProcesses, CalendarProcesses, DriveAPIProcesses,
         return lambda params: action(self._require_factory().gmail(), params, self._gmail_io())
 
     def _gmail_io(self) -> GmailIO:
-        return GmailIO(attachment_loader=self._load_attachment, blob_writer=self._store_blob)
+        return GmailIO(attachment_loader=self._load_attachment, blob_writer=self._store_blob, save=self._save_download)
+
+    def _save_download(self, params: dict[str, Any], download: Download, store_blob: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+        """Put downloaded bytes in the user's folder; a refused path becomes this plugin's error."""
+        if self.orchestrator_ref is None:
+            raise RuntimeError(f"{PLUGIN_NAME}: orchestrator_ref not injected")
+        try:
+            return save_download(self.orchestrator_ref, params, download, store_blob)
+        except PathRefusedError as exc:
+            raise VerbFailureError(ERROR_PATH_REFUSED, str(exc)) from exc
 
     def _success(self, data: object) -> dict[str, Any]:
         return {
@@ -639,7 +660,7 @@ class GSuitePlugin(GmailSettingsProcesses, CalendarProcesses, DriveAPIProcesses,
         if blob_service is None:
             raise TokenStoreError(
                 ERROR_BLOB_STORAGE_NOT_AVAILABLE,
-                f"blob_storage_service is not available for blob storage: cannot store '{filename}' ({len(content)} bytes); this verb returns its payload only via blob storage",
+                f"blob_storage_service is not available for blob storage: cannot store '{filename}' ({len(content)} bytes)",
             )
         result = blob_service.store_blob(BLOB_NAMESPACE, content, {"filename": filename, "mime_type": mime_type})
         if not isinstance(result, dict) or result.get("action_status") != "completed":
@@ -985,9 +1006,10 @@ class GSuitePlugin(GmailSettingsProcesses, CalendarProcesses, DriveAPIProcesses,
         name="drive_download_file",
         display_name="Drive: Download File",
         description=(
-            "Download a binary Drive file (PDF, image, zip, etc.) into blob storage. Runs as a "
-            "background job: this dispatches the download and returns a job_id immediately; the "
-            "file_blob_key, name, and mime arrive via a follow-up message once the download "
+            "Download a binary Drive file (PDF, image, zip, etc.) into the folder saved for file_kind drive_file, "
+            "or to path; as_blob=true stores it in blob storage instead, as happens when no folder can be written. "
+            "Runs as a background job: this dispatches the download and returns a job_id immediately; "
+            "path, saved_by, name, and mime arrive via a follow-up message once the download "
             "completes. Google-native docs (Docs/Sheets/Slides) cannot be downloaded — use the "
             "matching export verb instead. Requires a connected account."
         ),
@@ -1001,6 +1023,7 @@ class GSuitePlugin(GmailSettingsProcesses, CalendarProcesses, DriveAPIProcesses,
                 required=True,
                 description="The Drive file id (from drive_list_files).",
             ),
+            **DOWNLOAD_PARAMETERS,
         },
         return_value_schema=ReturnValueSchema(
             type=ParameterType.OBJECT,
@@ -1358,7 +1381,7 @@ class GSuitePlugin(GmailSettingsProcesses, CalendarProcesses, DriveAPIProcesses,
         name="sheets_export",
         display_name="Sheets: Export",
         description=(
-            "Export a spreadsheet to csv or xlsx into blob storage and return its sheet_blob_key. Requires a connected account. Runs as a background job: a missing id or unsupported format is refused at once; otherwise this returns a job_id immediately and the sheet_blob_key arrives when the export completes."
+            "Export a spreadsheet to csv or xlsx into the folder saved for file_kind sheets_export, or to path, and return path and saved_by. as_blob=true returns sheet_blob_key instead (pass it to an upload); so does a folder that cannot be written. Requires a connected account. Runs as a background job: a missing id or unsupported format is refused at once; otherwise this returns a job_id immediately and the path arrives when the export completes."
         ),
         processor_policy_category=ProcessorPolicyCategory.EDGE,
         is_async=True,
@@ -1375,8 +1398,9 @@ class GSuitePlugin(GmailSettingsProcesses, CalendarProcesses, DriveAPIProcesses,
                 required=False,
                 description="Export format: 'csv' (default) or 'xlsx'.",
             ),
+            **DOWNLOAD_PARAMETERS,
         },
-        return_value_schema=queued_handle_schema("{sheet_blob_key, namespace, filename, account} referencing the exported bytes"),
+        return_value_schema=queued_handle_schema("{path, saved_by, filename, account}, or {sheet_blob_key, namespace, filename, account} with a blob"),
         error_processor_customizations=MergeErrorProcessorCustomizations(retryable=True),
         context_handling=ContextHandling.NONE,
     )
@@ -1478,7 +1502,7 @@ class GSuitePlugin(GmailSettingsProcesses, CalendarProcesses, DriveAPIProcesses,
         name="docs_export",
         display_name="Docs: Export",
         description=(
-            "Export a document to pdf, docx, or txt into blob storage and return its doc_blob_key. Requires a connected account. Runs as a background job: a missing id or unsupported format is refused at once; otherwise this returns a job_id immediately and the doc_blob_key arrives when the export completes."
+            "Export a document to pdf, docx, or txt into the folder saved for file_kind docs_export, or to path, and return path and saved_by. as_blob=true returns doc_blob_key instead (pass it to an upload); so does a folder that cannot be written. Requires a connected account. Runs as a background job: a missing id or unsupported format is refused at once; otherwise this returns a job_id immediately and the path arrives when the export completes."
         ),
         processor_policy_category=ProcessorPolicyCategory.EDGE,
         is_async=True,
@@ -1495,8 +1519,9 @@ class GSuitePlugin(GmailSettingsProcesses, CalendarProcesses, DriveAPIProcesses,
                 required=False,
                 description="Export format: 'pdf' (default), 'docx', or 'txt'.",
             ),
+            **DOWNLOAD_PARAMETERS,
         },
-        return_value_schema=queued_handle_schema("{doc_blob_key, namespace, filename, account} referencing the exported bytes"),
+        return_value_schema=queued_handle_schema("{path, saved_by, filename, account}, or {doc_blob_key, namespace, filename, account} with a blob"),
         error_processor_customizations=MergeErrorProcessorCustomizations(retryable=True),
         context_handling=ContextHandling.NONE,
     )
@@ -1593,7 +1618,7 @@ class GSuitePlugin(GmailSettingsProcesses, CalendarProcesses, DriveAPIProcesses,
         name="slides_export",
         display_name="Slides: Export",
         description=(
-            "Export a presentation to pdf or pptx into blob storage and return its deck_blob_key. Requires a connected account. Runs as a background job: a missing id or unsupported format is refused at once; otherwise this returns a job_id immediately and the deck_blob_key arrives when the export completes."
+            "Export a presentation to pdf or pptx into the folder saved for file_kind slides_export, or to path, and return path and saved_by. as_blob=true returns deck_blob_key instead (pass it to an upload); so does a folder that cannot be written. Requires a connected account. Runs as a background job: a missing id or unsupported format is refused at once; otherwise this returns a job_id immediately and the path arrives when the export completes."
         ),
         processor_policy_category=ProcessorPolicyCategory.EDGE,
         is_async=True,
@@ -1610,8 +1635,9 @@ class GSuitePlugin(GmailSettingsProcesses, CalendarProcesses, DriveAPIProcesses,
                 required=False,
                 description="Export format: 'pdf' (default) or 'pptx'.",
             ),
+            **DOWNLOAD_PARAMETERS,
         },
-        return_value_schema=queued_handle_schema("{deck_blob_key, namespace, filename, account} referencing the exported bytes"),
+        return_value_schema=queued_handle_schema("{path, saved_by, filename, account}, or {deck_blob_key, namespace, filename, account} with a blob"),
         error_processor_customizations=MergeErrorProcessorCustomizations(retryable=True),
         context_handling=ContextHandling.NONE,
     )

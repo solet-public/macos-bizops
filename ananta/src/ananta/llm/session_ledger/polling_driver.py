@@ -27,6 +27,7 @@ from ananta.llm.session_ledger.base import (
     LedgerRepositoryError,
     SessionLedgerRepositoryBase,
 )
+from ananta.llm.session_ledger.poll_budget import COMPLETED_VERSION_KEY, CONTINUATION_VERSION_KEY
 from ananta.llm.session_ledger.schema import (
     ID_PREFIX_ACTIVE_LEASE,
     ID_PREFIX_IMPORT_BATCH,
@@ -47,6 +48,7 @@ from ananta.llm.session_ledger.types import (
     CursorScope,
     ImportBatchStatus,
 )
+from ananta.services.state_service.read_bounds import MAX_READ_ROWS
 
 RELOAD_SAFE = True
 
@@ -128,6 +130,27 @@ class SessionLedgerPollingDriverMixin(SessionLedgerRepositoryBase):
             return None
         return _coerce_json_dict(rows[0].get("cursor_payload"))
 
+    def read_poll_event_cursors(self, *, source_id: str) -> dict[str, dict[str, object]]:
+        """Read active completion and continuation markers under the source lease."""
+        cursors: dict[str, dict[str, object]] = {}
+        after: tuple[object, ...] | None = None
+        while True:
+            rows = self._query_ordered(
+                TABLE_SOURCE_CURSOR,
+                filters={"source_id": source_id, "cursor_scope": CursorScope.EVENT_READ.value},
+                order_by=[["scope_key", "asc"], ["id", "asc"]],
+                limit=MAX_READ_ROWS,
+                after=after,
+            )
+            for row in rows:
+                key = row.get("scope_key")
+                payload = _coerce_json_dict(row.get("cursor_payload"))
+                if isinstance(key, str) and payload is not None and (COMPLETED_VERSION_KEY in payload or CONTINUATION_VERSION_KEY in payload):
+                    cursors[key] = {field: payload[field] for field in (COMPLETED_VERSION_KEY, CONTINUATION_VERSION_KEY) if field in payload}
+            if len(rows) < MAX_READ_ROWS:
+                return cursors
+            after = (rows[-1]["scope_key"], rows[-1]["id"])
+
     def write_cursor(
         self,
         *,
@@ -162,7 +185,7 @@ class SessionLedgerPollingDriverMixin(SessionLedgerRepositoryBase):
                     NAMESPACE,
                     {
                         "table": TABLE_SOURCE_CURSOR,
-                        "record": cast(StateServiceProtocol, self._state).prepare_record(
+                        "record": cast(StateServiceProtocol, self._state).fields.prepare_record(
                             NAMESPACE,
                             TABLE_SOURCE_CURSOR,
                             {
@@ -459,7 +482,7 @@ class SessionLedgerPollingDriverMixin(SessionLedgerRepositoryBase):
                     NAMESPACE,
                     {
                         "table": TABLE_ACTIVE_LEASE,
-                        "record": cast(StateServiceProtocol, self._state).prepare_record(
+                        "record": cast(StateServiceProtocol, self._state).fields.prepare_record(
                             NAMESPACE,
                             TABLE_ACTIVE_LEASE,
                             {

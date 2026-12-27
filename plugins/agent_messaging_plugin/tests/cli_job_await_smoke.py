@@ -40,15 +40,20 @@ Run:
 
 from __future__ import annotations
 
+import math
 import sys
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 sys.path.insert(0, str(REPO_ROOT / "plugins" / "agent_messaging_plugin" / "src"))
 
 from agent_messaging_plugin.local_cli import cli as cli_module  # noqa: E402
+from agent_messaging_plugin.local_cli import client as client_module  # noqa: E402
 
 # HERMETICITY: _run() resolves the live bridge URL and BridgeClient.__enter__
 # POSTs a real /open BEFORE the callable ever runs, so on a machine with no
@@ -65,6 +70,7 @@ class _StubBridgeClient:
     def __init__(self, *_args: Any, **_kwargs: Any) -> None: ...
     def __enter__(self) -> _StubBridgeClient:
         return self
+
     def __exit__(self, *_exc: object) -> None: ...
 
 
@@ -100,19 +106,14 @@ def _service_shape(job_id: str, status: str = "queued") -> dict[str, Any]:
 
 def test_both_measured_shapes_are_recognized() -> None:
     """Case 1: no universal data key — both nestings are checked."""
-    _check(queued_job_id(_plugin_shape("job-a")) == "job-a",
-           "a plugin verb's result.data queued envelope is recognized")
-    _check(queued_job_id(_service_shape("job-b")) == "job-b",
-           "a service verb's result.data.result queued envelope is recognized")
+    _check(queued_job_id(_plugin_shape("job-a")) == "job-a", "a plugin verb's result.data queued envelope is recognized")
+    _check(queued_job_id(_service_shape("job-b")) == "job-b", "a service verb's result.data.result queued envelope is recognized")
 
 
 def test_non_queued_job_id_is_not_a_dispatch() -> None:
     """Case 2: job_id alone is not a fresh dispatch."""
-    _check(queued_job_id(_plugin_shape("job-c", status="completed")) is None,
-           "a job_id with status=completed is NOT treated as a new dispatch")
-    _check(queued_job_id({"status": "completed",
-                          "result": {"data": {"job_id": "job-d"}}}) is None,
-           "a job_id with no status at all is not treated as a new dispatch")
+    _check(queued_job_id(_plugin_shape("job-c", status="completed")) is None, "a job_id with status=completed is NOT treated as a new dispatch")
+    _check(queued_job_id({"status": "completed", "result": {"data": {"job_id": "job-d"}}}) is None, "a job_id with no status at all is not treated as a new dispatch")
 
 
 def test_unrecognized_envelope_yields_none() -> None:
@@ -124,8 +125,7 @@ def test_unrecognized_envelope_yields_none() -> None:
         {"status": "completed", "result": {"data": {"jobs": [{"job_id": "x"}]}}},
         {"result": {"data": {"job_id": 42, "status": "queued"}}},
     ):
-        _check(queued_job_id(payload) is None,
-               f"unrecognized envelope yields None: {payload}")
+        _check(queued_job_id(payload) is None, f"unrecognized envelope yields None: {payload}")
 
 
 class _FakeClient:
@@ -192,8 +192,37 @@ def test_await_times_out_without_losing_the_job() -> None:
     _check(timed_out, "a still-running job at the deadline raises BridgeResultTimeoutError")
 
 
+def test_pending_reads_back_off_until_deadline() -> None:
+    timeout = 60.0
+    bridge = client_module.BridgeClient("http://127.0.0.1:9")
+    cases = (
+        ("process_result", client_module.POLL_INTERVAL_S, {"status": "completed"}, lambda: bridge.wait_for_result("action-1", poll_timeout_s=timeout)),
+        ("call_and_wait", client_module.JOB_POLL_INTERVAL_S, {"result": {"data": {"job": {"id": "job-1", "status": "processing"}}}}, lambda: bridge.await_job("job-1", job_timeout_s=timeout)),
+    )
+    try:
+        for read_method, cap, pending, wait in cases:
+            delays: list[float] = []
+            clock = SimpleNamespace(monotonic=partial(sum, delays), sleep=delays.append)
+            with patch.object(client_module, "time", clock), patch.object(bridge, read_method, return_value=pending) as read:
+                try:
+                    wait()
+                except BridgeResultTimeoutError:
+                    _check(sum(delays) == timeout, f"{read_method}: sleeps reach the deadline without crossing it")
+                else:
+                    _check(False, f"{read_method}: pending reads should time out")
+            _check(bool(delays) and 0 < delays[0] <= 0.05, f"{read_method}: first delay is within 50 ms")
+            # The deadline can shorten only the last sleep.
+            _check(delays[:-1] == sorted(delays[:-1]), f"{read_method}: delays grow before the deadline")
+            _check(max(delays, default=0.0) == cap, f"{read_method}: delays reach but never exceed {cap}s")
+            fixed_reads = math.ceil(timeout / cap) + 1
+            _check(read.call_count <= fixed_reads + 10, f"{read_method}: {read.call_count} reads vs {fixed_reads} at the fixed interval")
+    finally:
+        bridge.close()
+
+
 def test_run_can_propagate_the_timeout() -> None:
     """Case 6: without this, the CLI's redeem-later hint is unreachable code."""
+
     def _raise(_client: Any) -> dict[str, Any]:
         raise BridgeResultTimeoutError("job job-1 still 'processing' after 1s")
 
@@ -218,6 +247,7 @@ def test_run_can_propagate_the_timeout() -> None:
 
 def test_other_errors_still_map_normally() -> None:
     """propagate_timeout must not widen into an escape hatch for every error."""
+
     def _raise(_client: Any) -> dict[str, Any]:
         raise BridgeCallError("boom")
 
@@ -243,6 +273,8 @@ def main() -> int:
     test_await_polls_until_terminal()
     print("\nCase 5: the deadline stops the waiting, not the job")
     test_await_times_out_without_losing_the_job()
+    print("\nGuard: pending action and job reads back off within their deadlines")
+    test_pending_reads_back_off_until_deadline()
     print("\nCase 6: _run can propagate the timeout to the caller")
     test_run_can_propagate_the_timeout()
     print("\nGuard: other errors still map normally")

@@ -113,6 +113,7 @@ class _FixtureStateService:
         self._store: dict[tuple[str, str, str], str] = {}
         self.get_calls = 0
         self.set_calls = 0
+        self.key_values = self
 
     def get_key_value(self, namespace: str, key: str, scope: str = "GLOBAL") -> dict[str, Any]:
         self.get_calls += 1
@@ -156,6 +157,9 @@ class _RecordingActionEventRecorder:
 
 
 class _SuffixStateService:
+    def __init__(self) -> None:
+        self.fields = self
+
     def generate_unique_string(self, length: int, encoding: str) -> ActionResult:  # noqa: ARG002 — ActionFactory's StateService protocol
         return {"action_status": "completed", "data": {"random_string": "s" * length}}
 

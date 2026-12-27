@@ -131,7 +131,7 @@ row is recorded ``not_run``, and it never changes the exit code, is never
 counted as failed. That holds for a normal run and a cancelled smoke alike.
 Every structured result carries the
 same ordered ``harness_defects`` list, always present and empty when there
-was none: the full-battery receipt, the ``--results-output`` campaign file
+was none: the full-battery receipt, the ``--results-output`` file
 and the proof engine's run. Each defect is collected as it is classified, so
 an interrupted battery still lists the defects it observed before the
 interruption. Each stream keeps its last ``SMOKE_PROCESS_TAIL_BYTES`` bytes;
@@ -140,7 +140,7 @@ observation ineligible for proof reuse. ``smoke_process.py`` documents every
 ``SMOKE_PROCESS_*`` setting and its named default. There is no ``--timeout``
 option, and argparse refuses it. The historical per-entry rows
 (``_HISTORICAL_ENTRY_BUDGETS_SECONDS`` and ``smoke_budgets.json``) feed only
-``full_smoke_campaign``'s advisory estimate.
+the advisory suite estimate in ``smoke_budget``.
 
 
 Exit codes:
@@ -209,7 +209,7 @@ _DEFAULT_SERIAL_ONLY = Path(__file__).resolve().parent / "serial_only_smokes.txt
 
 
 # Historical calibration evidence only: the runner applies no deadline, and
-# full_smoke_campaign merges these rows under smoke_budgets.json for its
+# smoke_budget merges these rows under smoke_budgets.json for its
 # advisory estimate. The identity gate pins one row below by content anchor,
 # so the rows stay byte-identical in this file.
 # Measured slow-smoke budgets in seconds. The five entries covered together by
@@ -335,11 +335,15 @@ _HARNESS_DEFECT_EXIT_CODE = 124
 _DEFAULT_JOBS = min(12, os.cpu_count() or 1)
 
 # Fixture builders timed out inside two otherwise uncontended 12-worker
-# batteries (iss_b738f791/iss_64a56163). Four heavy workers give the recorded
-# durations a bounded wall-clock estimate within the 25% battery allowance.
+# batteries (iss_b738f791/iss_64a56163, 2026-10-04, 5fc33797f) under the 120 s
+# per-smoke deadline, so the heavy pool was held to four workers. That deadline
+# is gone (chg_61fb25cd, 2026-10-21). Six is the measured width (design
+# uev_489024d9; receipts 4413879e, ed8a14fd, 018c8ac1, 4cca6adb): the model is
+# within 1% of the measured walls, the heavy-pool floor is the 10.7 min
+# crash-sweep chain, and above six the light pool of the width-12 default binds.
 # Keep light work on separate workers so queued builders cannot occupy the
 # whole pool while waiting for a heavy permit. Both pools together obey jobs.
-_HEAVY_JOBS = 4
+_HEAVY_JOBS = 6
 _HEAVY_PREFIXES = (
     "update_",
     "real_style_",
@@ -1150,7 +1154,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--proof-request", type=Path, help="Run the computed platform-smoke-proof/v1 selection with clean-only reuse.")
     parser.add_argument("--proof-output", type=Path, help="Write the selected-run structured receipt.")
     parser.add_argument("--record-reads", action="store_true", help="With --proof-request: run each miss under the read recorder so a clean pass can leave a certificate (slower).")
-    parser.add_argument("--results-output", type=Path, help="Retain all original full-battery attempts for a scheduled campaign.")
+    parser.add_argument("--results-output", type=Path, help="Write all original attempts and harness defects for this whole-suite run.")
     parser.add_argument(
         "--campaign",
         default=_DEFAULT_CAMPAIGN,
@@ -1396,7 +1400,7 @@ def _run_suite(
     any of them — and their results are cached. Each takes the per-user
     host-global lock separately; pool-eligible smokes then run without it on a bounded
     ``jobs``-wide thread pool. Fixture-building scheduling units use at most
-    four of those workers, with a separate queue so light work can progress.
+    ``_HEAVY_JOBS`` of those workers, with a separate queue so light work can progress.
     Printing walks the register in its own order —
     MISSING lines, cached serial results, and pooled results each appear at
     their true register slot, in the serial runner's exact per-smoke format —

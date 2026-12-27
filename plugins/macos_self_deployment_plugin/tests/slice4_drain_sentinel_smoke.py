@@ -7,7 +7,7 @@ workbench — not part of the shipped tree) §6 Slice 4 (Architect's
 cross-color sentinel):
 
 * **Sentinel exists during the SIGTERM call.** The smoke patches
-  ``MacosSelfDeploymentPlugin._signal_and_wait`` to record whether the
+  ``MacosSelfDeploymentPlugin.completion.signal_and_wait`` to record whether the
   sentinel file exists at the moment SIGTERM would be issued. This
   proves the ``drain_sentinel.held`` context manager wrote the file
   BEFORE the SIGTERM step ran — the launchd PathState predicate sees
@@ -23,7 +23,7 @@ cross-color sentinel):
 * **Path is single cross-color** (no ``-blue`` / ``-green`` suffix) —
   Architect's amendment to the original per-color dispatch framing.
 
-The plugin's `_signal_and_wait` patch keeps the smoke from actually
+The plugin's `completion.signal_and_wait` patch keeps the smoke from actually
 killing any process; the real SIGTERM-on-real-pid flow is exercised by
 ``swap_round_trip_smoke.py``. This smoke focuses on sentinel
 lifecycle correctness in isolation.
@@ -45,7 +45,7 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[3]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from macos_self_deployment_plugin import drain_sentinel, process_identity  # noqa: E402
+from macos_self_deployment_plugin import drain_sentinel, process_identity, stand_by  # noqa: E402
 from macos_self_deployment_plugin.pending_finisher import (  # noqa: E402
     PendingFinisher,
     pending_finisher_path,
@@ -54,6 +54,10 @@ from macos_self_deployment_plugin.pending_finisher import (  # noqa: E402
 from macos_self_deployment_plugin.plugin import (  # noqa: E402
     MacosSelfDeploymentPlugin,
 )
+
+# No test reaches the real launchd: the kickstart is recorded instead.
+_LAUNCHD_CALLS: list[list[str]] = []
+stand_by.run_launchctl = lambda command: _LAUNCHD_CALLS.append(command) or 0
 
 
 class _FakeUnregisterClient:
@@ -69,10 +73,10 @@ class _FakeUnregisterClient:
 
 def _build_plugin() -> MacosSelfDeploymentPlugin:
     plugin = MacosSelfDeploymentPlugin()
-    plugin._solet_name = "smoketest"
-    plugin._self_color = "blue"
-    plugin._self_instance_id = "smoketest-blue-test0001"
-    plugin._router_client = _FakeUnregisterClient()  # type: ignore[assignment]
+    plugin.self_runtime.solet_name = "smoketest"
+    plugin.self_runtime.color = "blue"
+    plugin.self_runtime.instance_id = "smoketest-blue-test0001"
+    plugin.self_runtime.router_client = _FakeUnregisterClient()  # type: ignore[assignment]
     return plugin
 
 
@@ -98,7 +102,7 @@ def _scenario_sentinel_held_around_signal_and_unregister() -> None:
                 observations["sentinel_during_signal"] = sentinel.exists()
                 return "prior_terminated_cleanly"
 
-            plugin._signal_and_wait = fake_signal  # type: ignore[method-assign]
+            plugin.completion.signal_and_wait = fake_signal  # type: ignore[method-assign]
 
             _expect(
                 not sentinel.exists(),
@@ -106,14 +110,16 @@ def _scenario_sentinel_held_around_signal_and_unregister() -> None:
             )
             # complete_swap is record-driven (B2): seed the durable pending-finisher
             # record so it reaches the SIGTERM step (an absent record no-ops). Use
-            # THIS live pid so the identity-token gate matches; ``_signal_and_wait``
+            # THIS live pid so the identity-token gate matches; ``completion.signal_and_wait``
             # is stubbed (fake_signal) so no real process is ever signalled.
             prior_pid = os.getpid()
             write_pending_finisher(
                 pending_finisher_path(sentinel.parent, "smoketest"),
                 PendingFinisher(
-                    prior_pid=prior_pid, prior_instance_id="prior-blue-x",
-                    prior_color="blue", candidate_release_id="rel-smoketest",
+                    prior_pid=prior_pid,
+                    prior_instance_id="prior-blue-x",
+                    prior_color="blue",
+                    candidate_release_id="rel-smoketest",
                     prior_start_token=process_identity.start_token(prior_pid),
                 ),
             )
@@ -134,7 +140,7 @@ def _scenario_sentinel_held_around_signal_and_unregister() -> None:
                 result["status"] == "completed",
                 f"complete_swap status='completed' (got {result['status']!r})",
             )
-            unregister = plugin._router_client.unregister_calls  # type: ignore[attr-defined]
+            unregister = plugin.self_runtime.router_client.unregister_calls  # type: ignore[attr-defined]
             _expect(
                 unregister == ["prior-blue-x"],
                 f"unregister ran after SIGTERM (calls={unregister!r})",
@@ -188,8 +194,7 @@ def _scenario_sentinel_filename_is_cross_color() -> None:
     bayda_sentinel = drain_sentinel.sentinel_path("bayda")
     _expect(
         bayda_sentinel.name == "bayda.draining" and bayda_sentinel != sentinel,
-        f"distinct solet -> distinct sentinel (example={sentinel.name}, "
-        f"bayda={bayda_sentinel.name})",
+        f"distinct solet -> distinct sentinel (example={sentinel.name}, bayda={bayda_sentinel.name})",
     )
 
 

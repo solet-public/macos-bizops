@@ -14,7 +14,7 @@ error), while every OTHER loaded plugin was silently replaced underneath
 callers holding the old instances.
 
 The fix (C1b) routes the absent branch through
-``plugin_manager.installer.install(plugin_name, wire=_wire_plugin_instance)``
+``plugin_manager.installer.install(plugin_name, wire=runtime.wire_plugin_instance)``
 -- the same atomic stage/wire/commit primitive ``install_plugin_from_path``
 already uses. A failure leaves the roster, allowlist, and every
 pre-existing instance byte-identical; only a genuinely-uninstalled
@@ -115,12 +115,13 @@ def _pip_uninstall_silent(plugin_name: str) -> None:
     """Remove a plugin via pip without raising on non-zero exit."""
     completed = subprocess.run(
         [sys.executable, "-m", "pip", "uninstall", "--yes", plugin_name],
-        capture_output=True, text=True, check=False,
+        capture_output=True,
+        text=True,
+        check=False,
     )
     if completed.returncode not in (0, 1):
         print(
-            f"  WARN  pip uninstall {plugin_name} returned "
-            f"{completed.returncode}: {completed.stderr.strip()}",
+            f"  WARN  pip uninstall {plugin_name} returned {completed.returncode}: {completed.stderr.strip()}",
             file=sys.stderr,
         )
 
@@ -149,16 +150,21 @@ def _materialize_bystander2() -> Generator[Path]:
     base = Path(tempfile.mkdtemp(prefix="lif01_bystander2_"))
     target = base / _BYSTANDER2_NAME
     shutil.copytree(
-        _BYSTANDER1_DIR, target, ignore=shutil.ignore_patterns("__pycache__"),
+        _BYSTANDER1_DIR,
+        target,
+        ignore=shutil.ignore_patterns("__pycache__"),
     )
     try:
         (target / "src" / _BYSTANDER1_NAME).rename(target / "src" / _BYSTANDER2_NAME)
         for rel in (
-            "pyproject.toml", "plugin.yaml", f"src/{_BYSTANDER2_NAME}/plugin.py",
+            "pyproject.toml",
+            "plugin.yaml",
+            f"src/{_BYSTANDER2_NAME}/plugin.py",
         ):
             path = target / rel
             text = path.read_text(encoding="utf-8").replace(
-                _BYSTANDER1_NAME, _BYSTANDER2_NAME,
+                _BYSTANDER1_NAME,
+                _BYSTANDER2_NAME,
             )
             path.write_text(text, encoding="utf-8")
         yield target
@@ -236,31 +242,29 @@ def _fresh_state() -> Generator[tuple[LifecycleManagementService, PluginManager]
 
 
 def _install_roster(
-    service: LifecycleManagementService, plugin_manager: PluginManager,
+    service: LifecycleManagementService,
+    plugin_manager: PluginManager,
 ) -> tuple[PluginBase, PluginBase, PluginBase]:
     """Install victim + two bystanders; return their live-roster instances."""
     with _temp_fixture_copy(_BYSTANDER1_DIR) as bystander1_src:
         setup1 = service.install_plugin_from_path(str(bystander1_src))
     _check(
         setup1.get("action_status") == "completed",
-        f"  setup: bystander 1 installs (got {setup1.get('action_status')!r}: "
-        f"{setup1.get('error')})",
+        f"  setup: bystander 1 installs (got {setup1.get('action_status')!r}: {setup1.get('error')})",
     )
 
     with _materialize_bystander2() as bystander2_src:
         setup2 = service.install_plugin_from_path(str(bystander2_src))
     _check(
         setup2.get("action_status") == "completed",
-        f"  setup: bystander 2 installs (got {setup2.get('action_status')!r}: "
-        f"{setup2.get('error')})",
+        f"  setup: bystander 2 installs (got {setup2.get('action_status')!r}: {setup2.get('error')})",
     )
 
     with _temp_fixture_copy(_VICTIM_DIR) as victim_src:
         setup_victim = service.install_plugin_from_path(str(victim_src))
     _check(
         setup_victim.get("action_status") == "completed",
-        f"  setup: victim installs (got {setup_victim.get('action_status')!r}: "
-        f"{setup_victim.get('error')})",
+        f"  setup: victim installs (got {setup_victim.get('action_status')!r}: {setup_victim.get('error')})",
     )
     victim = plugin_manager.plugins.get(_VICTIM_NAME)
     _check(
@@ -297,8 +301,7 @@ def _case1_2_reenable_and_bystanders(
         "  victim removed from the live roster after disable",
     )
     _check(
-        plugin_manager.plugins.get(_BYSTANDER1_NAME) is bystander1
-        and plugin_manager.plugins.get(_BYSTANDER2_NAME) is bystander2,
+        plugin_manager.plugins.get(_BYSTANDER1_NAME) is bystander1 and plugin_manager.plugins.get(_BYSTANDER2_NAME) is bystander2,
         "  bystanders untouched by disable (not the defect's phase)",
     )
 
@@ -308,41 +311,33 @@ def _case1_2_reenable_and_bystanders(
     # not injected" from a freshly-rediscovered, unwired instance) ----
     _check(
         enable_result.get("action_status") == "completed",
-        f"  Case 1: re-enable returns action_status=completed "
-        f"(got {enable_result.get('action_status')!r}: {enable_result.get('error')!r}) "
-        f"[pre-fix: error 'orchestrator_ref not injected']",
+        f"  Case 1: re-enable returns action_status=completed (got {enable_result.get('action_status')!r}: {enable_result.get('error')!r}) [pre-fix: error 'orchestrator_ref not injected']",
     )
     enable_data = enable_result.get("data") or {}
     _check(
         enable_data.get("applied") is True and enable_data.get("restart_required") is False,
-        f"  Case 1: re-enable envelope reports applied=True, restart_required=False "
-        f"(got {enable_data!r})",
+        f"  Case 1: re-enable envelope reports applied=True, restart_required=False (got {enable_data!r})",
     )
     reenabled_victim = plugin_manager.plugins.get(_VICTIM_NAME)
     _check(
         reenabled_victim is not None and reenabled_victim.is_ready(),
         "  Case 1: re-enabled victim is wired + ready",
     )
-    verb_result = (
-        cast(Any, reenabled_victim).test_verb({}, {}) if reenabled_victim is not None else {}
-    )
+    verb_result = cast(Any, reenabled_victim).test_verb({}, {}) if reenabled_victim is not None else {}
     _check(
         verb_result.get("data", {}).get("alive") is True,
-        f"  Case 1: re-enabled victim's process key still dispatches "
-        f"(Proof section's third leg: process keys re-registered) (got {verb_result!r})",
+        f"  Case 1: re-enabled victim's process key still dispatches (Proof section's third leg: process keys re-registered) (got {verb_result!r})",
     )
 
     # ---- Case 2: bystander identity preserved (RED on master: the
     # roster-wide discover_plugins().clear() replaces every instance) ----
     _check(
         plugin_manager.plugins.get(_BYSTANDER1_NAME) is bystander1,
-        "  Case 2: bystander 1 id() unchanged across victim's disable -> enable "
-        "[pre-fix: roster-wide clear replaces it]",
+        "  Case 2: bystander 1 id() unchanged across victim's disable -> enable [pre-fix: roster-wide clear replaces it]",
     )
     _check(
         plugin_manager.plugins.get(_BYSTANDER2_NAME) is bystander2,
-        "  Case 2: bystander 2 id() unchanged across victim's disable -> enable "
-        "[pre-fix: roster-wide clear replaces it]",
+        "  Case 2: bystander 2 id() unchanged across victim's disable -> enable [pre-fix: roster-wide clear replaces it]",
     )
 
 
@@ -356,15 +351,11 @@ def _case3_missing_plugin_guard(
     missing_result = service.set_plugin_enabled(_UNINSTALLED_NAME, True)
     missing_data = missing_result.get("data") or {}
     _check(
-        missing_result.get("action_status") == "completed"
-        and missing_data.get("applied") is False
-        and missing_data.get("restart_required") is True,
-        f"  Case 3: enabling a genuinely-uninstalled name still returns "
-        f"restart_required=True (got {missing_result!r})",
+        missing_result.get("action_status") == "completed" and missing_data.get("applied") is False and missing_data.get("restart_required") is True,
+        f"  Case 3: enabling a genuinely-uninstalled name still returns restart_required=True (got {missing_result!r})",
     )
     _check(
-        plugin_manager.plugins.get(_BYSTANDER1_NAME) is bystander1
-        and plugin_manager.plugins.get(_BYSTANDER2_NAME) is bystander2,
+        plugin_manager.plugins.get(_BYSTANDER1_NAME) is bystander1 and plugin_manager.plugins.get(_BYSTANDER2_NAME) is bystander2,
         "  Case 3: bystanders untouched by the missing-plugin guard call",
     )
 
@@ -398,8 +389,7 @@ def _case4_manifest_exclusion_guard(
     enable_data = enable_result.get("data") or {}
     _check(
         enable_data.get("applied") is False and enable_data.get("restart_required") is True,
-        f"  Case 4: manifest-excluded plugin still returns restart_required=True "
-        f"(got {enable_result!r}) [without the guard: loads anyway despite exclusion]",
+        f"  Case 4: manifest-excluded plugin still returns restart_required=True (got {enable_result!r}) [without the guard: loads anyway despite exclusion]",
     )
     _check(
         _VICTIM_NAME not in plugin_manager.plugins,
@@ -410,8 +400,7 @@ def _case4_manifest_exclusion_guard(
         "  Case 4: manifest-excluded plugin's name is NOT silently unioned into the allowlist",
     )
     _check(
-        plugin_manager.plugins.get(_BYSTANDER1_NAME) is bystander1
-        and plugin_manager.plugins.get(_BYSTANDER2_NAME) is bystander2,
+        plugin_manager.plugins.get(_BYSTANDER1_NAME) is bystander1 and plugin_manager.plugins.get(_BYSTANDER2_NAME) is bystander2,
         "  Case 4: bystanders untouched by the manifest-exclusion guard call",
     )
 
@@ -442,8 +431,7 @@ def _case5_wiring_failure_isolated(
     disable_result = service.set_plugin_enabled(_VICTIM_NAME, False)
     _check(
         disable_result.get("data", {}).get("applied") is True,
-        f"  Case 5 setup: victim disable call is a no-op, already out of the roster "
-        f"since Case 4 (got {disable_result!r})",
+        f"  Case 5 setup: victim disable call is a no-op, already out of the roster since Case 4 (got {disable_result!r})",
     )
 
     os.environ[_WIRING_FAILURE_ENV] = "1"
@@ -454,8 +442,7 @@ def _case5_wiring_failure_isolated(
 
     _check(
         enable_result.get("action_status") == "error",
-        f"  Case 5: a planted wiring-phase failure returns an error envelope "
-        f"(got {enable_result!r})",
+        f"  Case 5: a planted wiring-phase failure returns an error envelope (got {enable_result!r})",
     )
     error_message = str(enable_result.get("error") or "")
     _check(
@@ -467,18 +454,14 @@ def _case5_wiring_failure_isolated(
         "  Case 5: victim NOT left in the roster after a failed wiring-phase enable",
     )
     _check(
-        plugin_manager.plugins.get(_BYSTANDER1_NAME) is bystander1
-        and plugin_manager.plugins.get(_BYSTANDER2_NAME) is bystander2,
+        plugin_manager.plugins.get(_BYSTANDER1_NAME) is bystander1 and plugin_manager.plugins.get(_BYSTANDER2_NAME) is bystander2,
         "  Case 5: bystanders untouched by the failed wiring-phase enable",
     )
 
 
 def _case1_2_3_4_5_reenable_and_bystanders() -> None:
     """Cases 1-5: re-enable, bystander identity, and every guard the design's Proof names."""
-    print(
-        "\nCase 1-5: LIF-01 disable -> enable, bystander identity, "
-        "surviving contract, manifest exclusion, wiring-phase isolation"
-    )
+    print("\nCase 1-5: LIF-01 disable -> enable, bystander identity, surviving contract, manifest exclusion, wiring-phase isolation")
     with _fresh_state() as (service, plugin_manager):
         _, bystander1, bystander2 = _install_roster(service, plugin_manager)
         _case1_2_reenable_and_bystanders(service, plugin_manager, bystander1, bystander2)

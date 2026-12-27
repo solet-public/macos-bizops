@@ -22,8 +22,6 @@ from ananta.services.schema_manager import SchemaManager  # noqa: E402
 from ananta.services.state_service.bounded_read import PagedReadError  # noqa: E402
 from ananta.types.column_types import ColumnType  # noqa: E402
 
-from agent_messaging_plugin.gauge_canary import register_synthetic_session  # noqa: E402
-from agent_messaging_plugin.gauge_canary_store import register_canary  # noqa: E402
 from agent_messaging_plugin.schema import TABLE_MANAGED_SESSION, get_managed_session_schema, get_session_lifecycle_schema_definition  # noqa: E402
 from agent_messaging_plugin.session_lifecycle_store import read_managed_session  # noqa: E402
 from agent_messaging_plugin.session_origin_backfill import SESSION_ORIGIN_MARKER, backfill_session_origins, read_session_origin_completion  # noqa: E402
@@ -31,6 +29,7 @@ from quality_gates.private_test_pg import MANIFEST_ENV, ledger_fixture, skip_fix
 
 if TYPE_CHECKING:
     from ananta.interfaces.state_management_interface import StateManagementInterface
+    from ananta.interfaces.state_service_protocol import StateServiceProtocol
 
 
 def seed_legacy(state: StateManagementInterface, *, with_default: bool = False) -> None:
@@ -70,7 +69,7 @@ def check_origin_declaration() -> None:
 
 
 def checkpoint_value(state: StateManagementInterface) -> object:
-    data = require_completed(state.get_key_value(NAMESPACE, SESSION_ORIGIN_MARKER), "read back history checkpoint")
+    data = require_completed(cast("StateServiceProtocol", state).key_values.get_key_value(NAMESPACE, SESSION_ORIGIN_MARKER), "read back history checkpoint")
     return data["value"] if data["found"] else None
 
 
@@ -109,12 +108,12 @@ def check_upgrade() -> None:
         state = cast("StateManagementInterface", fixture.state)
         old_manager = SchemaManager(fixture.state, fixture.plugin)
         old_manager.initialize_schemas([CoreSchemaDefinitions.get_key_value_store_schema(), old])
-        fixture.state.set_schema_manager(old_manager)
+        fixture.state.fields.set_schema_manager(old_manager)
         seed_legacy(state)
         assert "session_origin" not in read_managed_session(state, "old-spawn")
         new_manager = SchemaManager(fixture.state, fixture.plugin)
         new_manager.initialize_schemas([CoreSchemaDefinitions.get_key_value_store_schema(), definition])
-        fixture.state.set_schema_manager(new_manager)
+        fixture.state.fields.set_schema_manager(new_manager)
         schema = require_completed(state.describe_schema(NAMESPACE), "describe upgraded database")
         tables = cast("dict[str, Any]", schema["tables"])
         column = tables[f"{NAMESPACE}__{TABLE_MANAGED_SESSION}"]["columns"]["session_origin"]
@@ -187,19 +186,12 @@ def check_compare_and_set() -> None:
     assert read_managed_session(state, "agi-race")["session_origin"] == "registered"
 
 
-def check_synthetic_writer() -> None:
-    state = cast("StateManagementInterface", RealShapeState())
-    register_canary(state, agent_instance_id="agi-amber", purpose="origin evidence", registered_by="steward")
-    register_synthetic_session(state, agent_instance_id="agi-amber", label="amber", spawned_by_instance_id="steward", directed_by="steward", report_by_seconds=60)
-    assert read_managed_session(state, "agi-amber")["session_origin"] == "synthetic"
-
-
 def check_stale_completion() -> None:
     state = cast("StateManagementInterface", RealShapeState())
     assert backfill_session_origins(state) == {"status": "completed", "updated": 0}
     seed_legacy(state, with_default=True)
     assert read_session_origin_completion(state)["status"] == "live_unknown"
-    require_completed(state.set_key_value(NAMESPACE, SESSION_ORIGIN_MARKER, True), "seed old boolean marker")
+    require_completed(cast("StateServiceProtocol", state).key_values.set_key_value(NAMESPACE, SESSION_ORIGIN_MARKER, True), "seed old boolean marker")
     assert read_session_origin_completion(state)["status"] == "live_unknown"
     ambiguous = read_managed_session(state, "old-ambiguous")
     assert backfill_session_origins(state) == {"status": "live_unknown", "updated": 5, "row_id": ambiguous["id"]}
@@ -230,7 +222,6 @@ if __name__ == "__main__":
     check_classification(upgraded)
     check_page_fault_and_retry()
     check_compare_and_set()
-    check_synthetic_writer()
     check_stale_completion()
     check_clean_restart()
     if not os.environ.get(MANIFEST_ENV):

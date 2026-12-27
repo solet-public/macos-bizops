@@ -8,7 +8,7 @@ the declaration to live on ``services/.../interfaces/public.py``).
 
 The HTTP pairing routes live in :mod:`.pairing_routes` and are mounted
 on the bridge's FastAPI app via the bridge plugin's one-time §13.6
-exception — see ``agent_messaging_plugin._build_fastapi_app``.
+exception — see ``BridgeServers._build_fastapi_app``.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ class SessionShipperBootstrapPlugin(PluginBase):
     """Container for the shipper-bootstrap surface.
 
     Empty by design: this plugin's only purpose is to be discoverable +
-    importable by the bridge plugin's ``_build_fastapi_app`` which
+    importable by ``BridgeServers._build_fastapi_app`` which
     imports :func:`.pairing_routes.register_session_ledger_pairing_routes`.
     """
 

@@ -188,7 +188,7 @@ class PluginSchemaLifecycle(PluginSchemaServiceInterface):
         with self._provider.get_transactional_connection() as conn, conn.cursor() as cur:
             # Provider owns DDL execution + id_prefix-cache scrubbing
             # atomically; lifecycle keeps ownership-row management.
-            self._provider.apply_schema_purge_ops(
+            self._provider.tables.apply_schema_purge_ops(
                 cur,
                 plugin_namespace,
                 list(existing.keys()),
@@ -257,7 +257,7 @@ class PluginSchemaLifecycle(PluginSchemaServiceInterface):
         schema_name = self._provider.config.schema_name
         ops: list[sql.Composed] = [emit_drop_table_op(plugin_namespace, name, schema_name) for name in retiring]
         with self._provider.get_transactional_connection() as conn, conn.cursor() as cur:
-            self._provider.apply_schema_purge_ops(cur, plugin_namespace, retiring, ops)
+            self._provider.tables.apply_schema_purge_ops(cur, plugin_namespace, retiring, ops)
             cur.execute(
                 "DELETE FROM platform__plugin_schema_ownership WHERE plugin_namespace = %s AND table_name = ANY(%s)",
                 (plugin_namespace, retiring),
@@ -387,7 +387,7 @@ class PluginSchemaLifecycle(PluginSchemaServiceInterface):
                 # All DDL goes through the provider chokepoint so the
                 # id_prefix cache stays consistent with on-disk reality.
                 all_ops = (op for table_plan in plan.values() for op in table_plan["ops"])
-                self._provider.apply_schema_change_ops(cur, declared, all_ops)
+                self._provider.tables.apply_schema_change_ops(cur, declared, all_ops)
                 self._insert_ownership_rows(cur, plugin_namespace, plan, snapshot)
 
     def _run_preflights(
@@ -562,7 +562,7 @@ class PluginSchemaLifecycle(PluginSchemaServiceInterface):
             # All DDL goes through the provider chokepoint so id_prefix
             # cache entries for newly-added tables get registered atomically
             # with the schema change.
-            self._provider.apply_schema_change_ops(cur, declared, ops)
+            self._provider.tables.apply_schema_change_ops(cur, declared, ops)
             # New tables: INSERT ownership row.
             # Existing tables: UPDATE snapshot.
             for table_name, snap in new_snapshot.items():
@@ -617,4 +617,4 @@ class PluginSchemaLifecycle(PluginSchemaServiceInterface):
             return {row["table_name"]: dict(row) for row in cur.fetchall()}
 
     def _table_exists_on_disk(self, plugin_namespace: str, table_name: str) -> bool:
-        return self._provider.table_exists(plugin_namespace, table_name)
+        return self._provider.tables.table_exists(plugin_namespace, table_name)

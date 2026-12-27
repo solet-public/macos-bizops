@@ -98,15 +98,6 @@ class SchedulingService(BootstrappableServiceInterface):
     def _init_plugin(self) -> None:
         logger.debug("SchedulingService initialized with plugin '%s'", self._plugin_name)
 
-    def _capture_bootstrap_state(self) -> dict[str, object]:
-        """Scheduling service never runs in bootstrap mode."""
-        return {}
-
-    def _restore_bootstrap_data(self, data: dict[str, object]) -> None:
-        """No-op; scheduling service does not persist bootstrap data."""
-        if data:
-            pass
-
     def _get_plugin_instance(self) -> SchedulingPluginProtocol:
         if self._plugin is None:
             plugin_obj = self._plugin_manager.get_plugin(self._plugin_name)

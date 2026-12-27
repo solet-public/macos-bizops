@@ -50,10 +50,12 @@ recovery.
    )
    ```
 
-   The result payload contains `client_id` and a one-time `client_secret`.
-   Copy them — the secret is only stored as a scrypt hash and never
-   re-emitted by `oauth_client_list`. The minted client is automatically
-   `operator_approved=True`.
+   The result contains `client_id` and `client_secret_vault_key`. The minted
+   client has `operator_approved=True`. Follow the
+   [credential setup instructions](../../../ananta/knowledge_bases/ananta_platform/13_solet_setup/04_oauth_and_connector_lifecycle.md#adding-a-connector-operator-pre-registration-flow)
+   to show the credential in Keychain Access. For a hosted solet, use
+   `export_encrypted` and `import_encrypted` to transfer the entry to your
+   home solet first. The session only handles the vault key and sealed transfer.
 
 2. In claude.ai's custom-connector form (Advanced Settings):
 
@@ -61,7 +63,7 @@ recovery.
    |---|---|
    | Server URL | `https://<name>.acute-focus.com/api/v1/mcp/streamable` |
    | Client ID | the `client_id` from step 1 |
-   | Client Secret | the `client_secret` from step 1 |
+   | Client Secret | the text after `data:text/plain,` in Keychain Access |
 
 3. claude.ai walks through `/authorize` (PKCE S256), redeems the code at
    `/oauth/token`, and uses the resulting access_token as

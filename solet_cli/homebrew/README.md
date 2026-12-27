@@ -34,16 +34,21 @@ lists enrolled instance ids, their recorded paths, and whether the inspected
 directory matches their recorded filesystem identities. An absent create
 registry does not mean an existing v2 enrollment is missing.
 
-When the directory at an enrolled path has been replaced, `update` reports
-`managed_identity_drift`, `doctor` reports `target_identity_invalid`, and
-`import --dry-run` reports `registry_uniqueness_violation` before asking for
-approval. `reconcile` with no active update explains the same identity mismatch
-instead of directing another update attempt. Follow the printed inspection
-command to read the enrollment, then locate the originally enrolled directory
-with its recorded filesystem identity. Copying files into a new directory does
-not restore that identity. If the original directory is unavailable, a supported
-same-path rebind is needed; the Manager does not provide that repair yet. Preserve
-the inventory and stop retrying import, update and reconciliation.
+When the directory at an enrolled path has been replaced, for example by a fresh
+clone or a restored copy, `update`, `import`, `doctor` and `reconcile` refuse it
+and name `rebind`. Preview the change, then apply it with the fingerprint the
+preview prints:
+
+```bash
+solet-manager rebind <name> --dry-run
+solet-manager rebind <name> --yes --approval-fingerprint <fingerprint>
+```
+
+The new folder is enrolled as `import` would enroll it, and the old enrollment is
+replaced and kept in a file whose path the result names. Only the Manager's own
+files are written: nothing in the solet's folder, no service, database or
+Keychain entry. Continue with `solet-manager update <name> --dry-run`. If no
+folder stands at the enrolled path, put the solet's folder back there first.
 
 ### The Manager uses the `python@3.13` already on the Mac
 

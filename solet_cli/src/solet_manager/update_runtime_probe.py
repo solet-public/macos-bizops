@@ -22,6 +22,9 @@ if TYPE_CHECKING:
 _PROBE_TIMEOUT_SECONDS = 300
 _DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 CACHE_REFRESH_REF = "existing::runtime.plugin_cache_refresh"
+PLUGIN_TRANSITION_REF = "existing::migration.plugin_transition"
+RELEASE_REMOVED_PLUGINS = "release_removed_plugins"
+RELEASE_REMOVAL_ACTION = "release_plugin_removal."
 _REHOSTED_RECEIPT = "cache.coordination_receipt.rehosted"
 _CACHE_SELECTION = "cache.coordination_receipt.selection"
 _COORDINATION_SELECTOR = re.compile(r"coordination-hooks@[A-Za-z0-9][A-Za-z0-9_.-]*")
@@ -161,12 +164,26 @@ def public_inputs_for(
     if "declared_closure" in allowed:
         inputs["declared_closure"] = [f"{piece.distribution}={piece.relative_path}" for piece in closure]
     if "artifact_ids" in allowed:
-        kinds = {"launchd_plist"} if operation.operation_ref == "existing::autostart.reconcile" else {"managed_block", "rendered_whole"}
-        selected = [(artifact, destination) for artifact, destination in artifacts if artifact.kind in kinds]
-        inputs["artifact_ids"] = [artifact.artifact_id for artifact, _ in selected]
-        if "planned_destinations" in allowed:
-            inputs["planned_destinations"] = [f"{artifact.artifact_id}={destination}" for artifact, destination in selected]
+        inputs.update(_artifact_inputs(operation, artifacts))
+    if operation.operation_ref == PLUGIN_TRANSITION_REF and RELEASE_REMOVED_PLUGINS in allowed:
+        inputs.update(_plugin_transition_inputs(context))
     return inputs
+
+
+def _artifact_inputs(operation: RuntimeOperation, artifacts: tuple[tuple[ManagedArtifact, str], ...]) -> dict[str, JsonValue]:
+    kinds = {"launchd_plist"} if operation.operation_ref == "existing::autostart.reconcile" else {"managed_block", "rendered_whole"}
+    selected = [(artifact, destination) for artifact, destination in artifacts if artifact.kind in kinds]
+    inputs: dict[str, JsonValue] = {"artifact_ids": [artifact.artifact_id for artifact, _ in selected]}
+    if "planned_destinations" in operation.public_inputs:
+        inputs["planned_destinations"] = [f"{artifact.artifact_id}={destination}" for artifact, destination in selected]
+    return inputs
+
+
+def _plugin_transition_inputs(context: PlanContext) -> dict[str, JsonValue]:
+    from .update_runtime_plan import release_removed_plugins  # noqa: PLC0415 - the planner imports this module
+
+    removed = cast(list[JsonValue], sorted(release_removed_plugins(context)))
+    return {RELEASE_REMOVED_PLUGINS: removed} if removed else {}
 
 
 def zero_delta(context: PlanContext) -> bool:

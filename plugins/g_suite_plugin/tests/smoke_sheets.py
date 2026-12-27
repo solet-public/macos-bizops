@@ -33,6 +33,7 @@ from unittest.mock import MagicMock
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "plugins" / "g_suite_plugin" / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from g_suite_plugin.sheets_actions import (  # noqa: E402
     ResultTooLargeError,
@@ -44,6 +45,7 @@ from g_suite_plugin.sheets_actions import (  # noqa: E402
     get_values,
     update_values,
 )
+from gsuite_fakes import blob_saver  # noqa: E402
 
 _passed = 0
 _failed: list[str] = []
@@ -222,7 +224,7 @@ def test_export_spreadsheet_default_csv() -> None:
         captured["mime"] = mime_type
         return "bl-sheet-1"
 
-    result = export_spreadsheet(drive, {"id": "sp1"}, writer)
+    result = export_spreadsheet(drive, {"id": "sp1"}, writer, blob_saver)
     _assert("returns sheet_blob_key", result["sheet_blob_key"] == "bl-sheet-1")
     _assert("default mime is text/csv", captured.get("mime") == "text/csv")
     kwargs = drive.files.return_value.export_media.call_args.kwargs
@@ -238,11 +240,10 @@ def test_export_spreadsheet_xlsx() -> None:
         captured["mime"] = mime_type
         return "bl-sheet-2"
 
-    export_spreadsheet(drive, {"id": "sp1", "format": "xlsx"}, writer)
+    export_spreadsheet(drive, {"id": "sp1", "format": "xlsx"}, writer, blob_saver)
     _assert(
         "xlsx mime resolved",
-        captured.get("mime")
-        == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        captured.get("mime") == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
 
 
@@ -250,7 +251,7 @@ def test_export_spreadsheet_rejects_unsupported_format() -> None:
     drive = MagicMock()
     raised = ""
     try:
-        export_spreadsheet(drive, {"id": "sp1", "format": "pdf"}, _unused_writer)
+        export_spreadsheet(drive, {"id": "sp1", "format": "pdf"}, _unused_writer, blob_saver)
     except ValueError as exc:
         raised = str(exc)
     _assert("unsupported format raises ValueError", "unsupported export format" in raised)
@@ -261,7 +262,7 @@ def test_export_spreadsheet_rejects_non_bytes() -> None:
     drive.files.return_value.export_media.return_value.execute.return_value = {"not": "bytes"}
     raised = False
     try:
-        export_spreadsheet(drive, {"id": "sp1"}, _unused_writer)
+        export_spreadsheet(drive, {"id": "sp1"}, _unused_writer, blob_saver)
     except ValueError:
         raised = True
     _assert("non-bytes export content raises ValueError", raised)
@@ -333,15 +334,13 @@ def test_create_from_files() -> None:
         _assert("id returned", result["id"] == "sp9")
         _assert(
             "ordered {name, sheet_id} tabs returned (sheetId 0 kept, not coerced)",
-            result["tabs"]
-            == [{"name": "Tab1", "sheet_id": 0}, {"name": "O'Brien", "sheet_id": 411}],
+            result["tabs"] == [{"name": "Tab1", "sheet_id": 0}, {"name": "O'Brien", "sheet_id": 411}],
         )
         _assert("updated_cells summed across tabs", result["updated_cells"] == 8)
         create_kwargs = sheets.spreadsheets.return_value.create.call_args.kwargs
         _assert(
             "create body carries both tabs in order",
-            [s["properties"]["title"] for s in create_kwargs["body"]["sheets"]]
-            == ["Tab1", "O'Brien"],
+            [s["properties"]["title"] for s in create_kwargs["body"]["sheets"]] == ["Tab1", "O'Brien"],
         )
         update_calls = sheets.spreadsheets.return_value.values.return_value.update.call_args_list
         ranges = [c.kwargs.get("range") for c in update_calls]
@@ -408,9 +407,7 @@ def test_create_from_files_missing_sheet_id_echo() -> None:
         )
         raised = ""
         try:
-            create_spreadsheet_from_files(
-                sheets, {"title": "Multi", "tabs": [{"name": "Tab1", "file_path": csv_path}]}
-            )
+            create_spreadsheet_from_files(sheets, {"title": "Multi", "tabs": [{"name": "Tab1", "file_path": csv_path}]})
         except RuntimeError as exc:
             raised = str(exc)
         _assert(

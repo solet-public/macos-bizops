@@ -47,6 +47,7 @@ from ananta.llm.agent_messaging.models import (
 from ananta.llm.agent_messaging.service import AgentMessagingError
 from ananta.llm.agent_messaging.state_results import StateOperationError
 
+from ..bridge_failures import BridgeError
 from ..bridge_sessions import BridgeNotFoundError, BridgeQueueFullError
 from ..constants import TUNNEL_PASSTHROUGH_SENTINEL
 from ..peer_dispatch import (
@@ -69,7 +70,6 @@ from ..peer_registry import (
     PeerAmbiguousError,
     PeerUnreachableError,
 )
-from ..platform_surface import BridgeError
 from ..retired_role_registry import (
     RetiredRoleRegistryError,
     RoleRetiredError,
@@ -271,18 +271,16 @@ def dispatch_request(
 
 
 def _handle_initialize(
-    request: JsonRpcRequest, *, solet_name: str,
+    request: JsonRpcRequest,
+    *,
+    solet_name: str,
 ) -> JsonRpcResponse:
     """Return InitializeResult; the router allocates the session header."""
     client_protocol = str(request.params.get("protocolVersion") or "")
     # The spec lets us echo whichever version we support; pick the one
     # the client asked for if it matches our supported set, else fall
     # back to ours so the client can decide whether to retry.
-    protocol_version = (
-        client_protocol
-        if client_protocol == SUPPORTED_PROTOCOL_VERSION
-        else SUPPORTED_PROTOCOL_VERSION
-    )
+    protocol_version = client_protocol if client_protocol == SUPPORTED_PROTOCOL_VERSION else SUPPORTED_PROTOCOL_VERSION
     return JsonRpcResponse(
         id=request.id,
         result={
@@ -451,7 +449,9 @@ def _invoke_tool_handler(
 
 
 def _bridge_error_to_jsonrpc(
-    exc: BridgeError, *, request_id: int | str | None,
+    exc: BridgeError,
+    *,
+    request_id: int | str | None,
 ) -> JsonRpcError:
     """Map a :class:`BridgeError` to an MCP-shaped JSON-RPC error."""
     return JsonRpcError(
@@ -466,8 +466,8 @@ def _bridge_error_to_jsonrpc(
 # Tool handlers — one per MCP tool, signature
 # ``(arguments, *, session, context) -> dict``.
 #
-# All return value shapes mirror the stdio bridge's ``Forwarder``
-# methods (forwarder.py).  Anything that would have been a 4xx HTTP
+# All return value shapes mirror the stdio bridge's ``BridgeCalls``
+# methods (mcp_bridge/bridge_calls.py).  Anything that would have been a 4xx HTTP
 # response from the bridge surface becomes a raised exception caught
 # above and turned into a JSON-RPC error.
 # ---------------------------------------------------------------------
@@ -532,7 +532,8 @@ def _tool_process_search(
     max_results = arguments.get("max_results", 10)
     if not isinstance(query, str) or not query.strip():
         raise JsonRpcError(
-            _INVALID_PARAMS, "process_search.query must be a non-empty string",
+            _INVALID_PARAMS,
+            "process_search.query must be a non-empty string",
         )
     if not isinstance(max_results, int) or max_results <= 0:
         raise JsonRpcError(
@@ -540,7 +541,9 @@ def _tool_process_search(
             "process_search.max_results must be a positive integer",
         )
     return context.platform_surface.process_search(
-        query=query, max_results=max_results, bridge_id=session.bridge_id,
+        query=query,
+        max_results=max_results,
+        bridge_id=session.bridge_id,
     )
 
 
@@ -553,10 +556,12 @@ def _tool_process_schema(
     process_key = arguments.get("process_key")
     if not isinstance(process_key, str) or not process_key:
         raise JsonRpcError(
-            _INVALID_PARAMS, "process_schema.process_key must be a non-empty string",
+            _INVALID_PARAMS,
+            "process_schema.process_key must be a non-empty string",
         )
     return context.platform_surface.process_schema(
-        process_key=process_key, bridge_id=session.bridge_id,
+        process_key=process_key,
+        bridge_id=session.bridge_id,
     )
 
 
@@ -571,11 +576,13 @@ def _tool_process_call(
     reason = arguments.get("reason")
     if not isinstance(process_key, str) or not process_key:
         raise JsonRpcError(
-            _INVALID_PARAMS, "process_call.process_key must be a non-empty string",
+            _INVALID_PARAMS,
+            "process_call.process_key must be a non-empty string",
         )
     if not isinstance(call_args, dict):
         raise JsonRpcError(
-            _INVALID_PARAMS, "process_call.arguments must be an object",
+            _INVALID_PARAMS,
+            "process_call.arguments must be an object",
         )
     trigger_data: dict[str, Any] = {
         "bridge_id": session.bridge_id,
@@ -600,7 +607,8 @@ def _tool_process_result(
     action_id = arguments.get("action_id")
     if not isinstance(action_id, str) or not action_id:
         raise JsonRpcError(
-            _INVALID_PARAMS, "process_result.action_id must be a non-empty string",
+            _INVALID_PARAMS,
+            "process_result.action_id must be a non-empty string",
         )
     return context.platform_surface.process_result(action_id=action_id)
 
@@ -631,7 +639,8 @@ def _tool_peer_register(
     new_agent_id = arguments.get("agent_id")
     if not isinstance(new_agent_id, str) or not new_agent_id:
         raise JsonRpcError(
-            _INVALID_PARAMS, "peer_register.agent_id must be a non-empty string",
+            _INVALID_PARAMS,
+            "peer_register.agent_id must be a non-empty string",
         )
     authenticated_agent_id = session.authenticated_agent_id or session.agent_id
     if new_agent_id != authenticated_agent_id:
@@ -642,9 +651,7 @@ def _tool_peer_register(
         )
     new_label = arguments.get("session_label")
     label = new_label if isinstance(new_label, str) else session.session_label
-    authenticated_session_label = (
-        session.authenticated_session_label or session.session_label
-    )
+    authenticated_session_label = session.authenticated_session_label or session.session_label
     if label != authenticated_session_label:
         raise JsonRpcError(
             _INVALID_PARAMS,
@@ -652,6 +659,7 @@ def _tool_peer_register(
             data={"code": "streamable_http.identity_relabel_refused"},
         )
     from ..models import BridgeBinding  # noqa: PLC0415 — break import cycle
+
     binding = BridgeBinding(
         bridge_id=session.bridge_id,
         agent_id=new_agent_id,
@@ -698,7 +706,8 @@ def _tool_peer_send(
         raise JsonRpcError(_INVALID_PARAMS, "peer_send.peer_id must be a non-empty string")
     peer_agent_instance_id = arguments.get("peer_agent_instance_id")
     if peer_agent_instance_id is not None and not isinstance(
-        peer_agent_instance_id, str,
+        peer_agent_instance_id,
+        str,
     ):
         raise JsonRpcError(
             _INVALID_PARAMS,
@@ -706,7 +715,8 @@ def _tool_peer_send(
         )
     peer_agent_session_id = arguments.get("peer_agent_session_id")
     if peer_agent_session_id is not None and not isinstance(
-        peer_agent_session_id, str,
+        peer_agent_session_id,
+        str,
     ):
         raise JsonRpcError(
             _INVALID_PARAMS,
@@ -715,7 +725,8 @@ def _tool_peer_send(
     content_raw = arguments.get("content") or []
     if not isinstance(content_raw, list) or not content_raw:
         raise JsonRpcError(
-            _INVALID_PARAMS, "peer_send.content must be a non-empty list",
+            _INVALID_PARAMS,
+            "peer_send.content must be a non-empty list",
         )
     content = _parse_text_parts(content_raw)
     outcome = dispatch_peer_send(
@@ -744,7 +755,9 @@ def _refuse_retired_role(state_service: Any, role_name: str) -> None:
         raise JsonRpcError(_PEER_UNREACHABLE, str(exc), data=exc.to_public()) from exc
     except RetiredRoleRegistryError as exc:
         raise JsonRpcError(
-            _TOOL_CALL_FAILED, exc.message, data={"code": exc.code},
+            _TOOL_CALL_FAILED,
+            exc.message,
+            data={"code": exc.code},
         ) from exc
 
 
@@ -758,11 +771,13 @@ def _tool_peer_send_by_name(
     content_text = arguments.get("content")
     if not isinstance(name, str) or not name.strip():
         raise JsonRpcError(
-            _INVALID_PARAMS, "peer_send_by_name.name must be a non-empty string",
+            _INVALID_PARAMS,
+            "peer_send_by_name.name must be a non-empty string",
         )
     if not isinstance(content_text, str) or not content_text:
         raise JsonRpcError(
-            _INVALID_PARAMS, "peer_send_by_name.content must be a non-empty string",
+            _INVALID_PARAMS,
+            "peer_send_by_name.content must be a non-empty string",
         )
     role_name = name.strip()
     state_service = context.state_service
@@ -790,10 +805,7 @@ def _tool_peer_send_by_name(
     if not role.agent_instance_id:
         raise JsonRpcError(
             _TOOL_CALL_FAILED,
-            (
-                f"role binding for {role_name!r} is missing "
-                "agent_instance_id; re-claim the role first"
-            ),
+            (f"role binding for {role_name!r} is missing agent_instance_id; re-claim the role first"),
             data={"code": "peer_role_malformed", "name": role_name},
         )
 
@@ -868,12 +880,14 @@ def _tool_peer_inbox(
     limit_raw = arguments.get("limit", 50)
     if not isinstance(limit_raw, int) or limit_raw <= 0:
         raise JsonRpcError(
-            _INVALID_PARAMS, "peer_inbox.limit must be a positive integer",
+            _INVALID_PARAMS,
+            "peer_inbox.limit must be a positive integer",
         )
     role_after_raw = arguments.get("role_after")
     if role_after_raw is not None and not isinstance(role_after_raw, str):
         raise JsonRpcError(
-            _INVALID_PARAMS, "peer_inbox.role_after must be a string",
+            _INVALID_PARAMS,
+            "peer_inbox.role_after must be a string",
         )
     observer_raw = arguments.get("observer", False)
     if not isinstance(observer_raw, bool):
@@ -930,11 +944,7 @@ def _recent_important_role_duplicate(
     cutoff = now - _IMPORTANT_ROLE_DEDUPE_WINDOW_SECONDS
     key = (session.agent_instance_id, role_name, content_text)
     with _IMPORTANT_ROLE_DEDUPE_LOCK:
-        stale = [
-            cached_key
-            for cached_key, seen_at in _IMPORTANT_ROLE_DEDUPE.items()
-            if seen_at < cutoff
-        ]
+        stale = [cached_key for cached_key, seen_at in _IMPORTANT_ROLE_DEDUPE.items() if seen_at < cutoff]
         for cached_key in stale:
             _IMPORTANT_ROLE_DEDUPE.pop(cached_key, None)
         if key in _IMPORTANT_ROLE_DEDUPE:
@@ -959,7 +969,8 @@ def _recent_important_role_duplicate(
 
 
 def _read_roles_held(
-    context: DispatchContext, agent_instance_id: str,
+    context: DispatchContext,
+    agent_instance_id: str,
 ) -> list[str]:
     state_service = context.state_service
     if state_service is None:
@@ -985,11 +996,7 @@ def _identity_trust(session: StreamableSession) -> str:
 
 
 def _is_no_auth_sentinel(session: StreamableSession) -> bool:
-    return (
-        session.agent_id == TUNNEL_PASSTHROUGH_SENTINEL
-        and session.agent_instance_id == TUNNEL_PASSTHROUGH_SENTINEL
-        and session.session_label == "streamable_no_auth"
-    )
+    return session.agent_id == TUNNEL_PASSTHROUGH_SENTINEL and session.agent_instance_id == TUNNEL_PASSTHROUGH_SENTINEL and session.session_label == "streamable_no_auth"
 
 
 def _parse_text_parts(parts: list[Any]) -> list[TextPart]:
@@ -997,7 +1004,8 @@ def _parse_text_parts(parts: list[Any]) -> list[TextPart]:
     for raw in parts:
         if not isinstance(raw, dict):
             raise JsonRpcError(
-                _INVALID_PARAMS, "content parts must be objects",
+                _INVALID_PARAMS,
+                "content parts must be objects",
             )
         kind = raw.get("type") or "text"
         if kind != "text":
@@ -1008,7 +1016,8 @@ def _parse_text_parts(parts: list[Any]) -> list[TextPart]:
         text = raw.get("text")
         if not isinstance(text, str):
             raise JsonRpcError(
-                _INVALID_PARAMS, "content part text must be a string",
+                _INVALID_PARAMS,
+                "content part text must be a string",
             )
         out.append(TextPart(type="text", text=text))
     if not out:

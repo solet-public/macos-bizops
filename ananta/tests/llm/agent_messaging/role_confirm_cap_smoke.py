@@ -49,10 +49,12 @@ from ananta.llm.agent_messaging.role_binding import (  # noqa: E402
     TABLE_ROLE_BINDING,
     role_binding_external_id,
 )
+from ananta.llm.agent_messaging.role_delivery import (  # noqa: E402
+    DEFAULT_RE_EMIT_CAP,
+)
 from ananta.llm.agent_messaging.schema import NAMESPACE as ROLE_NAMESPACE  # noqa: E402
 from ananta.llm.agent_messaging.schema import TABLE_AGENT_ROLE_MESSAGE  # noqa: E402
 from ananta.llm.agent_messaging.service import (  # noqa: E402
-    DEFAULT_RE_EMIT_CAP,
     AgentMessagingConfig,
     AgentMessagingService,
 )
@@ -167,7 +169,7 @@ def _confirm(state: _State) -> bool:
         config=AgentMessagingConfig(),
         clock=lambda: _NOW,
     )
-    return service.mark_delivered_for_instance(
+    return service.role_delivery.mark_delivered_for_instance(
         external_id=_EXTERNAL_ID,
         recipient_key=_ROLE,
         agent_instance_id=_INSTANCE,

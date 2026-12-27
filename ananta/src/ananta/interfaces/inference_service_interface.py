@@ -176,25 +176,6 @@ class InferenceServiceInterface(ABC):
         pass
 
     @abstractmethod
-    def propose_name(
-        self,
-        params: dict[str, Any],
-        state: dict[str, Any],
-    ) -> ActionResult:
-        """Naming inference: propose a human-friendly name for a file or artifact.
-
-        Used when user request is vague and a descriptive name must be derived.
-
-        Args:
-            params: Parameters dict containing intent_text, artifact_type, input_filename
-            state: State dict for plugin execution
-
-        Returns:
-            ActionResult with proposed display_name, extension, confidence, and flags
-        """
-        pass
-
-    @abstractmethod
     def generate_completion(self, request: InferenceRequest) -> ActionResult:
         """Generate completion from inference model (low-level provider method)."""
         pass

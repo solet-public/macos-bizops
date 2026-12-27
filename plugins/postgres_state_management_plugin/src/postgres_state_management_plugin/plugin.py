@@ -55,10 +55,8 @@ from ananta.types.schema_types import SchemaDefinition, TableSchema
 from psycopg import sql
 
 from postgres_state_management_plugin.postgres_backend.config import PostgresConfig
-from postgres_state_management_plugin.postgres_backend.provider import (
-    PostgresProvider,
-    serialize_value_for_txn,
-)
+from postgres_state_management_plugin.postgres_backend.provider import PostgresProvider
+from postgres_state_management_plugin.postgres_backend.statement_values import serialize_value_for_txn
 
 from .aggregate_ops import run_aggregate
 from .config import get_plugin_config_schema
@@ -308,7 +306,7 @@ class _PostgresStateTransaction(StateTransaction):
         record = data.get("record")
         if not isinstance(table, str) or not isinstance(record, dict):
             raise ValueError("write_state requires data={'table': str, 'record': dict}")
-        composed, params = self._provider.build_insert_sql(namespace, table, record, serialize=serialize_value_for_txn)
+        composed, params = self._provider.statements.build_insert_sql(namespace, table, record, serialize=serialize_value_for_txn)
         with self._conn.cursor() as cur:
             cur.execute(composed, params)
             row = cur.fetchone()
@@ -326,7 +324,7 @@ class _PostgresStateTransaction(StateTransaction):
         filters = query.get("filters")
         if not isinstance(table, str) or not isinstance(filters, dict):
             raise ValueError("update_state requires query={'table': str, 'filters': dict}")
-        composed, params = self._provider.build_update_sql(namespace, table, filters, updates, serialize=serialize_value_for_txn)
+        composed, params = self._provider.statements.build_update_sql(namespace, table, filters, updates, serialize=serialize_value_for_txn)
         with self._conn.cursor() as cur:
             cur.execute(composed, params)
             return cur.rowcount
@@ -336,7 +334,7 @@ class _PostgresStateTransaction(StateTransaction):
         filters = query.get("filters")
         if not isinstance(table, str) or not table or not isinstance(filters, dict) or not filters or not updates:
             raise ValueError("update_state_returning requires a table, nonempty filters and nonempty updates")
-        composed, params = self._provider.build_update_sql(namespace, table, filters, updates, serialize=serialize_value_for_txn)
+        composed, params = self._provider.statements.build_update_sql(namespace, table, filters, updates, serialize=serialize_value_for_txn)
         with self._conn.cursor() as cur:
             # The driver's implicit BEGIN keeps commit with the outer context.
             cur.execute("SAVEPOINT typed_update_returning")
@@ -381,7 +379,7 @@ class _PostgresStateTransaction(StateTransaction):
             unbounded=filters.get("unbounded", False),
             table=table,
         )
-        composed, params = self._provider.build_select_sql(
+        composed, params = self._provider.statements.build_select_sql(
             namespace,
             table,
             inner,
@@ -408,7 +406,7 @@ class _PostgresStateTransaction(StateTransaction):
             raise ValueError("increment_and_return requires data={'table': str, 'filters': dict, 'column': str, 'by'?: int}")
         if not isinstance(by, int) or isinstance(by, bool):
             raise ValueError("increment_and_return 'by' must be an int (not bool)")
-        composed, params = self._provider.build_increment_returning(namespace, table, filters, column, by)
+        composed, params = self._provider.statements.build_increment_returning(namespace, table, filters, column, by)
         with self._conn.cursor() as cur:
             cur.execute(composed, params)
             row = cur.fetchone()
@@ -427,7 +425,7 @@ class _PostgresStateTransaction(StateTransaction):
         if not isinstance(table, str) or not isinstance(filters, dict) or not filters:
             raise ValueError("delete_records requires query={'table': str, 'filters': <non-empty dict>, 'soft_delete'?: bool}; an empty filter is rejected to prevent a delete-all")
         soft_delete = query.get("soft_delete", True)
-        composed, params = self._provider.build_delete_sql(
+        composed, params = self._provider.statements.build_delete_sql(
             namespace,
             table,
             filters,
@@ -450,7 +448,7 @@ class _PostgresStateTransaction(StateTransaction):
         filters = data.get("filters", {})
         if not isinstance(table, str) or not isinstance(filters, dict):
             raise ValueError(f"{op} requires data={{'table': str, 'filters'?: dict}}")
-        composed, params = self._provider.build_aggregate_query(namespace, table, op, column, filters, serialize=serialize_value_for_txn)
+        composed, params = self._provider.statements.build_aggregate_query(namespace, table, op, column, filters, serialize=serialize_value_for_txn)
         with self._conn.cursor() as cur:
             cur.execute(composed, params)
             row = cur.fetchone()
@@ -2040,7 +2038,7 @@ def _f5_start_services(self: "PostgresStatePlugin") -> ActionResult:
     # Provider owns the lifecycle substrate end-to-end: ownership table
     # bootstrap + id_prefix cache hydrate from existing ownership rows.
     # Plugin no longer reaches into the DB to set this up.
-    self._get_provider().bootstrap_for_lifecycle()
+    self._get_provider().tables.bootstrap_for_lifecycle()
 
     self._services_started = True
     logger.debug(f"{self.name} services started")

@@ -48,6 +48,7 @@ from ananta.llm.session_ledger.root_uri import (
     canonicalize_root_uri_for_storage,
     normalize_root_uri,
 )
+from ananta.llm.session_ledger.search_recency import build_search_recency
 from ananta.llm.session_ledger.summarization import (
     SearchResultEnvelope,
     SummaryServicesUnavailableError,
@@ -88,6 +89,7 @@ from ananta.services.session_ledger_service.interfaces.public import (
     SessionLedgerSessionSourceKindBackfillAPI,
     SessionLedgerSessionSummaryStateBackfillAPI,
 )
+from ananta.services.session_ledger_service.old_conversations import SessionLedgerOldConversationsMixin
 from ananta.services.session_ledger_service.periodic_cron import (
     extract_schedule_id,
 )
@@ -95,10 +97,8 @@ from ananta.services.session_ledger_service.poll_drain import (
     start_importer_poll_drain,
 )
 from ananta.services.session_ledger_service.selected_sources import (
-    SelectedSourceRecord,
     SelectedSourceRecordError,
     load_selected_source_record,
-    selected_and_consented_source_kinds,
 )
 from ananta.services.session_ledger_service.selected_sources import (
     qualify_selected_sources as build_selected_sources_qualification,
@@ -212,29 +212,11 @@ def _selected_source_failure(reason: str) -> dict[str, Any]:
 
 
 def _registered_source_kinds(source_rows: object) -> set[str]:
-    """Extract only durable registered source kinds from public source rows."""
+    """The source kinds with a registered, enabled row."""
 
     if not isinstance(source_rows, list):
         return set()
-    return {source_kind for row in source_rows if isinstance(row, dict) and isinstance(row.get("source_id"), str) and isinstance((source_kind := row.get("source_kind")), str)}
-
-
-def _backfill_counts(census_rows: object) -> dict[str, int]:
-    """Extract bounded per-kind session counts from the ledger census."""
-
-    if not isinstance(census_rows, list):
-        return {}
-    return {source_kind: session_count for row in census_rows if isinstance(row, dict) and isinstance((source_kind := row.get("source_kind")), str) and isinstance((session_count := row.get("session_count")), int)}
-
-
-def _retrieval_by_selected_kind(
-    service: Any,
-    record: SelectedSourceRecord,
-    registered_source_kinds: set[str],
-) -> dict[str, bool]:
-    """Probe one bounded event window only for trusted, registered selections."""
-
-    return {source_kind: bool(service.list_events_by_source_window(source_kind=source_kind, limit=1).get("events")) for source_kind in selected_and_consented_source_kinds(record) if source_kind in registered_source_kinds}
+    return {source_kind for row in source_rows if isinstance(row, dict) and row.get("enabled") is True and isinstance(row.get("source_id"), str) and isinstance((source_kind := row.get("source_kind")), str)}
 
 
 _PRESERVED_CONTENT_TABLES = (
@@ -270,6 +252,7 @@ class SessionLedgerService(
     SessionLedgerSummarizeMixin,
     SessionLedgerDeploymentAPI,
     SessionLedgerEmbeddingDrainMixin,
+    SessionLedgerOldConversationsMixin,
     SessionLedgerSearchAPI,
 ):
     """Thin delegation facade — every public method maps to one repository call.
@@ -294,6 +277,8 @@ class SessionLedgerService(
         "_scheduling_service",
         "_inference_service",
         "_ledger_allowed_roots",
+        "_vector_service",
+        "_history_archive",
     )
 
     def __init__(
@@ -309,8 +294,12 @@ class SessionLedgerService(
         summary_executor: SummaryExecutor | None = None,
         polling_lease_ttl_seconds: int = 600,
         ledger_allowed_roots: list[str] | None = None,
+        history_archive: Path | None = None,
     ) -> None:
         self._state_service = state_service
+        # delete_old_conversations: the entries it removes, and the archive that keeps it from running.
+        self._vector_service = vector_service
+        self._history_archive = history_archive
         # P1.1.E authz containment: filesystem ``root_uri`` registrations
         # through the public ``register_source`` verb must be contained under
         # one of these operator-configured roots. Empty = deny every filesystem
@@ -387,7 +376,7 @@ class SessionLedgerService(
         name: str,
         answers_fingerprint: str,
     ) -> dict[str, Any]:
-        """Qualify only manager-recorded choices against bounded ledger observations."""
+        """Whether each manager-recorded choice is switched on; it reads the source rows only, so a running import cannot slow it."""
 
         target_path = Path(target)
         try:
@@ -395,16 +384,12 @@ class SessionLedgerService(
         except SelectedSourceRecordError as exc:
             return _selected_source_failure(str(exc))
         registered_source_kinds = _registered_source_kinds(self.list_sources().get("sources"))
-        backfill_counts = _backfill_counts(self.census().get("sources"))
-        retrieval_by_kind = _retrieval_by_selected_kind(self, record, registered_source_kinds)
         return build_selected_sources_qualification(
             target=target_path,
             name=name,
             requested_answers_fingerprint=answers_fingerprint,
             record=record,
             registered_source_kinds=registered_source_kinds,
-            backfill_counts=backfill_counts,
-            retrieval_by_kind=retrieval_by_kind,
         )
 
     def list_sources(self) -> dict[str, Any]:
@@ -1669,7 +1654,7 @@ class SessionLedgerService(
                     "ingestion_freshness": _ingestion_freshness(ingested_at, now),
                 }
             )
-        return {"results": results}
+        return {"results": results, "recency": build_search_recency(self._repository, self._registry, summaries=True)}
 
     def search_event_content(
         self,
@@ -1704,6 +1689,7 @@ class SessionLedgerService(
                 }
                 for hit in hits
             ],
+            "recency": build_search_recency(self._repository, self._registry),
         }
 
     def embed_missing_event_content(
@@ -1737,6 +1723,10 @@ class SessionLedgerService(
         (cursor vs newest in-scope arrival) is always available.
         """
         return self._event_embedding_writer.coverage()
+
+    def history_health(self) -> dict[str, Any]:
+        """The verdict of :meth:`event_embedding_coverage` alone, for the bridge's health read (no action queue)."""
+        return self._event_embedding_writer.history_health()
 
     def _is_caller_operator_equivalent(self, client_id: str) -> bool:
         """Dispatch through the bridge-wired callback.
@@ -2104,7 +2094,7 @@ def _parse_iso_with_naive_as_utc(s: str) -> datetime:
 
     The ledger ``timestamp without time zone`` columns surface as naïve
     ISO strings (no ``Z`` / ``+00:00``) through
-    ``PostgresProvider._serialize_for_json``. The platform stores those
+    ``statement_values.serialize_for_json``. The platform stores those
     naïve values as semantic UTC (DDL default
     ``(now() AT TIME ZONE 'UTC'::text)``), so the row-path parser
     attaches ``tzinfo=UTC`` rather than raising. Aware inputs are
@@ -2138,7 +2128,7 @@ def _normalize_event_at(value: object) -> datetime:
     storage convention (W5.E live-DB calibration 2026-06-14):
 
     * **Str path** — values arrive as naïve ISO strings from
-      ``PostgresProvider._serialize_for_json``, because the ledger
+      ``statement_values.serialize_for_json``, because the ledger
       timestamp columns are declared ``timestamp without time zone``
       with ``DEFAULT (now() AT TIME ZONE 'UTC'::text)``. The platform
       convention is "stored naïve, semantically UTC." The str path
@@ -2152,8 +2142,8 @@ def _normalize_event_at(value: object) -> datetime:
       at service entry.
 
     G4 root cause (confirmed via reading
-    ``plugins/postgres_state_management_plugin/src/.../provider.py:870-873``):
-    ``PostgresProvider.execute_query`` calls ``_serialize_for_json``
+    ``plugins/postgres_state_management_plugin/src/.../postgres_backend/provider.py``):
+    ``PostgresProvider.execute_query`` calls ``statement_values.serialize_for_json``
     over every fetched row, which converts every ``datetime|date`` to
     its ISO ``isoformat()`` string. By the time the row dict reaches
     the envelope seam, ``event_at`` is a ``str``, not a ``datetime``.

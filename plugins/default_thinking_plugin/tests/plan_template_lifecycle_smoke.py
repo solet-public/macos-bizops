@@ -41,6 +41,7 @@ Run:
 from __future__ import annotations
 
 import importlib
+import logging
 import sys
 from pathlib import Path
 from typing import Any
@@ -60,8 +61,10 @@ from ananta.core.plans.plan_templates import (  # noqa: E402
     render_template_card,
 )
 from ananta.error_handling import FrameworkError  # noqa: E402
+from default_thinking_plugin.plan_cursors import PlanCursors  # noqa: E402
 from default_thinking_plugin.plan_template_lifecycle import _card_path  # noqa: E402
 from default_thinking_plugin.plugin import DefaultThinkingPlugin  # noqa: E402
+from default_thinking_plugin.thinking_parts import build_thinking_parts  # noqa: E402
 
 # Joseki-program handles (NOT process keys) — the reusable skeleton the
 # template runs. Distinct namespace from ``service_interface::``/``plugin::``
@@ -108,8 +111,19 @@ def build_plugin() -> tuple[Any, InMemoryKb]:
     """Real plugin delegate over an in-memory plan_templates KB double."""
     kb = InMemoryKb()
     plugin: Any = DefaultThinkingPlugin.__new__(DefaultThinkingPlugin)
-    plugin._read_from_plan_templates_kb = kb.read
-    plugin._write_to_plan_templates_kb = kb.write
+    plugin._parts = build_thinking_parts(
+        get_orchestrator=lambda: plugin.orchestrator_ref,
+        logger=logging.getLogger("plan_template_lifecycle_smoke"),
+        state_service=None,
+        system_prompt="",
+        identity_text="",
+        cursors=PlanCursors(),
+        register_authored_work_breakdown_structure=plugin.register_authored_work_breakdown_structure,
+        upsert_plan=plugin.upsert_plan,
+    )
+    platform = plugin._parts.joseki._platform
+    platform.read_from_plan_templates_kb = kb.read
+    platform.write_to_plan_templates_kb = kb.write
     return plugin, kb
 
 
@@ -243,14 +257,18 @@ def _run_supersession_cases(c: Checker, plugin: Any, kb: InMemoryKb) -> None:
     )
     c.raises(
         lambda: plugin.transition_plan_template(
-            _KEY, "superseded", superseded_by="plan_template::na::missing",
+            _KEY,
+            "superseded",
+            superseded_by="plan_template::na::missing",
         ),
         "supersede by unregistered replacement",
         contains="not registered",
     )
     c.raises(
         lambda: plugin.transition_plan_template(
-            _KEY, "active", superseded_by=replacement,
+            _KEY,
+            "active",
+            superseded_by=replacement,
         ),
         "superseded_by supplied for a non-supersession target is rejected",
         contains="only meaningful",
@@ -260,7 +278,9 @@ def _run_supersession_cases(c: Checker, plugin: Any, kb: InMemoryKb) -> None:
     _seed(kb, _template("plan_template::na::dead", state=TemplateState.ARCHIVED))
     c.raises(
         lambda: plugin.transition_plan_template(
-            _KEY, "superseded", superseded_by="plan_template::na::dead",
+            _KEY,
+            "superseded",
+            superseded_by="plan_template::na::dead",
         ),
         "supersede by an archived replacement",
         contains="archived",
@@ -280,7 +300,9 @@ def _run_supersession_cases(c: Checker, plugin: Any, kb: InMemoryKb) -> None:
     reparsed = parse_template_card(card)
     c.raises(
         lambda: fork_template_to_instance(
-            reparsed, "pln-x", {"artifact_prefix": "p", "target_lufs": "-14"},
+            reparsed,
+            "pln-x",
+            {"artifact_prefix": "p", "target_lufs": "-14"},
         ),
         "a superseded template is not forkable",
         contains="superseded",
@@ -289,7 +311,9 @@ def _run_supersession_cases(c: Checker, plugin: Any, kb: InMemoryKb) -> None:
     # differing superseded_by on an already-superseded card is a conflict
     c.raises(
         lambda: plugin.transition_plan_template(
-            _KEY, "superseded", superseded_by="plan_template::na::other",
+            _KEY,
+            "superseded",
+            superseded_by="plan_template::na::other",
         ),
         "repointing an already-superseded card is a conflict",
         contains="already superseded",
@@ -317,8 +341,7 @@ def _run_archive_cases(c: Checker, plugin: Any, kb: InMemoryKb) -> None:
     plugin.transition_plan_template(_KEY, "archived")
     final = parse_template_card(kb.read(_card_path(_KEY)))
     c.check(
-        final.state is TemplateState.ARCHIVED
-        and final.superseded_by == archived_super.superseded_by,
+        final.state is TemplateState.ARCHIVED and final.superseded_by == archived_super.superseded_by,
         "superseded -> archived preserves the superseded_by pointer",
     )
 
@@ -356,10 +379,7 @@ def _run_done_when_case(c: Checker, plugin: Any, kb: InMemoryKb) -> None:
     persisted = parse_template_card(kb.read(_card_path(key)))
     c.check(persisted.state is TemplateState.ACTIVE, "persisted card parses as active")
     c.check(
-        persisted.template_key == draft.template_key
-        and persisted.program == draft.program
-        and persisted.binding_slots == draft.binding_slots
-        and persisted.goal == draft.goal,
+        persisted.template_key == draft.template_key and persisted.program == draft.program and persisted.binding_slots == draft.binding_slots and persisted.goal == draft.goal,
         "only the state advanced — the rest of the card round-trips intact",
     )
 

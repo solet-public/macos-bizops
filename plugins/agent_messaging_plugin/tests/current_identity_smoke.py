@@ -110,7 +110,10 @@ def _binding(
 
 
 def _claim_role(
-    state: StateManagementInterface, *, role: str, agent_instance_id: str,
+    state: StateManagementInterface,
+    *,
+    role: str,
+    agent_instance_id: str,
 ) -> None:
     # §9 CUTOVER: current_identity's roles_held reads the v4 role_binding table
     # (list_roles_for_agent_instance), so the fixture must seed via the live v4
@@ -175,13 +178,11 @@ class _ForwarderProbe(Forwarder):
             agent_session_id="ags-stdio",
             session_label="Codex-Reviewer",
             parent_pid=123,
-            # INF-01 §D.9 client half: the Forwarder now declares its
-            # inference capability on every register POST. codex does NOT
-            # provide inference (the sys:autonomic provider is claude_code
-            # only), so this probe faithfully carries provides_inference=False.
+            # Codex does not advertise bound-flow inference.
             provides_inference=False,
         )
-        self._bridge_id = "agc-stdio"
+        self._transport.bridge_id = "agc-stdio"
+        self._transport.get = self._get  # type: ignore[method-assign]
         self.requested_path = ""
 
     async def _get(self, path: str) -> dict[str, Any]:
@@ -201,13 +202,13 @@ class _ForwarderProbe(Forwarder):
         }
 
     async def close_client(self) -> None:
-        await self._client.aclose()
+        await self._transport.client.aclose()
 
 
 async def _stdio_identity() -> tuple[dict[str, Any], str]:
     forwarder = _ForwarderProbe()
     try:
-        payload = await forwarder.current_identity()
+        payload = await forwarder.calls.current_identity()
         return payload, forwarder.requested_path
     finally:
         await forwarder.close_client()
@@ -258,7 +259,9 @@ def _streamable_session(
 
 
 def _call_streamable_current_identity(
-    *, session: StreamableSession, state: StateManagementInterface,
+    *,
+    session: StreamableSession,
+    state: StateManagementInterface,
 ) -> dict[str, Any]:
     context = DispatchContext(
         bridge_manager=cast(Any, object()),
@@ -277,7 +280,7 @@ def _call_streamable_current_identity(
         session=session,
         context=context,
     )
-    result = cast(dict[str, Any], response.result if response is not None else {})
+    result = response.result if response is not None else {}
     content = cast(list[dict[str, str]], result["content"])
     return cast(dict[str, Any], json.loads(content[0]["text"]))
 
@@ -346,11 +349,7 @@ def _descriptor_text(tool: dict[str, Any]) -> str:
 
 
 def _score_tool(query: str, tool: dict[str, Any]) -> int:
-    terms = [
-        term
-        for term in re.findall(r"[a-z_]+", query.lower())
-        if len(term) > 2 and term not in {"the", "and", "for", "what", "does"}
-    ]
+    terms = [term for term in re.findall(r"[a-z_]+", query.lower()) if len(term) > 2 and term not in {"the", "and", "for", "what", "does"}]
     text = _descriptor_text(tool)
     return sum(text.count(term.replace("_", " ")) + text.count(term) for term in terms)
 

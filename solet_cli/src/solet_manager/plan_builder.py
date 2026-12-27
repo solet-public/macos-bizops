@@ -327,7 +327,7 @@ def _check_recorded_selection(
     if recorded != requested:
         raise StateConflictError(
             f"setup decision {decision_id!r} recorded {recorded_value!r}, but {requested_value!r} was requested after {stage_id!r} passed",
-            repair="Resume with the recorded value or omit the selection. Revising a verified decision is not yet supported (Change chg_778fa6e2).",
+            repair="Resume with the recorded value or omit the selection. To choose again, remove the unfinished installation and start again: `solet abandon <name> --dry-run`.",
         )
 
 

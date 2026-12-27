@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import sys
 import tempfile
-import time
+import threading
 import unittest
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -22,28 +22,27 @@ from code_vetting_plugin import pipeline, render_sample  # noqa: E402
 
 class VettingResponsivenessTests(unittest.IsolatedAsyncioTestCase):
     async def responsive[T](self, action: Callable[[], Awaitable[T]]) -> T:
-        gaps: list[float] = []
         stop = asyncio.Event()
+        self.parked, self.ticked, self.stalled = threading.Event(), threading.Event(), False
 
         async def ticker() -> None:
-            previous = time.monotonic()
             while not stop.is_set():
                 await asyncio.sleep(0.005)
-                now = time.monotonic()
-                gaps.append(now - previous)
-                previous = now
+                if self.parked.is_set():
+                    self.ticked.set()
 
         task = asyncio.create_task(ticker())
         await asyncio.sleep(0)
         try:
             return await action()
         finally:
-            await asyncio.sleep(0.01)
             stop.set()
             await task
-            gap = max(gaps)
-            print(f"ticker {self.id()}: {gap:.4f}s")
-            self.assertLess(gap, 0.1, "slow backend blocked the same-loop ticker")
+            self.assertFalse(self.stalled, "slow backend blocked the same-loop ticker")
+
+    def park(self) -> None:
+        self.parked.set()
+        self.stalled |= not self.ticked.wait(10)
 
     async def test_cli_entrypoints(self) -> None:
         for module in (pipeline, render_sample):
@@ -59,7 +58,7 @@ class VettingResponsivenessTests(unittest.IsolatedAsyncioTestCase):
 
         def backend(which: str) -> None:
             if phase == which and mode != "fast":
-                time.sleep(0.3)
+                self.park()
                 if mode == "failure":
                     raise OSError("backend failed")
 

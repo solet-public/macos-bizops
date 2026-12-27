@@ -14,7 +14,9 @@ against the ``ProjectIndex`` built from the whole tree (``data_access_index.py``
 - S4d vector-no-index: a ``ColumnType.VECTOR`` column with no hnsw or ivfflat ``IndexDefinition`` in the
   SAME ``TableSchema``.
 - S4e json-marker: a non-docstring string with ``::jsonb @>``, ``->>`` or ``LIKE '%..'`` beside a
-  SELECT/WHERE/FROM word, or a typed filter whose op is like, ilike or contains.
+  SELECT/WHERE/FROM word, a typed filter whose op is like, ilike or contains, or a typed
+  ``json_array_contains`` filter on a column no GIN expression index serves (judged only when the
+  table's index set is known).
 
 The false-positive rules are those of the 2026-12-01 static data-access audit prototype (prb_fdc4e7bb):
 write dicts, ``**`` spreads and non-literal filters are not judged (the index prints why), loops over
@@ -53,6 +55,7 @@ _COMPREHENSIONS: Final = (ast.ListComp, ast.SetComp, ast.DictComp, ast.Generator
 _JSON_MARKER: Final = re.compile(r"::jsonb\s*@>|->>|\bLIKE\s+'%|\bILIKE\s+'%|metadata\s+LIKE|content\w*\s+LIKE", re.IGNORECASE)
 _STATEMENT_WORD: Final = re.compile(r"\b(?:select|where|from)\b", re.IGNORECASE)
 _PATTERN_OPS: Final = frozenset({"like", "ilike", "contains"})
+_JSON_ARRAY_CONTAINS: Final = "json_array_contains"
 _MIN_MARKER_TEXT: Final = 13
 
 
@@ -95,6 +98,7 @@ class _UnreadableError(Exception):
 class _Parts:
     filter_keys: tuple[str, ...]
     ops: tuple[str, ...]
+    op_columns: tuple[tuple[str, str], ...]
 
 
 class _QueryReader:
@@ -159,7 +163,7 @@ class _QueryReader:
         parts = self._filters(filters)
         order = self._order(keys.get("order_by"), node.lineno, filtered=bool(parts.filter_keys))
         unbounded = keys.get("unbounded")
-        return TypedQuery(self.view.path, node.lineno, table, self._dict_namespace(node), parts.filter_keys, parts.ops, order, "limit" in keys, _flag(unbounded), node)
+        return TypedQuery(self.view.path, node.lineno, table, self._dict_namespace(node), parts.filter_keys, parts.ops, parts.op_columns, order, "limit" in keys, _flag(unbounded), node)
 
     def _dict_namespace(self, node: ast.Dict) -> str | None:
         parent = self.view.parents.get(id(node))
@@ -187,7 +191,7 @@ class _QueryReader:
         order = self._order(keyword(call, "order_by"), call.lineno, filtered=bool(parts.filter_keys))
         unbounded = keyword(call, "unbounded")
         namespace = self.view.resolve(keyword(call, "namespace"))
-        return TypedQuery(self.view.path, call.lineno, table, namespace, parts.filter_keys, parts.ops, order, keyword(call, "limit") is not None, _flag(unbounded), call)
+        return TypedQuery(self.view.path, call.lineno, table, namespace, parts.filter_keys, parts.ops, parts.op_columns, order, keyword(call, "limit") is not None, _flag(unbounded), call)
 
     def _wrapper_parts(self, call: ast.Call, parts: _Parts) -> _Parts:
         column = keyword(call, "column")
@@ -196,7 +200,7 @@ class _QueryReader:
             raise _UnreadableError(FILTER_UNRESOLVED, source_text(extra))
         extra_parts = self._filters(extra if isinstance(extra, ast.Dict) else None)
         keys = parts.filter_keys + extra_parts.filter_keys + ((self._name(column),) if column is not None else ())
-        return _Parts(keys, parts.ops + extra_parts.ops)
+        return _Parts(keys, parts.ops + extra_parts.ops, parts.op_columns + extra_parts.op_columns)
 
     def _name(self, node: ast.expr) -> str:
         name = self.view.resolve(node)
@@ -206,16 +210,17 @@ class _QueryReader:
 
     def _filters(self, node: ast.Dict | None) -> _Parts:
         if node is None:
-            return _Parts((), ())
+            return _Parts((), (), ())
         keys: list[str] = []
-        ops: list[str] = []
+        op_columns: list[tuple[str, str]] = []
         for key, value in zip(node.keys, node.values, strict=True):
             if key is None:
                 raise _UnreadableError(FILTER_UNRESOLVED, f"**{source_text(value)}")
-            keys.append(self._name(key))
+            column = self._name(key)
+            keys.append(column)
             if isinstance(value, ast.Dict):
-                ops.extend(op for op_key, op_value in zip(value.keys, value.values, strict=True) if literal(op_key) == "op" and (op := literal(op_value)) is not None)
-        return _Parts(tuple(keys), tuple(ops))
+                op_columns.extend((column, op) for op_key, op_value in zip(value.keys, value.values, strict=True) if literal(op_key) == "op" and (op := literal(op_value)) is not None)
+        return _Parts(tuple(keys), tuple(op for _, op in op_columns), tuple(op_columns))
 
     def _order(self, node: ast.expr | None, line: int, *, filtered: bool) -> tuple[str | None, ...]:
         """ORDER BY columns; an unreadable one is None.
@@ -466,6 +471,7 @@ def detect_json_marker(module: ast.Module, path: str, index: ProjectIndex) -> It
             detail = f"table {target.label}: filter op {ops} on {sorted(set(query.filter_keys))} cannot use a btree index"
             fix = 'filter on an indexed column, or declare a trigram index (using="gin", gin_trgm_ops) for the pattern'
             yield DataAccessFinding("S4e", "json-marker", path, query.line, detail, fix, target.shape)
+        yield from _json_array_findings(query, path, index)
     for line, text in string_literals(module):
         if len(text) < _MIN_MARKER_TEXT:
             continue
@@ -474,3 +480,23 @@ def detect_json_marker(module: ast.Module, path: str, index: ProjectIndex) -> It
             detail = f"raw SQL string matches {marker.group(0)!r}, which no btree index serves: {_snippet(text)}"
             fix = "promote the JSON field or pattern to a typed, indexed column and filter on it"
             yield DataAccessFinding("S4e", "json-marker", path, line, detail, fix, "")
+
+
+def _json_array_findings(query: TypedQuery, path: str, index: ProjectIndex) -> Iterator[DataAccessFinding]:
+    """S4e for a ``json_array_contains`` filter on a column no GIN expression index serves.
+
+    Judged only when the table's index set is known; an unknown set already printed index-unresolved.
+    """
+    columns = sorted({column for column, op in query.op_columns if op == _JSON_ARRAY_CONTAINS})
+    if not columns:
+        return
+    target = index.target(query)
+    if not target.index_set_known:
+        return
+    for column in columns:
+        if column in target.json_indexed:
+            continue
+        detail = f"table {target.label}: filter op json_array_contains on {column!r} has no GIN expression index over {column!r}, so every call casts and scans every row"
+        key = f"{column}_jsonb"
+        fix = f'declare IndexDefinition(columns=["{key}"], using="gin", expression_columns={{"{key}": "({column}::jsonb)"}}, column_operator_classes={{"{key}": "jsonb_path_ops"}})'
+        yield DataAccessFinding("S4e", "json-marker", path, query.line, detail, fix, target.shape)

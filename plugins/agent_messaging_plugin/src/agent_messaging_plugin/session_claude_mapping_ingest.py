@@ -111,8 +111,7 @@ def drain_session_claude_mapping_spool(state: StateManagementInterface) -> dict[
     """List the spool dir, upsert each well-formed firing, delete each file
     ONLY after its upsert durably completes. Testable/on-demand (the
     ``@platform_process`` verb calls this directly) AND wired into the
-    platform sweep tick (``plugin.py``'s ``_run_session_lifecycle_sweep``),
-    the same call site that fires armed dependency edges.
+    platform sweep tick (``plugin_startup.py``'s ``_run_session_lifecycle_sweep``).
     """
     spool_dir = _resolve_spool_dir()
     if spool_dir is None or not spool_dir.is_dir():

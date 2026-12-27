@@ -12,6 +12,8 @@ from __future__ import annotations
 # ruff: noqa: E402
 import fcntl
 import json
+import os
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -46,7 +48,10 @@ _MANAGED_INSTANCE_ID = _MANAGED_FLEET_ENV["AGENT_INSTANCE_ID"]
 
 
 def _invoke_wake(
-    spool: Path, *, max_wait: float = 0.05, env: dict[str, str] | None = None,
+    spool: Path,
+    *,
+    max_wait: float = 0.05,
+    env: dict[str, str] | None = None,
 ) -> Result:
     with patch.object(wake_mod, "resolve_solet_name", lambda: "testling"):
         return CliRunner().invoke(
@@ -78,16 +83,22 @@ class _FakeBridgeClient:
         return None
 
     def call_and_wait(
-        self, process: str, arguments: dict[str, object], **_kwargs: object,
+        self,
+        process: str,
+        arguments: dict[str, object],
+        **_kwargs: object,
     ) -> dict[str, object]:
         type(self).calls.append((process, arguments))
-        if type(self).failure is not None:
-            raise type(self).failure
+        failure = type(self).failure
+        if failure is not None:
+            raise failure
         return type(self).response
 
 
 def _receipt_response(
-    results: list[dict[str, object]], *, instance_id: str = _MANAGED_INSTANCE_ID,
+    results: list[dict[str, object]],
+    *,
+    instance_id: str = _MANAGED_INSTANCE_ID,
 ) -> dict[str, object]:
     return {
         "result": {
@@ -99,17 +110,45 @@ def _receipt_response(
 
 def _reconciliation_lines() -> list[str]:
     return [
-        json.dumps({"watch": "event", "event": {"meta": {
-            "recipient_kind": "role", "recipient_key": "R", "role_row_id": "served-live",
-        }}}),
-        json.dumps({"watch": "inbox", "section": "role_entries", "entry": {
-            "message": {"metadata": {
-                "recipient_kind": "role", "recipient_key": "R", "role_row_id": "served-catchup",
-            }},
-        }}),
-        json.dumps({"watch": "event", "event": {"meta": {
-            "recipient_kind": "role", "recipient_key": "R", "role_row_id": "unserved",
-        }}}),
+        json.dumps(
+            {
+                "watch": "event",
+                "event": {
+                    "meta": {
+                        "recipient_kind": "role",
+                        "recipient_key": "R",
+                        "role_row_id": "served-live",
+                    }
+                },
+            }
+        ),
+        json.dumps(
+            {
+                "watch": "inbox",
+                "section": "role_entries",
+                "entry": {
+                    "message": {
+                        "metadata": {
+                            "recipient_kind": "role",
+                            "recipient_key": "R",
+                            "role_row_id": "served-catchup",
+                        }
+                    },
+                },
+            }
+        ),
+        json.dumps(
+            {
+                "watch": "event",
+                "event": {
+                    "meta": {
+                        "recipient_kind": "role",
+                        "recipient_key": "R",
+                        "role_row_id": "unserved",
+                    }
+                },
+            }
+        ),
         json.dumps({"watch": "event", "event": {"content": "direct survives"}}),
         "not-json",
         json.dumps({"watch": "event", "event": {"meta": {"recipient_kind": "role"}}}),
@@ -118,7 +157,10 @@ def _reconciliation_lines() -> list[str]:
 
 
 def _run_reconciliation_wake(
-    spool: Path, response: dict[str, object], *, failure: Exception | None = None,
+    spool: Path,
+    response: dict[str, object],
+    *,
+    failure: Exception | None = None,
 ) -> Result:
     _FakeBridgeClient.calls = []
     _FakeBridgeClient.response = response
@@ -155,16 +197,46 @@ def test_wake_fires_on_pending_spool_content() -> None:
     assert int(offset.read_text().strip()) == len(line) + 1
 
 
+_HEARTBEAT_RESULT = {"watch": "event", "event": {"event_type": "bridge_delivery_result"}}
+
+
+def test_wake_consumes_heartbeat_answer_without_waking() -> None:
+    spool = _tmp_spool()
+    spool.write_text(json.dumps(_HEARTBEAT_RESULT) + "\n", encoding="utf-8")
+    result = _invoke_wake(spool, max_wait=0)
+    assert result.exit_code == 0, f"expected idle exit 0, got {result.exit_code}: {result.stderr}"
+    assert not result.output
+    assert int(spool_mod.spool_offset_path(spool).read_text()) == spool.stat().st_size
+
+
+def test_wake_counts_only_mail_in_a_mixed_spool() -> None:
+    spool = _tmp_spool()
+    role, *_, direct, _malformed, _incomplete, _new = _reconciliation_lines()
+    heartbeat = json.dumps(_HEARTBEAT_RESULT)
+    spool.write_text("\n".join([role, heartbeat, direct]) + "\n", encoding="utf-8")
+    result = _invoke_wake(spool, max_wait=0)
+    assert result.exit_code == wake_mod.WAKE_EXIT_SIGNAL, result.output
+    assert "2 new event(s)" in result.stderr
+    assert role in result.stderr and direct in result.stderr
+    assert heartbeat not in result.stderr
+    assert int(spool_mod.spool_offset_path(spool).read_text()) == spool.stat().st_size
+
+
 def test_wake_reconciles_only_exact_served_role_rows_before_emission() -> None:
     """Actual BridgeClient reconciliation removes only exact served rows."""
     spool = _tmp_spool()
     lines = _reconciliation_lines()
     spool.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    result = _run_reconciliation_wake(spool, _receipt_response([
-        {"recipient_key": "R", "role_row_id": "served-live", "served": True},
-        {"recipient_key": "R", "role_row_id": "served-catchup", "served": True},
-        {"recipient_key": "R", "role_row_id": "unserved", "served": False},
-    ]))
+    result = _run_reconciliation_wake(
+        spool,
+        _receipt_response(
+            [
+                {"recipient_key": "R", "role_row_id": "served-live", "served": True},
+                {"recipient_key": "R", "role_row_id": "served-catchup", "served": True},
+                {"recipient_key": "R", "role_row_id": "unserved", "served": False},
+            ]
+        ),
+    )
     assert result.exit_code == wake_mod.WAKE_EXIT_SIGNAL, result.output
     assert "served-live" not in result.stderr and "served-catchup" not in result.stderr
     assert "unserved" in result.stderr and "direct survives" in result.stderr
@@ -178,10 +250,15 @@ def test_wake_all_served_advances_offset_without_model_wake() -> None:
     spool = _tmp_spool()
     lines = _reconciliation_lines()[:2]
     spool.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    result = _run_reconciliation_wake(spool, _receipt_response([
-        {"recipient_key": "R", "role_row_id": "served-live", "served": True},
-        {"recipient_key": "R", "role_row_id": "served-catchup", "served": True},
-    ]))
+    result = _run_reconciliation_wake(
+        spool,
+        _receipt_response(
+            [
+                {"recipient_key": "R", "role_row_id": "served-live", "served": True},
+                {"recipient_key": "R", "role_row_id": "served-catchup", "served": True},
+            ]
+        ),
+    )
     assert result.exit_code == 0, result.output
     assert not result.stderr
     assert int(spool_mod.spool_offset_path(spool).read_text().strip()) == spool.stat().st_size
@@ -189,9 +266,15 @@ def test_wake_all_served_advances_offset_without_model_wake() -> None:
 
 def test_wake_reconciliation_failures_preserve_every_line_and_warn() -> None:
     for label, response, failure in (
-        ("missing", _receipt_response([
-            {"recipient_key": "R", "role_row_id": "served-live", "served": True},
-        ]), None),
+        (
+            "missing",
+            _receipt_response(
+                [
+                    {"recipient_key": "R", "role_row_id": "served-live", "served": True},
+                ]
+            ),
+            None,
+        ),
         ("foreign", _receipt_response([], instance_id="agi-foreign"), None),
         ("lookup", {}, RuntimeError("transport down")),
     ):
@@ -219,11 +302,13 @@ def test_wake_survivor_write_or_flush_failure_does_not_advance_offset() -> None:
             if self.failure == "flush":
                 raise RuntimeError("survivor flush failed")
 
-    response = _receipt_response([
-        {"recipient_key": "R", "role_row_id": "served-live", "served": True},
-        {"recipient_key": "R", "role_row_id": "served-catchup", "served": True},
-        {"recipient_key": "R", "role_row_id": "unserved", "served": False},
-    ])
+    response = _receipt_response(
+        [
+            {"recipient_key": "R", "role_row_id": "served-live", "served": True},
+            {"recipient_key": "R", "role_row_id": "served-catchup", "served": True},
+            {"recipient_key": "R", "role_row_id": "unserved", "served": False},
+        ]
+    )
     for failure in ("write", "flush"):
         spool = _tmp_spool()
         lines = _reconciliation_lines()
@@ -270,9 +355,7 @@ def test_wake_commits_the_offset_only_after_the_packet_is_emitted() -> None:
     with patch.object(wake_mod.click, "echo", _boom):
         crashed = _invoke_wake(spool)
     assert crashed.exit_code != wake_mod.WAKE_EXIT_SIGNAL, crashed.output
-    assert not offset_file.exists() or int(offset_file.read_text().strip()) == 0, (
-        "the offset advanced for lines that were never emitted"
-    )
+    assert not offset_file.exists() or int(offset_file.read_text().strip()) == 0, "the offset advanced for lines that were never emitted"
 
     # The next wake resurfaces them -- at-least-once, and visibly.
     recovered = _invoke_wake(spool)
@@ -351,9 +434,54 @@ def test_wake_singleton_yields_to_armed_waker() -> None:
     assert not result.stderr
 
 
+def _invoke_wake_on_session_spool(*, lock_pid: int | None, spool_line: str = "") -> Result:
+    """``wake`` without ``--spool``, so it looks for this session's watcher."""
+    env = {**_MANAGED_FLEET_ENV, "XDG_RUNTIME_DIR": tempfile.mkdtemp(prefix="wake-smoke-")}
+    with patch.dict(os.environ, env), patch.object(wake_mod, "resolve_solet_name", lambda: "testling"), patch.object(wake_mod, "WAKE_POLL_INTERVAL_S", 0.01):
+        if lock_pid is not None:
+            lock = spool_mod.watch_singleton_lock_path("testling", _MANAGED_INSTANCE_ID)
+            lock.parent.mkdir(parents=True, exist_ok=True)
+            lock.write_text(f"{lock_pid}\n", encoding="utf-8")
+        if spool_line:
+            spool = spool_mod.default_spool_path("testling", _MANAGED_INSTANCE_ID)
+            spool.parent.mkdir(parents=True, exist_ok=True)
+            spool.write_text(spool_line, encoding="utf-8")
+        return CliRunner().invoke(wake_mod.wake, ["--max-wait", "0.05"], env=env, obj={})
+
+
+def _dead_pid() -> int:
+    child = subprocess.Popen((sys.executable, "-c", "pass"))  # noqa: S603
+    child.wait()
+    return child.pid
+
+
+def test_wake_ends_at_once_without_a_watcher_lock() -> None:
+    result = _invoke_wake_on_session_spool(lock_pid=None)
+    assert result.exit_code == ExitCodes.UNKNOWN_ERROR, result.output
+    assert "no watcher is running" in result.stderr
+
+
+def test_wake_ends_at_once_when_the_watcher_process_is_gone() -> None:
+    result = _invoke_wake_on_session_spool(lock_pid=_dead_pid())
+    assert result.exit_code == ExitCodes.UNKNOWN_ERROR, result.output
+    assert "no watcher is running" in result.stderr
+
+
+def test_wake_waits_while_the_watcher_process_lives() -> None:
+    result = _invoke_wake_on_session_spool(lock_pid=os.getpid())
+    assert result.exit_code == 0, result.output
+    assert not result.stderr
+
+
+def test_wake_hands_over_waiting_messages_without_a_watcher() -> None:
+    result = _invoke_wake_on_session_spool(lock_pid=None, spool_line='{"watch": "event"}\n')
+    assert result.exit_code == 2, result.output
+    assert "no watcher is running" not in result.stderr
+
+
 def test_wake_truncates_fully_consumed_oversized_spool() -> None:
     spool = _tmp_spool()
-    content = ('{"watch": "event"}\n' * 200)
+    content = '{"watch": "event"}\n' * 200
     spool.write_text(content, encoding="utf-8")
     spool_mod.spool_offset_path(spool).write_text(f"{len(content)}\n")
     with (
@@ -402,10 +530,12 @@ def test_watch_spools_deliveries_but_not_armed_line() -> None:
     # spool for the waker; the armed line is not (re-arming is not a
     # delivery and must not wake anyone).
     spool = _tmp_spool()
-    with patch.object(cli_mod.click, "echo", lambda _s, **_kw: None):
+    with patch.object(cli_mod.click, "echo") as echo:
         cli_mod._emit_line({"watch": "armed", "role": "Worker-A"})
         cli_mod._emit_line({"watch": "inbox", "entry": {"text": "hi"}}, spool)
         cli_mod._emit_line({"watch": "event", "event": {"content": "yo"}}, spool)
+        cli_mod._emit_line(_HEARTBEAT_RESULT, spool)
+        echo.assert_called_with(json.dumps(_HEARTBEAT_RESULT, sort_keys=True))
     lines = spool.read_text(encoding="utf-8").strip().splitlines()
     assert len(lines) == 2
     assert '"inbox"' in lines[0]
@@ -474,7 +604,10 @@ def test_wake_identity_error_is_not_a_wake_exit() -> None:
 
     with patch.object(wake_mod, "resolve_solet_name", boom):
         result = CliRunner().invoke(
-            wake_mod.wake, ["--max-wait", "0.05"], env=dict(_FLEET_ENV), obj={},
+            wake_mod.wake,
+            ["--max-wait", "0.05"],
+            env=dict(_FLEET_ENV),
+            obj={},
         )
     assert result.exit_code == int(ExitCodes.UNKNOWN_ERROR), result.output
     assert result.exit_code != wake_mod.WAKE_EXIT_SIGNAL

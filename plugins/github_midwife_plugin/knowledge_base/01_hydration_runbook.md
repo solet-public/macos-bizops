@@ -75,8 +75,8 @@ connectivity, name the layer you mean:
   never by an entry in raw peer-list output. Claiming a binding requires a
   live registered peer connection; the DEFAULT holder is the
   `<name> watch` registered-presence watcher (register + claim + drain missed
-  messages + stream deliveries, zero MCP), which the generated rename skill
-  arms per session. The one-shot `<name>` command opens and closes a
+  messages + stream deliveries, zero MCP), which the generated Claude and Codex
+  launchers start and the generated rename skill arms when none runs. The one-shot `<name>` command opens and closes a
   connection per command, so it invokes capabilities and sends outbound but
   never holds a role — that is the watcher's job. The optional MCP bridge is
   merely an alternative holder where an operator chose it.
@@ -106,7 +106,7 @@ Instance topology is YOUR decision as the driving agent, never runtime code: a s
    host    all     all             ::1/128                 scram-sha-256
    ```
    The three `<login-user>` trust lines re-assert passwordless admin access above the scram block. Insert-only: any existing legacy scram lines stay byte-identical. Reload: `psql -U <login-user> -d postgres -c 'SELECT pg_reload_conf()'`.
-5. **Verify — two probes.** (a) NEGATIVE scram: `PGPASSWORD=wrong psql "host=127.0.0.1 dbname=<name> user=<name>" -c 'SELECT 1'` MUST fail with `password authentication failed`. If it CONNECTS, the scram gate isn't taking effect (position? reload?) — fix and re-run; never proceed while a wrong password is accepted. (b) ISOLATION (verb-mode, after the credential is seeded): the newborn's own role, with its REAL password, connecting to a SIBLING database (the parent's) must fail with `permission denied for database`, NOT `password authentication failed` — the birth verb's seed subprocess runs this probe itself. On the FIRST solet on a machine there is no sibling, so (b) is recorded as not-applicable.
+5. **Verify — two probes.** (a) NEGATIVE scram: `PGPASSWORD=wrong psql "host=127.0.0.1 dbname=<name> user=<name>" -c 'SELECT 1'` MUST fail with `password authentication failed`. If it CONNECTS, the scram gate isn't taking effect (position? reload?) — fix and re-run; never proceed while a wrong password is accepted. (b) ISOLATION (verb-mode, after the credential is seeded): the newborn's own role, with its REAL password, connecting to a SIBLING database (the parent's) must fail with `permission denied for database`, NOT `password authentication failed` — the birth verb's seed subprocess runs this probe itself, and when the two solets' server records name different ports it prints an advisory instead. On the FIRST solet on a machine there is no sibling, so (b) is recorded as not-applicable.
 
 **No credential copy.** Under per-solet isolation the newborn seeds its OWN role's password — a fresh value, generated in its own venv and `ALTER ROLE`-d onto its own role. There is NO pipe of another solet's password into this one; the old same-machine "credential pipe" sub-step is RETIRED, because reading another solet's Keychain entry is the exact cross-namespace access the isolation ruling exists to prevent.
 
@@ -230,6 +230,16 @@ for it: no labels, no sub-issue links, no collaborator access. If the user
 declines the install, or `gh` is not signed in, record it and move on — the
 skill's filing step then saves the round as a Markdown file and hands the
 operator the new-issue URL, so nothing fails silently later.
+
+### Claude Code in VS Code
+
+Ask the user whether they use Claude Code in VS Code. If they do, offer the one
+entry in their VS Code user settings that connects those sessions to the solet,
+with this solet's name and clone path filled in. The entry and what it shows
+are in the section "Claude Code in VS Code" of the Inter-Agent Messaging guide
+(`plugins/agent_messaging_plugin/knowledge_base/03_inter_agent_messaging.md`).
+Edit that settings file only with their consent, and keep every other entry.
+It works after the coordination-hooks install below has written its receipt.
 
 ### Structured-choice prompts (`AskUserQuestion`) — default deny, launcher-enforced
 
@@ -587,18 +597,19 @@ dead coordination, and only this line distinguishes that from a healthy install.
 
 ## Step 4 — named-session start
 
-Requirement 3 is satisfied by the launcher that step 2 installed on the user's machine. With the accepted zshrc (new terminal window, or `source ~/.zshrc`), the command `claude-<name>` is on PATH; declined, the absolute path form works identically. Optional arguments: a session label (default: the launch folder's name; no role is claimed), then a model alias, then an effort level. The launcher exports the session-label and stable session-id environment variables and execs `claude --name <label>`, which is what makes the session properly named in both Claude Code and the solet's peer registry.
+Requirement 3 is satisfied by the launcher that step 2 installed on the user's machine. With the accepted zshrc (new terminal window, or `source ~/.zshrc`), the command `claude-<name>` is on PATH; declined, the absolute path form works identically. Optional arguments: a session label (default: the launch folder's name; no role is claimed), then a model alias, then an effort level. The launcher exports the session-label, stable session-id and new instance-id environment variables, starts that session's `<name> watch` in the background (unless `FLEET_TRANSPORT` names another transport) and execs `claude --name <label>`, which is what makes the session properly named in both Claude Code and the solet's peer registry.
 
-Start the launcher from the project folder where you want files saved. It records that folder in `SOLET_LAUNCH_DIRECTORY` and starts the session there. The Claude desktop app is also a supported client. A desktop session opened in the clone, or a launcher started there or in a folder containing it, uses `solet_home` and advises how to launch from a project folder. Launchers rendered with a `cd` keep it until hydration step 2 is rerun because their `managed` refresh class is removal-only. Bridges without the variable mark their own working directory as `cwd_fallback`. A desktop or hand-started session without launcher variables gets a durable identity of its own, persisted per Claude session id and shared by its hooks, its `<name>` CLI and its MCP bridge. Its SessionStart context names that identity, and `<name> watch --role <Role>`, run in the background, claims a role from the CLI alone. The agent-messaging article "Claude desktop app and hand-started Claude Code sessions" has the details.
+Start the launcher from the project folder where you want files saved. It records that folder in `SOLET_LAUNCH_DIRECTORY` and starts the session there. The Claude desktop app is also a supported client. A desktop session opened in the clone, or a launcher started there or in a folder containing it, uses `solet_home` and advises how to launch from a project folder. Launchers rendered with a `cd` keep it until the Manager update renews the unedited file, or hydration step 2 is rerun for an edited one. Bridges without the variable mark their own working directory as `cwd_fallback`. A desktop or hand-started session without launcher variables gets a durable identity of its own, persisted per Claude session id and shared by its hooks, its `<name>` CLI and its MCP bridge. Its SessionStart context names that identity, and `<name> watch --role <Role> --agent-id claude_code`, run in the background, claims a role from the CLI alone (such a session has no `AGENT_IDENTITY`, so it names its runtime). The agent-messaging article "Claude desktop app and hand-started Claude Code sessions" has the details.
 
 ## Step 4a — offer: multi-role fleet coordination (optional)
 
 Fleet coordination needs NO MCP by default: each session's SessionStart hook
 invokes the rename skill, which follows the session's declared transport
 (`FLEET_TRANSPORT`, exported by the fleet launcher; unset means
-`watch`) and on the default arms that session's `<name> watch`
-registered-presence watcher — register, claim the role as the durable
-binding, drain missed messages, stream deliveries. Sessions are then
+`watch`) and on the default claims the role through that session's running
+`<name> watch` registered-presence watcher, or arms one when none runs —
+register, claim the role as the durable binding, drain missed messages, stream
+deliveries. Sessions are then
 addressable by role name (`peer_send_by_name`) and receive role-addressed
 messages, on any machine, including MCP-policy-blocked ones. Do not attempt
 `claude mcp add` against policy and do not build ad-hoc registration
@@ -770,10 +781,12 @@ this article is birth-spine and ships in every profile, while those plugins do
 not. List the directory to see which you have; a seed provisioned without any
 session source has no such file, and this whole step does not apply to it.
 
-Verify by retrieval, not by registration: after the initial backfill, a
-`session_ledger_service::search_event_content` query for a topic from a real
-prior session must return content. `list_sources` showing rows proves
-registration; only a successful search proves ingestion.
+Setup only switches the sources on. It does not wait for past sessions: the
+periodic poll starts within about five minutes and imports them in the
+background, newest first, and a busy machine only makes that slower. To see it
+work later, run a `session_ledger_service::search_event_content` query for a
+topic from a real prior session. `list_sources` showing an enabled row proves
+that a source is on; a successful search proves that its sessions have arrived.
 
 On decline: respect it — no partial wiring — and record the decline. The
 deployment report card (`08_deployment_report_card.md`) carries this as an
@@ -829,15 +842,15 @@ Then, that the no-MCP command and session tooling work:
 - The UserPromptSubmit hook in that session points the agent at `<name> call`, not MCP.
 - A bare `claude` session in an unrelated directory starts with no hook errors and no injected solet context (the label guard covers both hooks).
 - A LABELED session started in a different repo (not the clone) DOES receive the Step Zero and role-reclaim context — this is the fleet case the user-scope ruling exists for.
-- In a labeled session, the rename skill arms `<name> watch` and its first output line is `"watch": "armed"` with a `claimed`/`updated`/`displaced` result — role-addressed receive is live with zero MCP.
+- In a labeled session, `<name> watch` is running (started by the launcher, or armed by the rename skill) and its first output line is `"watch": "armed"` with a `claimed`/`updated`/`displaced` result — role-addressed receive is live with zero MCP.
 - Role-claim ground truth: `<name> call plugin::agent_messaging_plugin::peer_holds_role` with the role name and the watcher's `agent_instance_id` resolves the claim to this session. An entry in raw peer-list output is connection presence, not a claim — never verify registration from a peer list.
 - Only if the operator explicitly requested MCP in Step 5: `claude mcp list` shows `<name>` and a fresh session can call one `mcp__<name>__*` tool. Absence of MCP is not a finding.
 
-Then, that session-ledger ingestion (Step 4d) actually ingests, for every
+Then, that the session sources (Step 4d) are switched on, for every
 coding agent the operator uses:
 
-- `<name> call service_interface::session_ledger_service::list_sources '{}'` shows registered rows for each agent in use (Claude Code and, where used, Codex).
-- A `search_event_content` query about a topic from a real prior session returns that content — registration without retrieval is not a pass.
+- `<name> call service_interface::session_ledger_service::list_sources '{}'` shows a registered and enabled row for each agent in use (Claude Code and, where used, Codex). Setup is done with this.
+- Later, a `search_event_content` query about a topic from a real prior session shows that the import has arrived. A search that finds nothing yet, or a user with no earlier sessions, does not hold setup up.
 
 **Close out by delivering the deployment report card.** Step 6's checks verify
 the deployment for YOU; the report card (`08_deployment_report_card.md`)
@@ -958,7 +971,7 @@ document.
 
 ## What the user should expect afterward
 
-With a session's watcher armed (the rename skill does this at session start), peer and role-addressed messages stream into the watch task's output and surface when the session next looks at it — not as live interruptions. Without a watcher, messages queue durably and drain when one next arms. This is designed behavior, not a defect; the generated CLAUDE.md states the same expectation to the user directly.
+With a session's watcher armed (the launcher or the rename skill does this at session start), peer and role-addressed messages stream into the watch task's output and surface when the session next looks at it — not as live interruptions. Without a watcher, messages queue durably and drain when one next arms. This is designed behavior, not a defect; the generated CLAUDE.md states the same expectation to the user directly.
 
 A send to a watcher returns `delivery="queued_watcher"`. The watcher can receive
 the message without starting a turn. Claude's re-wake hook may start a turn.
@@ -987,7 +1000,7 @@ next reads them. Messages queue durably while the watcher is absent.
 - The birth runbook whose genesis this runbook follows. Same caveat: origin-side only, not present in a seed clone.
 - `plugin::github_midwife_plugin::birth_solet` — the genesis verb that precedes hydration.
 - `service_interface::knowledge_service::search` — the Step Zero search the generated `CLAUDE.md` and `AGENTS.md` both instruct the newborn's driving agent to run through `<name> call`.
-- `<name> watch` (`plugins/agent_messaging_plugin/src/agent_messaging_plugin/local_cli/cli.py`) — the registered-presence watcher the generated rename skill arms: register, claim, drain, stream, reconnect.
+- `<name> watch` (`plugins/agent_messaging_plugin/src/agent_messaging_plugin/local_cli/cli.py`) — the registered-presence watcher the generated launchers and rename skill arm: register, claim, drain, stream, reconnect.
 - `plugin::agent_messaging_plugin::peer_claim_role` — the role-claim process the watcher dispatches over its registered bridge.
 - `plugins/github_midwife_plugin/knowledge_base/08_deployment_report_card.md` — the fully-deployed-state roster and the operator-facing card Step 6 closes out with.
 - `plugins/github_midwife_plugin/knowledge_base/07_upstream_feedback_runbook.md` — how this deployment reports defects and requests features upstream once it is running.
@@ -999,7 +1012,7 @@ Your solet keeps its own files in a folder in your Documents folder named after 
 
 **Where your solet saves files.** After this update your solet has a home folder in your Documents folder, named after it, and saves exports into `Exports.nosync` inside it. Every export folder you set up before is kept as a saved location, so your existing exports stay where they are and keep working, and nothing is moved or deleted. If an old export folder was inside the solet's own installation folder, your solet now tells you and suggests the new home folder instead. On a Mac, if you see a note about Files and Folders access, allow it in System Settings → Privacy & Security; your solet keeps working in the meantime. Start sessions from your project folder to have files saved there.
 
-Refresh an old launcher through hydration step 2 to capture the project folder. Existing saved folders remain readable; nothing is moved or deleted. An old export folder inside the installation is retained for reference and the solet suggests its home instead. If Documents overlaps the installation, the home uses the application-support folder and names it in an advisory.
+The Manager update renews an unedited old launcher; refresh an edited one through hydration step 2 to capture the project folder. Existing saved folders remain readable; nothing is moved or deleted. An old export folder inside the installation is retained for reference and the solet suggests its home instead. If Documents overlaps the installation, the home uses the application-support folder and names it in an advisory.
 
 On macOS, a denied protected-folder write reports Files and Folders access in System Settings → Privacy & Security, naming the launching binary. Missing access is an advisory; the next usable location is tried. Record a `grant_status` entry on the `solet_home` address as `granted`, `missing` or `unknown`, with the UTC date and checking process in its description. The public `address_book_service` verbs `resolve`, `add_entry`, `update_entry` and `delete_entry` read, set, correct and clear it; do not append duplicate status entries. A Terminal or validation-interpreter check does not establish a LaunchAgent grant. Record `unknown` until the process that writes the file has been checked.
 

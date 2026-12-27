@@ -19,10 +19,10 @@ from ananta.platform.platform_services_manager import PlatformServicesManager  #
 
 
 class MetadataRegistryStartupErrorTests(unittest.TestCase):
-    def test_registry_cause_survives_service_adapter_and_startup(self) -> None:
+    def test_registry_cause_survives_service_manager_and_startup(self) -> None:
         original = ValueError("registry component missing at /fixture/app")
         manager = ServiceManager()
-        manager.app_home = "/fixture"
+        manager.foundation.app_home = "/fixture"
         with (
             patch.dict(os.environ, {}, clear=True),
             patch.object(
@@ -58,7 +58,6 @@ class MetadataRegistryStartupErrorTests(unittest.TestCase):
             )
             manager.inference_service = None
             manager.embedding_service = None
-            manager.vector_service = None
             with (
                 patch(
                     "ananta.core.orchestration.action_coordinator.ActionCoordinator.initialize_action_components",
@@ -179,7 +178,7 @@ class MetadataRegistryStartupErrorTests(unittest.TestCase):
                         self.assertIn("component=registry", surface)
 
     def test_false_flags_are_reported_without_legacy_fallback(self) -> None:
-        from ananta.core.actions.action_manager import ActionManager
+        from ananta.core.orchestration.action_coordinator import ActionCoordinator
 
         with (
             patch.dict(
@@ -192,7 +191,7 @@ class MetadataRegistryStartupErrorTests(unittest.TestCase):
             ),
             self.assertRaises(RuntimeError) as caught,
         ):
-            ActionManager._initialize_template_engine(SimpleNamespace(), None, None, None)  # type: ignore[arg-type]
+            ActionCoordinator._initialize_template_engine(SimpleNamespace(), None, None, None)  # type: ignore[arg-type]
         self.assertIn("ANANTA_USE_METADATA_REGISTRY=False", str(caught.exception))
         self.assertIn("ANANTA_USE_NEW_TEMPLATE_ENGINE=False", str(caught.exception))
         self.assertIn("prohibited", str(caught.exception))

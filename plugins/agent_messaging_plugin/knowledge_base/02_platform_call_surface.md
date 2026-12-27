@@ -202,7 +202,8 @@ When in doubt:
 ## Failure attribution in MCP dispatch
 
 Failure-only `MCP failure attribution` observations use the existing module
-loggers in `platform_surface`, `mcp_bridge.__main__`, and `mcp_streamable.router`.
+loggers in `process_lookup`, `process_submission`, `mcp_bridge.__main__`,
+and `mcp_streamable.router`.
 Read the correlated observations from the deployment's ordinary application
 logs (stdio's observation is on its subprocess logger/stderr). Each record
 also exposes the same fields as structured logging extra `mcp_failure`:
@@ -236,8 +237,7 @@ the original exception. These append-only log observations use existing retentio
 a correction is a later correlated observation, with no new mutable record or
 clear/retire lifecycle.
 
-The fleet schema smoke uses reconstructed `tools/call` requests for
-`plugin::agent_messaging_plugin::record_fleet_liveness_run`, with fake collaborators
+The fleet schema smoke uses reconstructed `tools/call` requests, with fake collaborators
 and no real fleet append. Instrumentation does not establish the historical
 Codex `-32603` cause or claim its repair. Native Codex verification, paired control
 and steward uptake remain separate seat-authorized operational work; a failing

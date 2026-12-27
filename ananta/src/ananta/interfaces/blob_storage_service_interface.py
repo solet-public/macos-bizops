@@ -141,3 +141,17 @@ class BlobStorageServiceInterface(ABC):
             ActionResult with formatted output in data field
         """
         ...
+
+
+class BlobCleanupInterface(ABC):
+    """Maintenance operations provided by the service above local and remote stores."""
+
+    @abstractmethod
+    def cleanup_orphaned_files(self, state: dict[str, object], apply: bool = False) -> ActionResult:
+        """Queue a preview or explicit removal of orphan files."""
+        ...
+
+    @abstractmethod
+    def ensure_blob_cleanup_schedule(self, state: dict[str, object]) -> ActionResult:
+        """Reconcile the weekly local cleanup schedule."""
+        ...

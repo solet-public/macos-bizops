@@ -593,7 +593,7 @@ class SessionLedgerReadMixin(SessionLedgerRepositoryBase):
           deterministic ``(expires_at, id)`` desc sort replaces the old
           ``ORDER BY expires_at DESC`` whose ties were arbitrary — a faithful
           superset. Datetime columns return as ISO strings on both the old and
-          new paths (shared ``_serialize_for_json``); the sort parses
+          new paths (shared ``statement_values.serialize_for_json``); the sort parses
           ``expires_at`` so the order is chronological, not lexical-by-accident.
         """
         leases = self._query(
@@ -849,7 +849,7 @@ class SessionLedgerReadMixin(SessionLedgerRepositoryBase):
         defaults to 100); longer timelines page by advancing ``after_sequence``.
         Rows also carry the table's bookkeeping/actor columns now (``SELECT *``;
         projection deferred per D9); ``content_json`` keeps its type (all read
-        paths share one ``dict_row`` + ``_serialize_for_json`` pipeline).
+        paths share one ``dict_row`` + ``statement_values.serialize_for_json`` pipeline).
         """
         return self._query_ordered(
             TABLE_EVENT,
@@ -989,6 +989,16 @@ class SessionUsageReader:
         elif until is not None:
             filters["event_at"] = {"op": "lte", "value": _naive_utc(until)}
         return self._query_ordered(TABLE_EVENT, filters=filters, order_by=[["event_at", "desc"], ["id", "desc"]], limit=limit, after=after)
+
+    def newest_completed_import_start(self, source_id: str) -> object:
+        """Read the most recently finished successful visit through the source index."""
+        rows = self._query_ordered(
+            TABLE_IMPORT_BATCH,
+            filters={"source_id": source_id, "status": "completed", "is_deleted": 0},
+            order_by=[["finished_at", "desc"], ["id", "desc"]],
+            limit=1,
+        )
+        return rows[0]["started_at"] if rows else None
 
     def usage_last_poll_at(self, source_id: str) -> object:
         """Newest completed source import, or explicit unavailable (never a session timestamp)."""

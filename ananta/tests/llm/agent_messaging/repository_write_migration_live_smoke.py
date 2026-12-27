@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Live-Postgres behavioral smoke for the agent_messaging W-write migration (W1–W5).
+"""Live-Postgres behavioral smoke for the agent_messaging W-write migration (W1, W4).
 
 Pins the SQL-lockdown thread/message-write rework against a REAL
-``PostgresProvider`` — the five writes migrated off raw ``transactional()`` SQL
+``PostgresProvider`` — writes migrated off raw ``transactional()`` SQL
 onto the state-management primitives — driving them through the ACTUAL production
 SQL-composition + serialization path (real JSONB columns, real ``created_at`` /
 ``updated_at`` DB defaults, the real BEFORE-UPDATE trigger, real ``TIMESTAMP``
@@ -26,17 +26,6 @@ Coverage:
   defaults to 0; ``created_at`` / ``updated_at`` come from the DB default
   (``NOW() AT TIME ZONE 'UTC'``, statement-stable → equal) since the migrated
   write OMITS them.
-* **W2 ``update_thread``** → ``update_state`` off ``_build_thread_updates``: each
-  field-mapping branch (status / active-ids / backend_session_id /
-  clear_active_action / set_closed_at) projects correctly; ``updated_at`` is
-  maintained by the trigger (NOT written by the migration) and never regresses;
-  an all-None update is a no-op that still returns the row.
-* **W3 ``conditional_update_thread``** → ``update_state`` ``status = ANY`` CAS: an
-  allowed status applies + returns the updated row (hit); a disallowed status
-  RAISES and leaves the row UNTOUCHED — the untouched re-read is what proves the
-  ``=ANY`` predicate is actually in the WHERE (a dropped filter would apply
-  unconditionally yet still raise nowhere); a missing thread raises; an empty
-  update fails fast.
 * **W4 ``append_message``** → typed-txn ``increment_and_return`` (cursor alloc,
   status gate FUSED into its ``= ANY`` WHERE) + ``write_state`` (message) +
   ``update_state`` (optional thread update): ungated append advances the cursor
@@ -45,10 +34,6 @@ Coverage:
   DISALLOWED status RAISES **and** inserts no message **and** leaves
   ``last_message_cursor`` unchanged (the no-cursor-burn proof that ``= ANY`` is in
   the increment's WHERE); a missing thread raises.
-* **W5 ``merge_message_metadata``** → typed-txn read-modify-write: the shallow
-  merge overwrites patched keys, ADDS new keys, and PRESERVES untouched keys
-  (the ``jsonb_set`` failure mode); the merged dict serializes to JSONB with no
-  ``::jsonb`` cast; an empty patch is a no-op; a missing message raises.
 
 Private fixture: run under quality_gates/provision_test_pg.py using the
 explicit the private manifest variable contract. Without it, exit 77; legacy enable flags
@@ -57,11 +42,9 @@ never select a live profile. See quality_gates/private_postgres.md.
 
 from __future__ import annotations
 
-import json
 import os
 import secrets
 import sys
-import uuid
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -118,7 +101,6 @@ _failed: list[str] = []
 _NOW = datetime(2026, 6, 21, 12, 0, 0, tzinfo=UTC)
 
 _TITLE = "agm-write-migration-smoke"
-_MESSAGE_TABLE = "core__agent_message"
 
 
 def _check(condition: object, label: str) -> None:
@@ -132,7 +114,7 @@ def _check(condition: object, label: str) -> None:
 
 
 def _load_pg_config(schema_name: str) -> PostgresConfig:
-    return PostgresConfig(**load_fixture("messaging_write").connection_config(schema_name))
+    return PostgresConfig(**load_fixture("messaging_write").connection_config(schema_name))  # pyright: ignore[reportCallIssue]
 
 
 def _envelope(data: dict[str, object]) -> ActionResult:
@@ -234,7 +216,7 @@ def _create_schema_tables(provider: PostgresProvider) -> None:
     schema_name = provider.config.schema_name
     ops = [op for table in schema.tables.values() for op in emit_create_table_ops(NAMESPACE, table, schema_name)]
     with provider.get_transactional_connection() as conn, conn.cursor() as cur:
-        provider.apply_schema_change_ops(cur, schema, ops)
+        provider.tables.apply_schema_change_ops(cur, schema, ops)
 
 
 def _drop_schema(provider: PostgresProvider, schema_name: str) -> None:
@@ -298,117 +280,6 @@ def test_w1_create_thread(repo: AgentMessagingRepository) -> str:
     return thread.id
 
 
-def test_w2_update_thread(repo: AgentMessagingRepository, thread_id: str) -> None:
-    created_at = repo.get_thread(thread_id).created_at  # type: ignore[union-attr]
-
-    # (a) status + active-ids + backend_session_id
-    repo.update_thread(
-        thread_id,
-        ThreadStatusUpdate(
-            status=ThreadStatus.RUNNING,
-            active_action_id="act-1",
-            active_flow_id="flow-1",
-            backend_session_id="bsess-1",
-        ),
-    )
-    row = repo.get_thread(thread_id)
-    assert row is not None
-    _check(row.status == ThreadStatus.RUNNING, "W2a: status -> RUNNING")
-    _check(row.active_action_id == "act-1", "W2a: active_action_id set")
-    _check(row.active_flow_id == "flow-1", "W2a: active_flow_id set")
-    _check(row.backend_session_id == "bsess-1", "W2a: backend_session_id set")
-    _check(
-        row.updated_at >= created_at,
-        f"W2a: trigger maintains updated_at (>= created_at), not the migration; got {row.updated_at} vs {created_at}",
-    )
-
-    # (b) clear_active_action -> both NULL, other fields untouched
-    repo.update_thread(thread_id, ThreadStatusUpdate(clear_active_action=True))
-    row = repo.get_thread(thread_id)
-    assert row is not None
-    _check(row.active_action_id is None, "W2b: clear_active_action nulls active_action_id")
-    _check(row.active_flow_id is None, "W2b: clear_active_action nulls active_flow_id")
-    _check(row.status == ThreadStatus.RUNNING, "W2b: status untouched by clear")
-    _check(row.backend_session_id == "bsess-1", "W2b: backend_session_id untouched by clear")
-
-    # (c) status CLOSED + set_closed_at
-    repo.update_thread(
-        thread_id,
-        ThreadStatusUpdate(status=ThreadStatus.CLOSED, set_closed_at=True),
-    )
-    row = repo.get_thread(thread_id)
-    assert row is not None
-    _check(row.status == ThreadStatus.CLOSED, "W2c: status -> CLOSED")
-    _check(isinstance(row.closed_at, datetime), f"W2c: closed_at set (got {row.closed_at!r})")
-
-    # (d) empty (all-None) update is a no-op that still returns the row
-    returned = repo.update_thread(thread_id, ThreadStatusUpdate())
-    _check(returned.id == thread_id, "W2d: empty update returns the row (no-op)")
-    _check(returned.status == ThreadStatus.CLOSED, "W2d: empty update leaves status CLOSED")
-    _check(returned.closed_at is not None, "W2d: empty update leaves closed_at set")
-
-
-def test_w3_conditional_update_thread(
-    repo: AgentMessagingRepository,
-    thread_id: str,
-) -> None:
-    # HIT: thread is OPEN, which is in the allowed set -> CAS applies.
-    hit = repo.conditional_update_thread(
-        thread_id,
-        ThreadStatusUpdate(status=ThreadStatus.RUNNING, active_action_id="act-w3"),
-        require_status_in=(ThreadStatus.OPEN, ThreadStatus.IDLE),
-    )
-    _check(hit.status == ThreadStatus.RUNNING, "W3 hit: allowed status -> CAS applied (RUNNING)")
-    _check(hit.active_action_id == "act-w3", "W3 hit: returns the updated row")
-    reread = repo.get_thread(thread_id)
-    assert reread is not None
-    _check(reread.status == ThreadStatus.RUNNING, "W3 hit: re-read confirms RUNNING")
-
-    # MISS on wrong status: RUNNING is NOT in {OPEN, IDLE} -> raise AND row UNTOUCHED.
-    # The untouched re-read is the assertion that actually proves status=ANY is in
-    # the WHERE (a dropped filter would apply unconditionally).
-    raised = False
-    try:
-        repo.conditional_update_thread(
-            thread_id,
-            ThreadStatusUpdate(status=ThreadStatus.CLOSED, set_closed_at=True),
-            require_status_in=(ThreadStatus.OPEN, ThreadStatus.IDLE),
-        )
-    except RepositoryError:
-        raised = True
-    _check(raised, "W3 miss: disallowed status raises RepositoryError")
-    after = repo.get_thread(thread_id)
-    assert after is not None
-    _check(
-        after.status == ThreadStatus.RUNNING and after.closed_at is None,
-        f"W3 miss: row UNTOUCHED by the missed CAS (=ANY predicate held); status={after.status.value!r} closed_at={after.closed_at!r}",
-    )
-
-    # NOT-FOUND: a missing thread -> raise (0-row CAS, re-read finds nothing).
-    raised = False
-    try:
-        repo.conditional_update_thread(
-            "agt-_does_not_exist",
-            ThreadStatusUpdate(status=ThreadStatus.CLOSED, set_closed_at=True),
-            require_status_in=(ThreadStatus.OPEN,),
-        )
-    except RepositoryError:
-        raised = True
-    _check(raised, "W3 not-found: missing thread raises RepositoryError")
-
-    # EMPTY UPDATE: explicit fail-fast (a non-empty update is required).
-    raised = False
-    try:
-        repo.conditional_update_thread(
-            thread_id,
-            ThreadStatusUpdate(),
-            require_status_in=(ThreadStatus.RUNNING,),
-        )
-    except RepositoryError:
-        raised = True
-    _check(raised, "W3 empty update: raises (non-empty update required)")
-
-
 def _text_message(text: str, **kw: Any) -> NewMessage:
     return NewMessage(
         role=kw.pop("role", MessageRole.AGENT),
@@ -456,7 +327,7 @@ def test_w4_append_message(repo: AgentMessagingRepository) -> None:
     # inserted AND last_message_cursor unchanged. The no-cursor-burn + no-row
     # proof is what shows status=ANY is actually in the increment's WHERE.
     before_cursor = g_after.last_message_cursor
-    before_count = len(repo.recent_messages(g, limit=50))
+    before_count = len(repo.list_messages(g, 0, 50))
     raised = False
     try:
         repo.append_message(
@@ -469,7 +340,7 @@ def test_w4_append_message(repo: AgentMessagingRepository) -> None:
     _check(raised, "W4 gated-miss: disallowed status raises RepositoryError")
     g_miss = repo.get_thread(g)
     assert g_miss is not None
-    after_count = len(repo.recent_messages(g, limit=50))
+    after_count = len(repo.list_messages(g, 0, 50))
     _check(
         g_miss.last_message_cursor == before_cursor and after_count == before_count,
         f"W4 gated-miss: NO cursor burn + NO message inserted (=ANY held); cursor {before_cursor}->{g_miss.last_message_cursor}, msgs {before_count}->{after_count}",
@@ -484,87 +355,11 @@ def test_w4_append_message(repo: AgentMessagingRepository) -> None:
     _check(raised, "W4 not-found: missing thread raises RepositoryError")
 
 
-def _seed_message(
-    provider: PostgresProvider,
-    schema: str,
-    *,
-    thread_id: str,
-    message_id: str,
-    metadata: dict[str, object],
-) -> None:
-    """Insert a minimal agent_message fixture row via raw SQL.
-
-    W5's subject (``merge_message_metadata``) touches ONLY the ``metadata``
-    column, so the fixture seeds just the existing NOT-NULL columns directly —
-    independent of ``append_message`` (W4-pending raw SQL) and of the
-    ``important`` column the live solet DB only gains at the next schema
-    reconciliation (restart). ``created_at`` / ``is_deleted`` come from DB
-    defaults.
-    """
-    with provider.get_transactional_connection() as conn, conn.cursor() as cur:
-        cur.execute(
-            cast(
-                LiteralString,
-                f'INSERT INTO "{schema}"."{_MESSAGE_TABLE}" (id, namespace, thread_id, cursor, role, kind, content, metadata) VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb)',
-            ),
-            (
-                message_id,
-                "core",
-                thread_id,
-                0,
-                "originator",
-                "message",
-                json.dumps([{"type": "text", "text": "hello"}]),
-                json.dumps(metadata),
-            ),
-        )
-
-
-def test_w5_merge_message_metadata(
-    repo: AgentMessagingRepository,
-    provider: PostgresProvider,
-    schema: str,
-    thread_id: str,
-) -> None:
-    message_id = f"agm-_{uuid.uuid4().hex}"
-    _seed_message(
-        provider,
-        schema,
-        thread_id=thread_id,
-        message_id=message_id,
-        metadata={"important": True, "timeout_seconds": 30},
-    )
-
-    # shallow merge: overwrite timeout_seconds, ADD assembled_prompt, PRESERVE important
-    repo.merge_message_metadata(
-        message_id,
-        {"assembled_prompt": "PROMPT", "timeout_seconds": 45},
-    )
-    merged = _find_message(repo, thread_id, message_id)
-    _check(
-        merged.metadata == {"important": True, "timeout_seconds": 45, "assembled_prompt": "PROMPT"},
-        f"W5: merge overwrites + adds + preserves keys (jsonb_set failure mode); got {merged.metadata!r}",
-    )
-
-    # empty patch is a no-op
-    repo.merge_message_metadata(message_id, {})
-    after_noop = _find_message(repo, thread_id, message_id)
-    _check(after_noop.metadata == merged.metadata, "W5: empty patch is a no-op")
-
-    # missing message raises
-    raised = False
-    try:
-        repo.merge_message_metadata("agm-_does_not_exist", {"x": 1})
-    except RepositoryError:
-        raised = True
-    _check(raised, "W5: merge on a missing message raises RepositoryError")
-
-
 def _find_message(repo: AgentMessagingRepository, thread_id: str, message_id: str) -> Any:
-    for row in repo.recent_messages(thread_id, limit=50):
+    for row in repo.list_messages(thread_id, 0, 50):
         if row.id == message_id:
             return row
-    raise AssertionError(f"message {message_id} not found in recent_messages({thread_id})")
+    raise AssertionError(f"message {message_id} not found in list_messages({thread_id})")
 
 
 def main() -> int:
@@ -578,16 +373,9 @@ def main() -> int:
         _create_schema_tables(provider)
         repo = _make_repo(provider)
 
-        t1 = test_w1_create_thread(repo)
-        test_w2_update_thread(repo, t1)
-
-        t3 = _new_thread(repo, status=ThreadStatus.OPEN).id
-        test_w3_conditional_update_thread(repo, t3)
+        test_w1_create_thread(repo)
 
         test_w4_append_message(repo)
-
-        t2 = _new_thread(repo, status=ThreadStatus.OPEN).id
-        test_w5_merge_message_metadata(repo, provider, schema_name, t2)
     finally:
         _drop_schema(provider, schema_name)
 

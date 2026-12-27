@@ -1,0 +1,2 @@
+# The monthly archive of action history as a maintenance duty: real copy tool into a local folder,
+# the two batch functions replaced but for the refusal case. Offline.

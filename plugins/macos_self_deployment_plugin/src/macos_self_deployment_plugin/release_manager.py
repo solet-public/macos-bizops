@@ -1230,7 +1230,7 @@ class ReleaseBuilder:
         listed = "; ".join(dirty)
         if not allow_dirty:
             raise ReleaseManagerError(
-                f"refusing to build a release from a dirty working tree: {len(dirty)} uncommitted path(s) under {', '.join(subtrees)} would ship inside the artifact but be labelled with HEAD's sha — {listed}. Commit them, or pass allow_dirty=True to build anyway (the override is recorded in VERSION)."
+                f"refusing to build a release from a dirty working tree: {len(dirty)} uncommitted path(s) under {', '.join(subtrees)} would ship inside the artifact but be labelled with HEAD's sha — {listed}. Commit them, or call apply_manifest with allow_dirty=true to build with them (the release's VERSION then lists them)."
             )
         self._logger.warning(
             "allow_dirty override: building a release from a DIRTY working tree; %d uncommitted path(s) ship under HEAD's sha — %s",

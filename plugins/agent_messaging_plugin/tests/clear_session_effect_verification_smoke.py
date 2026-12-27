@@ -43,9 +43,9 @@ EVER DRIVEN (lane constraint: never fire clear_session/drive_session at a live
 session while testing). It proves the SHAPE of the fix — ordering, the
 positive-signature contract, fail-closed on timeout, the no-retry invariant —
 exactly the offline-shape/live-measurement split ``tmux_driver_channel_
-smoke.py`` and ``seat_rotation_helper_smoke.py`` already establish. The claim
+smoke.py`` makes and ``seat_rotation_helper_smoke.py`` made. The claim
 that the tmux Claude Code composer's cleared signature is ``"❯"`` is
-INHERITED from the iTerm2 measurement recorded in ``seat_rotation_helper_
+INHERITED from the iTerm2 measurement that was recorded in ``seat_rotation_helper_
 smoke.py`` (same TUI, different host); it is configurable per channel and a
 live tmux confirmation leg remains OUTSTANDING, requested from the seat rather
 than taken here.
@@ -71,7 +71,7 @@ if TYPE_CHECKING:
 from _real_state_fake import RealShapeState  # noqa: E402
 
 from agent_messaging_plugin import session_hosts  # noqa: E402
-from agent_messaging_plugin import tmux_adapter as tmux_module  # noqa: E402
+from agent_messaging_plugin import tmux_driver_channel as channel_module  # noqa: E402
 from agent_messaging_plugin.schema import LIFECYCLE_LIVE, LIFECYCLE_SPAWNING  # noqa: E402
 from agent_messaging_plugin.session_lifecycle_store import (  # noqa: E402
     ManagedSessionSpec,
@@ -166,6 +166,7 @@ def _live_session(state: StateManagementInterface, agent_instance_id: str, host:
             label="clear-effect",
             session_origin="spawned",
             host=host,
+            agent_runtime="claude_code",
         ),
     )
     transition_lifecycle_state(
@@ -178,11 +179,11 @@ def _live_session(state: StateManagementInterface, agent_instance_id: str, host:
 
 
 def _install(host: str, channel: Any) -> None:
-    session_hosts._REGISTRY[host] = _FakeDriver(channel)  # noqa: SLF001
+    session_hosts._REGISTRY[(session_hosts.AGENT_RUNTIME_CLAUDE_CODE, host)] = _FakeDriver(channel)  # noqa: SLF001
 
 
 def _uninstall(host: str) -> None:
-    session_hosts._REGISTRY.pop(host, None)  # noqa: SLF001
+    session_hosts._REGISTRY.pop((session_hosts.AGENT_RUNTIME_CLAUDE_CODE, host), None)  # noqa: SLF001
 
 
 # ---------------------------------------------------------------------------
@@ -462,7 +463,7 @@ class _FakeClock:
 
 
 def _tmux_channel(runner: _FakeTmuxRunner, **kwargs: Any) -> Any:
-    return tmux_module._TmuxSendKeysDriverChannel(  # noqa: SLF001
+    return channel_module._TmuxSendKeysDriverChannel(  # noqa: SLF001
         tmux_bin="tmux",
         session="s1",
         run_fn=runner,

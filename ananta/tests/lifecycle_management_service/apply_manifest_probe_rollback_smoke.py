@@ -10,7 +10,7 @@ Pins:
 
 * [1-3] ``PROBE_FAILED`` → ``probe_failed_manifest_rolled_back``:
   manifest + bindings restored BYTE-IDENTICAL (sha256 compare), the
-  probe payload rides the envelope (proves ``_delegate_restart`` copies
+  probe payload rides the envelope (proves ``ManifestApply._delegate_restart`` copies
   ``RestartResult.probe``), rejection_reasons carry the failing-step
   detail.
 * [4-5] A1 CAS-guarded restore: a concurrent commit during the probe

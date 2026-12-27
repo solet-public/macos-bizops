@@ -154,6 +154,8 @@ def reach_diagnostic(op: str, params: dict[str, Any]) -> dict[str, object]:
 
 
 LaneOperation = Callable[[str, dict[str, Any], dict[str, str]], dict[str, Any]]
+# Settles one developer-originated call from its correlated reply, its header and its params.
+ReplyProjection = Callable[[dict[str, Any], dict[str, Any], dict[str, Any]], dict[str, object]]
 
 
 def _check_reach_route(frame: dict[str, Any], address: dict[str, str], correlation: dict[str, str]) -> None:
@@ -309,7 +311,7 @@ class DeveloperRegistration:
         self._state = "disabled"
         self._reason: str | None = None
         self._failures = 0
-        self._pending: dict[str, tuple[dict[str, Any], Future[dict[str, object]]]] = {}
+        self._pending: dict[str, tuple[dict[str, Any], ReplyProjection, Future[dict[str, object]]]] = {}
         self._lane_operations: LaneOperation | None = None
 
     @classmethod
@@ -367,7 +369,7 @@ class DeveloperRegistration:
                 self._state, self._reason = "disconnected", reason
                 self._socket = None
                 self._address.pop("generation", None)
-                for _, future in self._pending.values():
+                for _, _, future in self._pending.values():
                     future.set_exception(ReachWireError("connection_closed"))
                 self._pending.clear()
             previous = reason
@@ -394,7 +396,7 @@ class DeveloperRegistration:
             for payload in socket:
                 frame = _reach_frame(payload)
                 if frame.get("type") in ("result", "error"):
-                    self._receive_ownership(frame)
+                    self._receive_reply(frame)
                 else:
                     reply = reach_answer(frame, address, select, credential, operations=self._lane_operations)
                     socket.send(_encode_answer(reply, frame.get("op"), credential, settings.supplier_id))
@@ -402,22 +404,46 @@ class DeveloperRegistration:
     def ownership(self, request_id: str, store_id: str, params: dict[str, str]) -> dict[str, object]:
         """Diagnostic reverse call, with the instance supplied by the local bridge."""
         reach_diagnostic("ownership", params)
+        return self.reverse_call("ownership", {"request_id": request_id}, params, _ownership_projection, timeout=5, timeout_code="ownership_reply_pending", store_id=store_id)
+
+    def reverse_call(
+        self,
+        op: str,
+        correlation: dict[str, str],
+        params: dict[str, Any],
+        project: ReplyProjection,
+        *,
+        timeout: float,
+        timeout_code: str,
+        store_id: str | None = None,
+    ) -> dict[str, object]:
+        """Send one developer-originated call on the current registration and wait for its correlated reply.
+
+        The header is the registration address, op, a fresh call_id and the correlation fields, each a
+        portable identifier; only a reply that repeats every header field settles the call, through
+        project. A store_id, when given, must be the registration's store. A frame larger than
+        _FRAME_LIMIT is refused with frame_too_large before it is sent, because the engine would close
+        the connection on it and every other pending call would lose its reply.
+        """
         call_id = uuid4().hex
         with self._lock:
             if self._state != "registered" or self._socket is None:
                 raise ReachWireError("registration_pending")
-            if reach_id(store_id) != self._address["store_id"]:
+            if store_id is not None and reach_id(store_id) != self._address["store_id"]:
                 raise ReachWireError("wrong_store")
             socket = self._socket
-            header = {**self._address, "op": "ownership", "call_id": call_id, "request_id": reach_id(request_id)}
+            header = {**self._address, "op": op, "call_id": call_id, **{name: reach_id(value) for name, value in correlation.items()}}
             frame = {"type": "call", **header, "params": params}
+            encoded = json.dumps(frame, allow_nan=False)
+            if len(encoded.encode("utf-8")) > _FRAME_LIMIT:
+                raise ReachWireError("frame_too_large")
             future: Future[dict[str, object]] = Future()
-            self._pending[call_id] = (frame, future)
+            self._pending[call_id] = (frame, project, future)
         try:
-            socket.send(json.dumps(frame))
-            return future.result(timeout=5)
+            socket.send(encoded)
+            return future.result(timeout=timeout)
         except TimeoutError as exc:
-            raise ReachWireError("ownership_reply_pending") from exc
+            raise ReachWireError(timeout_code) from exc
         except ReachWireError:
             raise
         except Exception as exc:
@@ -426,18 +452,18 @@ class DeveloperRegistration:
             with self._lock:
                 self._pending.pop(call_id, None)
 
-    def _receive_ownership(self, reply: dict[str, Any]) -> None:
+    def _receive_reply(self, reply: dict[str, Any]) -> None:
         call_id = reply.get("call_id")
         with self._lock:
             if not isinstance(call_id, str) or call_id not in self._pending:
                 return
-            request, future = self._pending[call_id]
+            request, project, future = self._pending[call_id]
             header = {k: v for k, v in request.items() if k not in ("type", "params")}
             if any(reply.get(k) != v for k, v in header.items()):
                 return
             self._pending.pop(call_id)
             try:
-                projected = _ownership_projection(reply, header, request["params"])
+                projected = project(reply, header, request["params"])
             except ReachWireError as exc:
                 future.set_exception(exc)
             else:

@@ -38,11 +38,12 @@ Exits 0 on success, 1 on first failure.
 
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import httpx
 
@@ -314,6 +315,35 @@ def test_worker_completes_job_on_error_topology_safe() -> None:
     )
 
 
+def test_workflow_credential_job_keeps_only_entry_name_and_public_outcome() -> None:
+    plugin, manager = _plugin_with_fake_manager()
+    client = _mock_client()
+    plugin._client = client  # noqa: SLF001
+    book = MagicMock()
+    plugin._address_book_service = book  # noqa: SLF001
+    fake = "marker-zuora-credential-6b1d"
+    book.resolve_with_secrets.return_value = {"action_status": "completed", "data": {"entries": [{"field_type": "password", "value": fake}]}}
+    client.send.side_effect = [
+        httpx.Response(201, json={"id": "ap-1", "success": True, "credentials": {"password": fake}, "echo": fake}),
+        httpx.Response(422, json={"errors": [fake], "message": fake}),
+    ]
+    verbs = {
+        "create_workflow_auth_provider": {"name": "billing-basic", "service_name": "billing", "auth_type": "basic_auth", "credentials_entry": "fixture"},
+        "update_workflow_auth_provider": {"provider_id": "ap-1", "credentials_entry": "fixture"},
+    }
+    with patch.object(async_jobs, "ensure_worker_started"):
+        for action_name, params in verbs.items():
+            previous = book.resolve_with_secrets.call_count
+            job_id = _dispatch_and_get_job_id(plugin, action_name, params)
+            _assert("dispatch stores the reference and defers resolution", manager.get_job_payload(job_id)["data"]["payload"]["credentials_entry"] == "fixture" and book.resolve_with_secrets.call_count == previous)
+            async_jobs._process_job(plugin, manager, job_id, action_name)  # noqa: SLF001
+            _assert("the worker resolves the reference and sends the credential", client.send.call_args.kwargs["json"]["auth_provider"]["credentials"] == {"password": fake})
+    success, failure = [update for _, update in manager.update_calls if update["status"] != "processing"]
+    _assert("public create result has only named provider fields", success["result"]["data"] == {"id": "ap-1", "success": True})
+    _assert("public error has the typed code and status", failure["error"]["code"] == "zuora.validation_failed" and "HTTP 422" in failure["error"]["message"])
+    _assert("no credential in any stored request, result or error", fake not in json.dumps([manager._payloads, manager.update_calls]))  # noqa: SLF001
+
+
 def test_ensure_worker_started_idempotent() -> None:
     plugin, _ = _plugin_with_fake_manager()
     async_jobs.ensure_worker_started(plugin)
@@ -336,6 +366,7 @@ def main() -> int:
     test_worker_data_query_writes_tsv_via_export_path_gate()
     test_worker_completes_test_connection_on_success()
     test_worker_completes_job_on_error_topology_safe()
+    test_workflow_credential_job_keeps_only_entry_name_and_public_outcome()
     test_ensure_worker_started_idempotent()
     print()
     print(f"Results: {_passed} passed, {len(_failed)} failed")

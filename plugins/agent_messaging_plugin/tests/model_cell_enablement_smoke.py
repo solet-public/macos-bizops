@@ -31,6 +31,8 @@ from agent_messaging_plugin import model_cell_enablement as policy  # noqa: E402
 from agent_messaging_plugin.dispatch_tier_selection import BillingObjective, CapabilityCell, Pin, TierSelectionError, select_tier  # noqa: E402
 from agent_messaging_plugin.model_capability_reconcile import ReconcileOutcome  # noqa: E402
 from agent_messaging_plugin.model_capability_store import CatalogError, selection_catalog  # noqa: E402
+from agent_messaging_plugin.peer_delivery import PeerDelivery  # noqa: E402
+from agent_messaging_plugin.peer_registry import PeerRegistry  # noqa: E402
 from agent_messaging_plugin.plugin import AgentMessagingPlugin  # noqa: E402
 from agent_messaging_plugin.schema import (  # noqa: E402
     TABLE_MODEL_CAPABILITY_CELL as CELLS,
@@ -46,14 +48,26 @@ from agent_messaging_plugin.schema import (  # noqa: E402
 )
 
 
+class _FixtureSessions:
+    def agent_session_id_for_instance(self, agent_instance_id: str) -> str:
+        return {"agi-operator": "ases-operator", "agi-worker": "ases-worker"}.get(agent_instance_id, "")
+
+
 class OperatorPlugin(AgentMessagingPlugin):
     fixture_state: StateManagementInterface
 
     def _get_state_service(self) -> StateManagementInterface:
         return self.fixture_state
 
-    def _claimant_session_id(self, agent_instance_id: str) -> str:
-        return {"agi-operator": "ases-operator", "agi-worker": "ases-worker"}.get(agent_instance_id, "")
+    def _peer_delivery(self, peer_registry: PeerRegistry | None = None) -> PeerDelivery:
+        return PeerDelivery(
+            bridge_manager=None,
+            peer_registry=cast("PeerRegistry", _FixtureSessions()),
+            session_manager=None,
+            plugin_name="model-cell-fixture",
+            get_state_service=self._get_state_service,
+            require_service=self._require_service,
+        )
 
 
 def fixture() -> RealShapeState:

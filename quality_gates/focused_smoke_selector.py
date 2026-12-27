@@ -68,9 +68,9 @@ from typing import Final
 
 # This file is dual-invoked: directly as a script (sys.path[0] is
 # quality_gates/) and imported as `quality_gates.focused_smoke_selector` by
-# smoke_proof.py and the full-battery producer (sys.path[0] is the repo root).
+# smoke_proof.py (sys.path[0] is the repo root).
 # Inserting the repo root makes the package import below resolve identically in
-# both cases -- the same bind `main()` already does for the shared producer.
+# both cases.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from quality_gates.gate_smoke_register import REGISTER_RELPATH as _REGISTER_RELPATH  # noqa: E402
 from quality_gates.gate_smoke_register import load as _load_effective_register  # noqa: E402
@@ -86,8 +86,7 @@ RULES: Final[tuple[str, ...]] = (
     "imports_changed_module",
     "entry_point_plugin",
 )
-#: Re-exported from the loader, which owns it. smoke_proof, smoke_identity and
-#: the full-battery producer import this name from here.
+#: Re-exported from the loader for smoke_proof and smoke_identity.
 REGISTER_RELPATH: Final[str] = _REGISTER_RELPATH
 BROAD_MATCH_LIMIT: Final[int] = 100
 
@@ -172,8 +171,7 @@ def parse_register_text(text: str) -> tuple[str, ...]:
     """Rows in register grammar: text after ``#`` and blank lines ignored, first occurrence kept.
 
     Re-exported from :mod:`quality_gates.gate_smoke_register`, which owns the one
-    copy of the grammar. This name stays because ``smoke_proof`` and
-    ``platform_dev_surface_plugin``'s full-battery producer import it from here.
+    copy of the grammar. The proof engine imports this name from here.
     It parses ONE register body; the UNION of the register and its fragments
     comes from the loader, which ``_load_register`` below calls.
     """

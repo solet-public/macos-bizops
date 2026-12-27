@@ -4,3 +4,9 @@
 0.10.1 | 25366047126754ca373a6e5f082979a7a685b0abd3ec9e25b86094d40ffd8209 | drift | none | UNPUBLISHED: hook commits after r74 (49905982a, f01283975, 5717186fa, 2026-11-26) changed the hooks with no bump; the next release needs a plugin.json bump (a shipped change under rul_af7c73e3)
 0.10.4 | 9b8590518fe3cc82d97d91147084da841a40e85830905ac7c521fd729f09ff21 | bound | none | Bind Route B SessionStart host fitting, overflow warnings, and guarded legacy Unicode handling.
 0.10.6 | 7521a4de385f786e867476e9dfcd4748342b2f693f62db2f5fa897234f61add0 | bound | uev_004b19a2d0f047cdbcb2316ab1a45290 | Authoring-scope corporate documentation review; frozen candidate requires separate review.
+0.10.7 | 287466d306259a3d7ca8918cd8398d54410fef752179e19c158a24a6e5914d0d | bound | none | Read one saved packet by name and clean the recovery store in slices (unt_e0d3feea).
+0.10.8 | f6f7e9fe8f4141c6e374083dfa27e5d76a02eb731434285d5c0dcdbc3b513ea5 | bound | none | Open one folder of the recovery store at a time
+0.10.9 | 9fd44190de8ac89a9a39f58ea87aa9ce244f9426b91b9573a28999b2410a0b75 | bound | none | Compare a saved list with the limit before building the question to git
+0.10.10 | 39248e55d90f32d3f7e3ed64c61db642ef0fa071f9f955935212d91d61db038b | bound | none | Store the file lists of saves compressed, and compress the old ones
+0.10.11 | 9a683b9507eee6ff6165fcc9c14f20cdf17a7aab55ad32b264c5f1d478c82640 | bound | none | A named installation receipt gives a session in any folder its solet, so that Claude Code in VS Code has an identity.
+0.10.12 | 7c4e7b21770c74f346f0052da1b7f95167e20b166bd96719b4cc9cc9b75f4bad | bound | none | Accept the recorded copy a hook runs from when the start names none; a refusal names the copies.

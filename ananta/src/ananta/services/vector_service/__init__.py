@@ -14,6 +14,7 @@ from ananta.core.domain.types import ActionResult
 from ananta.core.plugins.plugin_manager import PluginManager
 from ananta.error_handling import FrameworkError
 from ananta.interfaces.bootstrappable_service_interface import BootstrappableServiceInterface
+from ananta.interfaces.state_service_protocol import StateServiceProtocol
 from ananta.interfaces.vector_service_interface import VectorServiceInterface
 
 logger = logging.getLogger(__name__)
@@ -36,7 +37,7 @@ class VectorService(BootstrappableServiceInterface):
         self,
         plugin_manager: PluginManager | None = None,
         vector_plugin_name: str | None = None,
-        state_service: "BootstrappableServiceInterface | None" = None,
+        state_service: StateServiceProtocol | None = None,
     ):
         """Initialize VectorService.
 
@@ -49,10 +50,7 @@ class VectorService(BootstrappableServiceInterface):
             FrameworkError: If plugin_manager is None
         """
         if plugin_manager is None:
-            raise FrameworkError(
-                "VectorService requires plugin_manager. "
-                "Bootstrap mode not supported for vector storage operations."
-            )
+            raise FrameworkError("VectorService requires plugin_manager. Bootstrap mode not supported for vector storage operations.")
 
         # Validation: plugin_manager is not None, so vector_plugin_name must be provided
         if vector_plugin_name is None:
@@ -62,10 +60,7 @@ class VectorService(BootstrappableServiceInterface):
             vector_plugin_name = os.environ.get("ANANTA_VECTOR_PLUGIN")
 
         if vector_plugin_name is None:
-            raise ValueError(
-                "vector_plugin_name must be provided when using plugin mode. "
-                "Set ANANTA_VECTOR_PLUGIN environment variable or pass vector_plugin_name parameter."
-            )
+            raise ValueError("vector_plugin_name must be provided when using plugin mode. Set ANANTA_VECTOR_PLUGIN environment variable or pass vector_plugin_name parameter.")
 
         # NO FALLBACK - fail fast if not provided
         # In bootstrap mode (plugin_manager=None), vector_plugin_name can be None
@@ -85,10 +80,7 @@ class VectorService(BootstrappableServiceInterface):
         Raises:
             FrameworkError: Always (bootstrap mode not supported)
         """
-        raise FrameworkError(
-            "VectorService does not support bootstrap mode. "
-            "Vector storage operations require plugin provider."
-        )
+        raise FrameworkError("VectorService does not support bootstrap mode. Vector storage operations require plugin provider.")
 
     def _init_plugin(self) -> None:
         """Initialize plugin mode - validation deferred until first use."""
@@ -108,10 +100,7 @@ class VectorService(BootstrappableServiceInterface):
             plugin = self.plugin_manager.get_plugin(self._vector_plugin_name)
 
             if not isinstance(plugin, VectorServiceInterface):
-                raise FrameworkError(
-                    f"Vector plugin '{self._vector_plugin_name}' does not implement VectorServiceInterface. "
-                    f"Plugin type: {type(plugin)}"
-                )
+                raise FrameworkError(f"Vector plugin '{self._vector_plugin_name}' does not implement VectorServiceInterface. Plugin type: {type(plugin)}")
 
             # isinstance check narrows type, no cast needed
             self._vector_plugin = plugin
@@ -120,9 +109,7 @@ class VectorService(BootstrappableServiceInterface):
             setter = getattr(plugin, "set_as_active_provider", None)
             if callable(setter):
                 setter("VectorServiceInterface")
-                logger.debug(
-                    f"Notified {self._vector_plugin_name} that it's active VectorServiceInterface provider"
-                )
+                logger.debug(f"Notified {self._vector_plugin_name} that it's active VectorServiceInterface provider")
 
         return self._vector_plugin
 
@@ -184,9 +171,7 @@ class VectorService(BootstrappableServiceInterface):
         """
         plugin = self._ensure_ready()
 
-        return plugin.search_similar(
-            namespace=namespace, query_vector=query_vector, top_k=top_k, filters=filters
-        )
+        return plugin.search_similar(namespace=namespace, query_vector=query_vector, top_k=top_k, filters=filters)
 
     def get_vector(self, namespace: str, vector_id: str) -> ActionResult:
         """Retrieve a specific vector by ID.
@@ -287,9 +272,7 @@ class VectorService(BootstrappableServiceInterface):
 
         return plugin.delete_all_in_namespace(namespace=namespace)
 
-    def update_metadata(
-        self, namespace: str, vector_id: str, metadata: dict[str, object]
-    ) -> ActionResult:
+    def update_metadata(self, namespace: str, vector_id: str, metadata: dict[str, object]) -> ActionResult:
         """Update metadata for a specific vector.
 
         Args:
@@ -335,11 +318,3 @@ class VectorService(BootstrappableServiceInterface):
         plugin = self._ensure_ready()
 
         return plugin.get_namespace_stats(namespace=namespace)
-
-    def _capture_bootstrap_state(self) -> dict[str, object]:
-        """No bootstrap state to capture (bootstrap mode not supported)."""
-        return {}
-
-    def _restore_bootstrap_data(self, data: dict[str, object]) -> None:
-        """No bootstrap data to restore (bootstrap mode not supported)."""
-        pass

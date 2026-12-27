@@ -168,7 +168,7 @@ class Fixture:
         state = StateService(_PluginManager(plugin), app_home=str(app_home), state_plugin_name=plugin.name)
         schemas = SchemaManager(state, plugin)
         schemas.initialize_schemas([factory() for factory in _DEFINITIONS])
-        state.set_schema_manager(schemas)
+        state.fields.set_schema_manager(schemas)
         self.state = state
 
     def close(self) -> None:
@@ -312,7 +312,7 @@ def _owed_ids(service: AgentMessagingService, instance: str) -> list[str]:
     fenced to the roles this instance holds. A message listed here is
     provably ``delivered=false`` and awaiting uptake, not merely rendered.
     """
-    rows = service.list_undelivered_for_instance(agent_instance_id=instance, limit=10)
+    rows = service.role_delivery.list_undelivered_for_instance(agent_instance_id=instance, limit=10)
     print(f"        reach: owed rows={[(r.get('message_id'), r.get('emit_count'), r.get('consumed')) for r in rows]}")
     return [str(row.get("message_id") or "") for row in rows]
 

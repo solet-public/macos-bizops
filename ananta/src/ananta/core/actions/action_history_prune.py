@@ -61,11 +61,14 @@ class _Tally:
     refused_count: int = 0
     refused: dict[str, str] = field(default_factory=dict)
     advisories: list[dict[str, object]] = field(default_factory=list)
+    on_refusal: Callable[[str, str], None] | None = None
 
     def refuse(self, flow_id: str, reason: str) -> None:
         self.refused_count += 1
         if len(self.refused) < _REFUSAL_LIMIT:
             self.refused[flow_id] = reason
+        if self.on_refusal is not None:
+            self.on_refusal(flow_id, reason)
 
     def record(self, flow_id: str, archive_id: str, counts: Counts, *, confirm: bool) -> None:
         self.qualified += 1
@@ -255,11 +258,12 @@ def run(
     budget_seconds: float = 20.0,
     after: Sequence[object] | None = None,
     clock: Callable[[], float] = time.monotonic,
+    on_refusal: Callable[[str, str], None] | None = None,
 ) -> dict[str, object]:
     """Preview one page or apply bounded batches; resume with the returned cursor."""
     start = clock()
     cursor = _arguments(month, budget_seconds, after)
-    tally = _Tally()
+    tally = _Tally(on_refusal=on_refusal)
 
     def spent() -> bool:
         return clock() - start >= budget_seconds

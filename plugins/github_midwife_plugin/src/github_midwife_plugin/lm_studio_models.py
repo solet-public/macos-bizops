@@ -25,6 +25,7 @@ STALL_WINDOW_SECONDS = 90
 # for _hash_model_stream; 60 s still covers a 150 MB/s cold-read guest disk.
 VERIFY_RESERVE_SECONDS = 60
 MODEL_REGISTRY = Path("plugins/github_midwife_plugin/knowledge_base/profile_templates/lm_studio_models.yaml")
+_DIGESTS: dict[tuple[int, int, int, int, int], str] = {}
 
 
 @dataclass(frozen=True)
@@ -39,6 +40,7 @@ class ModelArtifact:
     sha256: str
     get_argv: tuple[str, ...]
     load_argv: tuple[str, ...]
+    verify_digest: bool = True
 
     def path(self, home: Path) -> Path:
         return home / ".lmstudio/models" / self.repository / self.filename
@@ -55,10 +57,7 @@ def reviewed_models(target: Path) -> dict[str, ModelArtifact]:
     """
 
     try:
-        registry_lines = tuple(
-            line.strip()
-            for line in (target / MODEL_REGISTRY).read_text(encoding="utf-8").splitlines()
-        )
+        registry_lines = tuple(line.strip() for line in (target / MODEL_REGISTRY).read_text(encoding="utf-8").splitlines())
     except OSError as exc:
         raise ValueError("LM Studio model registry is unreadable") from exc
     expected = (
@@ -98,11 +97,7 @@ def reviewed_models(target: Path) -> dict[str, ModelArtifact]:
             f"download_file: {filename}",
             f"size_bytes: {size}",
             "get_argv: [" + ", ".join(get_argv) + "]",
-            "load_argv: ["
-            + ", ".join(
-                f'"{item}"' if item in {"off", "8192"} else item for item in load_argv
-            )
-            + "]",
+            "load_argv: [" + ", ".join(f'"{item}"' if item in {"off", "8192"} else item for item in load_argv) + "]",
         )
         if any(registry_lines.count(line) != 1 for line in required_lines):
             raise ValueError(f"LM Studio {role} registry differs from the reviewed artifact")
@@ -143,38 +138,66 @@ def artifact_present(model: ModelArtifact, home: Path, deadline: ServedDeadline 
         return False
     try:
         metadata: object = json.loads((home / ".lmstudio/.internal/model-data.json").read_text(encoding="utf-8"))
-        return (
-            _provenance_matches(metadata, model)
-            and contained_regular_file(path, home)
-            and _file_identity(current) == _file_identity(path.stat())
-        )
+        return _provenance_matches(metadata, model) and contained_regular_file(path, home) and _file_identity(current) == _file_identity(path.stat())
     except (OSError, json.JSONDecodeError):
         return False
 
 
 def _reviewed_file_identity(model: ModelArtifact, path: Path, deadline: ServedDeadline | None = None) -> os.stat_result | None:
-    """Return the stable file identity only after full-byte digest verification."""
+    """Return the stable file identity only after full-byte digest verification.
+
+    A model with ``verify_digest`` off (a preview) is checked by size alone. A
+    digest is read once per version of a file: the identity includes ctime, so
+    any change to the bytes is hashed again.
+    """
 
     try:
         check_deadline(deadline)
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-        with os.fdopen(descriptor, "rb") as stream:
-            before = os.fstat(stream.fileno())
-            if not stat.S_ISREG(before.st_mode) or before.st_size != model.size_bytes:
-                return None
-            digest, bytes_read = _hash_model_stream(stream, deadline)
-            after = os.fstat(stream.fileno())
-        if bytes_read != model.size_bytes:
-            return None
-        current = path.stat()
-        if _file_identity(before) != _file_identity(after) or _file_identity(after) != _file_identity(current):
-            return None
-        if digest != model.sha256:
-            return None
-        check_deadline(deadline)
-        return current
+        if not model.verify_digest:
+            return _sized_file_identity(model, path)
+        return _hashed_file_identity(model, path, deadline)
     except OSError:
         return None
+
+
+def _sized_file_identity(model: ModelArtifact, path: Path) -> os.stat_result | None:
+    """A regular file of the reviewed size; no byte is read."""
+
+    current = path.stat()
+    return current if stat.S_ISREG(current.st_mode) and current.st_size == model.size_bytes else None
+
+
+def _hashed_file_identity(model: ModelArtifact, path: Path, deadline: ServedDeadline | None) -> os.stat_result | None:
+    """Remember the digest of a stable read and compare it with the reviewed one."""
+
+    read = _read_stable_digest(model, path, deadline)
+    if read is None:
+        return None
+    current, digest = read
+    _DIGESTS[_file_identity(current)] = digest
+    if digest != model.sha256:
+        return None
+    check_deadline(deadline)
+    return current
+
+
+def _read_stable_digest(model: ModelArtifact, path: Path, deadline: ServedDeadline | None) -> tuple[os.stat_result, str] | None:
+    """The digest of a file that did not change while it was read."""
+
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(descriptor, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode) or before.st_size != model.size_bytes:
+            return None
+        known = _DIGESTS.get(_file_identity(before))
+        digest, bytes_read = (known, model.size_bytes) if known else _hash_model_stream(stream, deadline)
+        after = os.fstat(stream.fileno())
+    if bytes_read != model.size_bytes:
+        return None
+    current = path.stat()
+    if _file_identity(before) != _file_identity(after) or _file_identity(after) != _file_identity(current):
+        return None
+    return current, digest
 
 
 def _hash_model_stream(stream: BinaryIO, deadline: ServedDeadline | None) -> tuple[str, int]:

@@ -84,16 +84,6 @@ class QualitySmokeProofInterface(ABC):
         """Revalidate a current frozen input key before reinstating a clean proof."""
         ...
 
-    @abstractmethod
-    def trigger_full_smoke_battery(self, trigger: str = "manual", *, call_context: CallContext | None = None) -> dict[str, Any]:
-        """Request a full battery run of the newest master commit; it runs once, after any run in progress."""
-        ...
-
-    @abstractmethod
-    def list_full_smoke_campaigns(self, finished_after: str | None = None, limit: int = 50, *, call_context: CallContext | None = None) -> dict[str, Any]:
-        """Read closed full-battery campaign records, oldest first, without changing them."""
-        ...
-
 
 class QualityServiceInterface(QualitySmokeProofInterface):
     """Enumerate, run, and read-only verify platform quality/landing evidence."""

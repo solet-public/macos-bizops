@@ -79,9 +79,7 @@ class _StubRouterClient(RouterClient):
         # socket_path is never used — every RouterClient verb is overridden
         # below. A non-/tmp sentinel keeps the smoke off /tmp per the operator
         # no-/tmp rule (scratch lives under ~/.ananta/).
-        super().__init__(
-            socket_path=Path.home() / ".ananta" / "_smoke_scratch" / "never-used.sock"
-        )
+        super().__init__(socket_path=Path.home() / ".ananta" / "_smoke_scratch" / "never-used.sock")
         self._status_response = status_response
         self._activate_response = activate_response
         self.status_call_count = 0
@@ -102,9 +100,7 @@ class _StubRouterClient(RouterClient):
         return self._activate_response
 
 
-def _make_plugin(color: str = "blue", instance_id: str = "example-blue-test") -> (
-    MacosSelfDeploymentPlugin
-):
+def _make_plugin(color: str = "blue", instance_id: str = "example-blue-test") -> MacosSelfDeploymentPlugin:
     """Build a plugin instance with the minimum state the helper reads.
 
     The plugin's full lifecycle (start_services / prepare_for_readiness)
@@ -113,8 +109,8 @@ def _make_plugin(color: str = "blue", instance_id: str = "example-blue-test") ->
     directly keeps the smoke focused.
     """
     plugin = MacosSelfDeploymentPlugin()
-    plugin._self_color = color  # noqa: SLF001
-    plugin._self_instance_id = instance_id  # noqa: SLF001
+    plugin.self_runtime.color = color  # noqa: SLF001
+    plugin.self_runtime.instance_id = instance_id  # noqa: SLF001
     return plugin
 
 
@@ -129,8 +125,8 @@ def test_cold_start_activates_self() -> None:
     )
     result = _ensure_active_color(
         client=client,
-        self_color=plugin._self_color,  # noqa: SLF001
-        self_instance_id=plugin._self_instance_id,  # noqa: SLF001
+        self_color=plugin.self_runtime.color,  # noqa: SLF001
+        self_instance_id=plugin.self_runtime.instance_id,  # noqa: SLF001
         logger=plugin.logger,
     )
     _check(result is True, "cold start helper returns True")
@@ -150,8 +146,8 @@ def test_warm_start_skips_activate() -> None:
     )
     result = _ensure_active_color(
         client=client,
-        self_color=plugin._self_color,  # noqa: SLF001
-        self_instance_id=plugin._self_instance_id,  # noqa: SLF001
+        self_color=plugin.self_runtime.color,  # noqa: SLF001
+        self_instance_id=plugin.self_runtime.instance_id,  # noqa: SLF001
         logger=plugin.logger,
     )
     _check(result is True, "warm start helper returns True (no-op)")
@@ -174,11 +170,11 @@ def test_activate_refusal_returns_false() -> None:
     plugin.logger.addHandler(handler)
     try:
         result = _ensure_active_color(
-        client=client,
-        self_color=plugin._self_color,  # noqa: SLF001
-        self_instance_id=plugin._self_instance_id,  # noqa: SLF001
-        logger=plugin.logger,
-    )
+            client=client,
+            self_color=plugin.self_runtime.color,  # noqa: SLF001
+            self_instance_id=plugin.self_runtime.instance_id,  # noqa: SLF001
+            logger=plugin.logger,
+        )
     finally:
         plugin.logger.removeHandler(handler)
     _check(result is False, "activate refusal returns False")
@@ -196,8 +192,8 @@ def test_status_failure_returns_false() -> None:
     )
     result = _ensure_active_color(
         client=client,
-        self_color=plugin._self_color,  # noqa: SLF001
-        self_instance_id=plugin._self_instance_id,  # noqa: SLF001
+        self_color=plugin.self_runtime.color,  # noqa: SLF001
+        self_instance_id=plugin.self_runtime.instance_id,  # noqa: SLF001
         logger=plugin.logger,
     )
     _check(result is False, "status RPC failure returns False")
@@ -215,8 +211,8 @@ def test_activate_rpc_error_returns_false() -> None:
     )
     result = _ensure_active_color(
         client=client,
-        self_color=plugin._self_color,  # noqa: SLF001
-        self_instance_id=plugin._self_instance_id,  # noqa: SLF001
+        self_color=plugin.self_runtime.color,  # noqa: SLF001
+        self_instance_id=plugin.self_runtime.instance_id,  # noqa: SLF001
         logger=plugin.logger,
     )
     _check(result is False, "activate RPC failure returns False")

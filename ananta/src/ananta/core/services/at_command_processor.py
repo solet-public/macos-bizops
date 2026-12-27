@@ -100,7 +100,7 @@ class AtCommandProcessor:
             raise RuntimeError(f"Invalid JSON in @ command: {e}") from e
 
         # Add session/flow context to top level only (single source of truth)
-        # ActionExecutionEngine merges this into params before calling plugins
+        # ArgumentPreparation merges this into params before calling plugins
         if isinstance(action_def, dict):
             if session_id:
                 action_def["session_id"] = session_id
@@ -160,7 +160,7 @@ class AtCommandProcessor:
             raise RuntimeError(f"Action definition must be object, got: {type(action_def)}")
 
         # Add session and flow context to top level only (single source of truth)
-        # ActionExecutionEngine merges this into params before calling plugins
+        # ArgumentPreparation merges this into params before calling plugins
         if session_id:
             action_def["session_id"] = session_id
         if flow_id:

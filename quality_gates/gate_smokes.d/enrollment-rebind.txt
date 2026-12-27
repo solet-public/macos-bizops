@@ -1,0 +1,2 @@
+# A re-made solet folder is accepted again by `solet-manager rebind`: the refusals, preview, apply and update.
+# not shipped: solet_cli/tests/enrollment_rebind_smoke.py requires plugins/seed_factory_plugin/src/seed_factory_plugin; its fixture builder _step7_support imports the seed factory, which is in no capability bundle (fixture_build_tooling)

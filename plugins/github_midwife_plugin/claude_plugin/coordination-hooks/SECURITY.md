@@ -702,7 +702,10 @@ treated as unset. Directories are mode `0700` and owned by the user; stored cont
 and the `.metadata_never_index` marker (which keeps Spotlight out) are `0400`; the
 append-only journal and history files and the per-folder lock files are `0600`. Content is stored
 once, in a pool, and hard-linked into each save (a verified copy where the volume
-refuses links). Beside the saves it keeps a per-session journal (`edits.jsonl`: for
+refuses links). The file list of a save is a gzip file; its name is still the digest of
+the plain list. The clean-up compresses an older plain list and removes it only after the
+compressed one was read back with that digest; cut off, it leaves a save that still reads.
+Beside the saves it keeps a per-session journal (`edits.jsonl`: for
 each edit a file tool reported, the absolute path, a content hash, the folder and a
 timestamp, never content), per-folder lock files, an append-only history of saves,
 restores and prunes, and an optional `config.json`. The one file written elsewhere:
@@ -740,10 +743,10 @@ the bridge, the register or a solet verb; `manifest_consistency_smoke.py` checks
 the imports of the adapter and of every engine module.
 
 **10. Resource bounds.** Per save: 512 MiB of new content, 50,000 files and 64 MiB
-per file. A 5 GiB store: past it a prune pass runs and the person is told once per
-session at `SessionStart`; saves not yet delivered are never pruned. At most once an
-hour the `Stop` hook also runs a prune pass of its own, which deletes only inside
-the store (below). A 10 GiB disk
+per file. A 5 GiB store: past it the person is told once per session at
+`SessionStart`, from the size the last prune recorded; a save whose own content is
+not proven delivered is never pruned. At most once an hour the `Stop` hook runs one
+slice of a prune pass, which deletes only inside the store (below). A 10 GiB disk
 floor: below it only the index and tracked files are saved, and the person is told
 once per session. Time: one shared deadline covers the whole hook, every git child
 included: 8 seconds for `PreToolUse`, `PostToolUse`, `SessionStart` and
@@ -1190,7 +1193,8 @@ present means it returns immediately: no read, no write, no environment change.
 It also needs `CLAUDE_CODE_SESSION_ID` (or the hook payload's `session_id`)
 matching `[A-Za-z0-9][A-Za-z0-9_-]{0,127}`, and a readable coordination receipt
 at `<root>/profile/data/coordination-hooks/claude/installation.v1.json`, where
-`<root>` is `CLAUDE_PROJECT_DIR` or the checkout holding `.claude/hooks/`.
+`<root>` is the clone of the receipt named in `AGENT_COORDINATION_RECEIPT_PATH`,
+else `CLAUDE_PROJECT_DIR`, else the checkout holding `.claude/hooks/`.
 
 **What it reads.** That receipt's `solet_name`, and the session's identity
 record, `$XDG_RUNTIME_DIR/ananta/claude-session-identity/<id>.json`

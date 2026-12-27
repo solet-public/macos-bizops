@@ -7,7 +7,7 @@ Verifies the D11 ruling
 the router when one is declared, ``agent_messaging_plugin`` itself when
 one is not. R6 scenarios:
 
-  (i)   router-less declared set -> ``AgentMessagingPlugin._router_is_declared``
+  (i)   router-less declared set -> ``plugin_startup._router_is_declared``
         is False and ``write_routerless_bridge_port_file`` produces a file
         containing the bound port.
   (ii)  router-declared set -> ``_router_is_declared`` is True; the
@@ -56,6 +56,7 @@ from ananta.core.runtime.port_manager import (  # noqa: E402
     write_routerless_bridge_port_file,
 )
 
+from agent_messaging_plugin import plugin_startup  # noqa: E402
 from agent_messaging_plugin.plugin import AgentMessagingPlugin  # noqa: E402
 
 _passed = 0
@@ -101,7 +102,7 @@ def _scenario_routerless_declared_set_writes_bound_port(solet: str) -> None:
         _write_manifest(app_home, ["agent_messaging_plugin"])
         plugin = _new_plugin(app_home)
 
-        declared = plugin._router_is_declared()  # noqa: SLF001
+        declared = plugin_startup._router_is_declared(plugin.name, getattr(plugin, "orchestrator_ref", None))
         _check(declared is False, "router NOT in declared set -> _router_is_declared() False")
 
         if not declared:
@@ -122,7 +123,7 @@ def _scenario_router_declared_set_never_writes(solet: str) -> None:
         )
         plugin = _new_plugin(app_home)
 
-        declared = plugin._router_is_declared()  # noqa: SLF001
+        declared = plugin_startup._router_is_declared(plugin.name, getattr(plugin, "orchestrator_ref", None))
         _check(declared is True, "router IS in declared set -> _router_is_declared() True")
 
         pre_existing = read_port_file("bridge", solet)
@@ -271,7 +272,7 @@ def _scenario_predicate_fails_loud() -> None:
 
     plugin_no_orchestrator = AgentMessagingPlugin()
     try:
-        plugin_no_orchestrator._router_is_declared()  # noqa: SLF001
+        plugin_startup._router_is_declared(plugin_no_orchestrator.name, getattr(plugin_no_orchestrator, "orchestrator_ref", None))
     except RuntimeError as exc:
         _check("orchestrator_ref" in str(exc), f"missing orchestrator_ref raises (msg={exc})")
     else:
@@ -280,7 +281,7 @@ def _scenario_predicate_fails_loud() -> None:
     plugin_no_app_home = AgentMessagingPlugin()
     plugin_no_app_home.orchestrator_ref = _FakeOrchestrator(app_home=None)  # type: ignore[attr-defined]
     try:
-        plugin_no_app_home._router_is_declared()  # noqa: SLF001
+        plugin_startup._router_is_declared(plugin_no_app_home.name, getattr(plugin_no_app_home, "orchestrator_ref", None))
     except RuntimeError as exc:
         _check("APP_HOME" in str(exc), f"missing APP_HOME raises (msg={exc})")
     else:
@@ -290,7 +291,7 @@ def _scenario_predicate_fails_loud() -> None:
         empty_app_home = Path(home)
         plugin_no_manifest = _new_plugin(empty_app_home)
         try:
-            plugin_no_manifest._router_is_declared()  # noqa: SLF001
+            plugin_startup._router_is_declared(plugin_no_manifest.name, getattr(plugin_no_manifest, "orchestrator_ref", None))
         except RuntimeError as exc:
             _check("manifest.yaml" in str(exc), f"missing manifest.yaml raises (msg={exc})")
         else:

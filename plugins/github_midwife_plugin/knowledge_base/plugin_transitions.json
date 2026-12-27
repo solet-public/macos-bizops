@@ -44,6 +44,14 @@
         "readiness": "import",
         "requires_host": "apple_fm"
       }
+    },
+    {
+      "migration_id": "local_self_deployment_service.connect.v1",
+      "kind": "bind",
+      "service_label": "the deploy-finishing service",
+      "replacement_label": "macOS self-deployment",
+      "service": "local_self_deployment_service",
+      "plugin": "macos_self_deployment_plugin"
     }
   ]
 }

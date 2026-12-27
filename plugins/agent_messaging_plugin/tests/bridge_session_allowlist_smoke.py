@@ -23,13 +23,13 @@ Cases:
    no resolver is wired.
 6. Policy resolver routes claims to `_UNRESTRICTED` (operator-equivalent),
    `SHIPPER_ALLOWLIST` (paired shipper), and `EMPTY_ALLOWLIST` (neither).
-7. `_validate_process_against_session_policy` honours the
+7. `BridgeAccess.validate_process_against_session_policy` honours the
    `_UNRESTRICTED` sentinel (allows everything) AND membership-checks
    against a concrete allowlist.
-8. `_filter_payload_against_session_policy` drops out-of-allowlist
+8. `filter_payload_against_session_policy` drops out-of-allowlist
    process_keys from search results; `_UNRESTRICTED` passes the payload
    through untouched.
-9. `_build_process_call_trigger_data` includes `authenticated_principal`
+9. `ProcessSubmission.build_process_call_trigger_data` includes `authenticated_principal`
    when the bridge carries a client_id; omits it for stdio bridges with
    empty client_id (fail-loud at handler via
    `extract_authenticated_principal`).
@@ -69,9 +69,7 @@ from agent_messaging_plugin.mcp_streamable.auth import (
     _payload_to_bearer_claim,
 )
 from agent_messaging_plugin.models import BridgeSessionState
-from agent_messaging_plugin.platform_surface import (
-    _filter_payload_against_session_policy,
-)
+from agent_messaging_plugin.process_lookup import filter_payload_against_session_policy
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -187,18 +185,14 @@ def test_parse_claim_requires_client_id() -> None:
     try:
         _payload_to_bearer_claim({**base, "client_id": ""})
     except BearerAuthError as exc:
-        _check(
-            "client_id" in exc.message, "parser rejects empty client_id"
-        )
+        _check("client_id" in exc.message, "parser rejects empty client_id")
     else:
         _check(False, "expected BearerAuthError on empty client_id")
     # Non-string client_id
     try:
         _payload_to_bearer_claim({**base, "client_id": 12345})
     except BearerAuthError as exc:
-        _check(
-            "client_id" in exc.message, "parser rejects non-string client_id"
-        )
+        _check("client_id" in exc.message, "parser rejects non-string client_id")
     else:
         _check(False, "expected BearerAuthError on non-string client_id")
     # Valid client_id
@@ -372,7 +366,7 @@ def test_filter_payload_unrestricted_passthrough() -> None:
         ],
         "process_count": 3,
     }
-    filtered = _filter_payload_against_session_policy(payload, bridge)
+    filtered = filter_payload_against_session_policy(payload, bridge)
     _check(
         filtered is payload,
         "_UNRESTRICTED bridge → payload returned untouched (no filter)",
@@ -381,9 +375,7 @@ def test_filter_payload_unrestricted_passthrough() -> None:
 
 def test_filter_payload_drops_out_of_allowlist_entries() -> None:
     """Non-unrestricted bridges keep only allowlisted process_keys."""
-    bridge = _make_bridge(
-        client_id="cid-shipper-a", allowlist=SHIPPER_ALLOWLIST
-    )
+    bridge = _make_bridge(client_id="cid-shipper-a", allowlist=SHIPPER_ALLOWLIST)
     payload: dict[str, Any] = {
         "processes": [
             {"process_key": "plugin::evil::ransomware"},
@@ -399,7 +391,7 @@ def test_filter_payload_drops_out_of_allowlist_entries() -> None:
         ],
         "process_count": 4,
     }
-    filtered = _filter_payload_against_session_policy(payload, bridge)
+    filtered = filter_payload_against_session_policy(payload, bridge)
     kept_keys = filtered["process_keys"]
     _check(
         "plugin::evil::ransomware" not in kept_keys,
@@ -426,7 +418,7 @@ def test_filter_payload_fail_closed_empty_allowlist() -> None:
         "process_keys": ["plugin::foo::bar", "service_interface::xx::yy"],
         "process_count": 2,
     }
-    filtered = _filter_payload_against_session_policy(payload, bridge)
+    filtered = filter_payload_against_session_policy(payload, bridge)
     _check(
         filtered["process_count"] == 0,
         "EMPTY_ALLOWLIST → 0 processes surface from search",
@@ -445,10 +437,7 @@ def test_stdio_bridge_bypasses_allowlist() -> None:
     the bypass, every first-party MCP call would 403 (the EMPTY_ALLOWLIST
     default would reject everything).
     """
-    from agent_messaging_plugin.platform_surface import (  # noqa: PLC0415
-        BridgeError,
-        PlatformSurface,
-    )
+    from agent_messaging_plugin.bridge_failures import BridgeError  # noqa: PLC0415
 
     stdio_bridge = BridgeSessionState(
         bridge_id="agc-stdio-test",
@@ -457,15 +446,14 @@ def test_stdio_bridge_bypasses_allowlist() -> None:
         process_export_allowlist=EMPTY_ALLOWLIST,
     )
 
-    # _validate_process_against_session_policy must NOT raise for stdio.
-    surface_cls = PlatformSurface
-    # Need an instance because the method is non-static. Skip platform
-    # init by going through object.__new__; the method only touches
-    # bridge state, no instance attrs.
-    surface: PlatformSurface = object.__new__(surface_cls)
+    # BridgeAccess.validate_process_against_session_policy must NOT raise for stdio.
+    from agent_messaging_plugin.bridge_access import BridgeAccess  # noqa: PLC0415
+
+    access = object.__new__(BridgeAccess)
     try:
-        surface._validate_process_against_session_policy(  # noqa: SLF001
-            "plugin::anything::at_all", stdio_bridge,
+        access.validate_process_against_session_policy(
+            "plugin::anything::at_all",
+            stdio_bridge,
         )
     except BridgeError as exc:
         _check(False, f"stdio bridge SHOULD bypass policy check; got {exc}")
@@ -475,7 +463,7 @@ def test_stdio_bridge_bypasses_allowlist() -> None:
         "stdio bridge (empty client_id) bypasses _validate_process_against_session_policy",
     )
 
-    # _filter_payload_against_session_policy must return payload unchanged.
+    # filter_payload_against_session_policy must return payload unchanged.
     payload: dict[str, Any] = {
         "processes": [
             {"process_key": "plugin::foo::bar"},
@@ -484,20 +472,20 @@ def test_stdio_bridge_bypasses_allowlist() -> None:
         "process_keys": ["plugin::foo::bar", "plugin::baz::qux"],
         "process_count": 2,
     }
-    filtered = _filter_payload_against_session_policy(payload, stdio_bridge)
+    filtered = filter_payload_against_session_policy(payload, stdio_bridge)
     _check(
         filtered is payload,
-        "stdio bridge → _filter_payload_against_session_policy returns payload unchanged",
+        "stdio bridge → filter_payload_against_session_policy returns payload unchanged",
     )
 
 
 def test_trigger_data_carries_authenticated_principal_when_oauth() -> None:
     """Bridge with client_id → trigger_data includes authenticated_principal."""
     # Import inside the test to keep the module-level imports tight.
-    from agent_messaging_plugin.platform_surface import PlatformSurface  # noqa: PLC0415
+    from agent_messaging_plugin.process_submission import ProcessSubmission  # noqa: PLC0415
 
     bridge = _make_bridge(client_id="cid-shipper-a")
-    trigger = PlatformSurface._build_process_call_trigger_data(
+    trigger = ProcessSubmission.build_process_call_trigger_data(
         bridge=bridge,
         process_key="service_interface::session_ledger_service::ingest_raw_chunk",
         reason="smoke",
@@ -505,7 +493,7 @@ def test_trigger_data_carries_authenticated_principal_when_oauth() -> None:
         # durable role + an operator-equivalence flag (the latter rides into
         # authenticated_principal for server-side authz). Pass True here to
         # assert the mechanism propagates it (policy resolution of who IS
-        # operator-equivalent lives in _resolve_operator_equivalent, not here).
+        # operator-equivalent lives in ProcessSubmission.resolve_operator_equivalent, not here).
         inference_vertex_role="",
         operator_equivalent=True,
     )
@@ -520,8 +508,7 @@ def test_trigger_data_carries_authenticated_principal_when_oauth() -> None:
             "authenticated_principal.client_id matches bridge.client_id",
         )
         _check(
-            principal["bridge_id"] == bridge.bridge_id
-            and principal["session_id"] == bridge.session_id,
+            principal["bridge_id"] == bridge.bridge_id and principal["session_id"] == bridge.session_id,
             "authenticated_principal carries bridge_id + session_id",
         )
         _check(
@@ -532,14 +519,14 @@ def test_trigger_data_carries_authenticated_principal_when_oauth() -> None:
 
 def test_trigger_data_omits_principal_for_stdio_bridges() -> None:
     """Empty client_id (stdio bridge) → no authenticated_principal in trigger."""
-    from agent_messaging_plugin.platform_surface import PlatformSurface  # noqa: PLC0415
+    from agent_messaging_plugin.process_submission import ProcessSubmission  # noqa: PLC0415
 
     stdio_bridge = BridgeSessionState(
         bridge_id="agc-stdio",
         session_id="ses-stdio",
         client_id="",  # explicit: stdio bridges have no OAuth identity
     )
-    trigger = PlatformSurface._build_process_call_trigger_data(
+    trigger = ProcessSubmission.build_process_call_trigger_data(
         bridge=stdio_bridge,
         process_key="plugin::foo::bar",
         reason="stdio call",
@@ -548,8 +535,7 @@ def test_trigger_data_omits_principal_for_stdio_bridges() -> None:
     )
     _check(
         "authenticated_principal" not in trigger,
-        "stdio bridge (empty client_id) → no authenticated_principal "
-        "(handlers raise PermissionError per extract_authenticated_principal)",
+        "stdio bridge (empty client_id) → no authenticated_principal (handlers raise PermissionError per extract_authenticated_principal)",
     )
 
 
@@ -571,9 +557,9 @@ def test_cross_deployment_isolation() -> None:
         "both shipper bridges share SHIPPER_ALLOWLIST (membership identical)",
     )
     # Build trigger_data on bridge_a; principal MUST reflect A's client_id only.
-    from agent_messaging_plugin.platform_surface import PlatformSurface  # noqa: PLC0415
+    from agent_messaging_plugin.process_submission import ProcessSubmission  # noqa: PLC0415
 
-    trigger_a = PlatformSurface._build_process_call_trigger_data(
+    trigger_a = ProcessSubmission.build_process_call_trigger_data(
         bridge=bridge_a,
         process_key="service_interface::session_ledger_service::shipper_self_revoke",
         reason="bridge A revoke",

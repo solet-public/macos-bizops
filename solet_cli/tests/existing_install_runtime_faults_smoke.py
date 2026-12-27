@@ -84,10 +84,11 @@ def _assert_single_colour_poisoned_attestation(root: Path) -> None:
 
 
 def _assert_readiness(root: Path) -> None:
-    # Step 7 section 7.3: the single-colour plan observes the service BEFORE fixing the strategy, once at the runtime
-    # preview and once under the lock, so the health queue leads with two ``healthy`` answers; the unhealthy answers
-    # are then what the restarted instance reports until the fourth readiness poll.
-    fixture = build_fixture(root / "quiescence", host=FakeHost(health=[{"status": "healthy"}, {"status": "healthy"}, {"status": "unhealthy"}, {"status": "unhealthy"}, {"status": "unhealthy"}, {"status": "healthy"}]))
+    # The first preview asks whether the solet runs. Step 7 section 7.3: the single-colour plan also observes the service
+    # BEFORE fixing the strategy, once at the runtime preview and once under the lock, so the health queue leads with
+    # three ``healthy`` answers; the unhealthy answers are then what the restarted instance reports until the fourth
+    # readiness poll.
+    fixture = build_fixture(root / "quiescence", host=FakeHost(health=[{"status": "healthy"}, {"status": "healthy"}, {"status": "healthy"}, {"status": "unhealthy"}, {"status": "unhealthy"}, {"status": "unhealthy"}, {"status": "healthy"}]))
     advance_to_source_advanced(fixture)
     fingerprint = runtime_fingerprint(fixture)
     result = apply_update(fixture.request, fingerprint)
@@ -97,7 +98,7 @@ def _assert_readiness(root: Path) -> None:
     readiness = [cast(dict[str, Any], a) for a in cast(list[Any], data(rows["runtime_readiness"], "attempts"))]
     _check([a["phase"] for a in readiness] == ["probe"] and readiness[0]["evidence"]["signal"] == "bridge_health_healthy", "one readiness probe attempt journaled; no mutation between polls")
     _check(sum(1 for call in fixture.host.launchctl_calls if call[0] == "bootstrap") == 1, "no second bootstrap during quiescence")
-    never = build_fixture(root / "never", host=FakeHost(health=[{"status": "healthy"}, {"status": "healthy"}, {"status": "unhealthy"}]))
+    never = build_fixture(root / "never", host=FakeHost(health=[{"status": "healthy"}, {"status": "healthy"}, {"status": "healthy"}, {"status": "unhealthy"}]))
     advance_to_source_advanced(never)
     fingerprint = runtime_fingerprint(never)
     exc = expect(UpdateFailedError, lambda: apply_update(never.request, fingerprint), "never-healthy accepted")
@@ -268,6 +269,12 @@ def _assert_active_rehosted_repair(fixture: Fixture, approval: str) -> None:
     _check(all(phase != "apply" for _, phase, _ in fixture.host.adapter_calls[before_calls:]), "T4 resume did not replay runtime writes")
 
 
+def _assert_unloaded_copy_is_named(fixture: Fixture, target_adapter: TargetAdapter) -> None:
+    target_adapter.refuse_all()
+    status, refused = _manager_cli(fixture, "doctor", as_json=False)
+    _check(status == 0 and "Claude did not load" in refused and "is not in the allowed marketplace list" in refused, "T4 doctor names the load error when no copy can own the receipt")
+
+
 def _assert_idle_rehosted_repairs(fixture: Fixture, target_adapter: TargetAdapter) -> None:
     receipt = fixture.target / _RECEIPT_PATH
     receipt.unlink()
@@ -293,6 +300,7 @@ def _assert_idle_rehosted_repairs(fixture: Fixture, target_adapter: TargetAdapte
     _check(status == 0 and repeated["status"] == "already_current" and receipt.read_bytes() == before, "T4 repeating approval makes no write")
     _check(fixture.record().active_operation is None and fixture.journal() == prior, "T4 repeated idle repair leaves the promoted update journal intact")
     _doctor_check(fixture, _ADVISORY, 0)
+    _assert_unloaded_copy_is_named(fixture, target_adapter)
     target_adapter.select(configured=True)
     _, cleared = _manager_cli(fixture, "doctor", as_json=False)
     _check(_BLOCKER not in cleared and _ADVISORY not in cleared and "plugin_cache_current" in cleared, "T4 configured copy clears specific findings")

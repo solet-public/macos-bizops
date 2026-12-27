@@ -11,5 +11,5 @@ def resolve_workspace(value: object, fallback: Path) -> Path:
 
     directory = fallback if value is None or value == "" else Path(str(value))
     if not directory.is_dir():
-        raise HostCannotSpawnError(f"spawn working directory is not an existing directory: {directory}")
+        raise HostCannotSpawnError("spawn working directory is not an existing directory.")
     return directory.resolve()

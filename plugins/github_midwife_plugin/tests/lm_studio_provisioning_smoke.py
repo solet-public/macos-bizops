@@ -11,6 +11,7 @@ from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
+from typing import Any, cast
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -22,12 +23,18 @@ from github_midwife_plugin.lm_studio_login_agent import LABEL  # noqa: E402
 from github_midwife_plugin.lm_studio_models import ModelArtifact, artifact_present, cli_path, model_loaded, reviewed_models  # noqa: E402
 from github_midwife_plugin.lm_studio_provisioning import operation_handlers, probe_handlers  # noqa: E402
 from github_midwife_plugin.lm_studio_settings import disable_jit, jit_disabled, settings_path  # noqa: E402
-from github_midwife_plugin.setup_adapter import dispatch_request  # noqa: E402
+from github_midwife_plugin.setup_adapter import dispatch_request as _dispatch_request  # noqa: E402
 from github_midwife_plugin.setup_adapter_contract import AdapterRequest, JsonObject, JsonValue  # noqa: E402
 from github_midwife_plugin.setup_adapter_runtime import CommandOutcome, SystemRuntime  # noqa: E402
 from solet_manager.adapter_protocol import OperationRequest, OperationResult  # noqa: E402
 from solet_manager.models import CheckpointStatus  # noqa: E402
 from solet_manager.operation_records import normalize_apply_result  # noqa: E402
+
+
+def dispatch_request(value: AdapterRequest, runtime: SystemRuntime) -> dict[str, Any]:
+    """The adapter answer, indexable by the assertions below."""
+
+    return _dispatch_request(value, runtime)
 
 
 class FakeClock:
@@ -85,23 +92,11 @@ class FixtureRuntime(SystemRuntime):
         self.timeout_pull = False
         self.pull_failure: str | None = None
         self.rewrite_first_start = False
-        self.models = {
-            role: replace(model, size_bytes=len(fixture_bytes(role)), sha256=hashlib.sha256(fixture_bytes(role)).hexdigest())
-            for role, model in reviewed_models(ROOT).items()
-        }
+        self.models = {role: replace(model, size_bytes=len(fixture_bytes(role)), sha256=hashlib.sha256(fixture_bytes(role)).hexdigest()) for role, model in reviewed_models(ROOT).items()}
 
     def run(self, argv: tuple[str, ...], *, timeout_seconds: int, cwd: Path | None = None, extra_env: dict[str, str] | None = None, input_text: str | None = None, output_limit: int = 4096) -> CommandOutcome:
         del cwd, extra_env, output_limit
         self.commands.append(argv)
-        if argv[0] == "/usr/bin/curl":
-            return outcome(text='APP_VERSION="0.0.24-1"\nprintf installed\n')
-        if argv[0] == "/bin/sh":
-            assert input_text is not None and 'APP_VERSION="0.0.23-1"' in input_text
-            path = cli_path(self.home)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("fixture executable\n")
-            path.chmod(0o700)
-            return outcome(text="installer consumed pinned script\n")
         if argv[0] == "/bin/launchctl":
             return self._launchctl(argv)
         assert argv[0] == str(cli_path(self.home)), argv
@@ -229,6 +224,15 @@ def fixture_bytes(role: str) -> bytes:
     return b"GGUF" + role.encode("ascii") * 16
 
 
+def place_cli(home: Path) -> None:
+    """The owner installed LM Studio; setup only finds it."""
+
+    path = cli_path(home)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("fixture executable\n")
+    path.chmod(0o700)
+
+
 def write_artifact(home: Path, model: ModelArtifact) -> None:
     path = model.path(home)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -245,7 +249,22 @@ def write_artifact(home: Path, model: ModelArtifact) -> None:
 
 def request(reference: str, *, phase: str = "probe", timeout: int = 300) -> AdapterRequest:
     deadline = {"lm_studio_parent_deadline_ns": time.monotonic_ns() + timeout * 1_000_000_000} if reference.rsplit(".", 1)[-1] in {"load_embedding", "load_inference", "embedding_model_served", "inference_model_served"} else {}
-    return AdapterRequest("11111111-1111-4111-8111-111111111111", "lm_studio_fixture", reference, phase, "preview" if phase == "probe" else None, 1, "fixture", ROOT, "a" * 40, "sha256:" + "b" * 64, None if phase == "probe" else "sha256:" + "c" * 64, phase == "probe", timeout, {"embeddings_implementation": "lm_studio", "inference_implementation": "lm_studio", "lm_studio_base_url": "http://127.0.0.1:1234/v1", **deadline})
+    return AdapterRequest(
+        "11111111-1111-4111-8111-111111111111",
+        "lm_studio_fixture",
+        reference,
+        phase,
+        "preview" if phase == "probe" else None,
+        1,
+        "fixture",
+        ROOT,
+        "a" * 40,
+        "sha256:" + "b" * 64,
+        None if phase == "probe" else "sha256:" + "c" * 64,
+        phase == "probe",
+        timeout,
+        {"embeddings_implementation": "lm_studio", "inference_implementation": "lm_studio", "lm_studio_base_url": "http://127.0.0.1:1234/v1", **deadline},
+    )
 
 
 def check_complete_sequence(runtime: FixtureRuntime) -> None:
@@ -254,7 +273,9 @@ def check_complete_sequence(runtime: FixtureRuntime) -> None:
     # exact-ID load; exclude those branches from this vendor sequence.
     index_branch = {"setup::lm_studio.ensure_index_inference", "setup::lm_studio.load_inference"}
     index_probes = {"setup::lm_studio.inference_model_indexed", "setup::lm_studio.inference_model_served"}
-    operations = tuple(item for item in operation_handlers() if item not in index_branch)
+    place_cli(runtime.home)
+    # Install only finds the CLI; lm_studio_present_smoke covers its absence.
+    operations = tuple(item for item in operation_handlers() if item not in index_branch | {"setup::lm_studio.install"})
     probes = tuple(item for item in probe_handlers() if item not in index_probes)
     _check_vendor_operations(runtime, operations)
     _check_vendor_probes(runtime, probes)
@@ -295,7 +316,7 @@ def _check_jit_discovery(runtime: FixtureRuntime) -> None:
     runtime.loaded.clear()
     status, discovery = runtime.http_json("http://127.0.0.1:1234/v1/models", timeout_seconds=2)
     assert status == 200 and isinstance(discovery, dict)
-    assert {item["id"] for item in discovery["data"]} >= {"qwen3-14b"}
+    assert {item["id"] for item in cast("list[dict[str, str]]", discovery["data"])} >= {"qwen3-14b"}
     assert model_loaded(runtime, "qwen3-14b") is False
     runtime.unknown = True
     assert model_loaded(runtime, "qwen3-14b") is None
@@ -356,7 +377,23 @@ def check_partial_retry(runtime: FixtureRuntime) -> None:
     partial_evidence = next(item for item in raw["evidence"] if item["id"] == "lm_studio_partial_bytes")
     assert partial_evidence["observed"] == len(b"preserved partial")
     adapter_request = request("setup::lm_studio.pull_inference", phase="apply", timeout=900)
-    manager_request = OperationRequest(adapter_request.request_id, adapter_request.operation_id, adapter_request.operation_ref, "apply", None, 1, adapter_request.name, str(adapter_request.target), "macos.repository_setup", adapter_request.flow_source_revision, adapter_request.answers_fingerprint, adapter_request.approval_fingerprint, False, 900, adapter_request.public_inputs)
+    manager_request = OperationRequest(
+        adapter_request.request_id,
+        adapter_request.operation_id,
+        adapter_request.operation_ref,
+        "apply",
+        None,
+        1,
+        adapter_request.name,
+        str(adapter_request.target),
+        "macos.repository_setup",
+        adapter_request.flow_source_revision,
+        adapter_request.answers_fingerprint,
+        adapter_request.approval_fingerprint,
+        False,
+        900,
+        adapter_request.public_inputs,
+    )
     typed = OperationResult.from_dict(raw, manager_request)
     assert normalize_apply_result(typed) is typed
     assert normalize_apply_result(replace(typed, retry_safe=False)).checkpoint_status == CheckpointStatus.FAILED
@@ -369,7 +406,7 @@ def check_partial_retry(runtime: FixtureRuntime) -> None:
 def check_pull_failure_evidence(runtime: FixtureRuntime) -> None:
     """Exercise each pull through the real adapter route, not a replacement handler."""
 
-    dispatch_request(request("setup::lm_studio.install", phase="apply"), runtime)
+    place_cli(runtime.home)
     for suffix in ("embedding", "inference"):
         reference = f"setup::lm_studio.pull_{suffix}"
         _check_vendor_timeout(runtime, reference)
@@ -461,7 +498,7 @@ def check_wrong_artifact(runtime: FixtureRuntime) -> None:
 
 
 def check_first_start_order(runtime: FixtureRuntime) -> None:
-    dispatch_request(request("setup::lm_studio.install", phase="apply"), runtime)
+    place_cli(runtime.home)
     runtime.rewrite_first_start = True
     result = dispatch_request(request("setup::lm_studio.start_server", phase="apply"), runtime)
     assert result["checkpoint_status"] == "applied", result
@@ -503,7 +540,12 @@ def _embedding_deadline_case(scenario: str) -> None:
         def sleep(duration: float) -> None:
             seconds[0] += duration
 
-        with patch.object(lm_studio_deadline.time, "monotonic_ns", side_effect=lambda: int(seconds[0] * 1_000_000_000)), patch.object(lm_studio_deadline.time, "sleep", side_effect=sleep), patch.object(runtime, "http_json", side_effect=observe), patch.object(lm_studio_provisioning, "reviewed_models", return_value=runtime.models):
+        with (
+            patch.object(lm_studio_deadline.time, "monotonic_ns", side_effect=lambda: int(seconds[0] * 1_000_000_000)),
+            patch.object(lm_studio_deadline.time, "sleep", side_effect=sleep),
+            patch.object(runtime, "http_json", side_effect=observe),
+            patch.object(lm_studio_provisioning, "reviewed_models", return_value=runtime.models),
+        ):
             answer = dispatch_request(request("setup::lm_studio.load_embedding", phase="apply"), runtime)
         loads = sum(command[1] == "load" for command in runtime.commands)
         expected = "applied" if scenario == "delay" else "blocked"
@@ -512,14 +554,13 @@ def _embedding_deadline_case(scenario: str) -> None:
         assert seconds[0] <= 1295
 
 
-
 def main() -> int:
     checks = (check_complete_sequence, check_jit_and_unknown, check_partial_retry, check_pull_failure_evidence, check_settings, check_wrong_artifact, check_first_start_order)
     for check in checks:
         with tempfile.TemporaryDirectory(prefix="lm-studio-provisioning-") as temporary:
             runtime = FixtureRuntime(Path(temporary))
             if check == check_partial_retry:
-                dispatch_request(request("setup::lm_studio.install", phase="apply"), runtime)
+                place_cli(runtime.home)
             # Pull checks leave partials behind; their apply-entry samples use the fake clock.
             clock = FakeClock().patched() if check in {check_partial_retry, check_pull_failure_evidence} else ExitStack()
             with patch.object(lm_studio_provisioning, "reviewed_models", return_value=runtime.models), clock:

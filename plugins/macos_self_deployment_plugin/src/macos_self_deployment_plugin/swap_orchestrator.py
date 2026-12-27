@@ -128,6 +128,9 @@ from macos_self_deployment_plugin.swap_orchestrator_types import (
     SchemaPreflightFn as SchemaPreflightFn,
 )
 from macos_self_deployment_plugin.swap_orchestrator_types import (
+    ServingSnapshotFn,
+)
+from macos_self_deployment_plugin.swap_orchestrator_types import (
     _SwapPlan as _SwapPlan,
 )
 
@@ -279,6 +282,13 @@ def _prior_identity(
     )
 
 
+def _with_return_point_note(result: RestartResult, note: str) -> RestartResult:
+    """Append the preflight's return-point note to a queued deploy's message."""
+    if result.status is not RestartStatus.QUEUED or not note:
+        return result
+    return replace(result, message=f"{result.message} {note}")
+
+
 class SwapOrchestrator:
     """Stateless coordinator for one ``restart_with_manifest`` turn.
 
@@ -307,6 +317,7 @@ class SwapOrchestrator:
         ready_timeout_seconds: int = DEFAULT_GREEN_READY_TIMEOUT_SECONDS,
         ready_poll_interval_seconds: float = DEFAULT_GREEN_READY_POLL_INTERVAL_SECONDS,
         runtime_dir: Path | None = None,
+        serving_snapshot_fn: ServingSnapshotFn | None = None,
     ) -> None:
         self._router = router_client
         self._release_manager = release_manager
@@ -315,6 +326,7 @@ class SwapOrchestrator:
         # no-op probe would be a silent fail-open bypass of the L2 gate
         # (operator-confirmed fail-closed posture, design §11 Q2).
         self._preflight_probe = preflight_probe
+        self._serving_snapshot_fn = serving_snapshot_fn
         self._solet_name = solet_name
         self._logger = logger or logging.getLogger(PLUGIN_NAME)
         # B2: pending-finisher record dir (smokes inject a scratch dir so live
@@ -360,6 +372,7 @@ class SwapOrchestrator:
         prior_pid: int | None = None,
         prior_start_token: str | None = None,
         poller_gate: str = "local_service_quiesced",
+        allow_dirty: bool = False,
     ) -> RestartResult:
         """Drive one swap end-to-end and return the typed RestartResult.
 
@@ -423,6 +436,7 @@ class SwapOrchestrator:
             self_color=self_color,
             self_instance_id=self_instance_id,
             reconciliation_provenance=reconciliation_provenance,
+            allow_dirty=allow_dirty,
         )
         if isinstance(plan, RestartResult):
             return plan
@@ -466,8 +480,8 @@ class SwapOrchestrator:
             merged_probe = dict(plan.probe_evidence)
             if result.probe is not None:
                 merged_probe.update(result.probe)
-            return replace(result, probe=merged_probe)
-        return result
+            result = replace(result, probe=merged_probe)
+        return _with_return_point_note(result, plan.return_point_note)
 
     # ------------------------------------------------------------------
     # Entry point: rollback_release (durable code rollback — the escape hatch)
@@ -652,6 +666,7 @@ class SwapOrchestrator:
         self_color: str,
         self_instance_id: str,
         reconciliation_provenance: dict[str, str] | None = None,
+        allow_dirty: bool = False,
     ) -> _SwapPlan | RestartResult:
         """Pre-spawn phase: confirm self active + materialize + preflight candidate.
 
@@ -682,6 +697,8 @@ class SwapOrchestrator:
             self_color=self_color,
             self_instance_id=self_instance_id,
             reconciliation_provenance=reconciliation_provenance,
+            serving_snapshot_fn=self._serving_snapshot_fn,
+            allow_dirty=allow_dirty,
         )
 
     def _failure(

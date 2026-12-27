@@ -6,22 +6,18 @@ Per the v3 coding-agent inference interface design
 Cycle A pins the existing semantic of the post_message injection inside
 ``create_inference_error_response`` BEFORE the Step 2 decoupling and
 Cycle B / Cycle C vertex routing lands. The function is reached from
-two production callers:
+one production caller:
 
-  1. ``ananta/src/ananta/services/inference_service/inference_transaction.py``
-     line 101 — platform-owned wrapper path used when the binding routes
-     inference through the typed ``InferenceProvider`` protocol. The
-     wrapper resolves the IO process key via ``_resolve_io_process_key``
-     and threads it as ``io_process_key``.
-  2. ``plugins/default_inference_plugin/src/default_inference_plugin/plugin.py``
-     line 1772 — legacy in-plugin path. The plugin resolves the IO process
-     key via ``self._resolve_active_io_process_key(state)`` and threads
-     it the same way.
+  ``ananta/src/ananta/services/inference_service/inference_transaction.py``
+  — platform-owned wrapper path used when the binding routes
+  inference through the typed ``InferenceProvider`` protocol. The
+  wrapper resolves the IO process key via ``_resolve_io_process_key``
+  and threads it as ``io_process_key``.
 
-Both callers pass the resolved key (or ``None``) verbatim into
+The caller passes the resolved key (or ``None``) verbatim into
 ``create_inference_error_response``. Smoking the FUNCTION at both
 ``io_process_key`` values therefore exercises the conditional injection
-both callers depend on.
+the caller depends on.
 
 Two subsmokes:
 
@@ -82,8 +78,7 @@ def _make_state() -> dict[str, Any]:
 
 def _case_io_origin_injects_post_message() -> None:
     print(
-        "\nCase (a): IO-origin flow — io_process_key present, "
-        "post_message injected",
+        "\nCase (a): IO-origin flow — io_process_key present, post_message injected",
     )
     state = _make_state()
     io_process_key = "plugin::agent_messaging_plugin::post_message"
@@ -142,8 +137,7 @@ def _case_io_origin_injects_post_message() -> None:
 
 def _case_non_io_origin_skips_post_message() -> None:
     print(
-        "\nCase (b): non-IO-origin flow — io_process_key is None, "
-        "no post_message injection",
+        "\nCase (b): non-IO-origin flow — io_process_key is None, no post_message injection",
     )
     state = _make_state()
 

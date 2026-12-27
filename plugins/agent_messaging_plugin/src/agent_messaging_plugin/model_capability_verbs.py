@@ -45,7 +45,6 @@ from .model_capability_store import (
     CATALOG_PAGE_SIZE,
     CATALOG_READ_CEILING,
     HISTORY_DEFAULT_LIMIT,
-    KNOWN_RUNTIMES,
     CatalogError,
     CatalogWindow,
     CellRead,
@@ -53,6 +52,7 @@ from .model_capability_store import (
     ManualCell,
     close_refresh_run,
     default_billing_objective,
+    known_runtimes,
     load_seed_table,
     open_refresh_run,
     read_cell_history,
@@ -624,14 +624,21 @@ def _required_score(params: dict[str, Any]) -> float:
     raw = params.get("required_score")
     if raw is None or raw == "":
         raise CatalogError("parameter_invalid", "required_score is required.")
-    return _number(raw, "required_score", default=0.0)
+    score = _number(raw, "required_score", default=0.0)
+    if not 0 < score < 100:
+        raise CatalogError(
+            "parameter_invalid",
+            f"required_score {raw!r} is outside (0, 100); the score comes from the rubric reading recorded in the work register.",
+        )
+    return score
 
 
 def _runtime_constraint(raw: object) -> str | None:
     if raw is None or raw == "":
         return None
-    if not isinstance(raw, str) or raw not in KNOWN_RUNTIMES:
-        raise CatalogError("parameter_invalid", f"runtime must be one of {list(KNOWN_RUNTIMES)}; got {raw!r}.")
+    runtimes = known_runtimes()
+    if not isinstance(raw, str) or raw not in runtimes:
+        raise CatalogError("parameter_invalid", f"runtime must be one of {list(runtimes)}; got {raw!r}.")
     return raw
 
 

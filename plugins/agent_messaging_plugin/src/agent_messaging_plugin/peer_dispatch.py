@@ -44,6 +44,9 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Final
 
 from ananta.llm.agent_messaging.models import PeerSendRequest
+from ananta.llm.agent_messaging.role_rows import (
+    role_message_external_id,
+)
 from ananta.llm.agent_messaging.schema import (
     META_KEY_DELIVERY_EXTERNAL_ID,
     META_KEY_RECIPIENT_KEY,
@@ -53,12 +56,11 @@ from ananta.llm.agent_messaging.schema import (
     RECIPIENT_KIND_ROLE,
     ROLE_THREAD_PREFIX,
 )
-from ananta.llm.agent_messaging.service import role_message_external_id
 from ananta.llm.agent_messaging.state_results import StateOperationError
 
 from .bridge_sessions import BridgeNotFoundError, BridgeQueueFullError
 from .channel_support import channel_carries_message
-from .constants import SYSTEM_SCHEDULER_ID
+from .constants import SYSTEM_SENDER_PREFIX
 from .delivery_drive import CodexPickupStore, schedule_drive_on_delivery
 from .peer_registry import PeerAmbiguousError, PeerUnreachableError
 from .sender_provenance import (
@@ -66,6 +68,7 @@ from .sender_provenance import (
     SENDER_PRINCIPAL_KIND_SYSTEM,
     SENDER_PRINCIPAL_KIND_UNKNOWN,
 )
+from .session_hosts import PICKUP_MODEL_CAPABILITY, runtime_capability
 from .session_lifecycle_verbs import (
     DRIVE_DRIVER_UNAVAILABLE,
     DriveOnDeliveryOutcome,
@@ -732,7 +735,7 @@ def _deliver_important_to_binding(
     # two-way ROLE addressing works for them too — the SAME helper the native wake
     # envelope uses, so it is transport-agnostic and adds no role-coupling to the
     # forwarder. Empty ``reply_to_role`` yields the instance reply-to, matching the
-    # native path; the scheduler sentinel yields no reply-to at all, so the prose
+    # native path; a system sender yields no reply-to at all, so the prose
     # stays bare instead of ending in a blank line.
     reply_hint = build_wake_reply_hint(
         reply_to_role=reply_to_role,
@@ -808,7 +811,7 @@ def dispatch_role_send(
         sender_transport_principal=sender_transport_principal,
         sender_identity_trust=sender_identity_trust,
     )
-    persisted = agent_messaging_service.persist_role_message(
+    persisted = agent_messaging_service.role_delivery.persist_role_message(
         recipient_kind=RECIPIENT_KIND_ROLE,
         recipient_key=role_name,
         message_id=message_id,
@@ -872,7 +875,7 @@ def dispatch_role_send(
         NativeWakeError,
     ):
         # Holder unreachable — the envelope is durable; replay on next attach.
-        if state_service is not None and role.agent_id in {"codex", "claude_code"}:
+        if state_service is not None and runtime_capability(role.agent_id, PICKUP_MODEL_CAPABILITY) is not None:
             try:
                 CodexPickupStore(state_service).remember(
                     message_id,
@@ -940,22 +943,22 @@ def build_wake_reply_hint(
     (``peer_send_by_name name=<role>``) so the return leg survives a holder
     reconnect — an instance reply-to churns on every reconnect, the original
     defect. A direct instance send keeps the same-connection instance reply-to.
-    Shared by BOTH the native-wake envelope (``plugin.wake``) and the no-adapter
+    Shared by BOTH the native-wake envelope (``PeerDelivery.wake``) and the no-adapter
     channel-event path (``_deliver_important_to_binding`` below), so Codex /
     streamable recipients get the same two-way role reply-to — transport-agnostic,
     with no role-coupling in the forwarder. ``reply_to_role`` is treated as an
     opaque, operator-defined string (never enumerated / special-cased).
 
-    Returns the EMPTY string for a send stamped with the scheduler sentinel
-    (``SYSTEM_SCHEDULER_ID``, a send with no caller identity): that stamp is a
-    provenance label, not an address anyone holds, so a reply instruction naming
-    it reaches no one. A hint that cannot be answered is worse than none. The
-    message is still delivered; callers join the hint only when it is non-empty.
+    Returns the EMPTY string for a message the platform itself sends (an instance
+    id beginning with ``SYSTEM_SENDER_PREFIX``: scheduler, job completion, role
+    handover, rotation notice): that stamp is a provenance label, not an address
+    anyone holds, so a reply instruction naming it reaches no one. A hint that
+    cannot be answered is worse than none. The message is still delivered;
+    callers join the hint only when it is non-empty.
     """
     if reply_to_role:
         return f'(reply via peer_send_by_name with name={reply_to_role}; prefix prose with "IMPORTANT: " only if you need a response. thread_id={thread_id}, message_id={message_id}.)'
-    # The scheduler sentinel is not a routable address: omit the instruction.
-    if sender_agent_instance_id == SYSTEM_SCHEDULER_ID:
+    if sender_agent_instance_id.startswith(SYSTEM_SENDER_PREFIX):
         return ""
     # WS-2c V4 / A2: the sender's STABLE session key rides ALONGSIDE the instance
     # id, never replacing it — old receivers keep reading the field they already

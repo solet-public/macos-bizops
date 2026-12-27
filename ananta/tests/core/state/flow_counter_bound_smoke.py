@@ -149,11 +149,7 @@ class _CountingState:
                     "action_status": "error",
                     "error": {
                         "code": "query.unbounded_read_over_cap",
-                        "message": (
-                            f"read_state on table {data.get('table')!r} returned more "
-                            f"than the {MAX_READ_ROWS}-row cap for a query with no "
-                            f"explicit 'limit'. Refused rather than truncated."
-                        ),
+                        "message": (f"read_state on table {data.get('table')!r} returned more than the {MAX_READ_ROWS}-row cap for a query with no explicit 'limit'. Refused rather than truncated."),
                     },
                     "data": {},
                 }
@@ -188,13 +184,11 @@ def _count_checks() -> None:
     )
     _check(
         state.query_state_calls == [],
-        "issues NO query_state — the rows are never shipped, so the site is "
-        "outside the row cap entirely rather than bounded within it",
+        "issues NO query_state — the rows are never shipped, so the site is outside the row cap entirely rather than bounded within it",
     )
     _check(
         state.ordered_calls == [],
-        "and no query_ordered either — a paginated COUNT would be correct and "
-        "still the wrong repair",
+        "and no query_ordered either — a paginated COUNT would be correct and still the wrong repair",
     )
     sent = state.count_calls[0]
     _check(sent.get("table") == "flow_tokens", "counts the flow_tokens table")
@@ -204,15 +198,13 @@ def _count_checks() -> None:
         "scoped to the flow",
     )
     _check(
-        set(cast("list[str]", filters.get("state", [])))
-        == {s.value for s in NON_TERMINAL_STATES},
+        set(cast("list[str]", filters.get("state", []))) == {s.value for s in NON_TERMINAL_STATES},
         "and to the non-terminal states, unchanged from the read it replaced",
     )
 
     print("\nB. terminal tokens are excluded; an unknown flow is zero")
     mixed = _CountingState(
-        [_token(n) for n in range(5)]
-        + [_token(100 + n, state="completed") for n in range(7)],
+        [_token(n) for n in range(5)] + [_token(100 + n, state="completed") for n in range(7)],
     )
     _check(_frg(mixed).get_pending_token_count(_FLOW) == 5, "counts only non-terminal")
     _check(
@@ -281,40 +273,33 @@ def _breaker_checks() -> None:
     False. The breaker silently stopped firing, on the one path that is only ever
     taken because a flow is ALREADY going wrong.
     """
-    from ananta.core.actions.action_queue_poller import ActionQueuePoller
+    from ananta.core.actions.action_records import ActionRecords
 
     print("\nE. the flow-error breaker counts past the cap, and says so when it cannot")
-    events = [
-        {**_token(n), "status": "failed"} for n in range(2902)
-    ] + [{**_token(90000 + n), "status": "completed"} for n in range(20)]
+    events = [{**_token(n), "status": "failed"} for n in range(2902)] + [{**_token(90000 + n), "status": "completed"} for n in range(20)]
     state = _CountingState(events)
-    poller = cast("Any", object.__new__(ActionQueuePoller))
-    poller.state_service = state
+    records = ActionRecords(cast("Any", state))
 
-    got = poller._get_flow_error_count(_FLOW)  # noqa: SLF001
+    got = records.get_flow_error_count(_FLOW)
     _check(got == 2902, f"returns the true failed count past the cap (got {got})")
     _check(
         state.query_state_calls == [],
-        "via count, not a row read — 2,902 rows were being shipped to compute "
-        "one integer that gates flow termination",
+        "via count, not a row read — 2,902 rows were being shipped to compute one integer that gates flow termination",
     )
     _check(got >= 3, "so the breaker's threshold comparison can actually fire")
 
     print("\nF. an unreadable breaker input fails OPEN but never SILENT")
     broken = _CountingState([{**_token(0), "status": "failed"}])
     broken.count_envelope = cast("Any", {"action_status": "error", "data": {}})
-    poller2 = cast("Any", object.__new__(ActionQueuePoller))
-    poller2.state_service = broken
+    broken_records = ActionRecords(cast("Any", broken))
     _check(
-        poller2._get_flow_error_count(_FLOW) == 0,  # noqa: SLF001
-        "returns 0 on an unreadable envelope — a transient blip must not "
-        "terminate a healthy flow, and the poll loop must keep draining",
+        broken_records.get_flow_error_count(_FLOW) == 0,
+        "returns 0 on an unreadable envelope — a transient blip must not terminate a healthy flow, and the poll loop must keep draining",
     )
     _check(
-        poller2._query_scalar(cast("Any", {"action_status": "completed", "data": {"value": 7}}))  # noqa: SLF001
+        broken_records._query_scalar(cast("Any", {"action_status": "completed", "data": {"value": 7}}))  # noqa: SLF001
         is None,
-        "the scalar extractor returns None (not 0) for a wrongly-nested value — "
-        "0 and 'unknown' are the same number here and opposite facts",
+        "the scalar extractor returns None (not 0) for a wrongly-nested value — 0 and 'unknown' are the same number here and opposite facts",
     )
     # Calibration found this branch uncovered: mutating `return None` to
     # `return 0` on the NON-COMPLETED path left the whole file green, because
@@ -326,9 +311,8 @@ def _breaker_checks() -> None:
         ("a missing status", {"data": {"result": {"value": 4}}}),
     ]:
         _check(
-            poller2._query_scalar(cast("Any", envelope)) is None,  # noqa: SLF001
-            f"and returns None (not 0) for {label} — the caller must be able to "
-            f"tell 'no errors' from 'could not count', or the breaker goes quiet",
+            broken_records._query_scalar(cast("Any", envelope)) is None,  # noqa: SLF001
+            f"and returns None (not 0) for {label} — the caller must be able to tell 'no errors' from 'could not count', or the breaker goes quiet",
         )
 
 

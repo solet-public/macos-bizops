@@ -384,7 +384,7 @@ def private_graph(embedder: SyntheticEmbedder) -> Generator[Graph]:
             try:
                 schemas = SchemaManager(fixture.state, fixture.plugin)
                 schemas.initialize_schemas([get_memory_schema(), build_memory_vectors_schema(embedder.dimension), get_knowledge_schema()])
-                fixture.state.set_schema_manager(schemas)
+                fixture.state.fields.set_schema_manager(schemas)
                 registry = PluginManager()
                 registry.plugins[vector_plugin.name] = vector_plugin
                 vectors = VectorService(registry, vector_plugin.name, fixture.state)

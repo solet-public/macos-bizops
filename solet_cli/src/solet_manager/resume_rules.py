@@ -41,9 +41,7 @@ def static_decision_selections(
     for decision_id, value in selections.items():
         definition = bundle.decisions.get(decision_id)
         if definition is None:
-            raise StateConflictError(
-                f"decision {decision_id!r} is not declared by the pinned flow"
-            )
+            raise StateConflictError(f"decision {decision_id!r} is not declared by the pinned flow")
         source = definition.get("option_source")
         if not isinstance(source, dict) or source.get("mode") != "discovered":
             retained[decision_id] = value
@@ -57,17 +55,10 @@ def assert_decision_revision_allowed(
 ) -> None:
     recorded = _decision_map(transaction.answers)
     proposed = _decision_map(proposed_answers)
-    changed = {
-        decision_id
-        for decision_id in set(recorded) | set(proposed)
-        if recorded.get(decision_id) != proposed.get(decision_id)
-    }
+    changed = {decision_id for decision_id in set(recorded) | set(proposed) if recorded.get(decision_id) != proposed.get(decision_id)}
     if not changed:
         return
-    sequences = {
-        stage_id: _sequence(definition)
-        for stage_id, definition in bundle.stages.items()
-    }
+    sequences = {stage_id: _sequence(definition) for stage_id, definition in bundle.stages.items()}
     attempted = _attempted_stage_ids(transaction, sequences)
     blocked = [
         decision_id
@@ -82,12 +73,8 @@ def assert_decision_revision_allowed(
     ]
     if blocked:
         raise StateConflictError(
-            "setup decisions cannot change after their execution frontier began: "
-            f"{sorted(blocked)}",
-            repair=(
-                "Resume with the recorded decisions or create a separately "
-                "reviewed instance."
-            ),
+            f"setup decisions cannot change after their execution frontier began: {sorted(blocked)}",
+            repair="Resume with the recorded decisions, or remove the unfinished installation and start again: `solet abandon <name> --dry-run`.",
         )
 
 
@@ -103,12 +90,7 @@ def _attempted_stage_ids(
     sequences: dict[str, int],
 ) -> set[str]:
     attempts = (*transaction.operation_attempts, *transaction.stage_probe_attempts)
-    return {
-        str(attempt["stage_id"])
-        for attempt in attempts
-        if isinstance(attempt.get("stage_id"), str)
-        and attempt.get("stage_id") in sequences
-    }
+    return {str(attempt["stage_id"]) for attempt in attempts if isinstance(attempt.get("stage_id"), str) and attempt.get("stage_id") in sequences}
 
 
 def _decision_change_is_blocked(
@@ -130,9 +112,7 @@ def _decision_change_is_blocked(
     if not consuming_sequences:
         return False
     frontier = min(consuming_sequences)
-    return any(
-        sequences[stage_id] >= frontier for stage_id in attempted
-    )
+    return any(sequences[stage_id] >= frontier for stage_id in attempted)
 
 
 def _consuming_stage_sequences(
@@ -147,9 +127,7 @@ def _consuming_stage_sequences(
     for operation_id, stage_id in operation_stages.items():
         operation = bundle.operations.get(operation_id)
         if operation is None or stage_id not in sequences:
-            raise StateConflictError(
-                f"retained operation binding {operation_id!r} has no declared stage"
-            )
+            raise StateConflictError(f"retained operation binding {operation_id!r} has no declared stage")
         if _references_decision(operation.get("parameters"), decision_id):
             consuming.append(sequences[stage_id])
     return tuple(consuming)
@@ -173,10 +151,7 @@ def read_only_auto_advance_is_pure(
 
     if plan.operations or plan.unresolved_decisions or plan.unresolved_consents:
         return False
-    return all(
-        recorded_answers.get(key) == plan.answers.get(key)
-        for key in ("decisions", "consents")
-    )
+    return all(recorded_answers.get(key) == plan.answers.get(key) for key in ("decisions", "consents"))
 
 
 def render_recorded_decisions(answers: dict[str, JsonValue]) -> list[JsonValue]:
@@ -185,11 +160,7 @@ def render_recorded_decisions(answers: dict[str, JsonValue]) -> list[JsonValue]:
     if not isinstance(decisions, dict):
         return []
     evidence_items = evidence if isinstance(evidence, list) else []
-    sources = {
-        str(item["id"]): str(item["source"])
-        for item in evidence_items
-        if isinstance(item, dict) and "id" in item and "source" in item
-    }
+    sources = {str(item["id"]): str(item["source"]) for item in evidence_items if isinstance(item, dict) and "id" in item and "source" in item}
     return [
         {
             "id": decision_id,

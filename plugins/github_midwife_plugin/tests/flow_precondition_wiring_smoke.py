@@ -371,37 +371,13 @@ def _check_session_root_block_kinds(target: Path, runtime: FakeRuntime) -> None:
     )
 
 
-def _check_empty_history_exit_predicate(runtime: FakeRuntime) -> None:
-    """``backfill_count == 0`` is only excused by a root measured absent.
+def _check_enabled_source_exit_predicate(runtime: FakeRuntime) -> None:
+    """The stage is done when each consented source is switched on; it does not wait for imported sessions."""
 
-    Otherwise the entry-probe fix would unblock ``session_sources`` and the stage
-    would re-block at its own exit four steps later.
-    """
-
-    row: dict[str, Any] = {
-        "source": "codex_local",
-        "selected": True,
-        "consented": True,
-        "registered": True,
-        "backfill_count": 0,
-        "retrieval_ok": False,
-    }
-    _check(
-        _selected_source_row_valid(row, frozenset({"codex_local"})),
-        "red: block a genuinely-empty-history target that has nothing to ingest",
-    )
-    _check(
-        not _selected_source_row_valid(row, frozenset()),
-        "red: excuse an empty backfill when the root exists and should have yielded content",
-    )
-    _check(
-        not _selected_source_row_valid({**row, "registered": False}, frozenset({"codex_local"})),
-        "red: accept an unregistered source just because its root is absent",
-    )
-    _check(
-        _selected_source_row_valid({**row, "backfill_count": 2, "retrieval_ok": True}, frozenset()),
-        "a measured backfill with retrieval proof stays valid",
-    )
+    row: dict[str, Any] = {"source": "codex_local", "selected": True, "consented": True, "registered": True}
+    _check(_selected_source_row_valid(row), "red: hold setup until past sessions are imported")
+    _check(not _selected_source_row_valid({**row, "registered": False}), "red: accept a consented source that is not switched on")
+    _check(_selected_source_row_valid({**row, "consented": False, "registered": False}), "a declined source is no failure")
     _check(
         _sources_with_absent_roots(runtime) == frozenset(),
         "roots created by the unreadable fixture are not reported absent",
@@ -417,9 +393,8 @@ def _check_empty_history_exit_predicate(runtime: FakeRuntime) -> None:
 def _check_qualified_source_kind_drift() -> None:
     """The midwife's option-to-source_kind map must match the ledger's own.
 
-    The exit predicate excuses an empty backfill per decision option, but the
-    ``backfill_count`` it is excusing is keyed by ledger ``source_kind`` — if the
-    two maps drift, the excuse lands on the wrong row and reads as green.
+    The evidence names absent roots per decision option, and the ledger keys its
+    rows by ``source_kind``: if the two maps drift, it names the wrong source.
     """
 
     from ananta.services.session_ledger_service.selected_sources import _SOURCE_SPECS
@@ -447,7 +422,7 @@ def main() -> int:
         _check_salesforce_inner_predicate(target, runtime)
         _check_session_roots_absent_is_not_a_denial(target, runtime)
         _check_session_root_block_kinds(target, runtime)
-        _check_empty_history_exit_predicate(runtime)
+        _check_enabled_source_exit_predicate(runtime)
     print(f"flow_precondition_wiring_smoke OK: {_checks} checks passed")
     return 0
 

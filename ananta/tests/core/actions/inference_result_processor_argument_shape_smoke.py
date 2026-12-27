@@ -31,10 +31,15 @@ from typing import cast
 REPO_ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 
-from ananta.core.actions.action_factory import ActionFactory, validate_process_arguments  # noqa: E402
+from ananta.core.actions.action_completion import ActionCompletion  # noqa: E402
+from ananta.core.actions.action_execution import ActionExecution  # noqa: E402
+from ananta.core.actions.action_factory import ActionFactory  # noqa: E402
 from ananta.core.actions.action_queue_poller import ActionQueuePoller  # noqa: E402
+from ananta.core.actions.flow_error_routing import FlowErrorRouting  # noqa: E402
+from ananta.core.actions.process_arguments import validate_process_arguments  # noqa: E402
+from ananta.core.actions.result_templates import ResultTemplates  # noqa: E402
+from ananta.core.plugins.plugin_manager import PluginManager  # noqa: E402
 from ananta.core.process_registry.builder import build_process_registry  # noqa: E402
-from ananta.core.services.bootstrap_manager import BootstrapManager  # noqa: E402
 from ananta.error_handling import FrameworkError  # noqa: E402
 from ananta.services.inference_service.interfaces.public import InferenceServiceAPI  # noqa: E402
 
@@ -49,11 +54,7 @@ _failures: list[str] = []
 def _build_runtime_registry() -> dict[str, object]:
     """Build the startup registry, including its authoritative JSON overlays."""
     os.environ.setdefault("APP_HOME", str(REPO_ROOT / "profile"))
-    bootstrap = BootstrapManager()
-    plugin_manager = bootstrap.create_plugin_manager(
-        bootstrap.create_bootstrap_services(),
-    )
-    return build_process_registry(plugin_manager)
+    return build_process_registry(PluginManager())
 
 
 def _check(condition: bool, message: str) -> None:
@@ -121,7 +122,7 @@ def test_startup_action_validation_accepts_runtime_error_template() -> None:
     factory = ActionFactory(process_registry=registry)
     startup_action: dict[str, object] = {"process_key": _STARTUP_PROCESS_KEY}
     try:
-        factory._validate_action_legacy(startup_action)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+        factory.builder.validate_action_legacy(startup_action)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
     except Exception as exc:  # pragma: no cover - failure is reported below
         _check(False, f"startup action validation builds its runtime error processor ({exc})")
         return
@@ -142,13 +143,16 @@ def test_startup_action_validation_accepts_runtime_error_template() -> None:
 
 def _result_template_with_context() -> dict[str, object]:
     poller = ActionQueuePoller.__new__(ActionQueuePoller)
+    poller.execution = object.__new__(ActionExecution)
+    poller.execution.completion = object.__new__(ActionCompletion)
+    poller.execution.completion.result_templates = object.__new__(ResultTemplates)
     template = _template("process_results", _RESULTS_KEY)
-    poller._inject_context_field_into_template(  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+    poller.execution.completion.result_templates._inject_context_field_into_template(  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
         template,
         "session_id",
         "ses-result",
     )
-    poller._inject_context_field_into_template(  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+    poller.execution.completion.result_templates._inject_context_field_into_template(  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
         template,
         "flow_id",
         "flow-result",
@@ -188,8 +192,10 @@ def test_result_processor_context_is_metadata_not_arguments() -> None:
 def test_error_processor_model_override_stays_inside_params() -> None:
     """The failure-recovery path uses the same declared argument shape."""
     poller = ActionQueuePoller.__new__(ActionQueuePoller)
-    poller.inference_model_name = "model-for-regression-smoke"
-    template = poller._prepare_error_template(  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+    poller.execution = object.__new__(ActionExecution)
+    poller.execution.flow_errors = object.__new__(FlowErrorRouting)
+    poller.execution.flow_errors.inference_model_name = "model-for-regression-smoke"
+    template = poller.execution.flow_errors._prepare_error_template(  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
         _template("process_error", _ERROR_KEY),
         "ses-error",
         "flow-error",

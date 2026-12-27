@@ -8,11 +8,25 @@ import os
 import re
 import shutil
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from .accepted_turn_record import AcceptedTurnRecordMixin
+from .runtime_capabilities import (
+    GENERATION_WITNESS_CAPABILITY,
+    PICKUP_MODEL_CAPABILITY,
+    PICKUP_SCHEDULED,
+    WITNESS_CHANNEL_ACKNOWLEDGED,
+)
 from .solet_cli import managed_worker_path
+from .tmux_launch_fault import fault_text
+
+if TYPE_CHECKING:
+    from ananta.interfaces.state_management_interface import StateManagementInterface
+
+    from .session_hosts import AcceptedUserTurn
 
 _CODEX_AGENT_ID = "codex"
 CODEX_AUTO_COMPACT_TOKEN_LIMIT = 150_000
@@ -173,9 +187,9 @@ def _managed_codex_path(solet_bin: str, codex_bin: str) -> str:
     try:
         same_node = os.path.samefile(approved_node, hook_node)
     except OSError as exc:
-        raise HostCannotSpawnError(f"node_identity_unverified: cannot compare {approved_node!r} and {hook_node!r}: {exc}") from exc
+        raise HostCannotSpawnError(f"node_identity_unverified: cannot compare the approved Node with the one on the managed worker PATH: {fault_text(exc)}") from exc
     if not same_node:
-        raise HostCannotSpawnError(f"node_shadowed_by_earlier_sibling: managed worker PATH resolves {hook_node!r}; approved Node is {approved_node!r}.")
+        raise HostCannotSpawnError("node_shadowed_by_earlier_sibling: the managed worker PATH resolves another Node than the approved one.")
     return path
 
 
@@ -280,3 +294,60 @@ def _refuse_claude_provider_overlay(spec: Mapping[str, object]) -> None:
 
 def _command_succeeded(result: object) -> bool:
     return int(getattr(result, "returncode", 1)) == 0
+
+
+def codex_sessions_root() -> Path:
+    """The service user's read-only Codex rollout tree."""
+    home = Path.home()
+    if not home.is_absolute():
+        raise RuntimeError("The service user's home directory is unavailable")
+    return home / ".codex" / "sessions"
+
+
+def codex_transcript(workspace: str, launched_at: datetime) -> Path | None:
+    from .codex_window_ingest import find_rollout  # noqa: PLC0415 -- it imports the host registry
+
+    result = find_rollout(codex_sessions_root(), workspace, launched_at, launched_at.astimezone().date())
+    if result == "rollout_ambiguous":
+        raise RuntimeError("ambiguous Codex rollouts")
+    return result if isinstance(result, Path) else None
+
+
+def _turn(row: dict[str, Any], sequence: int, instance: str) -> AcceptedUserTurn | None:
+    from .session_hosts import AcceptedUserTurn  # noqa: PLC0415 -- session_hosts builds these drivers
+
+    payload = row.get("payload", {})
+    if not (row.get("type") == "response_item" and payload.get("type") == "message" and payload.get("role") == "user"):
+        return None
+    content = payload.get("content")
+    if isinstance(content, list) and len(content) == 1 and isinstance(content[0], dict) and content[0].get("type") == "input_text" and isinstance(content[0].get("text"), str):
+        return AcceptedUserTurn(payload["id"], sequence, content[0]["text"].encode("utf-8"), instance)
+    return None
+
+
+def codex_turns(rows: Iterable[dict[str, Any]], instance: str) -> Iterator[AcceptedUserTurn]:
+    """The user turns after a turn context: earlier rows are Codex's own preamble."""
+    context = False
+    for sequence, row in enumerate(rows, start=1):
+        if row.get("type") == "turn_context":
+            context = True
+        turn = _turn(row, sequence, instance) if context else None
+        if turn is not None:
+            yield turn
+
+
+def codex_runtime_capabilities() -> dict[str, object]:
+    """What the Codex runtime declares to shared code, whatever host runs it."""
+    return {PICKUP_MODEL_CAPABILITY: PICKUP_SCHEDULED, GENERATION_WITNESS_CAPABILITY: WITNESS_CHANNEL_ACKNOWLEDGED}
+
+
+class CodexRuntimeMixin(AcceptedTurnRecordMixin):
+    """The behaviour both Codex drivers share."""
+
+    transcript_locator = staticmethod(codex_transcript)
+    turn_reader = staticmethod(codex_turns)
+
+    def record_ended_window(self, state: StateManagementInterface, row: Mapping[str, object], now: datetime) -> str | None:
+        from .codex_window_ingest import record_ended_codex_window  # noqa: PLC0415 -- it imports the host registry
+
+        return record_ended_codex_window(state, row, codex_sessions_root(), now)

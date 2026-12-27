@@ -20,8 +20,13 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 sys.path.insert(0, str(REPO_ROOT / "plugins" / "agent_messaging_plugin" / "src"))
 
+from agent_messaging_plugin import solet_cli  # noqa: E402
 from agent_messaging_plugin.session_hosts import HostCannotSpawnError  # noqa: E402
-from agent_messaging_plugin.solet_cli import managed_worker_path, resolve_solet_bin  # noqa: E402
+from agent_messaging_plugin.solet_cli import (  # noqa: E402
+    managed_worker_path,
+    postgres_bin_directories,  # noqa: E402
+    resolve_solet_bin,
+)
 from agent_messaging_plugin.tmux_adapter import TmuxHostDriver  # noqa: E402
 
 _AMBIENT_PATHS = (
@@ -33,9 +38,7 @@ _TOOL_DIRS = (
     "/opt/homebrew/bin",
     "/usr/local/bin",
     "/usr/sbin",
-    "/opt/homebrew/opt/postgresql@17/bin",
-    "/usr/local/opt/postgresql@17/bin",
-    "/usr/lib/postgresql/17/bin",
+    *postgres_bin_directories(),
 )
 _SOLET = "lanepathsmoke"
 _LABEL = "lane-path-smoke"
@@ -170,7 +173,7 @@ def test_path_separator_in_directory() -> None:
         try:
             managed_worker_path(stable_bridge, runtime)
         except ValueError as exc:
-            assert runtime in str(exc) and "directory contains PATH separator" in str(exc)
+            assert runtime not in str(exc) and "directory contains PATH separator" in str(exc)
         else:
             raise AssertionError("path_separator_in_directory: helper accepted a PATH separator")
 
@@ -193,7 +196,7 @@ def test_path_separator_in_directory() -> None:
         try:
             driver.spawn({"agent_instance_id": _INSTANCE_ID})
         except HostCannotSpawnError as exc:
-            assert runtime in str(exc) and "directory contains PATH separator" in str(exc) and not calls, (exc, calls)
+            assert runtime not in str(exc) and "directory contains PATH separator" in str(exc) and not calls, (exc, calls)
         else:
             raise AssertionError("path_separator_in_directory: spawn accepted a PATH separator")
 
@@ -217,7 +220,18 @@ def test_path_precedence_and_deduplication() -> None:
         assert len(entries) == len(set(entries)) and all(entries)
 
 
+def test_serving_port_is_the_solets_recorded_one() -> None:
+    with tempfile.TemporaryDirectory() as folder:
+        record = Path(folder) / ".ananta" / "runtime" / "orchid.postgres_server.json"
+        record.parent.mkdir(parents=True)
+        with patch.object(Path, "home", return_value=Path(folder)), patch.dict(os.environ, {"SOLET_NAME": "orchid"}):
+            assert solet_cli._solet_postgres_port() == "5432"
+            record.write_text('{"port": 5433}')
+            assert solet_cli._solet_postgres_port() == "5433"
+
+
 def main() -> int:
+    test_serving_port_is_the_solets_recorded_one()
     test_bounded_path_at_real_pane_exec()
     test_path_separator_in_directory()
     test_path_precedence_and_deduplication()

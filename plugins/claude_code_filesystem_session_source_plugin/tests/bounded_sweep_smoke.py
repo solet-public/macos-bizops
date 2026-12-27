@@ -16,7 +16,6 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "ananta" / "src"))
 sys.path.insert(0, str(ROOT / "plugins" / "claude_code_filesystem_session_source_plugin" / "src"))
-sys.path.insert(0, str(ROOT / "plugins" / "session_bridge_plugin" / "src"))
 
 from claude_code_filesystem_session_source_plugin.plugin import ClaudeCodeFilesystemSessionSourcePlugin  # noqa: E402
 
@@ -187,36 +186,6 @@ class OffLoopEntryTests(unittest.TestCase):
         self.assertNotEqual(called[0], owner, "POLL_OFF_LOOP: importer ran on its caller loop thread")
         self.assertEqual(names, ["ledger-poll"])
 
-    def test_direct_spool_drain_runs_off_caller(self) -> None:
-        from session_bridge_plugin.plugin import SessionBridgePlugin
-
-        owner = threading.get_ident()
-        called: list[int] = []
-        names: list[str] = []
-
-        def drain(_memory: object) -> int:
-            called.append(threading.get_ident())
-            names.append(threading.current_thread().name)
-            with self.assertRaises(RuntimeError):
-                asyncio.get_running_loop()
-            return 7
-
-        with patch.dict(os.environ, {"SOLET_NAME": "fixture"}):
-            plugin = cast(Any, SessionBridgePlugin())
-        plugin._memory_service = object()
-        plugin._drainer = SimpleNamespace(drain_once=drain)
-
-        async def call() -> None:
-            try:
-                self.assertEqual(plugin.drain_once(), 7)
-            finally:
-                await plugin.stop_services()
-
-        asyncio.run(call())
-        self.assertEqual(len(called), 1)
-        self.assertNotEqual(called[0], owner, "SPOOL_OFF_LOOP: drainer ran on its caller loop thread")
-        self.assertEqual(names, ["session-bridge-drain_0"])
-
     def test_busy_poll_slot_queues_then_preserves_failure_and_reentry(self) -> None:
         from ananta.services.session_ledger_service.service import _LedgerPollExecutor
 
@@ -259,91 +228,6 @@ class OffLoopEntryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "source failure"):
             executor.call(fail)
         self.assertEqual(executor.call(lambda: 9), 9, "failure must release the slot")
-
-    def test_spool_worker_stops_reopens_and_honors_inactive_color(self) -> None:
-        from session_bridge_plugin.plugin import SessionBridgePlugin
-
-        with patch.dict(os.environ, {"SOLET_NAME": "fixture"}):
-            plugin = cast(Any, SessionBridgePlugin())
-        called: list[int] = []
-
-        def drain(_memory: object) -> int:
-            called.append(threading.get_ident())
-            return 3
-
-        plugin._memory_service = object()
-        plugin._drainer = SimpleNamespace(drain_once=drain)
-
-        async def lifecycle() -> None:
-            try:
-                self.assertEqual(plugin.drain_once(), 3)
-                first = plugin._drain_executor
-                await plugin.stop_services()
-                self.assertIsNone(plugin._drain_executor)
-                self.assertEqual(plugin.drain_once(), 3)
-                self.assertIsNot(plugin._drain_executor, first)
-                plugin.set_active(False)
-                self.assertEqual(plugin.drain_once(), 0)
-                self.assertEqual(len(called), 2)
-                plugin.set_active(True)
-                self.assertEqual(plugin.drain_once(), 3)
-                await plugin.start_services()
-                await plugin.stop_services()
-                self.assertFalse(plugin._services_started)
-                self.assertIsNone(plugin._drain_executor)
-            finally:
-                await plugin.stop_services()
-
-        asyncio.run(lifecycle())
-        self.assertTrue(all(worker != threading.get_ident() for worker in called))
-
-
-class SpoolEnumerationTests(unittest.TestCase):
-    def test_disappearing_spool_is_an_availability_advisory(self) -> None:
-        from session_bridge_plugin import janitor
-
-        with tempfile.TemporaryDirectory() as tmp:
-            with patch.object(janitor.os, "scandir", side_effect=FileNotFoundError("spool disappeared")):
-                with self.assertLogs("session_bridge_plugin.janitor", level="WARNING"):
-                    self.assertEqual(janitor.list_spool_files(Path(tmp)), [])
-
-    def test_large_spool_yields_without_truncating(self) -> None:
-        from session_bridge_plugin import janitor
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            for index in range(513):
-                (root / f"{index:08d}.jsonl").write_text("{}\n")
-            pauses: list[float] = []
-            with patch.object(janitor, "monotonic", return_value=0.0, create=True), patch.object(janitor, "sleep", side_effect=pauses.append, create=True):
-                files = janitor.list_spool_files(root)
-            self.assertEqual(len(files), 513)
-            self.assertGreaterEqual(len(pauses), 4, "SPOOL_ENTRY_BOUND: yield within a large directory")
-
-    def test_spool_configuration_and_retention_still_preserve_watermark(self) -> None:
-        from session_bridge_plugin import janitor
-
-        name = "SOLET_SESSION_SPOOL_ENTRY_LIMIT"
-        with patch.dict(os.environ, {name: "64"}):
-            self.assertEqual(janitor.spool_setting(name, 128, integral=True), 64)
-            os.environ[name] = "32"
-            self.assertEqual(janitor.spool_setting(name, 128, integral=True), 32)
-            os.environ[name] = "nan"
-            with self.assertRaisesRegex(ValueError, name):
-                janitor.spool_setting(name, 128, integral=True)
-            del os.environ[name]
-            self.assertEqual(janitor.spool_setting(name, 128, integral=True), 128)
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            for index in range(129):
-                (root / f"{index:08d}.jsonl").write_text("{}\n")
-            pauses: list[float] = []
-            with patch.object(janitor, "monotonic", return_value=0.0), patch.object(janitor, "sleep", side_effect=pauses.append):
-                files = janitor.list_spool_files(root)
-                deleted = janitor._delete_below(files, files[-1].name)
-            self.assertEqual(len(deleted), 128)
-            self.assertEqual(list(root.iterdir()), [files[-1]], "watermark anchor must survive paced deletion")
-            self.assertGreaterEqual(len(pauses), 2, "both enumeration and deletion must yield")
 
 
 if __name__ == "__main__":

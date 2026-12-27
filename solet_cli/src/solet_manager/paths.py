@@ -157,6 +157,13 @@ def descriptor_copy_dir(paths: ManagerPaths, digest: str) -> Path:
     return _contained(paths.state_dir / "contracts" / "descriptors" / _digest_component(digest), paths.state_dir)
 
 
+def rebound_row_path(paths: ManagerPaths, instance_id: str, operation_id: str) -> Path:
+    """Where ``rebind`` keeps the inventory row that the enrollment ``operation_id`` replaced."""
+    if not _safe_component(instance_id) or not _safe_component(operation_id):
+        raise ConfigError("rebound row identity is not a safe path component")
+    return _contained(paths.state_dir / "rebound-rows" / instance_id / f"{operation_id}.json", paths.state_dir)
+
+
 def _root_from_env(env: Mapping[str, str], key: str, default: Path, home: Path) -> Path:
     raw = env.get(key, "").strip()
     return _absolute_env_path(raw, key, home) if raw else default.resolve(strict=False)

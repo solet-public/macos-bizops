@@ -91,7 +91,7 @@ SEED_OPERATION_REFS: tuple[str, ...] = (
 EXISTING_ALLOWED_PUBLIC_INPUTS: dict[str, frozenset[str]] = {
     "existing::migration.solet_rename": frozenset(),
     "existing::migration.export_root_containment": frozenset(),
-    "existing::migration.plugin_transition": frozenset(),
+    "existing::migration.plugin_transition": frozenset({"release_removed_plugins"}),
     "existing::hydration.reconcile": frozenset({"artifact_ids", "planned_destinations"}),
     "existing::autostart.reconcile": frozenset({"artifact_ids", "planned_destinations"}),
     "existing::runtime.plugin_cache_refresh": frozenset({"receipt_only", "receipt_write_approved", "selected_selector", "selected_root", "hook_proof"}),
@@ -114,6 +114,8 @@ _CONTROLLER_RETIREMENT_ARTIFACTS = frozenset(
         "retired_controller_shell_environment",
     }
 )
+#: Session launchers an update renders again while their owner has not edited them.
+_REFRESHED_LAUNCHERS = frozenset({"retired_controller_claude_launcher", "retired_controller_codex_launcher"})
 # Only complete assignment lines emitted by the old launchers, or a plain
 # environment export. Comments, unset commands, and other shell commands stay.
 _CONTROLLER_ASSIGNMENT = re.compile(
@@ -329,7 +331,7 @@ def _artifact_state(artifact: ArtifactDeclaration, destination: str, context: _C
     existing, digest = _read_managed(path)
     mode = file_mode(path, 0o644)
     if artifact.artifact_id in _CONTROLLER_RETIREMENT_ARTIFACTS:
-        return _controller_retirement_state(artifact, destination, existing, digest, mode)
+        return _controller_retirement_state(artifact, destination, existing, digest, mode, context)
     if artifact.kind == "managed_block":
         comparison = None if existing is None else _normalize_newlines(existing)
         return _managed_block_state(artifact, destination, comparison, digest, mode, context)
@@ -342,6 +344,7 @@ def _controller_retirement_state(
     existing: str | None,
     digest: str | None,
     mode: int,
+    context: _Context,
 ) -> ArtifactState:
     """Retire the assignment and clear inherited values in one planned file.
 
@@ -350,10 +353,37 @@ def _controller_retirement_state(
     Manager hydration stage backs up the exact original before this action.
     """
     outcome = _Outcome(artifact, destination, existing, digest, mode)
+    if existing is not None and artifact.artifact_id in _REFRESHED_LAUNCHERS:
+        refreshed = _launcher_refresh(outcome, existing, context)
+        if refreshed is not None:
+            return refreshed
     cleaned = None if existing is None else _retire_controller_assignments(existing)
     if cleaned == existing:
         return outcome.state("verified", "none", None, None, None)
     return outcome.state("legacy_matched", "render_whole", None, None, cleaned)
+
+
+def _launcher_refresh(outcome: _Outcome, existing: str, context: _Context) -> ArtifactState | None:
+    """The candidate launcher for a file that is still an unedited earlier render, else ``None``."""
+    artifact = outcome.artifact
+    current = _without_controller_lines(_normalize_newlines(existing))
+    stamped = stamped_digest(current, cast(str, artifact.stamp), artifact.template_ref)
+    if stamped == artifact.template_digest:
+        return None
+    for digest in (stamped,) if stamped is not None else artifact.previous_template_digests:
+        previous = _template_bytes_by_digest(artifact, digest, context)
+        if previous is None:
+            continue
+        cleaned = _without_controller_lines(previous.decode("utf-8")).encode("utf-8")
+        if current == _whole_render(artifact, cleaned, digest, context, stamped=stamped is not None):
+            candidate = _whole_render(artifact, _template_bytes(context.request.target, artifact.template_ref), artifact.template_digest, context, stamped=True)
+            return outcome.state("stamped_previous" if stamped is not None else "legacy_matched", "render_whole", stamped, None, candidate)
+    return None
+
+
+def _without_controller_lines(text: str) -> str:
+    """Comparison view: neither the retired assignment nor the ``unset`` line an earlier update put in its place."""
+    return re.sub(r"(?m)^[ \t]*unset GIT_CONTROLLER_NAME\n", "", _CONTROLLER_ASSIGNMENT.sub("", text))
 
 
 def _retire_controller_assignments(text: str) -> str:

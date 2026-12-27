@@ -45,6 +45,13 @@ Then begin the separate, reviewed creation transaction:
 solet create bizops
 ```
 
+The name in this example is illustrative; choose a name for your own solet.
+A name is 2 to 32 characters long, begins with a lowercase letter and contains
+lowercase letters, digits, `-` and `_`. `solet list-seeds` shows the kinds of
+solet this manager can create;
+`solet create <name> --seed <kind>` selects one. Without `--seed`, it uses the
+default kind.
+
 These commands are deliberately separate. Homebrew installs only the manager
 (and `python@3.13` when it is missing);
 `solet create` previews its own machine and instance changes and asks before it
@@ -75,20 +82,26 @@ Three things to know before the first `solet create`:
   pass that exits with code 3 and `"status": "awaiting_user"` has not failed;
   it has finished a stage or needs an input. Read its `message` and `repair`,
   then preview again. Drive it with `--json`.
-- **The models stage is automated for both implementation choices.** The
-  recommended, Apple-native options (Core AI Nomic embeddings, Apple
-  Foundation Models inference — macOS 27 on Apple-silicon hardware, with
-  Apple Intelligence available) download and verify a SHA-256-pinned model
-  archive with a single operator approval. On macos-bizops, a Mac running
-  macOS 26 (Tahoe) is offered llama.cpp in place of both Apple choices:
-  setup installs Homebrew llama.cpp and runs two loopback services, one for
-  summaries (Qwen3 8B) and one for embeddings (the same Nomic v1.5 model LM
-  Studio serves). Each model is pinned by SHA-256 and downloads in the
-  background; a model still downloading is a warning, not a stop. Core AI has
-  never run on macOS 26, so embeddings use llama.cpp there in this release.
-  LM Studio remains an available
-  alternative; if selected instead, the manager installs it, pulls the
-  required models, and loads them automatically. Stage-by-stage detail and
+- **The models stage is automated.** On macos-bizops a new solet takes the
+  route of its Mac:
+  - macOS 27 with Apple Intelligence: Apple Foundation Models for summaries,
+    Core AI Nomic for embeddings.
+  - macOS 27 without Apple Intelligence (for instance a Mac managed by a
+    company): llama.cpp for summaries, Core AI for embeddings. The choices are
+    `--decision inference_implementation=llama_cpp` and
+    `--decision embeddings_implementation=coreai`.
+  - macOS 26 (Tahoe): llama.cpp for both.
+
+  Setup does not install LM Studio. If it is already on the Mac you may choose
+  it instead; it is never recommended.
+
+  The Apple choices download and verify a SHA-256-pinned model archive with a
+  single operator approval. For llama.cpp, setup installs Homebrew llama.cpp
+  and runs one loopback service for each role it serves: Qwen3 8B for
+  summaries, Nomic v1.5 for embeddings. Each model is pinned by SHA-256 and
+  downloads in the background; a model still downloading is a warning, not a
+  stop.
+  Stage-by-stage detail and
   recovery for both paths are in the Homebrew install troubleshooting
   runbook that ships in this tree:
   `plugins/github_midwife_plugin/knowledge_base/09_homebrew_install_troubleshooting_runbook.md`
@@ -126,7 +139,6 @@ The genesis ladder installs-or-verifies each of these with the driving agent:
 - macOS with Homebrew
 - Python 3.13 and `git`
 - PostgreSQL with the `pgvector` extension
-- A local embeddings server (LM Studio / LM Server) serving a `nomic` model
 
 ## 🌱 Genesis — birth a solet from this seed
 
@@ -145,7 +157,7 @@ selection is available only when the source tree has no declared provenance
 bundle.
 
 1. **Agree a name** for the new solet with the user. It must be lowercase
-   and match `[a-z][a-z0-9_-]{1,62}` — called `<name>` in the prose below and
+   and match `[a-z][a-z0-9_-]{1,31}` (2 to 32 characters) — called `<name>` in the prose below and
    `{{SOLET_NAME}}` in the shell snippets. Same value, two spellings.
 2. **Export the name** so the bootstrap chain can consume it:
 
@@ -233,6 +245,13 @@ re-run — is the seed-update runbook in your solet's own knowledge base:
 ```bash
 <name> call service_interface::knowledge_service::search '{"query": "seed update runbook", "top_k": 3}'
 ```
+
+## Moving to a newer PostgreSQL major
+
+Starting a newer PostgreSQL server alone can show your solet an empty server;
+your data remains safe in the old PostgreSQL 17 folder. Before switching, read
+`plugins/github_midwife_plugin/knowledge_base/10_moving_to_a_newer_postgresql_runbook.md`
+for the data move and verification.
 
 ## Optional: register the MCP bridge (not needed for anything above)
 

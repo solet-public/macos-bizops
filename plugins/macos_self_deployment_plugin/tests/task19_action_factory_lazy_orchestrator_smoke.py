@@ -12,17 +12,17 @@ on every real swap and returned a synthetic audit token instead of
 submitting the durable action. Green never got the SIGTERM-blue signal.
 
 Option B fix (this commit): lazy orchestrator construction in
-``_require_orchestrator``. Mirrors the cloud sibling's ``_build_deployer``
-pattern; matches ``action_processor.py:_setup_plugin_context``'s
-architectural intent ("ActionProcessor is the actual execution environment
-and must provide all dependencies"). The orchestrator is built on first
+``swaps.require_orchestrator``. Mirrors the cloud sibling's ``_build_deployer``
+pattern; matches what ``plugin_calls.py:setup_plugin_context`` does (the
+platform hands a plugin the current action factory before it runs one of the
+plugin's methods). The orchestrator is built on first
 verb-invocation, after ``set_action_factory`` has fired, so it always sees
 the live factory.
 
 This smoke regresses the specific bug:
 
 * **Scenario 1** — orchestrator NOT pre-built. ``set_action_factory`` is
-  called after readiness. ``_require_orchestrator`` returns a built
+  called after readiness. ``swaps.require_orchestrator`` returns a built
   orchestrator whose executor's ``_action_factory`` is the injected one
   (not the ``None`` it would have been under the buggy path). The
   enqueue spine — including the captured factory — lives on the
@@ -35,10 +35,10 @@ This smoke regresses the specific bug:
   token). Asserts the bug's symptom is gone.
 
 * **Scenario 3** — smoke-injected orchestrator override wins. Direct
-  assignment to ``plugin._orchestrator`` keeps the existing
+  assignment to ``plugin.swaps.orchestrator`` keeps the existing
   ``swap_round_trip_smoke.py`` harness pattern working.
 
-* **Scenario 4** — pre-injection guard. Calling ``_require_orchestrator``
+* **Scenario 4** — pre-injection guard. Calling ``swaps.require_orchestrator``
   BEFORE ``set_action_factory`` fires raises ``RuntimeError`` with a
   clear message — fail-fast under operator misconfiguration.
 
@@ -59,8 +59,8 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[3]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-# Hermeticity: scenarios 1 & 2 reach `_get_release_manager` →
-# `_resolve_project_root_for_autostart`, which reads APP_HOME to locate the
+# Hermeticity: scenarios 1 & 2 reach `releases.get_release_manager` →
+# `runtime_paths.resolve_project_root`, which reads APP_HOME to locate the
 # live working-tree root. Outside the running platform APP_HOME is unset →
 # KeyError. Point it at the repo's shared profile (its parent is the repo
 # root, matching production's `<repo>/profile` shape) so the real
@@ -99,7 +99,6 @@ class _MockActionFactory:
         return f"ae-task19-{self._counter}"
 
 
-
 def _smoke_green_probe(*, candidate: CandidatePaths, app_home: Path) -> ProbeOutcome:
     """GTE-06 seam: a GREEN probe so this smoke's pre-existing flow is unchanged."""
     del app_home
@@ -117,10 +116,10 @@ def _build_plugin_post_readiness() -> MacosSelfDeploymentPlugin:
     `set_action_factory` (`init_actions` step) fires.
     """
     plugin = MacosSelfDeploymentPlugin()
-    plugin._solet_name = "example"
-    plugin._self_color = "blue"
-    plugin._self_instance_id = "example-blue-task19"
-    plugin._router_client = MagicMock()
+    plugin.self_runtime.solet_name = "example"
+    plugin.self_runtime.color = "blue"
+    plugin.self_runtime.instance_id = "example-blue-task19"
+    plugin.self_runtime.router_client = MagicMock()
     # Orchestrator ref needed so _create_swap_session can mint a session
     # via state_service (post P0-A blue-green ironclad fix).
     plugin.orchestrator_ref = SimpleNamespace(  # type: ignore[assignment]
@@ -140,18 +139,17 @@ def _expect(condition: bool, message: str) -> None:
 
 def _scenario_lazy_orchestrator_picks_up_late_action_factory() -> None:
     print(
-        "Scenario 1: lazy orchestrator captures action_factory injected "
-        "AFTER readiness",
+        "Scenario 1: lazy orchestrator captures action_factory injected AFTER readiness",
     )
     plugin = _build_plugin_post_readiness()
     _expect(
-        plugin._orchestrator is None,
+        plugin.swaps.orchestrator is None,
         "orchestrator is None at post-readiness pre-injection (matches production)",
     )
     factory = _MockActionFactory()
     plugin.set_action_factory(factory)  # type: ignore[arg-type]
 
-    orchestrator = plugin._require_orchestrator()
+    orchestrator = plugin.swaps.require_orchestrator()
     _expect(
         orchestrator._executor._action_factory is factory,
         "orchestrator's executor captured the FACTORY (not None — the historical bug)",
@@ -160,13 +158,12 @@ def _scenario_lazy_orchestrator_picks_up_late_action_factory() -> None:
 
 def _scenario_enqueue_returns_real_action_id() -> None:
     print(
-        "Scenario 2: _enqueue_complete_swap submits a real action and "
-        "returns the real id",
+        "Scenario 2: _enqueue_complete_swap submits a real action and returns the real id",
     )
     plugin = _build_plugin_post_readiness()
     factory = _MockActionFactory()
     plugin.set_action_factory(factory)  # type: ignore[arg-type]
-    orchestrator = plugin._require_orchestrator()
+    orchestrator = plugin.swaps.require_orchestrator()
 
     action_id = orchestrator._executor._enqueue_complete_swap(
         prior_pid=12345,
@@ -192,7 +189,8 @@ def _scenario_enqueue_returns_real_action_id() -> None:
         f"submission name=complete_swap (got {submission.get('name')!r})",
     )
     _expect(
-        submission.get("arguments", {}) == {  # type: ignore[union-attr]
+        submission.get("arguments", {})
+        == {  # type: ignore[union-attr]
             "prior_pid": 12345,
             "prior_instance_id": "example-blue-prior",
             "prior_color": "blue",
@@ -207,18 +205,18 @@ def _scenario_smoke_injected_orchestrator_wins() -> None:
     factory = _MockActionFactory()
     plugin.set_action_factory(factory)  # type: ignore[arg-type]
     injected = SwapOrchestrator(
-        router_client=plugin._router_client,  # type: ignore[arg-type]
+        router_client=plugin.self_runtime.router_client,  # type: ignore[arg-type]
         action_factory=factory,  # type: ignore[arg-type]
         session_factory=lambda: "sess-smoke-task19",
         solet_name="smoke",
         release_manager=MagicMock(),  # type: ignore[arg-type]
-        schema_preflight=lambda _c, **_kw: PreflightVerdict(is_additive=True, breaking_changes=()),
+        schema_preflight=lambda candidate, **_kw: PreflightVerdict(is_additive=True, breaking_changes=()),
         preflight_probe=_smoke_green_probe,
         set_color_active=lambda _a: None,
     )
-    plugin._orchestrator = injected
+    plugin.swaps.orchestrator = injected
     _expect(
-        plugin._require_orchestrator() is injected,
+        plugin.swaps.require_orchestrator() is injected,
         "smoke-injected orchestrator wins over the lazy build path",
     )
 
@@ -233,14 +231,14 @@ def _scenario_pre_injection_guard() -> None:
         "preconditions: action_factory None (set_action_factory not yet called)",
     )
     try:
-        plugin._require_orchestrator()
+        plugin.swaps.require_orchestrator()
     except RuntimeError as exc:
         _expect(
             "action_factory not yet injected" in str(exc),
             f"RuntimeError mentions action_factory injection (got {exc!r})",
         )
         return
-    _expect(False, "_require_orchestrator should have raised RuntimeError")
+    _expect(False, "swaps.require_orchestrator should have raised RuntimeError")
 
 
 def main() -> int:

@@ -405,7 +405,7 @@ def response_body(response: httpx.Response) -> Any:
         return response.text
 
 
-def call(op: Operation, client: ZuoraClient, params: dict[str, Any], gate: PathGate) -> tuple[httpx.Response, dict[str, Any]]:
+def call(op: Operation, client: ZuoraClient, params: dict[str, Any], gate: PathGate, *, check_response: bool = True) -> tuple[httpx.Response, dict[str, Any]]:
     """Validate, send one vendor request, map errors; return the response and its metadata.
 
     The audit line is built only from method, path without query values,
@@ -429,8 +429,9 @@ def call(op: Operation, client: ZuoraClient, params: dict[str, Any], gate: PathG
         # Built after the call: OAuth may have minted a bearer even when the send raised.
         audit = f"zuora.{op.name} method={op.method} path={request_actions.audit_path(path, query)} status={status} duration_ms={(time.monotonic() - started) * 1000:.3f} correlation_id={correlation_id}"
         logger.info("%s", audit)
-    raise_for_vendor_error(op, response)
-    raise_for_unsuccessful_envelope(op, response)
+    if check_response:
+        raise_for_vendor_error(op, response)
+        raise_for_unsuccessful_envelope(op, response)
     return response, {"operation": op.name, "method": op.method, "path": path, "status": response.status_code, "correlation_id": correlation_id}
 
 

@@ -4,7 +4,7 @@ Same shape as gmail_actions/drive_actions: take an already-built service client
 plus a ``params`` dict, return plain result dicts. ``export_presentation``
 takes the **Drive** service, not the Slides service — Google-native docs are
 exported via Drive's ``export_media``, not the product API (see
-``drive_actions.export_media_to_blob``).
+``drive_actions.save_export``).
 
 Invalid parameters raise ``ValueError`` (-> gsuite.invalid_params); Google API
 errors propagate to the plugin's ``HttpError`` classifier.
@@ -14,8 +14,10 @@ from __future__ import annotations
 
 from typing import Any
 
-from .constants import BLOB_NAMESPACE, SLIDES_DEFAULT_EXPORT_FORMAT, SLIDES_EXPORT_MIME_BY_FORMAT
-from .drive_actions import BlobWriter, export_media_to_blob, export_target
+from ananta.file_locations.downloads import Saver
+
+from .constants import SLIDES_DEFAULT_EXPORT_FORMAT, SLIDES_EXPORT_MIME_BY_FORMAT
+from .drive_actions import BlobWriter, export_target, save_export
 
 
 def create_presentation(slides: Any, params: dict[str, Any]) -> dict[str, Any]:
@@ -41,11 +43,10 @@ def batch_update(slides: Any, params: dict[str, Any]) -> dict[str, Any]:
     return {"replies": response.get("replies") or []}
 
 
-def export_presentation(drive: Any, params: dict[str, Any], blob_writer: BlobWriter) -> dict[str, Any]:
-    """Export a presentation to pdf/pptx via Drive's export_media; return deck_blob_key."""
-    presentation_id, mime, filename = export_target(params, SLIDES_DEFAULT_EXPORT_FORMAT, SLIDES_EXPORT_MIME_BY_FORMAT)
-    blob_key = export_media_to_blob(drive, presentation_id, mime, filename, blob_writer)
-    return {"deck_blob_key": blob_key, "namespace": BLOB_NAMESPACE, "filename": filename}
+def export_presentation(drive: Any, params: dict[str, Any], blob_writer: BlobWriter, save: Saver) -> dict[str, Any]:
+    """Export a presentation to pdf/pptx via Drive's export_media and save it."""
+    target = export_target(params, SLIDES_DEFAULT_EXPORT_FORMAT, SLIDES_EXPORT_MIME_BY_FORMAT)
+    return save_export(drive, params, target, "slides_export", "deck_blob_key", blob_writer, save)
 
 
 def _slide_row(slide: dict[str, Any]) -> dict[str, Any]:

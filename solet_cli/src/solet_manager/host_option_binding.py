@@ -25,6 +25,12 @@ Binding marks each option the host does not
 satisfy ``unavailable`` with an owner-facing ``unavailable_reason`` and drops it
 from ``recommended_option_refs``, so the existing default rule (exactly one
 recommendation) and the existing option refusal apply unchanged.
+
+The same binding offers ``lm_studio`` for a new choice only where the Mac
+already has LM Studio (``HostPlatform.lm_studio``): setup does not install it.
+It is never recommended.  The flow keeps the option ``supported``, because a
+recorded answer is validated against the flow's ``availability``, and a decision
+that recorded it keeps it.
 """
 
 from __future__ import annotations
@@ -35,6 +41,7 @@ import logging
 from collections.abc import Callable, Iterator, Mapping
 from typing import TYPE_CHECKING, cast
 
+from .answer_validation import static_option_available
 from .errors import ContractError, HostPlatformUnknownError
 from .host_platform import HostPlatform, HostPlatformError, read_host_platform
 from .models import JsonValue
@@ -57,6 +64,7 @@ _CONDITION_KEYS = frozenset({"host_profile", "operator"})
 _PROFILE_KEYS = frozenset({"macos_major_min", "machine"})
 _OPERATORS = frozenset({"meets", "below"})
 _MODEL_PROFILES = frozenset({"apple_fm"})
+_LM_STUDIO = "lm_studio"
 _LOG = logging.getLogger(__name__)
 
 
@@ -133,7 +141,23 @@ def host_bound(
         if profile.met_by(host) != (condition["operator"] == "meets"):
             _withhold(cast(JsonObject, cast(JsonObject, flow["decisions"])[decision_id]), option_id, profile, host, str(condition["operator"]))
     _advise_unknown_model(unknown, host)
+    if not host.lm_studio:
+        _withhold_lm_studio(flow, decisions)
     return dataclasses.replace(bundle, flow=flow)
+
+
+def _withhold_lm_studio(flow: JsonObject, decisions: Mapping[str, JsonValue]) -> None:
+    """Stop offering LM Studio on a Mac that does not have it, unless the decision recorded it."""
+    for decision_id in sorted({decision_id for decision_id, _option, _condition in _host_conditions(flow)}):
+        definition = cast(JsonObject, cast(JsonObject, flow["decisions"])[decision_id])
+        options = _static_options(definition)
+        if _LM_STUDIO not in options or decisions.get(decision_id) == _LM_STUDIO:
+            continue
+        others = sorted(option_id for option_id, option in options.items() if option_id != _LM_STUDIO and static_option_available(option, dict(decisions)))
+        choose = f"choose {' or '.join(others)}, or install LM Studio yourself first" if others else "install LM Studio yourself first"
+        _mark_unavailable(definition, _LM_STUDIO, f"LM Studio was not found on this Mac and setup does not install it; {choose}")
+        if not others:
+            _LOG.warning("decision %s has no option on this Mac: LM Studio was not found and setup does not install it; install LM Studio and preview again", decision_id)
 
 
 def _advise_unknown_model(profiles: set[str], host: HostPlatform) -> None:
@@ -148,26 +172,36 @@ def _advise_unknown_model(profiles: set[str], host: HostPlatform) -> None:
 
 
 def _withhold(definition: JsonObject, option_id: str, profile: HostProfile, host: HostPlatform, operator: str) -> None:
-    """Mark one option unavailable on this Mac, with its reason, and stop recommending it."""
+    """Mark one option unavailable on this Mac, with its reason."""
+    label = str(_static_options(definition)[option_id]["label"])
+    _mark_unavailable(definition, option_id, _unavailable_reason(label, profile, host, operator))
+
+
+def _mark_unavailable(definition: JsonObject, option_id: str, reason: str) -> None:
+    """Mark one option unavailable, with its reason, and stop recommending it."""
     option = _static_options(definition)[option_id]
     option["availability"] = "unavailable"
-    option["unavailable_reason"] = _unavailable_reason(str(option["label"]), profile, host, operator)
+    option["unavailable_reason"] = reason
     recommended = definition.get("recommended_option_refs")
     if isinstance(recommended, list):
         definition["recommended_option_refs"] = [item for item in recommended if item != option_id]
 
 
 def require_host_available(bound: ContractBundle, selections: Mapping[str, JsonValue]) -> None:
-    """Refuse an explicit selection of an option this Mac cannot take, naming why."""
-    for decision_id, option_id, _condition in _host_conditions(bound.flow):
-        if selections.get(decision_id) != option_id:
+    """Refuse an explicit selection of an option the binding withheld, naming why."""
+    for decision_id, selected in sorted(selections.items()):
+        definition = bound.decisions.get(decision_id)
+        if definition is None or not isinstance(selected, str):
             continue
-        option = _static_options(bound.decisions[decision_id])[option_id]
-        if option.get("availability") != "unavailable":
+        options = _static_options(definition)
+        option = options.get(selected)
+        if option is None or option.get("availability") != "unavailable" or "unavailable_reason" not in option:
             continue
-        offered = sorted(candidate_id for candidate_id, candidate in _static_options(bound.decisions[decision_id]).items() if candidate.get("availability") == "supported")
+        offered = sorted(candidate_id for candidate_id, candidate in options.items() if candidate.get("availability") == "supported")
+        if selected == _LM_STUDIO:
+            raise ContractError(f"decision {decision_id!r}: {option['unavailable_reason']}", repair=f"Pass --decision {decision_id}= with an option named above, or install LM Studio and preview again.")
         raise ContractError(
-            f"decision {decision_id!r} option {option_id!r} is not available on this Mac: {option['unavailable_reason']}",
+            f"decision {decision_id!r} option {selected!r} is not available on this Mac: {option['unavailable_reason']}",
             repair=f"Choose one of {offered} for {decision_id}, or run setup on a Mac that meets the requirement.",
         )
 

@@ -35,6 +35,7 @@ import subprocess
 import sys
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 _PLUGIN_ROOT = Path(__file__).resolve().parents[1]
@@ -84,7 +85,9 @@ def _check(label: str, condition: bool, detail: str = "") -> None:
 
 
 def _fake_completed(
-    returncode: int, stderr: str = "", stdout: str = "",
+    returncode: int,
+    stderr: str = "",
+    stdout: str = "",
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.CompletedProcess(args=[], returncode=returncode, stdout=stdout, stderr=stderr)
 
@@ -215,6 +218,33 @@ def _check_backfill_pgvector_key_when_postgres_valid_but_pgvector_absent() -> No
     )
 
 
+def _check_replacement_server_preserves_credentials() -> None:
+    kc = FakeKeychain()
+    kc.store_credential(_STATE_PLUGIN, _CREDENTIAL, b"original")
+    kc.store_credential(_PGVECTOR_PLUGIN, _PGVECTOR_CREDENTIAL, b"original")
+    with (
+        patch("github_midwife_plugin.credential_seed._resolve_psql_binary", return_value=_RESOLVED_PSQL),
+        patch("github_midwife_plugin.credential_seed._admin_role", return_value="postgres"),
+        patch("github_midwife_plugin.credential_seed._admin_env", return_value={}),
+        patch("subprocess.run", return_value=_fake_completed(0, stdout="")) as client,
+        patch("github_midwife_plugin.credential_seed.secrets.token_urlsafe") as generate,
+        patch("github_midwife_plugin.credential_seed._default_alter_role_password") as alter,
+    ):
+        try:
+            seed_db_password(keychain=kc, role_authenticates=lambda _pw: False)
+        except CredentialSeedError as exc:
+            _check("explicit lost-data recovery", "security delete-generic-password" in str(exc))
+            _check("missing database named", "role or database" in str(exc))
+        else:
+            raise SmokeFailureError("genesis accepted an empty replacement server")
+        query = client.call_args.args[0][-1]
+        _check("client checks role and database", "pg_roles" in query and "pg_database" in query)
+        generate.assert_not_called()
+        alter.assert_not_called()
+    _check("state preserved", kc.retrieve_credential(_STATE_PLUGIN, _CREDENTIAL) == b"original")
+    _check("vector preserved", kc.retrieve_credential(_PGVECTOR_PLUGIN, _PGVECTOR_CREDENTIAL) == b"original")
+
+
 def _check_rotate_both_when_stored_pw_is_stale() -> None:
     kc = FakeKeychain()
     kc.store_credential(_STATE_PLUGIN, _CREDENTIAL, b"stale-pw-role-was-rotated-externally")
@@ -226,6 +256,7 @@ def _check_rotate_both_when_stored_pw_is_stale() -> None:
         seed_db_password(
             keychain=kc,
             alter_role_password=alter_calls.append,
+            role_exists=lambda: True,
             role_authenticates=lambda pw: pw != "stale-pw-role-was-rotated-externally",
         )
     _check(
@@ -296,7 +327,9 @@ def _check_solet_name_required() -> None:
     try:
         try:
             seed_db_password(
-                keychain=kc, alter_role_password=lambda _pw: None, role_authenticates=lambda _pw: True,
+                keychain=kc,
+                alter_role_password=lambda _pw: None,
+                role_authenticates=lambda _pw: True,
             )
         except CredentialSeedError as exc:
             _check("SOLET_NAME-required raises", "SOLET_NAME" in str(exc), str(exc))
@@ -310,10 +343,14 @@ def _check_solet_name_required() -> None:
 def _check_nothing_printed() -> None:
     kc = FakeKeychain()
     captured_out, captured_err = io.StringIO(), io.StringIO()
-    with patch(
-        "github_midwife_plugin.credential_seed.secrets.token_urlsafe",
-        return_value=_SENTINEL_PW,
-    ), redirect_stdout(captured_out), redirect_stderr(captured_err):
+    with (
+        patch(
+            "github_midwife_plugin.credential_seed.secrets.token_urlsafe",
+            return_value=_SENTINEL_PW,
+        ),
+        redirect_stdout(captured_out),
+        redirect_stderr(captured_err),
+    ):
         seed_db_password(
             keychain=kc,
             alter_role_password=lambda _pw: None,
@@ -331,6 +368,17 @@ def _check_nothing_printed() -> None:
 # ── psql helpers: ALTER ROLE, role-authenticates, role-exists ───────────
 
 
+def _edb_client_without_brew() -> None:
+    with (
+        patch("github_midwife_plugin.credential_seed.shutil.which", side_effect=lambda name: "/Library/PostgreSQL/18/bin/psql" if name == "psql" else None),
+        patch("github_midwife_plugin.credential_seed._resolve_brew_executable", side_effect=CredentialSeedError("no brew")),
+        patch("github_midwife_plugin.credential_seed._admin_role", return_value="postgres"),
+        patch("subprocess.run", return_value=_fake_completed(0, stdout="180001")) as probe,
+    ):
+        assert _resolve_psql_binary() == "/Library/PostgreSQL/18/bin/psql"
+        assert "SHOW server_version_num" in probe.call_args.args[0]
+
+
 def _check_postgresql17_resolver_is_strict_and_keg_aware() -> None:
     """Red mutations: missing brew fallback, unusable prefix, and non-executable keg.
 
@@ -340,21 +388,40 @@ def _check_postgresql17_resolver_is_strict_and_keg_aware() -> None:
     prefix; it must reject malformed/missing binaries rather than guessing a
     prefix or falling back to PATH.
     """
+
+    _edb_client_without_brew()
+
     def _keg_only_run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
         if command == ["/opt/homebrew/bin/brew", "--version"]:
             return _fake_completed(0, stdout="Homebrew 4.4.0\n")
+        if command[1:] == ["list", "--formula"]:
+            return _fake_completed(0, stdout="postgresql@17\npostgresql@19\n")
+        if command[-1] == "SHOW server_version_num":
+            assert "-U" in command and command[command.index("-U") + 1] == "admin"
+            return _fake_completed(0, stdout="190001\n")
+        if command[1:] == ["--prefix", "postgresql@19"]:
+            return _fake_completed(0, stdout="/opt/homebrew/opt/postgresql@19\n")
         if command == ["/opt/homebrew/bin/brew", "--prefix", "postgresql@17"]:
             return _fake_completed(0, stdout="/opt/homebrew/opt/postgresql@17\n")
         raise SmokeFailureError(f"unexpected command: {command!r}")
 
-    with patch("github_midwife_plugin.credential_seed.os.access", return_value=True), patch(
-        "github_midwife_plugin.credential_seed.Path.is_file", return_value=True,
-    ), patch(
-        "github_midwife_plugin.credential_seed.shutil.which", return_value=None,
-    ), patch(
-        "subprocess.run", side_effect=_keg_only_run,
-    ) as mock_run:
-        resolved = _resolve_psql_binary()
+    with (
+        patch("github_midwife_plugin.credential_seed.os.access", return_value=True),
+        patch(
+            "github_midwife_plugin.credential_seed.Path.is_file",
+            return_value=True,
+        ),
+        patch(
+            "github_midwife_plugin.credential_seed.shutil.which",
+            return_value=None,
+        ),
+        patch(
+            "subprocess.run",
+            side_effect=_keg_only_run,
+        ) as mock_run,
+    ):
+        with patch("github_midwife_plugin.credential_seed._admin_role", return_value="admin"):
+            resolved = _resolve_psql_binary()
     _check(
         "bare-brew-and-psql-keg-only resolver reaches the PostgreSQL 17 Homebrew prefix",
         resolved == _RESOLVED_PSQL,
@@ -362,41 +429,55 @@ def _check_postgresql17_resolver_is_strict_and_keg_aware() -> None:
     )
     _check(
         "resolver validates the standard Homebrew fallback before querying its PostgreSQL 17 prefix",
-        [call.args[0] for call in mock_run.call_args_list]
+        [call.args[0] for call in mock_run.call_args_list][:4]
         == [
             ["/opt/homebrew/bin/brew", "--version"],
+            ["/opt/homebrew/bin/brew", "list", "--formula"],
             ["/opt/homebrew/bin/brew", "--prefix", "postgresql@17"],
+            ["/opt/homebrew/bin/brew", "--prefix", "postgresql@19"],
         ],
         repr([call.args[0] for call in mock_run.call_args_list]),
     )
 
-    with patch("github_midwife_plugin.credential_seed._resolve_brew_executable", return_value="brew"), patch(
-        "subprocess.run", return_value=_fake_completed(0, stdout="relative-prefix\n"),
+    with (
+        patch("github_midwife_plugin.credential_seed._resolve_brew_executable", return_value="brew"),
+        patch(
+            "subprocess.run",
+            return_value=_fake_completed(0, stdout="relative-prefix\n"),
+        ),
     ):
         try:
             _resolve_psql_binary()
         except CredentialSeedError as exc:
             _check(
                 "unresolvable-homebrew-prefix-refusal is named and actionable",
-                "PostgreSQL 17 psql" in str(exc) and "Repair" in str(exc),
+                "PostgreSQL" in str(exc) and "server" in str(exc),
                 str(exc),
             )
         else:
             raise SmokeFailureError("unresolvable-homebrew-prefix-refusal: did not raise")
 
-    with patch("github_midwife_plugin.credential_seed._resolve_brew_executable", return_value="brew"), patch(
-        "github_midwife_plugin.credential_seed.Path.is_file", return_value=True,
-    ), patch(
-        "github_midwife_plugin.credential_seed.os.access", return_value=False,
-    ), patch(
-        "subprocess.run", return_value=_fake_completed(0, stdout="/opt/homebrew/opt/postgresql@17\n"),
+    with (
+        patch("github_midwife_plugin.credential_seed._resolve_brew_executable", return_value="brew"),
+        patch(
+            "github_midwife_plugin.credential_seed.Path.is_file",
+            return_value=True,
+        ),
+        patch(
+            "github_midwife_plugin.credential_seed.os.access",
+            return_value=False,
+        ),
+        patch(
+            "subprocess.run",
+            return_value=_fake_completed(0, stdout="/opt/homebrew/opt/postgresql@17\n"),
+        ),
     ):
         try:
             _resolve_psql_binary()
         except CredentialSeedError as exc:
             _check(
                 "non-executable-keg-psql-refusal is named and actionable",
-                "executable `bin/psql`" in str(exc) and "Repair" in str(exc),
+                "PostgreSQL" in str(exc) and "server" in str(exc),
                 str(exc),
             )
         else:
@@ -404,9 +485,13 @@ def _check_postgresql17_resolver_is_strict_and_keg_aware() -> None:
 
 
 def _check_default_alter_role_password_passes_pw_via_stdin_not_argv() -> None:
-    with patch("github_midwife_plugin.credential_seed._resolve_psql_binary", return_value=_RESOLVED_PSQL), patch(
-        "subprocess.run", return_value=_fake_completed(0),
-    ) as mock_run:
+    with (
+        patch("github_midwife_plugin.credential_seed._resolve_psql_binary", return_value=_RESOLVED_PSQL),
+        patch(
+            "subprocess.run",
+            return_value=_fake_completed(0),
+        ) as mock_run,
+    ):
         _default_alter_role_password(_SENTINEL_PW)
     _, kwargs = mock_run.call_args
     cmd = mock_run.call_args.args[0]
@@ -429,8 +514,12 @@ def _check_default_alter_role_password_passes_pw_via_stdin_not_argv() -> None:
 
 
 def _check_default_alter_role_password_raises_on_failure() -> None:
-    with patch("github_midwife_plugin.credential_seed._resolve_psql_binary", return_value=_RESOLVED_PSQL), patch(
-        "subprocess.run", return_value=_fake_completed(1, stderr="permission denied"),
+    with (
+        patch("github_midwife_plugin.credential_seed._resolve_psql_binary", return_value=_RESOLVED_PSQL),
+        patch(
+            "subprocess.run",
+            return_value=_fake_completed(1, stderr="permission denied"),
+        ),
     ):
         try:
             _default_alter_role_password(_SENTINEL_PW)
@@ -448,9 +537,13 @@ def _check_default_alter_role_password_raises_on_failure() -> None:
 
 
 def _check_default_role_authenticates_passes_pw_via_env_not_argv() -> None:
-    with patch("github_midwife_plugin.credential_seed._resolve_psql_binary", return_value=_RESOLVED_PSQL), patch(
-        "subprocess.run", return_value=_fake_completed(0),
-    ) as mock_run:
+    with (
+        patch("github_midwife_plugin.credential_seed._resolve_psql_binary", return_value=_RESOLVED_PSQL),
+        patch(
+            "subprocess.run",
+            return_value=_fake_completed(0),
+        ) as mock_run,
+    ):
         result = _default_role_authenticates(_SENTINEL_PW)
     cmd = mock_run.call_args.args[0]
     _, kwargs = mock_run.call_args
@@ -462,13 +555,17 @@ def _check_default_role_authenticates_passes_pw_via_env_not_argv() -> None:
     )
     _check(
         "role-authenticates password travels via PGPASSWORD env",
-        kwargs.get("env", {}).get("PGPASSWORD") == _SENTINEL_PW,
+        kwargs.get("env", {}).get("PGPASSWORD") == _SENTINEL_PW and kwargs["env"].get("PGHOST") == "localhost" and kwargs["env"].get("PGPORT") == "5432",
         "PGPASSWORD not set correctly",
     )
     _check("role-authenticates uses the resolved keg psql argv0", cmd[0] == _RESOLVED_PSQL, repr(cmd))
 
-    with patch("github_midwife_plugin.credential_seed._resolve_psql_binary", return_value=_RESOLVED_PSQL), patch(
-        "subprocess.run", return_value=_fake_completed(2),
+    with (
+        patch("github_midwife_plugin.credential_seed._resolve_psql_binary", return_value=_RESOLVED_PSQL),
+        patch(
+            "subprocess.run",
+            return_value=_fake_completed(2),
+        ),
     ):
         result_fail = _default_role_authenticates(_SENTINEL_PW)
     _check("role-authenticates returns False on non-zero exit", result_fail is False)
@@ -478,17 +575,29 @@ def _check_default_role_exists_parses_psql_output() -> None:
     """The role-existence probe replaces the retired pg_authid ownership probe:
     it queries `pg_roles` for this solet's own role and returns a plain
     bool (row present -> True, absent -> False)."""
-    with patch("github_midwife_plugin.credential_seed._resolve_psql_binary", return_value=_RESOLVED_PSQL), patch(
-        "subprocess.run", return_value=_fake_completed(0, stdout="1\n"),
+    with (
+        patch("github_midwife_plugin.credential_seed._resolve_psql_binary", return_value=_RESOLVED_PSQL),
+        patch(
+            "subprocess.run",
+            return_value=_fake_completed(0, stdout="1\n"),
+        ),
     ):
         _check("pg_roles row '1' -> role exists True", _default_role_exists() is True)
-    with patch("github_midwife_plugin.credential_seed._resolve_psql_binary", return_value=_RESOLVED_PSQL), patch(
-        "subprocess.run", return_value=_fake_completed(0, stdout="\n"),
+    with (
+        patch("github_midwife_plugin.credential_seed._resolve_psql_binary", return_value=_RESOLVED_PSQL),
+        patch(
+            "subprocess.run",
+            return_value=_fake_completed(0, stdout="\n"),
+        ),
     ):
         _check("pg_roles empty output -> role exists False", _default_role_exists() is False)
-    with patch("github_midwife_plugin.credential_seed._resolve_psql_binary", return_value=_RESOLVED_PSQL), patch(
-        "subprocess.run", return_value=_fake_completed(0, stdout="1\n"),
-    ) as mock_run:
+    with (
+        patch("github_midwife_plugin.credential_seed._resolve_psql_binary", return_value=_RESOLVED_PSQL),
+        patch(
+            "subprocess.run",
+            return_value=_fake_completed(0, stdout="1\n"),
+        ) as mock_run,
+    ):
         _default_role_exists()
     cmd = mock_run.call_args.args[0]
     _check(
@@ -505,8 +614,12 @@ def _check_default_role_exists_execution_failure_raises() -> None:
     never be read as "role absent" -- that would route into a fresh seed whose
     ALTER then hits the same raw error the probe front-runs.
     """
-    with patch("github_midwife_plugin.credential_seed._resolve_psql_binary", return_value=_RESOLVED_PSQL), patch(
-        "subprocess.run", return_value=_fake_completed(2, stderr="psql: connection failed"),
+    with (
+        patch("github_midwife_plugin.credential_seed._resolve_psql_binary", return_value=_RESOLVED_PSQL),
+        patch(
+            "subprocess.run",
+            return_value=_fake_completed(2, stderr="psql: connection failed"),
+        ),
     ):
         try:
             _default_role_exists()
@@ -515,8 +628,12 @@ def _check_default_role_exists_execution_failure_raises() -> None:
         else:
             raise SmokeFailureError("role-exists-nonzero: did not raise")
 
-    with patch("github_midwife_plugin.credential_seed._resolve_psql_binary", return_value=_RESOLVED_PSQL), patch(
-        "subprocess.run", side_effect=OSError("psql binary missing"),
+    with (
+        patch("github_midwife_plugin.credential_seed._resolve_psql_binary", return_value=_RESOLVED_PSQL),
+        patch(
+            "subprocess.run",
+            side_effect=OSError("psql binary missing"),
+        ),
     ):
         try:
             _default_role_exists()
@@ -525,8 +642,12 @@ def _check_default_role_exists_execution_failure_raises() -> None:
         else:
             raise SmokeFailureError("role-exists-oserror: did not raise")
 
-    with patch("github_midwife_plugin.credential_seed._resolve_psql_binary", return_value=_RESOLVED_PSQL), patch(
-        "subprocess.run", side_effect=subprocess.TimeoutExpired(cmd=[_RESOLVED_PSQL], timeout=15),
+    with (
+        patch("github_midwife_plugin.credential_seed._resolve_psql_binary", return_value=_RESOLVED_PSQL),
+        patch(
+            "subprocess.run",
+            side_effect=subprocess.TimeoutExpired(cmd=[_RESOLVED_PSQL], timeout=15),
+        ),
     ):
         try:
             _default_role_exists()
@@ -544,8 +665,12 @@ def _check_resolved_role_absent_preserves_wizard_step_1_refusal() -> None:
     repair and must not write either credential or ALTER the role.
     """
     kc = FakeKeychain()
-    with patch("github_midwife_plugin.credential_seed._resolve_psql_binary", return_value=_RESOLVED_PSQL), patch(
-        "subprocess.run", return_value=_fake_completed(0, stdout="\n"),
+    with (
+        patch("github_midwife_plugin.credential_seed._resolve_psql_binary", return_value=_RESOLVED_PSQL),
+        patch(
+            "subprocess.run",
+            return_value=_fake_completed(0, stdout="\n"),
+        ),
     ):
         try:
             seed_db_password(keychain=kc, role_authenticates=lambda _pw: False)
@@ -569,9 +694,13 @@ def _check_alter_role_stderr_never_leaks_password() -> None:
     (which embeds the password literal) back verbatim -- the fixed code must
     never do that.
     """
-    poisoned_stderr = f"ERROR: syntax error at or near \"{_SENTINEL_PW}\""
-    with patch("github_midwife_plugin.credential_seed._resolve_psql_binary", return_value=_RESOLVED_PSQL), patch(
-        "subprocess.run", return_value=_fake_completed(1, stderr=poisoned_stderr),
+    poisoned_stderr = f'ERROR: syntax error at or near "{_SENTINEL_PW}"'
+    with (
+        patch("github_midwife_plugin.credential_seed._resolve_psql_binary", return_value=_RESOLVED_PSQL),
+        patch(
+            "subprocess.run",
+            return_value=_fake_completed(1, stderr=poisoned_stderr),
+        ),
     ):
         try:
             _default_alter_role_password(_SENTINEL_PW)
@@ -592,6 +721,7 @@ def _check_store_failure_leaves_role_untouched() -> None:
     """Codex must-fix 2a: a store_credential failure must never reach ALTER
     ROLE (store-first order) -- proves the role is left fully untouched.
     """
+
     class FailingStoreKeychain(FakeKeychain):
         def store_credential(self, plugin_name: str, credential: str, value: bytes) -> None:
             raise RuntimeError("simulated Keychain store failure")
@@ -612,9 +742,7 @@ def _check_store_failure_leaves_role_untouched() -> None:
         except RuntimeError:
             pass  # the simulated store failure propagating out is expected
         else:
-            raise SmokeFailureError(
-                "store-failure-leaves-role-untouched: seed_db_password did not propagate the store failure"
-            )
+            raise SmokeFailureError("store-failure-leaves-role-untouched: seed_db_password did not propagate the store failure")
     _check(
         "a store_credential failure never touches the live role (store-first order)",
         alter_calls == [],
@@ -668,6 +796,7 @@ def _check_alter_failure_after_store_then_rerun_repairs() -> None:
             # Simulates the role's REAL (unchanged-by-the-failed-attempt)
             # password: only the freshly-generated `second_pw` authenticates.
             role_authenticates=lambda pw: pw == second_pw,
+            role_exists=lambda: True,
         )
 
     _check(
@@ -689,10 +818,13 @@ def _check_alter_failure_after_store_then_rerun_repairs() -> None:
 def _check_isolation_permission_denied_confirms() -> None:
     """A CONNECT-privilege denial (`permission denied for database`) is the
     ONLY outcome that confirms isolation -- returns without raising."""
+
     def _denied(_db: str, _pw: str) -> subprocess.CompletedProcess[str]:
         return _fake_completed(
-            2, stderr='connection to server failed: FATAL:  permission denied for database "example"',
+            2,
+            stderr='connection to server failed: FATAL:  permission denied for database "example"',
         )
+
     _assert_role_cannot_reach_db("example", "real-pw", connect=_denied)
     _check("permission-denied-for-database -> isolation confirmed (no raise)", True)
 
@@ -702,8 +834,10 @@ def _check_isolation_auth_failure_is_inconclusive_not_isolated() -> None:
     isolation -- it is a DISTINCT, inconclusive outcome (the scram gate or the
     seed is broken), so a scram regression cannot masquerade as isolation.
     """
+
     def _auth_failed(_db: str, _pw: str) -> subprocess.CompletedProcess[str]:
         return _fake_completed(2, stderr='FATAL:  password authentication failed for user "otherrole"')
+
     try:
         _assert_role_cannot_reach_db("example", "real-pw", connect=_auth_failed)
     except CredentialSeedError as exc:
@@ -719,6 +853,7 @@ def _check_isolation_auth_failure_is_inconclusive_not_isolated() -> None:
 def _check_isolation_breach_when_connect_succeeds() -> None:
     def _succeeds(_db: str, _pw: str) -> subprocess.CompletedProcess[str]:
         return _fake_completed(0, stdout="1\n")
+
     try:
         _assert_role_cannot_reach_db("example", "real-pw", connect=_succeeds)
     except CredentialSeedError as exc:
@@ -728,9 +863,13 @@ def _check_isolation_breach_when_connect_succeeds() -> None:
 
 
 def _check_default_sibling_connect_probe_passes_pw_via_env_not_argv() -> None:
-    with patch("github_midwife_plugin.credential_seed._resolve_psql_binary", return_value=_RESOLVED_PSQL), patch(
-        "subprocess.run", return_value=_fake_completed(2, stderr="permission denied for database"),
-    ) as mock_run:
+    with (
+        patch("github_midwife_plugin.credential_seed._resolve_psql_binary", return_value=_RESOLVED_PSQL),
+        patch(
+            "subprocess.run",
+            return_value=_fake_completed(2, stderr="permission denied for database"),
+        ) as mock_run,
+    ):
         _default_sibling_connect_probe("parent_db_xyz", _SENTINEL_PW)
     cmd = mock_run.call_args.args[0]
     _, kwargs = mock_run.call_args
@@ -746,6 +885,28 @@ def _check_default_sibling_connect_probe_passes_pw_via_env_not_argv() -> None:
     )
     _check("sibling-connect targets the sibling database", "parent_db_xyz" in cmd, f"cmd={cmd!r}")
     _check("sibling-connect uses the resolved keg psql argv0", cmd[0] == _RESOLVED_PSQL, repr(cmd))
+
+
+def _check_sibling_on_another_port_is_advisory() -> None:
+    """The sibling's server is on another port: no probe there, an advisory, the birth goes on."""
+    with TemporaryDirectory() as temp:
+        record = Path(temp) / ".ananta" / "runtime" / "oak-parent.postgres_server.json"
+        record.parent.mkdir(parents=True)
+        record.write_text('{"host": "localhost", "port": 5433, "kind": "second", "formula": "postgresql@19"}')
+        probed: list[str] = []
+
+        def _denied(sibling_db: str, pw: str) -> subprocess.CompletedProcess[str]:
+            probed.append(sibling_db)
+            return _fake_completed(2, stderr="permission denied for database")
+
+        out = io.StringIO()
+        with patch.object(Path, "home", return_value=Path(temp)), patch.dict("os.environ", {"SOLET_NAME": "orchid"}), redirect_stderr(out):
+            _assert_role_cannot_reach_db("oak-parent", "real-pw", connect=_denied)
+        _check("a sibling on another port is not probed", probed == [], repr(probed))
+        _check("the skipped proof is said as an advisory with both ports", out.getvalue().startswith("ADVISORY:") and "5432" in out.getvalue() and "5433" in out.getvalue(), out.getvalue())
+        with patch.object(Path, "home", return_value=Path(temp)), patch.dict("os.environ", {"SOLET_NAME": "orchid"}):
+            _assert_role_cannot_reach_db("cedar-sibling", "real-pw", connect=_denied)
+        _check("a sibling on the same port is still probed", probed == ["cedar-sibling"], repr(probed))
 
 
 # ── CLI argv parsing ────────────────────────────────────────────────────
@@ -776,20 +937,12 @@ def _check_bare_package_import_survives_missing_solet_name() -> None:
     subprocess (this process already imported credential_seed at module load
     with SOLET_NAME set -- sys.modules caching would mask it in-process).
     """
-    script = (
-        "import os\n"
-        "os.environ.pop('SOLET_NAME', None)\n"
-        "import github_midwife_plugin\n"
-        "print('bare-import-ok')\n"
-        "try:\n"
-        "    import github_midwife_plugin.credential_seed\n"
-        "except RuntimeError:\n"
-        "    print('credential-seed-import-failed-as-expected')\n"
-        "else:\n"
-        "    print('credential-seed-import-unexpectedly-succeeded')\n"
-    )
+    script = "import os\nos.environ.pop('SOLET_NAME', None)\nimport github_midwife_plugin\nprint('bare-import-ok')\ntry:\n    import github_midwife_plugin.credential_seed\nexcept RuntimeError:\n    print('credential-seed-import-failed-as-expected')\nelse:\n    print('credential-seed-import-unexpectedly-succeeded')\n"
     result = subprocess.run(
-        [sys.executable, "-c", script], capture_output=True, text=True, timeout=15,
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=15,
     )
     _check(
         "bare `import github_midwife_plugin` succeeds without SOLET_NAME",
@@ -831,7 +984,10 @@ def _check_admin_role_dynamic_and_identical_across_layers() -> None:
         "print('L0=' + bs._ADMIN_ROLE)\n"
     )
     result = subprocess.run(
-        [sys.executable, "-c", script], capture_output=True, text=True, timeout=30,
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
     )
     _check(
         "Layer-1 credential_seed._ADMIN_ROLE is dynamically sourced from getpass.getuser() (not hardcoded)",
@@ -858,13 +1014,62 @@ def _check_admin_role_dynamic_and_identical_across_layers() -> None:
     )
 
 
+def _check_custom_profile_refuses_seed() -> None:
+    with TemporaryDirectory() as temp:
+        root = Path(temp)
+        config = root / "profile" / "config" / "plugins" / "postgres_state_management_plugin.json"
+        config.parent.mkdir(parents=True)
+        for content in ('{"database":"other"}', '{"user":"other"}', '{"port":5544}', '{"host":"db"}', "{bad"):
+            config.write_text(content)
+            with patch.object(_cs_module, "SystemKeychain") as keychain, patch.object(_cs_module, "_resolve_psql_binary") as client:
+                try:
+                    seed_db_password(clone_root=root)
+                except CredentialSeedError:
+                    keychain.assert_not_called()
+                    client.assert_not_called()
+                else:
+                    raise AssertionError("custom profile reached password seed")
+
+
+def _check_recorded_port_is_used() -> None:
+    """A server setup installed on its own port: probes and the profile check use it, with no saved login."""
+    with TemporaryDirectory() as temp:
+        root = Path(temp)
+        record = root / "home" / ".ananta" / "runtime" / "orchid.postgres_server.json"
+        record.parent.mkdir(parents=True)
+        record.write_text('{"host": "localhost", "port": 5433, "kind": "second", "formula": "postgresql@19"}')
+        config = root / "profile" / "config" / "plugins" / "postgres_state_management_plugin.json"
+        config.parent.mkdir(parents=True)
+        with patch.object(Path, "home", return_value=root / "home"), patch.dict("os.environ", {"SOLET_NAME": "orchid"}):
+            assert _cs_module._postgres_env()["PGPORT"] == "5433"
+            assert _cs_module._server_login() is None
+            assert _cs_module.recorded_port("orchid") == 5433
+            config.write_text('{"database": "orchid", "user": "orchid", "port": 5433}')
+            _cs_module._check_seed_profile(root, "orchid")
+            config.write_text('{"database": "orchid", "user": "orchid", "port": 5432}')
+            try:
+                _cs_module._check_seed_profile(root, "orchid")
+            except CredentialSeedError:
+                pass
+            else:
+                raise AssertionError("a profile on another port than the record passed")
+
+
 def main() -> int:
+    with TemporaryDirectory() as root, patch.object(sys, "prefix", str(Path(root) / ".venv")):
+        _check_custom_profile_refuses_seed()
+        _check_recorded_port_is_used()
+        return _run_checks()
+
+
+def _run_checks() -> int:
     try:
         _check_admin_role_dynamic_and_identical_across_layers()
         _check_fresh_seed_generates_stores_verifies()
         _check_role_absent_fails_loud()
         _check_idempotent_skip_when_both_keys_present_and_authenticate()
         _check_backfill_pgvector_key_when_postgres_valid_but_pgvector_absent()
+        _check_replacement_server_preserves_credentials()
         _check_rotate_both_when_stored_pw_is_stale()
         _check_inconsistent_keychain_state_raises()
         _check_roundtrip_mismatch_raises()
@@ -884,6 +1089,7 @@ def main() -> int:
         _check_isolation_auth_failure_is_inconclusive_not_isolated()
         _check_isolation_breach_when_connect_succeeds()
         _check_default_sibling_connect_probe_passes_pw_via_env_not_argv()
+        _check_sibling_on_another_port_is_advisory()
         _check_parse_seed_argv()
         _check_bare_package_import_survives_missing_solet_name()
     except SmokeFailureError as exc:

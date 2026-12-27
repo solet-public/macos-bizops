@@ -379,7 +379,7 @@ class RunAndTaskTests(TenantCase):
 
 
 class AuthTests(TenantCase):
-    def test_auth_provider_lifecycle_returns_vendor_results_as_received(self) -> None:
+    def test_auth_provider_lifecycle_exposes_only_public_fields(self) -> None:
         password = "callout pass/+?é"
         variants = [password, quote(password, safe=""), base64.b64encode(password.encode()).decode(), base64.urlsafe_b64encode(password.encode()).decode().rstrip("=")]
 
@@ -393,19 +393,30 @@ class AuthTests(TenantCase):
             return vendor_json(200, {"status": "deleted"})
 
         client = self.client(vendor)
+        self.plugin._client = client  # noqa: SLF001
+        self.plugin._app_config_loader = MagicMock()  # noqa: SLF001
+        self.plugin._address_book_service = MagicMock()  # noqa: SLF001
+        self.plugin._address_book_service.resolve_with_secrets.return_value = {"action_status": "completed", "data": {"entries": [{"field_type": "username", "value": "svc"}, {"field_type": "password", "value": password}]}}  # noqa: SLF001
         with self.assertLogs("zuora_plugin", level="INFO") as audit:
-            created = self.finish_op("create_workflow_auth_provider", client, {"name": "billing-basic", "service_name": "billing", "auth_type": "basic_auth", "credentials": {"username": "svc", "password": password}})["data"]
-            rejected = self.finish_op("update_workflow_auth_provider", client, {"provider_id": "ap-1", "active": False, "credentials": {"password": password}})["error"]
+            created = async_jobs._run_payload(self.plugin, "create_workflow_auth_provider", {"name": "billing-basic", "service_name": "billing", "auth_type": "basic_auth", "credentials_entry": "callout"})["data"]  # noqa: SLF001
+            rejected = async_jobs._run_payload(self.plugin, "update_workflow_auth_provider", {"provider_id": "ap-1", "active": False, "credentials_entry": "callout"})["error"]  # noqa: SLF001
             deleted = self.finish_op("delete_workflow_auth_provider", client, {"provider_id": "ap-1"})["data"]
-        # The audit line is built without the request body, so the sent password never reaches it.
         for variant in variants:
-            self.assertNotIn(variant, " ".join(audit.output))
-        self.assertEqual(created["data"]["status"], "created")
-        self.assertEqual(created["data"]["echo"], variants)
+            self.assertNotIn(variant, str((created, rejected, audit.output)))
+        self.assertEqual(created["data"], {"id": "ap-1"})
+        self.assertEqual(created["status"], 201)
         self.assertEqual(rejected["code"], "zuora.validation_failed")
         self.assertEqual(deleted["data"], {"status": "deleted"})
         self.refuse("update_workflow_auth_provider", {"provider_id": "ap-1", "auth_type": "hmac"})
-        self.refuse("create_workflow_auth_provider", {"name": "x", "service_name": "y", "auth_type": "kerberos", "credentials": {}})
+        self.refuse("create_workflow_auth_provider", {"name": "x", "service_name": "y", "auth_type": "kerberos", "credentials_entry": "callout"})
+        self.refuse("update_workflow_auth_provider", {"provider_id": "ap-1", "credentials": {}})
+
+    def test_legacy_inline_credentials_are_rejected_before_job_admission(self) -> None:
+        with patch.object(async_jobs, "_acquire_async_job_manager") as manager:
+            refused = self.plugin._dispatch_async("update_workflow_auth_provider", {"provider_id": "ap-1", "credentials": {"password": "fixture-only"}}, _STATE)  # noqa: SLF001
+        manager.assert_not_called()
+        self.assertEqual(refused["action_status"], "error")
+        self.assertNotIn("fixture-only", json.dumps(refused))
 
     def test_expired_token_is_reminted_once_then_reported(self) -> None:
         statuses = iter((401, 200))

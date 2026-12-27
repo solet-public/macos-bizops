@@ -2,10 +2,10 @@
 
 The declaration (``knowledge_base/plugin_transitions.json``, schema
 ``solet.plugin_transitions.v1``) names, per profile, one managed service whose
-active plugin a release replaces, adds or retires.  This module is pure: it
+active plugin a release replaces, adds or retires, or (``bind``, no profiles) one
+service a release connects to a plugin the roster already lists.  This module
 parses the declaration bytes and classifies one observed profile config into
-exactly one transition state.  It reads nothing but what it is given and never
-writes; the ``existing::migration.plugin_transition`` handler owns I/O.
+exactly one transition state. The ``existing::migration.plugin_transition`` handler owns writes.
 
 Only the managed subset is compared: the roster entries for the declared
 plugins, the declared service binding, the old plugin's config, and the new
@@ -22,6 +22,7 @@ from dataclasses import dataclass, replace
 from typing import Literal, cast
 
 from .apple_setup_adapter import coreai_config_matches
+from .llama_cpp_setup import inference_settings, load_registry
 from .profile_identity import PROFILE_TEMPLATE_BY_BUNDLE
 from .setup_adapter_contract import JsonObject, JsonValue
 
@@ -49,13 +50,14 @@ READINESS_KINDS = frozenset({"coreai_embedding", "import"})
 _COREAI_PLUGIN = "coreai_embeddings_plugin"
 #: Core AI's GPU path leaks one IOSurface per embedding and kills the process at about 16.3k (iss_f3e65e52).
 _GPU_PREFERENCE = "gpu"
-_KINDS = frozenset({"replace", "add", "retire"})
+_KINDS = frozenset({"replace", "add", "retire", "bind"})
 _MATCHES = frozenset({"exact", "fields"})
 _IDENTIFIER = re.compile(r"^[a-z][a-z0-9_]{1,127}$")
 _MIGRATION_ID = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z0-9_]+)+$")
 _PROFILE = re.compile(r"^[a-z][a-z0-9-]{1,63}$")
+_LLAMA_INFERENCE = "summaries use llama.cpp"
 
-type Kind = Literal["replace", "add", "retire"]
+type Kind = Literal["replace", "add", "retire", "bind"]
 type State = Literal["not_applicable", "unsupported", "done", "cleanup", "rewrite", "eligible", "partial", "conflict", "host_unsupported"]
 
 
@@ -90,6 +92,8 @@ class Transition:
     service: str | None
     source: SourcePlugin | None
     target: TargetPlugin | None
+    #: The listed plugin a ``bind`` connects its service to; ``None`` for every other kind.
+    plugin: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,10 +132,7 @@ _CONFIG_REPAIR = "restore the config"
 _ROSTER_REPAIR = "put the plugin roster and service bindings back the way the release set them (profile/config/manifest.yaml and service_bindings.json)"
 _LEFTOVER_REPAIR = "bind those services to another plugin or remove the old plugin from the roster by hand (profile/config/manifest.yaml and service_bindings.json)"
 _RELEASE_PROFILES = sorted(set(PROFILE_TEMPLATE_BY_BUNDLE.values()))
-_PROFILE_REPAIR = (
-    "set profile_name in profile/config/manifest.yaml to the profile this solet was born from "
-    f"({', '.join(_RELEASE_PROFILES[:-1])} or {_RELEASE_PROFILES[-1]}), or restore PROVENANCE.json"
-)
+_PROFILE_REPAIR = f"set profile_name in profile/config/manifest.yaml to the profile this solet was born from ({', '.join(_RELEASE_PROFILES[:-1])} or {_RELEASE_PROFILES[-1]}), or restore PROVENANCE.json"
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,7 +175,18 @@ def parse_declaration(raw_bytes: bytes) -> Declaration:
     return Declaration("sha256:" + hashlib.sha256(raw_bytes).hexdigest(), transitions)
 
 
+def _bind_transition(raw: dict[str, JsonValue]) -> Transition:
+    item = _object(raw, {"migration_id", "kind", "service_label", "replacement_label", "service", "plugin"}, "bind transition")
+    migration_id = _string(item["migration_id"], "migration_id", _MIGRATION_ID)
+    labels = [_owner_text(item[key], f"{migration_id}.{key}", 60) for key in ("service_label", "replacement_label")]
+    service = _string(item["service"], f"{migration_id}.service", _IDENTIFIER)
+    plugin = _string(item["plugin"], f"{migration_id}.plugin", _IDENTIFIER)
+    return Transition(migration_id, "bind", labels[0], labels[1], None, (), service, None, None, plugin)
+
+
 def _transition(raw: JsonValue) -> Transition:
+    if isinstance(raw, dict) and raw.get("kind") == "bind":
+        return _bind_transition(raw)
     keys = {"migration_id", "kind", "service_label", "replacement_label", "done_note", "profiles", "service", "from", "to"}
     item = _object(raw, keys, "transition", optional={"done_note", "service", "from", "to"})
     migration_id = _string(item["migration_id"], "migration_id", _MIGRATION_ID)
@@ -199,6 +211,7 @@ def _owner_text(raw: JsonValue, label: str, limit: int) -> str:
 
 
 def _require_sides(kind: Kind, source: SourcePlugin | None, target: TargetPlugin | None, service: str | None, migration_id: str) -> None:
+    """The from/to/service shape of the three kinds that move a plugin; ``bind`` is parsed on its own."""
     shapes = {
         "replace": source is not None and target is not None and service is not None,
         "add": source is None and target is not None,
@@ -246,12 +259,18 @@ def _refuse_overlaps(transitions: tuple[Transition, ...]) -> None:
     """Refuse duplicate ids, shared plugins or services, and cycles: each would make the order matter."""
     sources = [item.source.plugin for item in transitions if item.source is not None]
     targets = [item.target.plugin for item in transitions if item.target is not None]
+    _refuse_moved_binds(transitions, sources + targets)
     _refuse_repeats([item.migration_id for item in transitions], "migration_id values repeat")
     _refuse_repeats(sources, "two transitions share a from plugin")
     _refuse_repeats(targets, "two transitions share a to plugin")
     _refuse_repeats([item.service for item in transitions if item.service is not None], "two transitions share a service")
     if set(sources) & set(targets):
         raise DeclarationError("a plugin is both a from and a to: the declaration has a cycle")
+
+
+def _refuse_moved_binds(transitions: tuple[Transition, ...], moved: list[str]) -> None:
+    if {item.plugin for item in transitions} & set(moved):
+        raise DeclarationError("a bind names a plugin that another transition moves")
 
 
 def _refuse_repeats(values: list[str], message: str) -> None:
@@ -285,7 +304,9 @@ def classify(transition: Transition, observation: Observation, rendered: str | N
     ``rendered`` is the replacement config this release would write (None when
     the release cannot render it, or the kind has no replacement).
     """
-    if transition.kind == "replace":
+    if transition.kind == "bind":
+        state = _classify_bind(transition, observation)
+    elif transition.kind == "replace":
         state = _classify_replace(transition, observation, rendered)
     elif transition.kind == "add":
         state = _classify_add(transition, observation, rendered)
@@ -308,6 +329,8 @@ def _classify_replace(transition: Transition, observation: Observation, rendered
         return _classify_served(transition, observation)
     if source.plugin not in roster:
         return Classification("not_applicable", f"{source.plugin} is not in the roster")
+    if _uses_llama_inference(transition, observation, source):
+        return Classification("not_applicable", _LLAMA_INFERENCE)
     gated = _profile_gate(transition, observation, "unsupported")
     if gated is not None:
         return gated
@@ -317,6 +340,11 @@ def _classify_replace(transition: Transition, observation: Observation, rendered
     if target.plugin not in roster:
         return Classification("eligible", f"{service}: {source.plugin} -> {target.plugin}")
     return Classification("partial", f"{service}: an interrupted {source.plugin} -> {target.plugin} write")
+
+
+def _uses_llama_inference(transition: Transition, observation: Observation, source: SourcePlugin) -> bool:
+    config = observation.configs.get(source.plugin)
+    return transition.migration_id == "inference_service.lmstudio_to_apple.v1" and config is not None and config.present and config.value is not None and config.value.get("base_url") == inference_settings(load_registry())["base_url"]
 
 
 def _served_by_replacement(transition: Transition, observation: Observation) -> bool:
@@ -428,6 +456,17 @@ def _classify_add(transition: Transition, observation: Observation, rendered: st
     return Classification("eligible", f"add {target.plugin}")
 
 
+def _classify_bind(transition: Transition, observation: Observation) -> Classification:
+    """The roster decides, not the profile; a binding that is there, to whatever plugin, is the owner's."""
+    plugin = cast(str, transition.plugin)
+    service = cast(str, transition.service)
+    if plugin not in observation.roster:
+        return Classification("not_applicable", f"{plugin} is not in the roster")
+    if service in observation.bindings:
+        return Classification("done", f"{service} is bound")
+    return Classification("eligible", f"bind {service} to {plugin}")
+
+
 def _classify_retire(transition: Transition, observation: Observation) -> Classification:
     source = cast(SourcePlugin, transition.source)
     if source.plugin not in observation.roster:
@@ -468,6 +507,8 @@ def owner_sentence(transition: Transition, state: Classification) -> str:
     verified solet already runs is ``already_current`` and changes nothing (iss_e3b3e159); only an update
     that left the switch pending is finished by re-running it.
     """
+    if transition.kind == "bind":
+        return _bind_sentence(transition, state)
     label = transition.service_label
     replacement = transition.replacement_label
     old = "LM Studio"
@@ -483,7 +524,25 @@ def owner_sentence(transition: Transition, state: Classification) -> str:
         "conflict": f"{label.capitalize()} {now}: {state.detail}. {_LEFT_AS_IS}.{gpu_note}",
         "host_unsupported": f"{state.detail[0].upper()}{state.detail[1:]}. {'The solet keeps using ' + old + ' for ' + label if on_source else label.capitalize() + ' ' + now}; {_LEFT_AS_IS}.",
         "unsupported": f"{label.capitalize()} keep using {old} on this solet's profile; keep {old} installed and running." if on_source else f"{label.capitalize()} {now}; this solet's profile has no switch declared for them.",
-        "not_applicable": f"Nothing to switch: this solet does not use {old} for {label}." if not on_source else f"Nothing to switch: {label} are bound to {old}, which is not in the plugin roster.",
+        "not_applicable": _not_applicable_sentence(state, label, old, on_source),
+    }
+    return sentences[state.state]
+
+
+def _not_applicable_sentence(state: Classification, label: str, old: str, on_source: bool) -> str:
+    if state.detail == _LLAMA_INFERENCE:
+        return "Nothing to switch: summaries use llama.cpp."
+    if not on_source:
+        return f"Nothing to switch: this solet does not use {old} for {label}."
+    return f"Nothing to switch: {label} are bound to {old}, which is not in the plugin roster."
+
+
+def _bind_sentence(transition: Transition, state: Classification) -> str:
+    subject = f"{transition.service_label[0].upper()}{transition.service_label[1:]} ({transition.service})"
+    sentences: dict[str, str] = {
+        "done": f"{subject} is connected to {state.running}.",
+        "eligible": f"{subject} will be connected by the next update: the next release's update (or a re-run of an update that left work pending) binds it to {transition.plugin} in profile/config/service_bindings.json.",
+        "not_applicable": f"Nothing to connect: this solet does not use {transition.plugin}.",
     }
     return sentences[state.state]
 

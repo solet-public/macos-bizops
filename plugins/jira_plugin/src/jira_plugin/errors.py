@@ -125,6 +125,7 @@ _SAFE_ERRORS: dict[str, str] = {
     "jira.conflict": "Jira reported a conflict; read the resource before correcting it.",
     "jira.rate_limited": "Jira rate limit exceeded; retry after a delay.",
     "jira.api_error": "Jira operation failed; no vendor or exception details are returned.",
+    "jira.path_refused": "Jira attachment not saved: path is outside the allowed folders, its folder is missing or cannot be written, or the file exists (pass overwrite=true).",
     "jira.unknown_site": "Unknown site; call sites(operation=list) for bound sites.",
     "jira.binding_changed": "Site binding changed after queuing; inspect the target before resubmitting.",
     "jira.stale_binding": "Stale expected_version; read the site index before retrying the correction.",

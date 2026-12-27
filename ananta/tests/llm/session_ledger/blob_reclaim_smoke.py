@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "ananta" / "src"))
 
-from ananta.core.actions.action_processor import _REGISTERED_JOB_OPERATIONS  # noqa: E402
+from ananta.core.actions.registered_operations import REGISTERED_JOB_OPERATIONS  # noqa: E402
 from ananta.core.services.call_context import CallContext  # noqa: E402
 from ananta.interfaces.state_management_interface import StateManagementInterface  # noqa: E402
 from ananta.llm.session_ledger.blob_adapter import SessionLedgerBlobAdapter  # noqa: E402
@@ -291,7 +291,7 @@ def _run_importer_reference_race(state: StateManagementInterface, blobs: Filesys
 
 
 def _run_registration_and_auth(state: StateManagementInterface, blobs: FilesystemProvider) -> None:
-    assert "reclaim_orphan_event_text_blobs" in _REGISTERED_JOB_OPERATIONS["session_ledger_service"]
+    assert "reclaim_orphan_event_text_blobs" in REGISTERED_JOB_OPERATIONS["session_ledger_service"]
     metadata = SessionLedgerIngestAPI.reclaim_orphan_event_text_blobs._service_interface_metadata  # type: ignore[attr-defined]
     assert metadata.is_async and metadata.requires_call_context
     assert set(metadata.return_value_schema.properties) == {"job_id", "status"}, "admission must describe a queued receipt"
@@ -437,7 +437,7 @@ def main() -> int:
         state = cast(StateManagementInterface, fixture.state)
         schemas = SchemaManager(fixture.state, fixture.plugin)
         schemas.initialize_schemas([get_session_ledger_schema(), get_blob_storage_schema()])
-        fixture.state.set_schema_manager(schemas)
+        fixture.state.fields.set_schema_manager(schemas)
         blobs = FilesystemProvider(str(fixture.app_home), {})
         blobs.set_state_service(fixture.state)
         _run_selector(state, blobs)

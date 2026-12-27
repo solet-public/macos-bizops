@@ -279,11 +279,8 @@ the default.
 **Operator absent — the session runs a deterministic script, detached.** The
 script types two texts and stops; it cannot decline, improvise, or be talked
 into a third action, because it has no capacity for any of those. The platform
-ships one: `agent_messaging_plugin`'s `seat_rotation_helper.py`, a console
-one-shot rather than a verb precisely because it must outlive the turn that
-starts it. What ships is the ordering contract and the safety gates; the host
-driver is not universal, so a deployment without the relevant terminal bindings
-supplies its own or uses the operator-present path. The procedure from the
+shipped one, `seat_rotation_helper.py`, which has been removed; a deployment
+supplies its own script or uses the operator-present path. The procedure from the
 clearing session's side:
 
 1. **Checkpoint first.** Drain pending memory writes to the canonical store,

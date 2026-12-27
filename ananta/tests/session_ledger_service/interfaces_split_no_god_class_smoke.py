@@ -112,6 +112,9 @@ EXPECTED_VERBS_BY_ABC: dict[str, set[str]] = {
         "drain_event_embeddings",
         "ensure_periodic_embed_schedule",
     },
+    "SessionLedgerOldConversationsAPI": {
+        "delete_old_conversations",
+    },
 }
 
 

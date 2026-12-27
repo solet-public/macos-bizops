@@ -217,6 +217,7 @@ class _GatePlugin(AgentMessagingPlugin):
         self._service = None
         self._bridge_manager = None
         self._peer_registry = None
+        self._session_manager = None
 
 
 def _claim(plugin: _GatePlugin, name: str, params_extra: dict[str, Any] | None = None, state: dict[str, Any] | None = None) -> dict[str, Any]:

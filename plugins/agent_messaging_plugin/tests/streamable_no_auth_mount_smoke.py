@@ -4,7 +4,7 @@
 Two regression targets, one per ``streamable_no_auth`` setting:
 
 1. **Permissive tunnel mode (``streamable_no_auth=True``).** The no-auth
-   branch in ``AgentMessagingPlugin._mount_streamable_transport`` must use
+   branch in ``StreamableServer._mount_streamable_transport`` must use
    the module-level logger this plugin already uses elsewhere. The plugin
    instance does not define ``self.logger``; a stray
    ``self.logger.warning(...)`` crashed ``start_interface`` before the
@@ -37,6 +37,7 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
 import yaml
@@ -49,9 +50,12 @@ from ananta.core.config.config_provider import ConfigProvider  # noqa: E402
 from fastapi import FastAPI  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
+from agent_messaging_plugin import streamable_server  # noqa: E402
+from agent_messaging_plugin.bridge_runtime_config import _BridgeRuntimeConfig, _build_bridge_runtime_config  # noqa: E402
 from agent_messaging_plugin.bridge_sessions import MANAGEMENT_ALLOWLIST  # noqa: E402
 from agent_messaging_plugin.mcp_streamable.auth import (  # noqa: E402
     BearerAuthError,
+    BearerVerifier,
     PermissiveBearerVerifier,
 )
 from agent_messaging_plugin.mcp_streamable.oauth import (  # noqa: E402
@@ -69,9 +73,9 @@ from agent_messaging_plugin.mcp_streamable.router import (  # noqa: E402
 from agent_messaging_plugin.platform_surface import PlatformSurface  # noqa: E402
 from agent_messaging_plugin.plugin import (  # noqa: E402
     AgentMessagingPlugin,
-    _BridgeRuntimeConfig,
 )
 from agent_messaging_plugin.process_exposure import ProcessExportPolicy  # noqa: E402
+from agent_messaging_plugin.streamable_server import resolve_oauth_session_policy  # noqa: E402
 
 
 class _FakeBridgeManager:
@@ -315,17 +319,14 @@ _REDIRECT_URI = "https://chatgpt.com/connector/oauth/test-callback"
 def _build_mounted_app(
     *,
     no_auth: bool,
-) -> tuple[FastAPI, AgentMessagingPlugin, _FakePlatformSurface] | str:
+) -> tuple[FastAPI, AgentMessagingPlugin, _FakePlatformSurface, BearerVerifier | None] | str:
     """Mount the streamable transport on a fresh app; error text on failure."""
     plugin = AgentMessagingPlugin()
     if hasattr(plugin, "logger"):
         return "fixture is invalid; plugin unexpectedly has logger attr"
     fake_vault = _FakeVault()
-    plugin._resolve_vault_plugin = (  # type: ignore[method-assign]
-        lambda *, require_refresh_token_methods=False: fake_vault
-    )
     # _maybe_get_vault_oauth_registry reads the registry off the injected
-    # VaultServiceProxy (self._vault_service), NOT _resolve_vault_plugin —
+    # VaultServiceProxy (self._vault_service), NOT _resolve_vault_plugin (patched below) —
     # so wire it too, or the enforced verifier's client-exists check
     # fail-closes and rejects otherwise-valid tokens.
     plugin._vault_service = fake_vault  # type: ignore[assignment]
@@ -339,18 +340,23 @@ def _build_mounted_app(
     )
     fake_platform_surface = _FakePlatformSurface()
     try:
-        plugin._mount_streamable_transport(
-            app=app,
-            bridge_manager=_FakeBridgeManager(),  # type: ignore[arg-type]
-            peer_registry=_FakePeerRegistry(),  # type: ignore[arg-type]
-            platform_surface=fake_platform_surface,  # type: ignore[arg-type]
-            bridge_config=config,
-        )
+        with (
+            patch.object(streamable_server, "_resolve_vault_plugin", lambda _owner, **_kw: fake_vault),
+            patch.object(streamable_server, "build_streamable_router", wraps=streamable_server.build_streamable_router) as build_router,
+        ):
+            plugin._servers.streamable._mount_streamable_transport(
+                app=app,
+                bridge_manager=_FakeBridgeManager(),  # type: ignore[arg-type]
+                peer_registry=_FakePeerRegistry(),  # type: ignore[arg-type]
+                platform_surface=fake_platform_surface,  # type: ignore[arg-type]
+                bridge_config=config,
+            )
     except AttributeError as exc:
         return f"streamable mount raised AttributeError: {exc}"
     except Exception as exc:  # noqa: BLE001
         return f"streamable mount raised {type(exc).__name__}: {exc}"
-    return app, plugin, fake_platform_surface
+    verifier = build_router.call_args.kwargs["bearer_verifier"]
+    return app, plugin, fake_platform_surface, verifier
 
 
 def _check_mounted_surface(
@@ -360,7 +366,7 @@ def _check_mounted_surface(
     """A mounted path that 404s must red this check.
 
     Deliberately request-based, not route.path introspection: fastapi
-    0.139.2 wraps app.include_router(...) output (used at plugin.py's
+    0.139.2 wraps app.include_router(...) output (used at streamable_server.py's
     _mount_streamable_transport call sites) in a private
     _IncludedRouter(BaseRoute) that carries no .path attribute, so a
     {route.path for route in app.routes if hasattr(route, "path")} scan
@@ -397,7 +403,7 @@ def _check_mounted_surface(
     resp = client.post(OAUTH_TOKEN_PATH, data={"grant_type": "bogus"})
     if resp.status_code == 404:
         return f"mounted path returned 404 (not mounted): POST {OAUTH_TOKEN_PATH}"
-    if plugin._streamable_session_manager is None:
+    if plugin._servers.streamable._streamable_session_manager is None:
         return "streamable session manager was not installed"
     return None
 
@@ -726,9 +732,8 @@ def _check_authorize_token_flow(client: TestClient) -> str | None:
     return None
 
 
-def _check_enforced_verifier_is_real(plugin: AgentMessagingPlugin) -> str | None:
+def _check_enforced_verifier_is_real(verifier: BearerVerifier | None) -> str | None:
     """Enforcement ON must install the REAL verifier, not the permissive one."""
-    verifier = plugin._streamable_bearer_verifier
     if verifier is None:
         return "enforced mode: no bearer verifier was installed"
     if isinstance(verifier, PermissiveBearerVerifier):
@@ -738,7 +743,7 @@ def _check_enforced_verifier_is_real(plugin: AgentMessagingPlugin) -> str | None
 
 def _check_enforced_token_interop(
     client: TestClient,
-    plugin: AgentMessagingPlugin,
+    verifier: BearerVerifier | None,
 ) -> str | None:
     """A token minted by the dynamic surface must pass the REAL verifier.
 
@@ -750,7 +755,6 @@ def _check_enforced_token_interop(
     access_token, _token_body, err = _mint_access_token(client)
     if err is not None:
         return err
-    verifier = plugin._streamable_bearer_verifier
     if verifier is None:
         return "enforced mode: no verifier to interop-test against"
     try:
@@ -830,6 +834,7 @@ def _permissive_first_failure(
 def _enforced_first_failure(
     app: FastAPI,
     plugin: AgentMessagingPlugin,
+    verifier: BearerVerifier | None,
 ) -> str | None:
     # Structural: the dynamic OAuth login surface must mount even under
     # enforcement (red-first — before the fix it was gated on no_auth).
@@ -837,10 +842,10 @@ def _enforced_first_failure(
     structural = _check_mounted_surface(client, plugin)
     if structural is not None:
         return structural
-    verifier_err = _check_enforced_verifier_is_real(plugin)
+    verifier_err = _check_enforced_verifier_is_real(verifier)
     if verifier_err is not None:
         return verifier_err
-    interop_err = _check_enforced_token_interop(client, plugin)
+    interop_err = _check_enforced_token_interop(client, verifier)
     if interop_err is not None:
         return interop_err
     return _check_enforced_401_resource_metadata(client)
@@ -886,7 +891,7 @@ def _check_runtime_config_token_ttl_default() -> str | None:
 
     plugin = AgentMessagingPlugin()
     plugin.config_provider = ConfigProvider(plugin.name, {})
-    default_config = plugin._build_bridge_runtime_config()  # noqa: SLF001
+    default_config = _build_bridge_runtime_config(plugin._resolve_config_provider())  # noqa: SLF001
     if default_config.oauth_token_ttl_seconds != DEFAULT_TOKEN_TTL_SECONDS:
         return f"runtime config default oauth_token_ttl_seconds should be {DEFAULT_TOKEN_TTL_SECONDS}, got {default_config.oauth_token_ttl_seconds}"
     if default_config.oauth_management_client_ids != ():
@@ -899,7 +904,7 @@ def _check_runtime_config_token_ttl_default() -> str | None:
             "oauth_management_client_ids": ["client-test"],
         },
     )
-    override_config = plugin._build_bridge_runtime_config()  # noqa: SLF001
+    override_config = _build_bridge_runtime_config(plugin._resolve_config_provider())  # noqa: SLF001
     if override_config.oauth_token_ttl_seconds != 1234:
         return f"runtime config explicit oauth_token_ttl_seconds override was not preserved: got {override_config.oauth_token_ttl_seconds}"
     if override_config.oauth_management_client_ids != ("client-test",):
@@ -908,7 +913,7 @@ def _check_runtime_config_token_ttl_default() -> str | None:
     plugin._maybe_get_vault_oauth_registry = lambda: None  # type: ignore[method-assign]
     plugin._maybe_get_session_ledger_service = lambda: None  # type: ignore[method-assign]
     claim = type("Claim", (), {"client_id": "client-test"})()
-    policy = plugin._resolve_oauth_session_policy(claim)  # noqa: SLF001
+    policy = resolve_oauth_session_policy(plugin, claim)
     if policy is not MANAGEMENT_ALLOWLIST:
         return f"configured oauth management client should receive MANAGEMENT_ALLOWLIST, got {policy!r}"
     if "service_interface::knowledge_service::search" not in policy:
@@ -950,7 +955,7 @@ def main() -> int:
     if isinstance(permissive, str):
         print(f"FAIL (permissive/no_auth=True): {permissive}")
         return 1
-    app_p, plugin_p, platform_p = permissive
+    app_p, plugin_p, platform_p, _verifier_p = permissive
     failure = _permissive_first_failure(app_p, plugin_p, platform_p)
     if failure is not None:
         print(f"FAIL (permissive/no_auth=True): {failure}")
@@ -960,8 +965,8 @@ def main() -> int:
     if isinstance(enforced, str):
         print(f"FAIL (enforced/no_auth=False): {enforced}")
         return 1
-    app_e, plugin_e, _platform_e = enforced
-    failure = _enforced_first_failure(app_e, plugin_e)
+    app_e, plugin_e, _platform_e, verifier_e = enforced
+    failure = _enforced_first_failure(app_e, plugin_e, verifier_e)
     if failure is not None:
         print(f"FAIL (enforced/no_auth=False): {failure}")
         return 1

@@ -55,6 +55,7 @@ from ananta.llm.session_ledger.event_embedding_checkpoint import (
 )
 from ananta.llm.session_ledger.event_embedding_exclusions import EventEmbeddingExclusions
 from ananta.llm.session_ledger.event_embedding_pacing import DutyCycle, PacingSettings
+from ananta.llm.session_ledger.history_health import build_history_health
 from ananta.llm.session_ledger.schema import EVENT_VECTOR_NAMESPACE
 from ananta.llm.session_ledger.search import project_event_window_row
 from ananta.llm.session_ledger.types import EventType, MessageRole
@@ -289,6 +290,24 @@ def event_chunk_external_id(event_id: str, chunk_index: int) -> str:
     return f"{event_id}:{chunk_index}"
 
 
+def event_embedding_frontier(repository: SessionLedgerRepository) -> tuple[bool, str | None, str | None]:
+    """Whether the drain's cursor has reached the newest in-scope message, the cursor, and that message's arrival. Two index reads, no count."""
+    cursor = repository.get_event_embed_cursor()
+    newest_rows = repository.list_event_embedding_candidates(
+        limit=1,
+        order_column="imported_at",
+        ascending=False,
+    )
+    newest_imported_at = str(newest_rows[0]["imported_at"]) if newest_rows else None
+    if newest_imported_at is None:
+        caught_up = True
+    elif cursor is None:
+        caught_up = False
+    else:
+        caught_up = cursor >= newest_imported_at
+    return caught_up, cursor, newest_imported_at
+
+
 def build_event_embedding_coverage(
     *,
     repository: SessionLedgerRepository,
@@ -308,19 +327,7 @@ def build_event_embedding_coverage(
     ``embedded_chunk_count`` is the live vector count in the event namespace
     (CHUNKS, not distinct events — an event spans 1..N chunks).
     """
-    cursor = repository.get_event_embed_cursor()
-    newest_rows = repository.list_event_embedding_candidates(
-        limit=1,
-        order_column="imported_at",
-        ascending=False,
-    )
-    newest_imported_at = str(newest_rows[0]["imported_at"]) if newest_rows else None
-    if newest_imported_at is None:
-        caught_up = True
-    elif cursor is None:
-        caught_up = False
-    else:
-        caught_up = cursor >= newest_imported_at
+    caught_up, cursor, newest_imported_at = event_embedding_frontier(repository)
     return {
         "caught_up": caught_up,
         "cursor_imported_at": cursor,
@@ -747,10 +754,12 @@ class EventEmbeddingWriter:
         ``census_source_rows`` → ``build_census`` shape — the read logic lives
         outside the writer's write-focused surface).
         """
-        return build_event_embedding_coverage(
-            repository=self._repository,
-            vector_service=self._vector_service,
-        )
+        coverage = build_event_embedding_coverage(repository=self._repository, vector_service=self._vector_service)
+        return {**coverage, "history_health": self.history_health()}
+
+    def history_health(self) -> dict[str, Any]:
+        """Whether the index still moves and every session was readable; cheap enough for the operator health read."""
+        return build_history_health(self._repository, index_bound=self._embedding_service is not None and self._vector_service is not None)
 
     def _require_services(self) -> None:
         if self._embedding_service is None or self._vector_service is None:

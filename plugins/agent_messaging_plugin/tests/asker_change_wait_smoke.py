@@ -118,7 +118,7 @@ class AskerChangeWaitSmoke(unittest.TestCase):
     def test_list_to_wait_race(self) -> None:
         asker = "route-asker"
         before = list_sessions(self.state_service, {"asker": asker})["change_token"]
-        insert_managed_session(self.state_service, ManagedSessionSpec(agent_instance_id="agi-wait-race", host="tmux", asker=asker))
+        insert_managed_session(self.state_service, ManagedSessionSpec(agent_instance_id="agi-wait-race", host="tmux", asker=asker, agent_runtime="claude_code"))
         with _condition_entered() as entered:
             started = monotonic()
             self._assert_change("list-to-wait race", self._wait(asker, before), asker, started)
@@ -126,7 +126,7 @@ class AskerChangeWaitSmoke(unittest.TestCase):
 
     def test_session_end_wakes_the_held_request(self) -> None:
         asker, instance = "ending-asker", "agi-wait-ending"
-        insert_managed_session(self.state_service, ManagedSessionSpec(agent_instance_id=instance, host="tmux", asker=asker))
+        insert_managed_session(self.state_service, ManagedSessionSpec(agent_instance_id=instance, host="tmux", asker=asker, agent_runtime="claude_code"))
         transition_lifecycle_state(self.state_service, agent_instance_id=instance, from_state=LIFECYCLE_SPAWNING, to_state=LIFECYCLE_LIVE, directed_by="fixture")
         token = list_sessions(self.state_service, {"asker": asker})["change_token"]
 

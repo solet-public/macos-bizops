@@ -52,12 +52,9 @@ sys.path.insert(
 # ``ananta.utils`` initializes — avoids the utils↔config circular import when the
 # backend is imported standalone.
 importlib.import_module("ananta.core.config.config_manager")
-from actr_memory_plugin.backend import (  # noqa: E402
-    EPISODIC_CONSOLIDATION_THRESHOLD,
-    NAMESPACE,
-    ACTRMemoryBackend,
-    get_memory,
-)
+from actr_memory_plugin.consolidation import EPISODIC_CONSOLIDATION_THRESHOLD, Consolidation  # noqa: E402
+from actr_memory_plugin.memory_store import get_memory  # noqa: E402
+from ananta.services.memory_service.schema import NAMESPACE  # noqa: E402
 
 _passed = 0
 _failed: list[str] = []
@@ -88,7 +85,7 @@ def _memory(mid: str, *, tags: list[str], content: str) -> dict[str, Any]:
 
 
 def _filter(memories: list[dict[str, Any]]) -> set[str]:
-    backend = object.__new__(ACTRMemoryBackend)  # method uses no instance state
+    backend = object.__new__(Consolidation)  # method uses no instance state
     candidates = backend._filter_consolidation_candidates(memories, EPISODIC_CONSOLIDATION_THRESHOLD, _CUTOFF, _NOW)
     return {m["id"] for m in candidates}
 

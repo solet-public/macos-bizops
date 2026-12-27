@@ -44,6 +44,7 @@ def run_create_command(
         contract_directory=args.contract_dir,
         seed_lock_path=seed_lock,
         sealed_seed_bundle=sealed_seed_bundle(args),
+        finish_recorded_create=args.finish_recorded_create,
     )
     if args.resume_stage is not None:
         require_named_resume_stage(
@@ -60,26 +61,32 @@ def run_create_command(
         decisions,
         sources,
     )
-    if args.dry_run or preview.status != "preview_ready":
-        return preview
-    fingerprint = str(preview.data["approval_fingerprint"])
-    approval_stop = _approval_stop(args, preview, fingerprint)
-    if approval_stop is not None:
-        return approval_stop
-    if args.resume_stage is not None:
-        return manager.create(
-            config,
-            approved_fingerprint=fingerprint,
-            decision_selections=decisions,
-            decision_sources=sources,
-            stop_after_stage=args.resume_stage,
-        )
-    return manager.create(
-        config,
-        approved_fingerprint=fingerprint,
-        decision_selections=decisions,
-        decision_sources=sources,
-    )
+    for attempt in range(2):
+        if args.dry_run or preview.status != "preview_ready":
+            return preview
+        fingerprint = str(preview.data["approval_fingerprint"])
+        approval_stop = _approval_stop(args, preview, fingerprint)
+        if approval_stop is not None:
+            return approval_stop
+        if args.resume_stage is not None:
+            result = manager.create(
+                config,
+                approved_fingerprint=fingerprint,
+                decision_selections=decisions,
+                decision_sources=sources,
+                stop_after_stage=args.resume_stage,
+            )
+        else:
+            result = manager.create(
+                config,
+                approved_fingerprint=fingerprint,
+                decision_selections=decisions,
+                decision_sources=sources,
+            )
+        if attempt or result.error_kind != "postgres_choice_required" or not _ask_postgres(config, args):
+            return result
+        preview = manager.preview(config, decision_selections=decisions, decision_sources=sources)
+    raise AssertionError("create retry exhausted")
 
 
 def run_inspect_command(args: argparse.Namespace) -> CommandResult:
@@ -226,6 +233,20 @@ def _create_name(args: argparse.Namespace) -> str | None:
     return input("Solet name: ").strip()
 
 
+def _ask_postgres(config: CreateConfig, args: argparse.Namespace) -> bool:
+    if args.yes or args.json or args.dry_run or not sys.stdin.isatty() or not sys.stdout.isatty():
+        return False
+    import subprocess
+
+    from .adapters import resolve_long_lived_python
+
+    python = resolve_long_lived_python()
+    if python is None or not (config.target / "bootstrap_adapter" / "postgres_choice.py").is_file():
+        return False
+    answer = subprocess.run([str(python), "-m", "bootstrap_adapter.postgres_choice", config.name], cwd=config.target)
+    return answer.returncode == 0
+
+
 def _preview_with_interactive_decisions(
     manager: CreateManager,
     config: CreateConfig,
@@ -238,8 +259,12 @@ def _preview_with_interactive_decisions(
         decision_selections=decisions,
         decision_sources=sources,
     )
-    if args.yes or args.json or not sys.stdin.isatty():
+    if any((args.yes, args.json, not sys.stdin.isatty())):
         return preview, decisions, sources
+    if preview.error_kind == "postgres_choice_required":
+        if not _ask_postgres(config, args):
+            return preview, decisions, sources
+        preview = manager.preview(config, decision_selections=decisions, decision_sources=sources)
     selected = prompt_discovered_decisions(preview, decisions)
     if selected == decisions:
         return preview, decisions, sources

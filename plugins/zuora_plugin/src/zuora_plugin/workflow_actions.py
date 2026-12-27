@@ -24,11 +24,15 @@ export, version and delete routes document only ``Zuora-Track-Id``.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import replace
 from typing import Any, Final
 
 from .commerce_fields import IDEMPOTENT_HEADERS
-from .typed_operations import Field, Operation, PathGate, collect, object_param, read_json_file
+from .constants import ERROR_PERMISSION_DENIED, ERROR_VALIDATION_FAILED
+from .errors import ZuoraServiceError, classify_zuora_response
+from .http_client import ZuoraClient
+from .typed_operations import Field, Operation, PathGate, call, collect, object_param, read_json_file, response_body
 
 _WORKFLOW_ID: Final[dict[str, Field]] = {"workflow_id": Field("workflow_id", "int_id", required=True)}
 _RUN_ID: Final[dict[str, Field]] = {"workflow_run_id": Field("workflow_run_id", "str_id", required=True)}
@@ -91,7 +95,14 @@ def _tasks_body(params: dict[str, Any], _gate: PathGate) -> dict[str, Any]:
     return {"data": tasks}
 
 
-def _auth_provider_body(params: dict[str, Any], *, creating: bool) -> dict[str, Any]:
+def _auth_provider_body(
+    params: dict[str, Any],
+    *,
+    creating: bool,
+    resolve_credentials: Callable[[str], dict[str, str]] | None = None,
+) -> dict[str, Any]:
+    if "credentials" in params:
+        raise ValueError("Use credentials_entry to name an address book entry.")
     provider = collect(
         {
             "name": Field("name", "text", required=creating),
@@ -99,18 +110,19 @@ def _auth_provider_body(params: dict[str, Any], *, creating: bool) -> dict[str, 
             "description": Field("description", "optional_text"),
             "auth_type": Field("auth_type", "choice", required=creating, choices=AUTH_PROVIDER_TYPES),
             "active": Field("active", "bool"),
+            "credentials_entry": Field("credentials_entry", "text", required=creating),
         },
         params,
     )
     if not creating and "service_name" in provider:
-        raise ValueError("service_name is fixed at creation; Zuora's update accepts name, description, active and credentials")
+        raise ValueError("service_name is fixed at creation; Zuora's update accepts name, description, active and credentials_entry")
     if not creating and "auth_type" in provider:
-        raise ValueError("auth_type is fixed at creation; Zuora's update accepts name, description, active and credentials")
-    credentials = object_param(params, "credentials", required=creating)
-    if credentials is not None:
-        provider["credentials"] = credentials
+        raise ValueError("auth_type is fixed at creation; Zuora's update accepts name, description, active and credentials_entry")
     if not provider:
-        raise ValueError("pass at least one of name, description, active or credentials")
+        raise ValueError("pass at least one of name, description, active or credentials_entry")
+    entry_name = provider.pop("credentials_entry", None)
+    if entry_name is not None and resolve_credentials is not None:
+        provider["credentials"] = resolve_credentials(entry_name)
     return {"auth_provider": provider}
 
 
@@ -246,3 +258,48 @@ _ROUTES: Final[tuple[Operation, ...]] = (
 )
 
 OPERATIONS: Final[tuple[Operation, ...]] = tuple(replace(op, header_fields={key: IDEMPOTENT_HEADERS[key] for key in WORKFLOW_HEADER_KEYS[op.name]}) for op in _ROUTES)
+
+
+AUTH_PROVIDER_WRITES: Final[dict[str, Operation]] = {op.name: op for op in OPERATIONS if op.path.startswith("/auth_providers") and op.method in {"POST", "PUT"}}
+_AUTH_PROVIDER_RESULT_FIELDS: Final[dict[str, tuple[type, ...]]] = {
+    "id": (str, int),
+    "name": (str,),
+    "service_name": (str,),
+    "auth_type": (str,),
+    "active": (bool,),
+    "description": (str,),
+    "success": (bool,),
+}
+
+
+def execute_auth_provider(
+    action_name: str,
+    client: ZuoraClient,
+    params: dict[str, Any],
+    gate: PathGate,
+    resolve_credentials: Callable[[str], dict[str, str]],
+) -> dict[str, Any]:
+    """Return only public provider fields from a credential-bearing write."""
+    op = AUTH_PROVIDER_WRITES[action_name]
+    request = replace(op, body=lambda values, _gate: _auth_provider_body(values, creating=op.method == "POST", resolve_credentials=resolve_credentials))
+    response, meta = call(request, client, params, gate, check_response=False)
+    status = response.status_code
+    if response.is_error:
+        if status == 403:
+            code = ERROR_PERMISSION_DENIED
+        else:
+            # Classify status without the vendor body, which can echo credentials.
+            code, _ = classify_zuora_response(type(response)(status), is_query=False)
+        raise ZuoraServiceError(code, f"Zuora rejected the authentication provider write (HTTP {status}).")
+    raw = response_body(response)
+    if not isinstance(raw, dict):
+        return {**meta, "data": {}}
+    if raw.get("success") is False:
+        raise ZuoraServiceError(ERROR_VALIDATION_FAILED, f"Zuora rejected the authentication provider write (HTTP {status}).")
+    record = raw.get("auth_provider", raw)
+    if not isinstance(record, dict):
+        record = {}
+    fields = {key: record[key] for key, types in _AUTH_PROVIDER_RESULT_FIELDS.items() if key in record and type(record[key]) in types}
+    if isinstance(raw.get("success"), bool):
+        fields["success"] = raw["success"]
+    return {**meta, "data": fields}

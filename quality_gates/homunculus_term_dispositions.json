@@ -80,9 +80,15 @@
       "reason": "Preserve the notification method consumed by existing bridge clients."
     },
     {
-      "path": "plugins/agent_messaging_plugin/src/agent_messaging_plugin/mcp_bridge/forwarder.py",
+      "path": "plugins/agent_messaging_plugin/src/agent_messaging_plugin/client_runtimes/__init__.py",
       "class": "wire_protocol",
-      "count": 4,
+      "count": 1,
+      "reason": "Preserve the notification method consumed by existing bridge clients. moved from mcp_bridge/forwarder.py by chg_cc341da9"
+    },
+    {
+      "path": "plugins/agent_messaging_plugin/src/agent_messaging_plugin/mcp_bridge/event_emitter.py",
+      "class": "wire_protocol",
+      "count": 3,
       "reason": "Preserve the notification method consumed by existing bridge clients."
     },
     {

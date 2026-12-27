@@ -27,9 +27,7 @@ from default_thinking_plugin.artifact_helpers import (
 )
 from default_thinking_plugin.constants import PROVENANCE_AUTHORED_BY_VALUE, ErrorCode
 from default_thinking_plugin.pipeline_resolver import (
-    ProcessIOMap,
     collect_all_schema_process_keys,
-    generate_wbs,
     resolve_pipeline,
     validate_pipeline_spec_raw_and_loaded,
 )
@@ -38,6 +36,10 @@ from default_thinking_plugin.wbs_authoring_helpers import (
     ProcessSchemaLookup,
     _normalize_wbs_id_line,
     _require_non_empty,
+)
+from default_thinking_plugin.wbs_generation import (
+    ProcessIOMap,
+    generate_wbs,
 )
 
 logger = logging.getLogger(__name__)
@@ -124,9 +126,11 @@ class WbsAuthoringService:
             kb_path=kb_path,
         )
         logger.info(
-            "Section stem WBS %s generated deterministically for "
-            "manifest %s phase %d (style %s)",
-            wbs_id, manifest_id, phase_number, style_family,
+            "Section stem WBS %s generated deterministically for manifest %s phase %d (style %s)",
+            wbs_id,
+            manifest_id,
+            phase_number,
+            style_family,
         )
         return {
             "wbs_id": wbs_id,
@@ -163,11 +167,7 @@ class WbsAuthoringService:
                 in_key = "input_audio_file"
             else:
                 in_key = None
-            out_key = (
-                "output_midi_file"
-                if "output_midi_file" in arg_props
-                else "output_audio_file"
-            )
+            out_key = "output_midi_file" if "output_midi_file" in arg_props else "output_audio_file"
             emit_format = "output_audio_format" in arg_props
             result[process_key] = (in_key, out_key, emit_format)
         return result
@@ -214,11 +214,7 @@ class WbsAuthoringService:
         )
         if existing.get("data", {}).get("records"):
             raise FrameworkError(
-                message=(
-                    f"WBS {wbs_id!r} is already registered — registration "
-                    f"never overwrites; use patch_work_breakdown_structure "
-                    f"to revise it"
-                ),
+                message=(f"WBS {wbs_id!r} is already registered — registration never overwrites; use patch_work_breakdown_structure to revise it"),
                 error_code=ErrorCode.PARAMETER_ERROR,
             )
 
@@ -234,7 +230,9 @@ class WbsAuthoringService:
         )
         logger.info(
             "Authored-by-value WBS %s registered for manifest %s phase %d",
-            wbs_id, manifest_id, phase_number,
+            wbs_id,
+            manifest_id,
+            phase_number,
         )
         return {
             "wbs_id": wbs_id,
@@ -279,10 +277,7 @@ class WbsAuthoringService:
         if errors:
             bullet_list = "\n".join(f"  - {e}" for e in errors)
             raise FrameworkError(
-                message=(
-                    f"WBS {wbs_id!r} failed argument validation "
-                    f"({len(errors)} error(s)):\n{bullet_list}"
-                ),
+                message=(f"WBS {wbs_id!r} failed argument validation ({len(errors)} error(s)):\n{bullet_list}"),
                 error_code=ErrorCode.PARAMETER_ERROR,
             )
 
@@ -307,7 +302,8 @@ class WbsAuthoringService:
         index = build_section_index(content, wbs_id, "wbs")
         logger.info(
             "SECTION_INDEX: %s sections=%d max_chars=%d",
-            wbs_id, len(index),
+            wbs_id,
+            len(index),
             max((s["char_count"] for s in index), default=0),
         )
         self._knowledge_writer.write(kb_path, content)

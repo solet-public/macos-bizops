@@ -125,6 +125,7 @@ plugins/macos_self_deployment_plugin/tests/swap_round_trip_smoke.py
 plugins/macos_self_deployment_plugin/tests/swap_round_trip_scratch_cleanup_smoke.py
 plugins/macos_self_deployment_plugin/tests/cutover_failure_smoke.py
 plugins/macos_self_deployment_plugin/tests/complete_swap_crash_consistency_smoke.py
+plugins/macos_self_deployment_plugin/tests/stand_by_smoke.py
 plugins/macos_self_deployment_plugin/tests/deployment_runtime_audit_smoke.py
 # iss_8d1ec833 / iss_351345f7 (D1 property no_sigkill_reachable_from_this_channel +
 # D-1.7): behavioural, real SIG_IGN children — every executor failure leg, the
@@ -189,6 +190,7 @@ ananta/tests/core/substrate_contracts/deterministic_continuation_single_step_smo
 ananta/tests/core/substrate_contracts/wbs_result_processor_kind_required_smoke.py
 ananta/tests/core/substrate_contracts/pre_dispatch_validation_smoke.py
 ananta/tests/core/actions/action_factory_edge_sink_skip_smoke.py
+ananta/tests/core/orchestration/action_factory_wiring_smoke.py
 # Bridge-delivery result/error envelopes are opaque structured payloads: template
 # and placeholder resolution must not inspect literal <<...>> relay content.
 ananta/tests/core/actions/action_processor_opaque_relay_bypass_smoke.py
@@ -243,41 +245,14 @@ ananta/tests/cli/log_retention_purge_smoke.py
 # observations). Offline (in-memory durable doubles; real engine/parser).
 plugins/default_thinking_plugin/tests/pull_execution_smoke.py
 
-# Phase 5 "vertex resolver + session providers" (Seam B) — the InferenceService
-# short-circuit that routes MCP-originating flows to their bound session vertex
-# (or DEFERs when the session is absent) BEFORE the default local model. The
-# ◆R2 three-way discriminator (role-resolvability, sharpened to
-# explicit-binding-this-lifetime): PROVIDER / DEFER (role-holder absent OR
-# tombstoned roleless instance — never silent-Qwen) / DEFAULT (unbound /
-# untagged, incl. the v4 §8 streamable-falls-through case). Offline (fake
-# plugin/state/provider for the resolver; RealShapeState for the real role
-# accessors + tombstone lifecycle). The provider smoke also pins the
-# D2-window ruling (2026-08-04): get_autonomic_provider answers None for a
-# HELD slot too — a peer-session holder cannot serve raw vertex turns, so
-# the vertex lane DEFERs to the durable queue (mutation-proven: the
-# pre-ruling return-provider body reds exactly the held-slot leg).
+# Per-flow inference routing: live session providers, unserved turns
+# without state writes, and local inference when messaging is unavailable.
 ananta/src/ananta/services/inference_service/tests/inference_vertex_resolver_smoke.py
 plugins/agent_messaging_plugin/tests/session_inference_provider_smoke.py
 
-# INF-01 sub-slice-2 — sys:autonomic auto-assignment lifecycle (§D.9): Trigger-1
-# vacancy-fill/crash-heal, Trigger-2 grace-delayed succession (reconnect NO-OP /
-# superseded / newest-live-provider-capable successor / leave-vacant), manual-set
-# with §5.4 both-party notices, first-claim drain honesty (retain-without-
-# primitive / hard-delete-on-re-drive) + wiring. Offline (RealShapeState + fake
-# bridge/registry/provider collaborators).
-plugins/agent_messaging_plugin/tests/autonomic_assignment_smoke.py
-
-# INF-01 ★ FLIP-ASSERTION (Day-ruled, sub-slice-2 review centerpiece): a vacant /
-# gone-holder sys:autonomic slot DEFERs the organism's error/result turn into the
-# durable NO-LOSS queue — it must NEVER fall to the local default model (the
-# dead sub-slice-1 interim). Also pins the §D.3 safe floor (plugin-unreachable /
-# lookup-raise stay LOCAL, counted). FAILS if vacancy ever falls LOCAL again.
-ananta/src/ananta/services/inference_service/tests/autonomic_flip_smoke.py
-
 # REL-09 — bridge-lifecycle full cleanup: the idle sweeper (sweep_idle finally
 # DRIVEN) routes every expired bridge through the SAME cleanup as close (sidecar
-# clear + ◆R2 tombstone + Trigger-2 hook + registry unregister — swept ≡ closed),
-# a swept sys:autonomic holder fires grace succession with exactly-one notice,
+# clear + ◆R2 tombstone followed by registry unregister),
 # and the startup reconciliation purges pre-restart zombie peer_binding rows.
 plugins/agent_messaging_plugin/tests/bridge_lifecycle_sweep_smoke.py
 plugins/agent_messaging_plugin/tests/bridge_delivery_dead_origin_smoke.py
@@ -290,7 +265,7 @@ plugins/agent_messaging_plugin/tests/bridge_health_readiness_probe_smoke.py
 
 # REL-01 Fork 4 — two-way role-addressed delivery: the consume-side lift of the
 # caller's DURABLE role from the flow trigger_data
-# (ActionProcessor._lift_inference_vertex_identity), the sender-stamp fallback
+# (ActionCallContext.lift_inference_vertex_identity), the sender-stamp fallback
 # ladder (role -> originating instance -> system:scheduler), the role-vs-instance
 # envelope reply-to (_wake_reply_hint), and the persist-first return-leg
 # reconnect survival (queued_for_replay). Role names treated as OPAQUE throughout
@@ -319,8 +294,9 @@ plugins/agent_messaging_plugin/tests/sender_session_reply_fallback_smoke.py
 
 # §34.6 — CLI-originated sends carry the caller's identity instead of the
 # "System (Scheduler)" sentinel. Drives the real chain: the bridge/open route
-# parks the caller's opaque launcher session key, PlatformSurface derives the
-# identity from the peer REGISTRY (never from the request) under a key family
+# parks the caller's opaque launcher session key, and
+# ProcessSubmission.resolve_caller_attribution derives the identity from the
+# peer REGISTRY (never from the request) under a key family
 # separate from inference_vertex_*, the real ActionProcessor lift carries it,
 # and both send verbs stamp it — peer_send previously hardcoded the
 # sentinel on EVERY transport, MCP included. Carries the negative control that
@@ -489,55 +465,11 @@ plugins/agent_messaging_plugin/tests/session_claude_mapping_store_smoke.py
 # next drain as an idempotent upsert on the same row, never a duplicate.
 # The final case is this plugin's own "wired consumer" proof convention
 # (mirrors host_adapter_liveness_smoke.py): drives the REAL
-# AgentMessagingPlugin._run_session_lifecycle_sweep against a duck-typed
+# plugin_startup._run_session_lifecycle_sweep against a duck-typed
 # self and confirms the sweep tick itself reaches this drain, not merely
 # that the function exists unwired.
 plugins/agent_messaging_plugin/tests/session_claude_mapping_ingest_smoke.py
 
-# R1 held-authorization queue (2026-08-17, seat GO ruling) --
-# held_authorization_store.py: the mechanically-enumerable "what is blocked
-# on <role>?" backstop for a peer commit request Git-Controller refused for
-# lack of a first-party authorization -- the platform-side counterpart to
-# the OBLIGATIONS running-log slot. Proves the two properties the design
-# leans on: the open-only default (retired_at IS NULL) correctly excludes a
-# retired entry via the {"op": "is_null"} filter grammar, not a bare-None
-# false-negative that would match zero rows silently forever; and a second
-# retire call on an already-retired entry is a no-op (False, zero rows
-# affected) that never overwrites the first retirement's reason/provenance
-# -- load-bearing for a queue whose whole purpose is accountability.
-plugins/agent_messaging_plugin/tests/held_authorization_store_smoke.py
-
-# Accepted-but-unfired authorization obligations (wgr_d854aa6c): a successor
-# reads accepted entries beside open refusals; A->B->C corrections keep the
-# withdrawn predicates in history; stale, duplicate and failed-append writes
-# change nothing; fired is terminal; pages continue past one page. Offline
-# (RealShapeState).
-plugins/agent_messaging_plugin/tests/accepted_authorization_smoke.py
-# The same contract on private PostgreSQL: declarative install then no-op
-# planning, typed-transaction CAS and event rollback, one winner for
-# concurrent terminal changes. Exits 77 (disclosed SKIP) without
-# the private database fixture; runs under provision_test_pg.
-plugins/agent_messaging_plugin/tests/accepted_authorization_pg_smoke.py
-
-# T1 S3 (2026-08-05, seat's design ruling) — budget_report.py, the new
-# plugin::agent_messaging_plugin::budget_report verb (full create-process
-# discipline). FIRST cross-plugin state read of its kind in this codebase:
-# joins agent_messaging_plugin's managed_session/session_claude_mapping
-# against session_ledger_service's session/event tables via
-# namespace-parameterized StateManagementInterface calls against
-# session_ledger's own exported NAMESPACE/TABLE_SESSION/TABLE_EVENT
-# constants + the SourceVendor enum (no raw SQL, no cross-service singleton
-# reach). Proves: a covered row sums its usage_json fields generically and
-# sets the as_of staleness marker; all three DISTINCT uncovered shapes (no
-# mapping row, mapping resolves to no ledger session, ledger session with
-# no usage-bearing events) count as sessions_uncovered per the seat's
-# no-silent-caps coverage-disclosure rail; usage sums across every
-# claude_session_id a worker has ever rotated through; label
-# filters; by_model breakdown including the empty-string bucket; a
-# boolean/string field in usage_json is never summed (bool is an int
-# subclass in Python); and the real AgentMessagingPlugin.budget_report verb
-# handler genuinely extracts params and calls through.
-plugins/agent_messaging_plugin/tests/budget_report_smoke.py
 
 # Candidate relay documentation, checkout only. The Git-Controller skill names
 # the native landing run and its dry run, both delivery and readiness relays,
@@ -633,18 +565,6 @@ plugins/agent_messaging_plugin/tests/headless_adapter_stdout_drain_smoke.py
 # in this lane.
 plugins/agent_messaging_plugin/tests/headless_adapter_init_event_capture_smoke.py
 
-# rotate_session's verify-window false-negative fix (2026-08-10): a real
-# production rotation was measurably healthy but reported verify_timeout
-# because the new claude_session_id landed ~6.7s after the old 60s
-# deadline. Mutation-proved: dropping the post-deadline final re-check
-# reds exactly this smoke's one targeted assertion, nothing else.
-plugins/agent_messaging_plugin/tests/rotate_verify_window_smoke.py
-# M2.2 memory-curation pure functions (slug/slot-tag resolution, the
-# activation-ranked curation report). Mutation-proved: disabling the pin
-# exclusion in _score_head_line reds exactly this smoke's one targeted
-# assertion, nothing else.
-plugins/agent_messaging_plugin/tests/memory_curation_verbs_smoke.py
-
 # Fleet session-management Phase B, design §1.1 point 3 — the no-half-alive-
 # interfaces liveness smoke for the HostAdapter Protocol: fails when the
 # interface has a wired consumer (spawn_session) but zero live implementers
@@ -664,7 +584,7 @@ plugins/agent_messaging_plugin/tests/host_adapter_liveness_smoke.py
 # tools (agent_thread_open/agent_send/agent_messages/agent_status/
 # agent_close) fail CLEAN for a stale client still holding the old MCP
 # tool descriptors: HTTP 404 (not 500), streamable JsonRpcError
-# METHOD_NOT_FOUND (not a crash), stdio ValueError (not a Forwarder
+# METHOD_NOT_FOUND (not a crash), stdio ValueError (not a BridgeCalls
 # network attempt against a route that no longer exists). Red-first:
 # every case asserts the opposite of pre-removal behavior.
 plugins/agent_messaging_plugin/tests/retired_backend_dispatch_stale_client_smoke.py
@@ -714,6 +634,7 @@ plugins/agent_messaging_plugin/tests/tmux_driver_channel_smoke.py
 # mutation-proven: send removed / un-park removed / re-arm removed red
 # exactly their own assertions, 2026-08-04).
 plugins/agent_messaging_plugin/tests/session_lifecycle_verbs_smoke.py
+plugins/agent_messaging_plugin/tests/ends_when_done_smoke.py
 plugins/agent_messaging_plugin/tests/workbench_brief_snapshot_smoke.py
 plugins/agent_messaging_plugin/tests/caller_identity_actor_smoke.py
 
@@ -756,9 +677,6 @@ plugins/agent_messaging_plugin/tests/allowance_weighted_dispatch_smoke.py
 # fake, no database, network, or model turn.
 # Atomic Operator cell policy lifecycle, persistence, selection and quota separation. Offline.
 plugins/agent_messaging_plugin/tests/model_cell_enablement_smoke.py
-plugins/agent_messaging_plugin/tests/model_catalog_policy_smoke.py
-plugins/agent_messaging_plugin/tests/model_catalog_policy_verbs_smoke.py
-plugins/agent_messaging_plugin/tests/model_metadata_adapters_smoke.py
 plugins/agent_messaging_plugin/tests/model_capability_catalog_smoke.py
 plugins/agent_messaging_plugin/tests/model_capability_discovery_smoke.py
 plugins/agent_messaging_plugin/tests/model_capability_discovery_store_smoke.py
@@ -776,27 +694,7 @@ plugins/agent_messaging_plugin/tests/model_capability_harness_pass_smoke.py
 # recipient (no managed_session row) is byte-identical to pre-lane
 # behaviour; report_by is never re-armed by a delivery notice (that stays
 # drive_session's own edge); state_service=None degrades silently.
-# Slice 2 additions (same file, same day): sweep_deadline_dependencies fires
-# an edge armed via the REAL arm_session_dependency verb and drives a live
-# managed waiter's channel ALONGSIDE the existing session_dependency_wake
-# append_event (mutation-proven: removing the reroute reds exactly that leg,
-# nothing else); sweep_overdue_sessions' steward notice is byte-unchanged
-# for an UNMANAGED steward (the common case, e.g. the seat) and drives a
-# MANAGED steward's channel too.
 plugins/agent_messaging_plugin/tests/drive_on_delivery_smoke.py
-
-# Drive-on-delivery lane (2026-08-04), slice 2 — arm_session_dependency, the
-# FIRST caller of the D1 session_dependency wake-edge machinery: a valid
-# session-scoped arm writes exactly the expected row (waiter_lane_id never
-# set, fired_at NULL); invalid_waiter/unknown_condition_kind/
-# invalid_condition_ref (per-kind shape checks: session_terminal needs an
-# 'agi-' id, deadline needs a parseable ISO-8601 timestamp, lane_closed
-# needs non-empty) all refuse BEFORE any write; every legal condition_kind
-# arms cleanly (proving the shape checks don't reject their own valid
-# inputs); lane-scoped arming is unexpressable BY CONSTRUCTION (no
-# waiter_lane_id field on the request dataclass at all, asserted
-# structurally, not by probing a rejected value).
-plugins/agent_messaging_plugin/tests/arm_session_dependency_smoke.py
 
 # Drive-on-delivery lane, fix slice (2026-08-04, acceptance Test C catch) —
 # _real_state_fake.RealShapeState's own filter-matching semantics, pinned
@@ -805,8 +703,7 @@ plugins/agent_messaging_plugin/tests/arm_session_dependency_smoke.py
 # Python's `None == None`); {"op": "is_null"}/{"op": "is_not_null"} are the
 # only correct ways to filter on NULL; ordinary scalar equality is
 # unaffected; an armed-row insert -> is_null query -> id-keyed predicated
-# update -> re-query-finds-nothing round trip (the exact shape
-# _fire_armed_dependencies/_fire_session_terminal_dependencies use) proves
+# update -> re-query-finds-nothing round trip proves
 # end-to-end. This fixture is shared by 10+ smoke files; the pre-fix bare-
 # None-equality-matches-None behavior silently masked a real production bug
 # (armed session_dependency rows were never found by the sweep) behind a
@@ -828,34 +725,21 @@ plugins/agent_messaging_plugin/tests/session_lifecycle_transport_smoke.py
 # Fleet session-management Phase B, D1 — the platform sweep (session_sweep.py,
 # an on_tick rider, not a verb): sweep_overdue_sessions marks live/idle rows
 # overdue past report_by (a row with no report_by is never swept — absence
-# means no contract, not an expired one); sweep_deadline_dependencies fires +
-# delivers armed 'deadline' session_dependency edges (predicated fired_at
-# guard proven re-run-safe; delivery resolves the waiter's live binding and
-# is best-effort — an unresolvable waiter or a lane-scoped edge with no
-# waiter_instance_id still fires the edge as state, logged, never a crash);
+# means no contract, not an expired one);
 # SessionRoleClaimPruner (Architect
 # ratification #3) proves all three
 # predicate branches — a terminal managed_session prunes immediately, a
 # live managed_session OR a live registry binding is NEVER pruned regardless
 # of elapsed time, and genuine absence only prunes past a grace window
 # (never on one missed lookup — the 156-phantom-orphans one-sided-guard
-# shape). Also folds in the retire_session crash-mid-retire redrive leg
-# (Coordinator-Dawn's ask): a row left 'terminated' with an unfired
-# session_terminal dependency (simulating a crash between retire_session's
-# steps) is driven all the way to 'retired' by a single re-invocation.
+# shape).
 plugins/agent_messaging_plugin/tests/session_sweep_smoke.py
-
-# R3-U1 operator presence reconciliation: a live binding survives even after
-# three idle days; a closed binding is dry-run proposed then terminated; a
-# malformed binding timestamp is held rather than treated as death.
-plugins/agent_messaging_plugin/tests/operator_session_liveness_reconciliation_smoke.py
 
 # Role-model v4 slice-C — system slots §6/§6.1/§D.2/§D.6. The reserved 'sys:'
 # keyspace + the slot-declaration registry (slot_name, owner_plugin, holder_kind)
-# + the sys:autonomic constant (session-filled; INF-01 §D.9 consumes it). The
-# §6.1 claim gate on the general peer_claim_role: a normal role passes; a
-# session-filled slot (sys:autonomic) is REJECTED (auto-assigned via §D.9, not
-# this verb); an undeclared sys: name REJECTED; a plugin-owned slot ALLOWED only
+# + the reserved sys:autonomic constant. The §6.1 claim gate allows a normal
+# role and rejects a session-filled slot or an undeclared sys: name. It allows
+# a plugin-owned slot only
 # for the declared owner verified against the SERVER-BUILT CallContext (lifted
 # into state, never spoofable params — fixture owned-slot; fail-closed on missing
 # context). Plus no-vacant-release (peer_release_role rejects sys:*) + the
@@ -917,11 +801,11 @@ plugins/agent_messaging_plugin/tests/direct_wake_delivery_smoke.py
 # Deaf-wake owed-delivery store-naive vs runtime-aware datetime tz-mismatch fix.
 # State-store DATETIME columns are `timestamp without time zone` → every stored
 # cell (created_at, last_emitted_at) reads back offset-NAIVE UTC, while _clock()
-# and the bridge activity stamp are offset-AWARE UTC. _parse_iso coerces a naive
+# and the bridge activity stamp are offset-AWARE UTC. parse_iso coerces a naive
 # stored cell → aware UTC at the single boundary; RED-FIRST seeds NAIVE
 # timestamp strings (as the real column returns them) + an AWARE now/activity_at.
-# A4 (2026-08-04): pruned to the two surviving sites (_parse_iso itself,
-# _within_reemit_window — shared by the surviving role-replay drain); the
+# A4 (2026-08-04): pruned to the two surviving sites (parse_iso itself,
+# within_reemit_window — shared by the surviving role-replay drain); the
 # _escalatable / _stamp_consumed_rows legs retired with the apparatus they
 # guarded.
 plugins/agent_messaging_plugin/tests/deaf_wake_naive_datetime_smoke.py
@@ -996,15 +880,15 @@ plugins/default_knowledge_plugin/tests/audit_retrieval_corpus_cron_smoke.py
 plugins/default_thinking_plugin/tests/plan_template_lifecycle_smoke.py
 
 # DEP-01 Phase-2b (2026-07-03) — the extended-plan engine (create_task /
-# continue_task) and the planning vertex (process_planning_results) route
+# continue_task) routes
 # internal reasoning through inference_service.generate_completion via the
 # _generate_thinking_completion seam (request-shape pinned with a recording
 # fake). Code-truth: generate_completion is a plain delegation to the BOUND
 # provider (the vacancy→DEFER flip lives only on the _route_vertex paths), so
-# B/C serve on the bound provider — interim, operator-D.1-consistent; INF-02
+# B serves on the bound provider — interim, operator-D.1-consistent; INF-02
 # tracks an autonomic-routed completion surface. Contract-shape error /
 # non-completed / empty envelopes raise typed inference_unusable; live
-# provider failures RAISE and propagate loud. AST pins: B/C call the seam; NO
+# provider failures RAISE and propagate loud. AST pins: B calls the seam; NO
 # _invoke_thinking_model / _strip_think_block / chat-completions endpoint /
 # qwen model literal remains (TMO-02's subject is deleted — this entry
 # replaces the retired timeout_wiring_smoke that pinned the deleted private
@@ -1178,7 +1062,7 @@ plugins/agent_messaging_plugin/tests/hmac_bearer_token_smoke.py
 # B1 Finding-B operator-access preservation: a VERIFIED operator_equivalent OAuth
 # client keeps operator authority (for_operator_equivalent) after the no-auth
 # flip. Pins the propagation chain is_operator_equivalent → trigger-data stamp →
-# _build_call_context (red-first on the stamp); default client → for_external;
+# build_call_context (red-first on the stamp); default client → for_external;
 # stdio bridge unaffected; resolver degrade-safe.
 plugins/agent_messaging_plugin/tests/operator_equivalent_propagation_smoke.py
 plugins/macos_self_deployment_plugin/tests/blue_green_router/mcp_ingress_smoke.py
@@ -1186,9 +1070,8 @@ plugins/macos_self_deployment_plugin/tests/blue_green_router/tunnel_supervisor_s
 
 # INF-03 provider-vacancy (2026-07-04): declared-VACANT inference_service is
 # a first-class bootable state — constructs without a binding, typed
-# 'inference_service_vacant' on provider touch, vertex turns still DEFER
-# durably, structural fault edge goes loud-typed (never silent), bound-name
-# and env-override behavior unchanged. Offline fakes.
+# 'inference_service_vacant' on provider touch, unserved turns write no state,
+# and a live session can serve a bound turn. Offline fakes.
 ananta/src/ananta/services/inference_service/tests/provider_vacancy_smoke.py
 
 # Bounded live-provider qualifier contract: one recorded structured request,
@@ -1201,34 +1084,6 @@ ananta/src/ananta/services/inference_service/tests/qualify_smoke.py
 # from VACANT_PROVIDER_CONTEXT_CONFIG, ContextService constructed, no inference
 # plugin resolution). Offline fakes.
 ananta/src/ananta/services/inference_service/tests/vacant_boot_wrappers_smoke.py
-
-# INF-02 autonomic-routed completions (2026-07-05): the durable
-# request/response queue behind InferenceService.submit_completion_request —
-# session-PRIMARY routing precedence (live sys:autonomic holder → forward;
-# vacant → durable DEFER; provider fallback OPT-IN only, never outranking a
-# live holder; INF-03 vacancy interplay), predicated-CAS lifecycle (stamp /
-# serve-idempotency / requeue / terminal-fail at the attempts cap), real-shape
-# state fake schema-enforced for the NEW core__inference_completion_request
-# table. Offline fakes.
-ananta/src/ananta/services/inference_service/tests/completion_request_smoke.py
-
-# INF-02 agent_messaging half (2026-07-05): the per-type completion drain
-# handlers on AutonomicAssignment (claim-time reconcile: forward unassigned +
-# holder-death requeue; serve-timeout sweep riding the bridge-lifecycle
-# sweeper cadence), the submit_autonomic_completion serve verb (CAS win →
-# resume continuation action_def, typed rejections), the forwarder's typed
-# inference_completion_request bridge event, and the sweeper on_tick rider
-# fault containment. Offline fakes.
-plugins/agent_messaging_plugin/tests/autonomic_completion_smoke.py
-
-# INF-02 thinking half (2026-07-05): process_planning_results routes via
-# submit_completion_request (awaiting_completion on session/deferred verdicts;
-# sync bound-provider path only on the operator-opted provider_fallback) and
-# resume_thinking_completion re-enters the loop from the served durable row
-# (OUTPUT event + RPK-override actions / finalize; typed rejections for
-# unknown/unserved/foreign/incomplete rows; AST pins on the shared
-# post-completion path). Offline fakes.
-plugins/default_thinking_plugin/tests/planning_completion_resume_smoke.py
 
 # EDGE processor-customizations contract. RELAXED 2026-07-15 (frontier-first
 # consolidation): customizations + field_sensitivities are now OPTIONAL on
@@ -1292,11 +1147,11 @@ plugins/platform_dev_surface_plugin/tests/gc_landing_verify_smoke.py
 # REL-11 get_focused dict-envelope dispatch contract (2026-07-06): the
 # service_interface::memory_service::get_focused verb was dead over process_call
 # since registration — list[dict] return vs the dispatch contract's dict-only
-# rule (action_processor _execute_standard_service_method). Fix = the recall-
+# rule (service_calls execute_standard_service_method). Fix = the recall-
 # style {"memories": [...], "count": N} envelope across ABC/wrapper/plugin +
 # unwraps at every in-process consumer. Pins: registration shape (OBJECT schema,
 # memories/count sensitivities), the real plugin envelope wrap, the act-time
-# dispatch through the REAL _execute_service_interface_action (red-first: the
+# dispatch through the REAL execute_service_interface_action (red-first: the
 # pre-fix list shape raises FrameworkError there), a bare-list negative control,
 # and the advancement consumer seam (whose except-guard would silently mask a
 # missed unwrap). Offline (stand-in at the plugin's internal backend seam).
@@ -1839,17 +1694,18 @@ plugins/github_midwife_plugin/claude_plugin/coordination-hooks/tests/memory_pass
 plugins/github_midwife_plugin/codex_plugin/coordination-hooks/tests/reminder_hooks_smoke.py
 plugins/github_midwife_plugin/codex_plugin/coordination-hooks/tests/manifest_consistency_smoke.py
 plugins/github_midwife_plugin/codex_plugin/coordination-hooks/tests/marketplace_consistency_smoke.py
+# context_status_reporter_smoke: the Codex Stop hook reports only fresh native
+# context measurements, and the status store orders them by reading time.
+plugins/github_midwife_plugin/codex_plugin/coordination-hooks/tests/context_status_reporter_smoke.py
 
 # CDX-06 (2026-08-24) — the synchronous peer-inbox consumer Stop hook.
 # Offline, controlled-subprocess behavioral smoke against the real hook file
 # (same harness as the reminder/manifest smokes above): unarmed/partially-armed
 # no-ops, wrong-hook-event no-op, nothing-pending vs pending-found decision
-# shapes, the report_inbox_consumption call fires on EVERY invocation
-# regardless of outcome (the honesty field), a pending wake drains the CLI's
-# complete dual-section inbox frontier (and surfaces a partial drain), a
-# wake-subprocess failure degrades to no-decision without a nonzero exit, and
-# a report-call failure never overrides the hook's own decision. No live Codex
-# process, no network.
+# shapes, a pending wake drains the CLI's
+# complete dual-section inbox frontier (and surfaces a partial drain), and a
+# wake-subprocess failure degrades to no-decision without a nonzero exit. No
+# live Codex process, no network.
 plugins/github_midwife_plugin/codex_plugin/coordination-hooks/tests/inbox_consumer_smoke.py
 # codex coordination-hooks PREFLIGHT SKIP CONTRACT (2026-08-08, seed-adoption) —
 # the Codex hooks are an opt-in capability whose Node runtime nothing in the
@@ -2239,6 +2095,8 @@ plugins/macos_vault_plugin/tests/w_vault_local_keychain_smoke.py
 # declaration, a hermetic env_config VALIDATION-REJECTION test (empty env ->
 # ValidationError; AWS-call-free: validate_environment_config precedes any
 # AssumeRole/boto3), and the @platform_process missing-arg error envelope.
+# sacrificial_newborn_smoke: every AWS create phase runs end to end against
+# stand-in services that validate the boto3 parameter shapes. Offline.
 # profile_lockstep_smoke: D37' byte-equality between the operator profile
 # initialization/profiles/local.yaml and the macos_midwife plugin mirror copy
 # (the mirror was re-synced whole-file to close the drift).
@@ -2251,11 +2109,11 @@ plugins/macos_vault_plugin/tests/w_vault_local_keychain_smoke.py
 # Lane-2 smoke-remediation Packet L2-P1 (2026-07-11, Claude-B) — 5 §6.4 unregistered
 # reds fixed to full-green + registered so they gate (red-first; ruff/pyright 0/0 each).
 #
-# bridge_session_allowlist_smoke: _build_process_call_trigger_data signature drift
+# bridge_session_allowlist_smoke: ProcessSubmission.build_process_call_trigger_data signature drift
 # (now requires inference_vertex_role + operator_equivalent) + a Boy-Scout assertion
 # that operator_equivalent propagates into authenticated_principal.
 plugins/agent_messaging_plugin/tests/bridge_session_allowlist_smoke.py
-# current_identity_smoke: Forwarder.__init__ provides_inference (INF-01) + a masked
+# current_identity_smoke: BridgeIdentity.provides_inference (INF-01) + a masked
 # v3->v4 role-seed drift (reseeded via claim_role_binding_v4/HolderClaim; the route
 # reads roles_held via the v4 list_roles_for_agent_instance, not the v3 claim).
 plugins/agent_messaging_plugin/tests/current_identity_smoke.py
@@ -2356,6 +2214,7 @@ ananta/tests/lifecycle_management_service/apply_manifest_binding_rebind_smoke.py
 ananta/tests/lifecycle_management_service/manifest_preflight_smoke.py
 ananta/tests/core/plugins/set_active_smoke.py
 ananta/tests/services/state_service/query_ordered_facade_smoke.py
+ananta/tests/services/state_service/state_service_parts_smoke.py
 ananta/tests/services/inference_service/create_inference_error_response_smoke.py
 quality_gates/tests/service_interface_ast_check_smoke.py
 quality_gates/tests/sql_access_gate_smoke.py
@@ -2777,35 +2636,6 @@ plugins/default_address_book_plugin/tests/test_memory_integration.py
 # upsert-in-place and hard-delete-both-tables invariants.
 plugins/default_address_book_plugin/tests/test_upsert_and_hard_delete.py
 
-# INF-06 reliability carve — forwarded-vertex holder-forward recoverability
-# (2026-07-18). A died/timed-out sys:autonomic holder that was forwarded a
-# Surface-1 action-decode vertex now re-drives instead of silent-stalling. The
-# durable core__inference_deferred_vertex row gains a lifecycle STATE
-# (deferred|forwarded|failed) + forwarded_at + a monotone attempts counter; the
-# forward MINTS a 'forwarded' serve-anchor durability-FIRST (record_forwarded_vertex
-# before provider.process_*; a flow_id-absent forward RAISES, a store failure
-# propagates loud — never an anchorless fire-and-forget). The core half: the mint
-# fail-loud contract, the sweep/drain read+write helpers (forwarded_before /
-# live_rows_in_state / increment_attempts monotone / mark_terminal_failed /
-# attempts_of), and the ★ Architect §6-bis freshness gate — a forwarded
-# process_error turn does NOT advance the plan (should_skip_advancement guard,
-# RED-FIRST control on process_results), so the failed step keeps its [>] current
-# marker and the re-driven FRESH decode is not blind to the failure.
-ananta/src/ananta/services/inference_service/tests/forward_vertex_queue_smoke.py
-# The plugin half: the REAL AutonomicAssignment forwarded riders + the REAL
-# AgentMessagingPlugin._resubmit_vertex (SUB-05 RESUBMIT) primitive. The
-# serve-timeout SWEEP re-drives a past-window forwarded row (attempts++ AT
-# sweep-fire) WITHOUT hard-deleting — the re-mint upsert PRESERVES the monotone
-# attempts (a delete-then-reset would defeat the cap); at the cap it flips terminal
-# 'failed'. RESUBMIT is method-agnostic + fresh-decode NOT replay: a process_error
-# row re-drives as a FRESH process_results initial vertex (observation stripped,
-# instructions emptied — never the recorded decode), returns False + never raises
-# on an unknown flow / missing collaborator (per-row sweep/drain isolation). The
-# first-claim DRAIN re-drives forwarded rows (dark-lane holder-transition) +
-# deferred rows (the pre-existing §D.9 inert-drain gap this closes) and HARD-deletes
-# them, SKIPPING terminal 'failed' rows; a GC sweep reaps aged 'failed' rows.
-plugins/agent_messaging_plugin/tests/forward_vertex_redrive_smoke.py
-
 # code_vetting_plugin (W3-A, 2026-07-20, Claude-B) — the AI code-vetting suite
 # promoted from quality_gates/vetting/ into the shipping plugin. Two hermetic L1
 # smokes relocated with the tree (no live solet / LM Studio; verified offline from
@@ -3209,31 +3039,16 @@ plugins/agent_messaging_plugin/tests/register_session_conflict_smoke.py
 # cases).
 plugins/agent_messaging_plugin/tests/register_orphan_session_id_smoke.py
 
-# F-AISLOP timestamp-fragility unification (2026-07-20) — the AI code-vetting
-# suite's ai_slop lens found ONE lexical ISO-8601 timestamp idiom copy-pasted
-# across 3 durable-queue serve-timeout/GC sites (false-mirror docstrings + a
-# diverged missing-stamp default). All 3 now value-compare via
-# ananta.core.domain.timestamps.to_naive_utc (no lexical fallback) and fail LOUD
-# on an unparseable stamp. HERMETIC (pure predicate calls + one integrated
-# gc_terminal_rows drive against the REAL-SHAPE state fake; no live solet/LM
-# Studio/DB; self-defaults SOLET_NAME). RED-FIRST: a NAIVE stored stamp
-# equal to the tz-aware cutoff instant discriminates value-vs-lexical, so
-# reverting any site to the lexical compare turns its boundary + fail-loud cases
-# red. Sites: forwarded_vertex_reconcile.terminal_row_aged (GC, never-delete-on-
-# unknown-age) + deferred_vertex_queue.forwarded_before + completion_request_queue
-# .forwarded_before (both sweeps, surface-on-anomaly). Record:
-# workbench/2026-07-20_faislop_timestamp_unification_record.md.
-plugins/agent_messaging_plugin/tests/timestamp_value_compare_smoke.py
 plugins/agent_messaging_plugin/tests/wake_hook_smoke.py
 plugins/macos_self_deployment_plugin/tests/steady_state_reassert_activation_smoke.py
 plugins/macos_self_deployment_plugin/tests/cold_start_auto_activate_smoke.py
 
-# Bridge peer-identity registration retry (2026-07-25). `_open_with_retry` loops
-# unbounded but `_register_identity` had ONE attempt and swallowed failures into a
+# Bridge peer-identity registration retry (2026-07-25). `BridgeConnection.open_with_retry` loops
+# unbounded but `BridgeIdentity.register_identity` had ONE attempt and swallowed failures into a
 # log line, leaving a half-alive session: process calls work, the session is
 # invisible to peer_list/peer_send and cannot read peer_inbox. Hit three sessions
 # in one evening, each presenting as "that agent is ignoring me". Hermetic —
-# scripted _post, patched backoff, no bridge or network.
+# Scripted BridgeTransport.post, patched backoff, no bridge or network.
 plugins/agent_messaging_plugin/tests/register_identity_retry_smoke.py
 
 # KB retrieval-audit cron install with durable identity (2026-07-31). The
@@ -3478,17 +3293,9 @@ ananta/tests/llm/session_ledger/retire_duplicate_source_smoke.py
 # state-service, offline, no DB.
 ananta/tests/llm/session_ledger/set_source_enabled_smoke.py
 
-# rotation-systematization P2 slice A (ratified 2026-08-07) -- seat_rotation_helper's
-# pane-resolution 0/1/N gate (mutation-proven against the sibling plugin's dict-collapse
-# defect), poll-until-stable settle detector (consecutive-reset + timeout fail-closed),
-# and the full run_rotation send sequence's exact two-call text-then-CR shape + ordering
-# (a settle timeout or pane ambiguity NEVER reaches the pickup send). Offline, stub
-# iterm2-shaped fixtures, no real API connection.
-plugins/agent_messaging_plugin/tests/seat_rotation_helper_smoke.py
-
 # rotation-systematization P2 slice A/B (ruling 3, ratified 2026-08-07) --
-# rotation_thresholds' declared ceiling table (ships empty per ruling), conservative
-# fallback for any unmatched model, and the 50%-threshold boundary comparison.
+# rotation_thresholds' declared ceiling table and conservative fallback for
+# unmatched models.
 plugins/agent_messaging_plugin/tests/rotation_thresholds_smoke.py
 
 # `agent_session_id` routing-join column on session_context_status (2026-08-18);
@@ -3550,17 +3357,13 @@ plugins/agent_messaging_plugin/tests/rotation_self_notice_join_smoke.py
 # root_manifest.yaml solet_name, placeholder-skipped ->
 # CLAUDE_PROJECT_DIR-basename), asserting the two independent
 # implementations (.claude/hooks/memory_passthrough/_journal.py and
-# agent_messaging_plugin.plugin's _resolve_solet_name_for_memory_tags)
+# agent_messaging_plugin.bridge_runtime_config's _resolve_solet_name_for_memory_tags)
 # agree on output across an env/file/dirname matrix. Requires the venv
-# (imports agent_messaging_plugin.plugin) and SOLET_NAME set at
+# (imports agent_messaging_plugin.bridge_runtime_config) and SOLET_NAME set at
 # import time (an unrelated pre-existing module-level requirement in
 # plugin.py); skips loud rather than failing if SOLET_NAME is unset.
 # Mutation-proved: breaking the placeholder-skip guard on either side reds
 # exactly that scenario's two targeted assertions, nothing else.
-
-# Retired Main-seat model gate: this registered smoke protects the temporary
-# callable no-op path for Claude sessions that have not reloaded their hook
-# settings. Remove both the script and this entry after reload is verified.
 
 # fleet-wake-integrity Task 1 (2026-08-08) -- proves the codex wake_capable
 # flag-loss root cause: get_peer_binding_schema()'s persisted columns never
@@ -3599,16 +3402,6 @@ plugins/agent_messaging_plugin/tests/codex_managed_session_smoke.py
 # bridge, database, or model turn. Every leg verified to RED under a named
 # mutation.
 plugins/agent_messaging_plugin/tests/spawned_worker_registration_smoke.py
-
-# CDX-06 part C (2026-08-24) -- the inbox-consumption honesty field's
-# store/verb layer (inbox_consumption_store.py, inbox_consumption_verbs.py).
-# Report round-trips, resolved=False (never a raised error, never a defaulted
-# True) for a session that has never reported, the unresolved shape carries
-# the same keys as the resolved one, pending_reason without pending_found_at
-# is refused, an unknown reporter_surface is refused, and a later report
-# OVERWRITES the row (latest-state, not a history table). Offline: a
-# recording state double, no live database.
-plugins/agent_messaging_plugin/tests/inbox_consumption_smoke.py
 
 # retrieval-companion runner (2026-08-14, yaml-runner canonicalization lane Y) --
 # the pure logic of plugins/default_knowledge_plugin/tools/run_retrieval_companions.py:
@@ -3777,35 +3570,6 @@ ananta/tests/services/state_service/query_state_bounds_smoke.py
 ananta/tests/services/state_service/bounded_read_ceiling_smoke.py
 ananta/tests/services/state_service/unbounded_scan_repair_behaviour_smoke.py
 
-# 2026-08-15 read-cap boot repair — the three agent_messaging_plugin startup
-# backfills, all of which read a whole table with no limit on the BOOT path.
-# _run_startup_backfills runs them before the FastAPI surface comes up, so a
-# refused read there does not degrade a feature, it stops the bridge starting:
-# that is exactly what happened when the default read bound dropped to 100 and
-# class backfill's 133-row role_binding read was refused, taking agent
-# messaging and the action queue down with it.
-#
-# All three reads are paginated now (bounded_read.iter_table_rows). Each smoke
-# carries a fixture that STRADDLES THREE PAGES, because the property under test
-# is completeness across a page boundary and a fixture below the boundary cannot
-# test it — the pre-repair class backfill smoke was green on five rows throughout the
-# outage. Each also wraps RealShapeState in CapEnforcingState, which refuses an
-# over-bound unbounded read the way the provider does; without it these smokes
-# stay green against code that cannot boot at all.
-#
-# The class backfill and its smoke were later deleted with the role class; the
-# two backfills registered below remain.
-#
-# message_important_backfill_smoke EXISTED BUT WAS NEVER REGISTERED HERE, so it
-# had never run. role_message_consumed_backfill_smoke is new — that module's
-# docstring claimed "S7 exercises it against a real state fake" and no such test
-# existed anywhere in the tree.
-#
-# PURE UNIT, offline: in-memory state over real ActionResult shapes, with pages
-# served by the real ordered-query primitives. No solet, no database.
-plugins/agent_messaging_plugin/tests/message_important_backfill_smoke.py
-plugins/agent_messaging_plugin/tests/role_message_consumed_backfill_smoke.py
-
 # read-cap sibling sweep, 2026-08-15 PDT / 2026-08-16 UTC (lane-ak). Pins
 # read.py's per-session event walk after it stopped being an unbounded
 # query_state + Python sort over a 2,077,082-row table.
@@ -3862,6 +3626,7 @@ ananta/tests/llm/session_ledger/event_sequence_walk_smoke.py
 # fake REFUSES an over-cap unbounded read the way the provider does. Without that
 # refusal the smoke would pass against code that cannot run in production.
 ananta/tests/core/state/flow_counter_bound_smoke.py
+ananta/tests/core/state/job_manager_wiring_smoke.py
 
 # read-cap sweep wave 2a, 2026-08-16 (lane-ak).
 #
@@ -3900,7 +3665,7 @@ ananta/tests/llm/session_ledger/list_sessions_m17_filters_smoke.py
 #
 # census_fold_smoke — EXISTED SINCE THE 2026-06-20 CENSUS MIGRATION AND HAD NEVER
 # BEEN REGISTERED, so none of its checks had ever run in the suite. FOURTH
-# unregistered smoke found during this sweep (after message_important_backfill,
+# unregistered smoke found during this sweep (after
 # core_slice3_migration_live, and list_sessions_m17_filters). It is the ONLY
 # behavioural coverage of build_census, including the change registered here.
 #
@@ -4032,9 +3797,6 @@ quality_gates/tests/ungated_surface_scope_smoke.py
 # store, coercing it in the read-back, or dropping the cache view entirely
 # (the pre-widening shape) each turn this smoke red.
 #
-# Also pins that rotation_band is DERIVED at read time from the live policy
-# constants rather than stored, so a threshold change never needs a backfill.
-#
 # PURE UNIT, offline: a recording state double, no database, no bridge.
 plugins/agent_messaging_plugin/tests/context_status_verbs_smoke.py
 
@@ -4144,34 +3906,6 @@ plugins/agent_messaging_plugin/tests/gauge_series_smoke.py
 # PURE UNIT, offline: builds its own release trees under a temporary directory.
 # No bridge, database, network, model turn, or real release read.
 
-# GAU-21 (2026-08-19) DURABLE GAUGE-NOTICE RECORD — a gauge alarm now leaves a
-# trace, INCLUDING the alarm that reached nobody. The sweep's notices were
-# in-memory bridge events only: a restart lost them, the only reader REMOVED
-# what it read (so a verifier polling that queue could swallow the steward's
-# own notice), nothing was keyed on type, and the notify path returned early on
-# an unbound steward — so an alarm that fired into the void and one that never
-# fired were the same silence.
-#
-# Everything is driven through the REAL sweep legs rather than by calling the
-# store to make a row appear, because the wiring is where the original defect
-# lived. Covers: the record survives a delivery that never happened
-# (no_steward_binding as a recorded outcome, not an early return); the three
-# delivery outcomes stay distinct rather than collapsing to a boolean; a record
-# fault never costs another row its notice; retention is a HARD bound scoped
-# per (subject, type); reading does not consume; an omitted filter does not
-# narrow; and release attribution is read or honestly absent, never a phantom.
-#
-# PURE UNIT, offline: real-shape state fake plus a real in-memory bridge. No
-# database, network, or model turn.
-plugins/agent_messaging_plugin/tests/gauge_notice_record_smoke.py
-
-# GAU-21 real-interface companion.  The unit smoke above owns sweep wiring;
-# this opt-in smoke directly calls both store entrypoints through the running
-# solet's StateManagementInterface, with stale/coverage and appended/unbound
-# outcomes, then hard-deletes its sentinel probe rows.  It is a no-op unless
-# the bridge-bearing runner explicitly sets GAUGE_NOTICE_RECORD_LIVE_SMOKE=1.
-plugins/agent_messaging_plugin/tests/gauge_notice_record_live_smoke.py
-
 # GAU-15 item 4 (2026-08-19) GAUGE TAMPER CANARY — proof the staleness detector
 # CAN catch, by arresting a synthetic gauge on the real write path. Pinned
 # against all six binding constraints: the arrest withholds ONLY the gauge
@@ -4190,22 +3924,6 @@ plugins/agent_messaging_plugin/tests/gauge_notice_record_live_smoke.py
 #
 # PURE UNIT, offline: real-shape state fake plus a real in-memory bridge. No
 # database, network, or model turn.
-
-# lane-w3-smallfix (2026-08-20), Wave-1 defect burn-down.
-#
-# INF-08 retention rider: gc_terminal_completion_requests hard-deletes aged
-# served/failed rows from core__inference_completion_request, mirroring the
-# INF-06 forwarded-vertex terminal-row GC shape. This is a DESTRUCTIVE path,
-# so the discriminator that matters is not the row count but the
-# never-delete-on-unknown-age contract in _terminal_row_aged. Red-first,
-# verified by temporarily mutating _terminal_row_aged's missing-updated_at
-# branch from `return False` to `return True` (reaps unknown-age rows): the
-# smoke's "icr-no-stamp-failed survives" assertion goes red under that
-# mutation (3 rows reaped instead of 2, the unstamped row included);
-# restoring the real branch returns it to green. PURE UNIT, offline: a
-# real-shape CompletionRequestStore fake (ActionResult envelopes), no
-# database.
-ananta/tests/services/inference_service/gc_terminal_completion_requests_smoke.py
 
 # JOS-07: a terminal-complete plan's own last-step completion must not raise
 # current_step_missing as a full ResultContractViolationError (it used to,
@@ -4247,20 +3965,20 @@ ananta/tests/core/substrate_contracts/deterministic_plan_complete_smoke.py
 plugins/agent_messaging_plugin/tests/watch_ledger_identity_convergence_smoke.py
 
 # lif02_half_booted_color_smoke (2026-08-20, LIF-02/D4 fix): a color whose
-# prepare_for_readiness had not yet reached the self._router_client
+# prepare_for_readiness had not yet reached the self_runtime.router_client
 # assignment crashed on any apply_manifest-delegated restart_with_manifest
 # with "router client not initialized — prepare_for_readiness not called?",
-# leaving no recovery but SIGKILL. _lazy_router_client builds a RouterClient
+# leaving no recovery but SIGKILL. self_runtime.lazy_router_client builds a RouterClient
 # on demand from SOLET_NAME (no I/O at construction) instead of gating on
 # the readiness-time bookkeeping flag, so the call reaches
 # SwapOrchestrator._prepare_swap's own typed NOT_ACTIVE_INSTANCE /
-# ROUTER_UNREACHABLE refusal. Four scenarios: half-booted _require_orchestrator
-# and _require_client both succeed and point at the right socket path; the
-# lazy build never mutates self._router_client itself (the heartbeat-thread
+# ROUTER_UNREACHABLE refusal. Four scenarios: half-booted swaps.require_orchestrator
+# and self_runtime.require_client both succeed and point at the right socket path; the
+# lazy build never mutates self_runtime.router_client itself (the heartbeat-thread
 # spawn guard depends on that field staying None until real readiness sets
 # it); the truly-unresolvable case (no SOLET_NAME anywhere) still raises,
 # with a message naming SOLET_NAME instead of blaming readiness. Mutation-
-# verified: reverting _require_client/_require_orchestrator to the old
+# verified: reverting self_runtime.require_client/swaps.require_orchestrator to the old
 # unconditional raise turns scenario 1 red (RuntimeError on a half-booted
 # color); restoring the fix returns all four to green.
 plugins/macos_self_deployment_plugin/tests/lif02_half_booted_color_smoke.py
@@ -4282,22 +4000,6 @@ plugins/macos_self_deployment_plugin/tests/lif02_half_booted_color_smoke.py
 # PURE UNIT, offline: RealShapeState + a real in-memory Store-backed
 # PeerRegistry, no database, network, or model turn.
 plugins/agent_messaging_plugin/tests/session_context_status_history_process_smoke.py
-
-# role_message_retention_smoke (2026-08-20, MSG-03): age-based GC for
-# terminal (consumed or escalated) core__agent_role_message rows, mirroring
-# INF-08's gc_terminal_completion_requests shape exactly. Six-row fixture
-# covering an aged consumed row (reaped), a fresh consumed row (survives), an
-# aged escalated row (reaped), a row that is BOTH consumed and escalated
-# (reaped exactly once — dedupe across the two AND-only queries), an
-# escalated row with no updated_at (survives — never-delete-on-unknown-age),
-# and an aged row that is neither (survives — still-owed live work, never
-# terminal-reaped). Mutation-verified red-first: temporarily flipping
-# _terminal_row_aged's missing-timestamp branch to return True (reap
-# unknown-age rows) turned 3 of 5 checks red, including the
-# never-delete-on-unknown-age assertion by name; restoring the real branch
-# returned all 5 to green. PURE UNIT, offline: a hand-rolled ActionResult-
-# shaped fake store, no database, network, or model turn.
-plugins/agent_messaging_plugin/tests/role_message_retention_smoke.py
 
 # materialized_battery_artifact_check_smoke (2026-08-20, GTE-13): the
 # GTE-13 materialized-battery artifact discriminator utility — formalizes the
@@ -4603,6 +4305,10 @@ quality_gates/tests/dependency_declaration_gate_smoke.py
 # a function-local form; this registered AST smoke must fail both.
 quality_gates/tests/ananta_no_solet_manager_import_smoke.py
 plugins/github_midwife_plugin/tests/bootstrap_adapter_contract_smoke.py
+plugins/github_midwife_plugin/tests/bootstrap_adapter_postgres_majors_smoke.py
+plugins/github_midwife_plugin/tests/bootstrap_adapter_postgres_any_server_smoke.py
+plugins/github_midwife_plugin/tests/bootstrap_adapter_postgres_choice_smoke.py
+plugins/github_midwife_plugin/tests/bootstrap_adapter_postgres_second_server_smoke.py
 plugins/github_midwife_plugin/tests/bootstrap_adapter_homebrew_guard_contract_smoke.py
 plugins/github_midwife_plugin/tests/bootstrap_adapter_homebrew_plan_smoke.py
 plugins/github_midwife_plugin/tests/bootstrap_adapter_python_on_request_smoke.py
@@ -4854,6 +4560,7 @@ solet_cli/tests/doctor_genesis_marker_census_smoke.py
 # bootstrap.py, to pin one integer literal against the census's copy so the two
 # cannot drift silently. Offline: constructed `psql --version` output only.
 solet_cli/tests/doctor_postgres_pin_census_smoke.py
+solet_cli/tests/lifecycle_start_postgres_repair_smoke.py
 
 # Python interpreter drift (iss_d62aeab7, macos-bizops issue 73, r57): a Homebrew
 # python@3.13 upgrade replaces the ad-hoc-signed interpreter a solet's .venv links,
@@ -4950,13 +4657,6 @@ solet_cli/tests/managed_tree_smoke.py
 # sweep's own reads never re-arm the grace period, and --apply on the worktree
 # root refuses a non-Git-Controller session. Offline; no bridge, no live solet.
 
-# wgr_e56b42796d2f46259bfc516ede2dd80e (2026-10-16) -- lane evidence retention.
-# Hermetic: a fixture Git repository with a stash and a linked worktree, an
-# evidence root beside it and a fake register CLI carrying the real unit/landing row
-# shapes prove only register-proven, merged, past-grace directories are removed
-# and every other entry is an advisory (dry run default; symlink, ambiguous
-# prefix, mixed tokens, linked worktree and unreadable register never remove).
-
 # Wave 2/F: offline blue-green and schema-snapshot coverage measured green.
 plugins/macos_self_deployment_plugin/tests/blue_green_router/router_smoke.py
 plugins/macos_self_deployment_plugin/tests/blue_green_router/bridge_port_watchdog_smoke.py
@@ -4997,6 +4697,7 @@ ananta/tests/llm/session_ledger/summarize_migration_live_smoke.py
 ananta/src/ananta/services/inference_service/tests/source_namespace_canonical_get_smoke.py
 ananta/src/ananta/services/vault_service/tests/w_vault_caller_enforce_smoke.py
 ananta/tests/cli/fatal_path_logging_smoke.py
+ananta/tests/core/runtime/start_limit_smoke.py
 ananta/tests/llm/session_ledger/blob_adapter_fetch_smoke.py
 ananta/tests/llm/session_ledger/chatgpt_export_shards_smoke.py
 ananta/tests/llm/session_ledger/claude_code_first_last_event_at_smoke.py
@@ -5049,7 +4750,7 @@ plugins/platform_health_plugin/tests/sweep_smoke.py
 # the real orchestrator path. No network, no real peer message, no live catalog.
 plugins/platform_health_plugin/tests/model_capability_guard_smoke.py
 
-# io-interface shadow-doc retirement (2026-09-04): disabled service-interface
+# io-interface shadow-doc retirement (2026-09-04): service-interface
 # process JSONs must remain absent; teaching surfaces must resolve the active IO
 # namespace before invoking plugin::<namespace>::post_message. Offline static smoke.
 ananta/tests/platform/io_interface_shadow_docs_smoke.py
@@ -5059,6 +4760,7 @@ ananta/tests/platform/io_interface_shadow_docs_smoke.py
 # operation must not pin the stage, but in-plan verified state and retained
 # history must survive. Offline: captured b15 fixture and patched boundaries.
 solet_cli/tests/create_execution_operation_scope_smoke.py
+solet_cli/tests/create_postgres_choice_smoke.py
 
 # Every prose action in a manager repair directive must correspond to a parser
 # registered verb; transaction.py carries one dated migration exception until
@@ -5087,22 +4789,14 @@ plugins/macos_self_deployment_plugin/tests/slice4_drain_sentinel_smoke.py
 # three live-surface files carry local non-registration markers; the four
 # red/unset-guard findings are intentionally absent. Offline coverage only.
 plugins/agent_messaging_plugin/tests/headless_permission_mode_default_live_smoke.py
-plugins/agent_messaging_plugin/tests/claude_queue_transcript_smoke.py
-plugins/agent_messaging_plugin/tests/context_rotation_calculation_smoke.py
 plugins/agent_messaging_plugin/tests/drive_on_delivery_detail_smoke.py
 plugins/agent_messaging_plugin/tests/driver_texts_smoke.py
-# State-backed replacement for the two fleet operational markdown logs:
-# append-only Phase-A/Phase-B structured records, workstream filtering,
-# tie-safe newest-first pagination, required clear-path evidence, and plugin
-# transport registration. Offline recording state fake; no database or bridge.
-plugins/agent_messaging_plugin/tests/fleet_check_run_smoke.py
 plugins/agent_messaging_plugin/tests/fleet_status_smoke.py
 plugins/agent_messaging_plugin/tests/forwarder_native_notification_smoke.py
 # Tier 1 reconnect cursor repair: 404 recipient/caller discrimination,
 # stale-generation cursor fencing, forwarder-lifetime Claude wire cursors, and
 # replay flow-id parity. Offline Forwarder with mocked boundaries.
 plugins/agent_messaging_plugin/tests/forwarder_reconnect_cursor_smoke.py
-plugins/agent_messaging_plugin/tests/model_profile_smoke.py
 plugins/agent_messaging_plugin/tests/oauth_machine_grant_smoke.py
 plugins/agent_messaging_plugin/tests/peer_registry_migration_live_smoke.py
 plugins/agent_messaging_plugin/tests/peer_registry_preserve_label_smoke.py
@@ -5121,6 +4815,10 @@ plugins/macos_self_deployment_plugin/tests/dry_run_default_safety_smoke.py
 # explicitly unready, retries at a bounded rate, and never crashes platform
 # boot. Offline provider fake; no network.
 plugins/default_inference_plugin/tests/boot_optional_dependency_smoke.py
+
+# A compaction summary sends the configured model the same messages as before
+# and returns its text. Offline provider fake; no network.
+plugins/default_inference_plugin/tests/summary_completion_smoke.py
 
 # Cold first-boot knowledge hydration must not delay the runtime action poller
 # or router-registration deadline. Event fixture; no wall-clock sleep.
@@ -5208,7 +4906,6 @@ plugins/macos_inference_plugin/tests/provider_isolation_smoke.py
 # not registered: workbench/archive/2026-05-03_verify_deterministic_result_smoke.py Class C archived workbench verification script (iss_a5524d6f)
 # not registered: plugins/agent_messaging_plugin/tests/forwarder_reconnect_announcement_smoke.py B3 Class A disposition; prior marker never landed (iss_a5524d6f)
 # not registered: plugins/agent_messaging_plugin/tests/mcp_descriptor_parity_smoke.py B3 red finding; descriptor parity failure (iss_a5524d6f)
-# not registered: plugins/agent_messaging_plugin/tests/action_cost_profile_smoke.py B3 red finding; action-cost profile failure (iss_a5524d6f)
 # not registered: plugins/agent_messaging_plugin/tests/read_thread_messages_live_smoke.py B3 unset-guard finding; live DB flag-unset path (iss_a5524d6f)
 # NOT SHIPPED (checkout-only) -- registered here and RUN in this checkout, but excluded from the
 # seed's shipped register by seed_manifest.yaml exclude_paths, and classified in
@@ -5284,8 +4981,8 @@ solet_cli/tests/lm_studio_diagnostics_smoke.py
 # Operator Codex launch registration and failure boundaries (iss_4aa69cb2).
 plugins/agent_messaging_plugin/tests/operator_codex_launcher_smoke.py
 
-# Landing-wave.v1 read-only composition, global staged equality, and one-sweep receipt.
-quality_gates/tests/landing_wave_smoke.py
+# Landing-wave battery one-sweep receipt.
+quality_gates/tests/landing_wave_battery_smoke.py
 
 # Existing-Solet Step-4 candidate-cache identity and receipt boundary.
 solet_cli/tests/update_candidate_acquisition_smoke.py
@@ -5484,12 +5181,7 @@ plugins/session_shipper_bootstrap_plugin/tests/session_shipper_pairing_smoke.py
 plugins/session_shipper_bootstrap_plugin/tests/session_shipper_orphan_client_smoke.py
 plugins/session_shipper_bootstrap_plugin/tests/session_shipper_render_smoke.py
 
-# The remaining two of the eight had zero test files at all; new offline
-# smokes added alongside this registration (session_bridge_plugin's
-# SpoolDrainer directly, claude_code_cloud_session_source_plugin's
-# parse_chunk/normalize/_decode_envelope — no network, no keychain, no live
-# ledger for either).
-plugins/session_bridge_plugin/tests/spool_drain_smoke.py
+# Offline Claude Code cloud normalization smoke.
 plugins/claude_code_cloud_session_source_plugin/tests/normalize_smoke.py
 
 solet_cli/tests/lm_studio_served_deadline_smoke.py
@@ -5762,7 +5454,7 @@ plugins/macos_self_deployment_plugin/tests/claim_restriction_lifecycle_smoke.py
 # provider embedding_service is BOUND to, never naming a provider plugin: generate_embeddings and
 # get_embedding_dimension are discoverable and keyed on the service name, their schema names all five
 # contract fields, and each KB JSON carries an in-bound embedding_description. Through the real
-# _execute_service_interface_action and the REAL EventOrchestrator.get_service over a ServiceBindings
+# execute_service_interface_action and the REAL EventOrchestrator.get_service over a ServiceBindings
 # loaded from a test binding table: two fake providers give two different model ids and dimensions, a
 # provider hard-coded or cached in the binding resolution fails, an unbound service raises the
 # framework's own FrameworkError, and the real CoreAIEmbeddingsPlugin (fake native runtime) returns
@@ -5794,15 +5486,13 @@ plugins/agent_messaging_plugin/tests/session_launch_failure_smoke.py
 # Codex eventual pickup: deterministic offline smoke; passes at base (runner verdict ok).
 plugins/agent_messaging_plugin/tests/codex_eventual_pickup_smoke.py
 
-# Restart safety partial repair: real reserved worker and iTerm entrypoint,
-# in-memory state/fake host only; refusal precedes every destructive leg.
-plugins/agent_messaging_plugin/tests/restart_successor_unavailable_smoke.py
 # Developer controller landing workflow; offline fake helper and recording Git.
 # not shipped: .claude/hooks/tests/git_controller_landing_sequence_smoke.py requires .claude/skills/git-controller-commit/SKILL.md; .claude/ is absent from every seed copy allowlist (fleet_tooling)
 # not shipped: plugins/agent_messaging_plugin/tests/authority_relay_docs_checkout_smoke.py reads controller skill and seat prompt files under .claude/, which is absent from every seed copy allowlist (fleet_tooling)
 
 # Provider-local delete filter grammar (iss_9a5dfee4).
 plugins/postgres_state_management_plugin/tests/delete_filter_grammar_unit_smoke.py
+plugins/postgres_state_management_plugin/tests/provider_statements_smoke.py
 
 # iss_65012e96: isolate post-registration failure and report each reindex refusal, pure offline.
 ananta/tests/core/orchestration/post_registration_isolation_smoke.py
@@ -5856,16 +5546,10 @@ plugins/default_scheduling_plugin/tests/schedule_target_rebind_smoke.py
 plugins/agent_messaging_plugin/tests/schedule_target_status_smoke.py
 quality_gates/tests/verification_evidence_smoke.py
 
-# Exact candidate static review coverage; fixture-only, no live services.
-quality_gates/tests/review_static_coverage_smoke.py
 plugins/agent_messaging_plugin/tests/bridge_reconnect_evidence_smoke.py
 
 
 plugins/claude_code_cloud_session_source_plugin/tests/backfill_jobs_smoke.py
-
-# Advisory-only exact ledger/tmux metadata joins, unknown/partial coverage,
-# pane_dead semantics and fault-isolated existing sweep; fixture runners only.
-plugins/agent_messaging_plugin/tests/ledger_tmux_reconciliation_smoke.py
 
 # Codex single-line draft preservation: production channel through a real tmux
 # server on a private per-test socket (composer-test-<uuid>) against a
@@ -5880,7 +5564,6 @@ quality_gates/tests/smoke_identity_smoke.py
 quality_gates/tests/smoke_pass_store_smoke.py
 quality_gates/tests/smoke_proof_contract_smoke.py
 plugins/platform_dev_surface_plugin/tests/focused_proof_surface_smoke.py
-plugins/platform_dev_surface_plugin/tests/full_smoke_schedule_smoke.py
 
 # Synthetic input-derived session scheduling attempts; unknown tool outcome.
 plugins/github_midwife_plugin/claude_plugin/coordination-hooks/tests/session_cron_sentinel_smoke.py

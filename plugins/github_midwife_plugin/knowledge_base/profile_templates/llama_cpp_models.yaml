@@ -1,7 +1,8 @@
-# Reviewed llama.cpp model artifacts for Macs below macOS 27 (iss_3a2a74ea).
+# Reviewed llama.cpp model artifacts (iss_3a2a74ea, prb_66bfd36b).
 #
-# Setup selects llama.cpp for summaries and embeddings on a Mac below the
-# Apple-native host profiles (macOS 27 on arm64). Each role runs its own
+# A new solet runs llama.cpp for summaries on a Mac without Apple Foundation
+# Models (macOS 26, or macOS 27 without Apple Intelligence), and for embeddings
+# on a Mac below macOS 27, where Core AI does not run. Each role runs its own
 # host-shared, loopback-only `llama-server` login service. Before serving, the
 # service fetches its model from the pinned Hugging Face revision and accepts
 # it only at the declared size and SHA-256 (resumable; a slow or failed download

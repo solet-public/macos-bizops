@@ -68,6 +68,7 @@ def _smoke_green_probe(*, candidate: CandidatePaths, app_home: Path) -> ProbeOut
         payload={"ok": True, "duration_ms": 0, "release_id": candidate.release_id},
     )
 
+
 _passed = 0
 _failed: list[str] = []
 
@@ -96,8 +97,12 @@ class _SuccessRouter:
         return {"active_color": COLOR_BLUE, "active_instance_id": "blue-id", "colors": colors}
 
     def register_color(
-        self, port: int, color: str, instance_id: str,
-        *, streamable_port: int | None = None,
+        self,
+        port: int,
+        color: str,
+        instance_id: str,
+        *,
+        streamable_port: int | None = None,
     ) -> dict[str, Any]:
         del color, streamable_port
         self.registered[instance_id] = port
@@ -110,7 +115,9 @@ class _SuccessRouter:
 
 class _SuccessReleaseManager:
     def build_candidate(
-        self, *, manifest_etag: str = "",
+        self,
+        *,
+        manifest_etag: str = "",
         manifest_plugins: tuple[str, ...] | None = None,
         schema_snapshot_fn: Callable[[Path], dict[str, object]] | None = None,
         reconciliation_provenance: dict[str, str] | None = None,
@@ -118,9 +125,13 @@ class _SuccessReleaseManager:
         del manifest_etag, manifest_plugins, schema_snapshot_fn, reconciliation_provenance
         base = Path("/nonexistent/rel-ok")
         return CandidatePaths(
-            release_id="rel-ok", release_dir=base, code_root=base / "code",
-            venv_python=base / "venv" / "bin" / "python3", version_file=base / "VERSION",
-            missing_pth_targets=(), schema_snapshot=None,
+            release_id="rel-ok",
+            release_dir=base,
+            code_root=base / "code",
+            venv_python=base / "venv" / "bin" / "python3",
+            version_file=base / "VERSION",
+            missing_pth_targets=(),
+            schema_snapshot=None,
         )
 
     def cutover(self, candidate: CandidatePaths) -> SwapResult:
@@ -154,7 +165,8 @@ class _RecordingActionFactory:
         self.submissions: list[dict[str, object]] = []
 
     def submit_action_definition(
-        self, action_definition: dict[str, object],
+        self,
+        action_definition: dict[str, object],
         context: dict[str, object] | None = None,
     ) -> str:
         del context
@@ -163,7 +175,8 @@ class _RecordingActionFactory:
 
 
 def _additive(
-    candidate: CandidatePaths, *,
+    candidate: CandidatePaths,
+    *,
     current_snapshot: dict[str, object] | None,
     current_release_exists: bool,
 ) -> PreflightVerdict:
@@ -183,8 +196,11 @@ def _part1_flip_before_enqueue() -> None:
         flip_log.append((active, len(action_factory.submissions)))
 
     def fake_spawn(
-        app_home: Path, next_color: str, next_instance_id: str,
-        solet_name: str, candidate: CandidatePaths,
+        app_home: Path,
+        next_color: str,
+        next_instance_id: str,
+        solet_name: str,
+        candidate: CandidatePaths,
     ) -> int:
         del app_home, solet_name, candidate
         stub.register_color(_GREEN_PORT, next_color, next_instance_id)
@@ -227,8 +243,7 @@ def _part1_flip_before_enqueue() -> None:
     _check(result.status.value == "queued", f"swap succeeded (QUEUED): {result.status}")
     _check(
         flip_log == [(False, 0)],
-        f"color-active gate flipped False exactly once, BEFORE complete_swap "
-        f"was enqueued (enqueued-count at flip = 0): {flip_log}",
+        f"color-active gate flipped False exactly once, BEFORE complete_swap was enqueued (enqueued-count at flip = 0): {flip_log}",
     )
     _check(
         len(action_factory.submissions) == 1,
@@ -245,11 +260,7 @@ class _RollbackRouter:
 
     def status(self) -> dict[str, Any]:
         return {
-            "active_color": (
-                COLOR_BLUE
-                if self.active_instance_id == "blue-draining"
-                else "green"
-            ),
+            "active_color": (COLOR_BLUE if self.active_instance_id == "blue-draining" else "green"),
             "active_instance_id": self.active_instance_id,
             "drain_entries": [{"color": COLOR_BLUE, "instance_id": "blue-draining"}],
         }
@@ -291,12 +302,12 @@ def _part2_rollback_restores_gate() -> None:
     stop_event = threading.Event()
     router = _HeartbeatRollbackRouter(stop_event)
     executing_plugin = MacosSelfDeploymentPlugin()
-    executing_plugin._router_client = cast("RouterClient", router)  # noqa: SLF001
+    executing_plugin.self_runtime.router_client = cast("RouterClient", router)  # noqa: SLF001
     executing_plugin.orchestrator_ref = SimpleNamespace(is_active_color=True)  # type: ignore[attr-defined]
     reactivated_plugin = MacosSelfDeploymentPlugin()
     reactivated_plugin.orchestrator_ref = SimpleNamespace(is_active_color=False)  # type: ignore[attr-defined]
     executing_restore_calls: list[bool] = []
-    executing_plugin._set_color_active = executing_restore_calls.append  # type: ignore[method-assign]
+    executing_plugin.platform_links.set_color_active = executing_restore_calls.append  # type: ignore[method-assign]
     router.executing_plugin = executing_plugin
     original_interval = heartbeat_lifecycle.DEFAULT_HEARTBEAT_INTERVAL_SECONDS
     heartbeat_lifecycle.DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 0.01
@@ -310,7 +321,7 @@ def _part2_rollback_restores_gate() -> None:
             pending_finisher_file=None,
             current_release_lookup=None,
             logger=reactivated_plugin.logger,
-            set_color_active=reactivated_plugin._set_color_active,
+            set_color_active=reactivated_plugin.platform_links.set_color_active,
         )
     finally:
         heartbeat_lifecycle.DEFAULT_HEARTBEAT_INTERVAL_SECONDS = original_interval

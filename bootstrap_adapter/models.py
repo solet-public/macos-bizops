@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import Any, NamedTuple
 
 Runner = Callable[..., subprocess.CompletedProcess[str]]
 Which = Callable[[str], str | None]
@@ -52,6 +54,14 @@ class PostgresObservation:
     major: int | None
     ready: bool
     pgvector_available: bool | None
+    port_taken: bool = False
+    formula: str = "postgresql@17"
+    hba_path: Path | None = None
+    repair: str | None = None
+    """Something other than a Homebrew PostgreSQL answers on the port a solet uses."""
+    port: int = 5432
+    """The person chose this server beside one of their own."""
+    beside: bool = False
 
 
 @dataclass(frozen=True)
@@ -71,3 +81,54 @@ class RolePolicyObservation:
     hba_layout_recognized: bool
     scram_present: bool
     error_kind: str | None = None
+
+
+class PostgresTarget(NamedTuple):
+    host: str
+    port: int
+    database: str
+    user: str
+
+    def description(self) -> str:
+        return f"This solet uses database {self.database} with login {self.user} at {self.host}:{self.port}. Setup leaves it alone."
+
+
+def custom_target(runtime: AdapterRuntime) -> PostgresTarget | None:
+    config = runtime.target / "profile/config/plugins/postgres_state_management_plugin.json"
+    try:
+        settings = json.loads(config.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        raise AdapterError("Cannot read PostgreSQL configuration.") from None
+    if not isinstance(settings, dict):
+        raise AdapterError("Invalid PostgreSQL configuration.")
+    return _validated_target(settings, runtime.name)
+
+
+def _validated_target(settings: dict[str, Any], name: str) -> PostgresTarget | None:
+    host = settings.get("host", "localhost")
+    port = settings.get("port", 5432)
+    database = settings.get("database", name)
+    user = settings.get("user", "ananta_user")
+    port = _profile_port(port)
+    if not all(isinstance(item, str) and item.strip() and "\x00" not in item for item in (database, user, host)) or "=" in database or "://" in database:
+        raise AdapterError("Invalid PostgreSQL identity.")
+    target = PostgresTarget(host, port, database, user)
+    from .postgres_choice import recorded_port
+
+    return None if target == PostgresTarget("localhost", recorded_port(name), name, name) else target
+
+
+def require_setup_target(runtime: AdapterRuntime) -> None:
+    target = custom_target(runtime)
+    if target:
+        raise AdapterError(target.description())
+
+
+def _profile_port(port: object) -> int:
+    if isinstance(port, str) and port.isdecimal() and len(port) <= 5:
+        port = int(port)
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise AdapterError("Invalid PostgreSQL port.")
+    return port

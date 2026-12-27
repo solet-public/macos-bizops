@@ -195,7 +195,7 @@ def test_an_unknown_runtime_raises() -> None:
         _check(exc.code == "catalog_invalid" and "gemini" in exc.message, "an unknown runtime raises instead of defaulting to a provider")
     else:
         _check(False, "an unknown runtime raises instead of defaulting to a provider")
-    _check(set(store.KNOWN_RUNTIMES) == {"claude_code", "codex"}, "the known runtimes are the adapter table's")
+    _check(set(store.known_runtimes()) == {"claude_code", "codex"}, "the known runtimes are the adapter table's")
 
 
 def test_a_harness_listed_unscored_model_keeps_its_score_and_is_never_withdrawn() -> None:

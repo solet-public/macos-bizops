@@ -12,7 +12,7 @@ action row, merged at read time:
 ``_update_action_status_to_failed`` wrote both ``status`` and ``error_message``;
 ``_update_action_status_to_completed`` wrote only ``status``. So a row that
 failed and then succeeded ended ``status=completed`` still carrying the failed
-attempt's error, plus a second result row — and ``PlatformSurface.process_result``
+attempt's error, plus a second result row — and ``ProcessResults.process_result``
 paired the stale error with the fresh success.
 
 **This smoke asserts BOTH halves of the fix, because the first half alone is a
@@ -55,17 +55,24 @@ import logging
 import sys
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 sys.path.insert(0, str(REPO_ROOT / "plugins" / "agent_messaging_plugin" / "src"))
 
+from ananta.core.actions.action_completion import ActionCompletion  # noqa: E402
+from ananta.core.actions.action_execution import ActionExecution  # noqa: E402
 from ananta.core.actions.action_queue_poller import ActionQueuePoller  # noqa: E402
+from ananta.core.actions.action_records import ActionRecords  # noqa: E402
+from ananta.core.actions.action_status_writes import ActionStatusWrites  # noqa: E402
+from ananta.core.actions.detached_deploys import DetachedDeploys  # noqa: E402
+from ananta.core.actions.queue_reader import QueueReader  # noqa: E402
 from ananta.core.actions.state_update_result import StateUpdateResultError  # noqa: E402
 
-from agent_messaging_plugin.platform_surface import PlatformSurface  # noqa: E402
+from agent_messaging_plugin.process_results import ProcessResults  # noqa: E402
 
-_POLLER_LOGGER = "ananta.core.actions.action_queue_poller"
+_POLLER_LOGGER = "ananta.core.actions.action_status_writes"
 _ACTION_ID = "ae-issue9"
 _PROCESS_KEY = "plugin::agent_messaging_plugin::deliver_result"
 _STALE_ERROR = "{'type': 'agent_messaging_error', 'code': 'unsupported_on_host', 'message': 'host_ref not recognised by this process'}"
@@ -177,21 +184,35 @@ class _LogCapture(logging.Handler):
 def _poller(state: _FakeStateService) -> ActionQueuePoller:
     """A real poller with only its state service replaced."""
     poller = object.__new__(ActionQueuePoller)
+    poller.deploys = object.__new__(DetachedDeploys)
+    poller.execution = object.__new__(ActionExecution)
+    poller.execution.completion = object.__new__(ActionCompletion)
+    poller.queue_reader = object.__new__(QueueReader)
+    poller.status_writes = object.__new__(ActionStatusWrites)
+    poller.status_writes.records = object.__new__(ActionRecords)
+    poller.execution.completion.status_writes = poller.status_writes
+    poller.execution.completion.records = poller.status_writes.records
+    poller.queue_reader.deploys = poller.deploys
+    poller.queue_reader.records = poller.status_writes.records
+    poller.deploys.records = poller.status_writes.records
     poller.state_service = state
-    poller.total_double_executions_detected = 0
+    poller.execution.completion.state_service = poller.state_service
+    poller.queue_reader.state_service = poller.state_service
+    poller.status_writes.state_service = poller.state_service
+    poller.status_writes.records.state_service = poller.state_service
+    poller.status_writes.total_double_executions_detected = 0
     poller.total_actions_processed = 0
     poller.total_poll_cycles = 0
     poller.running = False
     poller.last_poll_time = None
     poller.poll_interval = 1.0
-    poller.max_actions_per_poll = 10
+    poller.queue_reader.max_actions_per_poll = 10
     return poller
 
 
 def _envelope(state: _FakeStateService) -> dict[str, Any]:
     """Render the real #9 envelope through the shipped reader."""
-    surface = object.__new__(PlatformSurface)
-    surface._state_service = state
+    surface = ProcessResults(state, None, None, Mock())
     return surface.process_result(_ACTION_ID)
 
 
@@ -211,15 +232,15 @@ def _run_failed_then_succeeded() -> tuple[_FakeStateService, ActionQueuePoller, 
     logger.setLevel(logging.DEBUG)
     try:
         # Attempt 1 — the execution whose process did not hold the host_ref.
-        poller._update_action_status_to_failed(_ACTION_ID, _STALE_ERROR)
-        poller._store_action_result(
+        poller.status_writes.update_action_status_to_failed(_ACTION_ID, _STALE_ERROR)
+        poller.status_writes.store_action_result(
             _ACTION_ID,
             {"action_status": "failed", "error": {"code": "unsupported_on_host"}},
             _PROCESS_KEY,
         )
         # Attempt 2 — the execution that actually did the work.
-        poller._update_action_status_to_completed(_ACTION_ID)
-        poller._store_action_result(
+        poller.status_writes.update_action_status_to_completed(_ACTION_ID)
+        poller.status_writes.store_action_result(
             _ACTION_ID,
             {"success": True, "action_status": "completed", "data": {"sent": True}},
             _PROCESS_KEY,
@@ -284,9 +305,9 @@ def test_failed_completed_write_leaves_completion_unacknowledged() -> None:
         completion_written = True
         callback_calls += 1
 
-    poller._retrieve_action_details = lambda _action_id: None
+    poller.status_writes.records.retrieve_action_details = lambda _action_id: None
     try:
-        poller._mark_action_completed(
+        poller.execution.completion.mark_action_completed(
             _ACTION_ID,
             {},
             on_status_written=note_completion_written,
@@ -306,30 +327,30 @@ def test_clearing_announces_a_double_execution() -> None:
     poller = _poller(state)
     capture = _LogCapture()
     order: list[str] = []
-    original_report = poller._report_double_execution
+    original_report = poller.status_writes._report_double_execution
 
     def report(action_id: str, stale_error: str) -> None:
         order.append("diagnostic")
         original_report(action_id, stale_error)
 
-    poller._report_double_execution = report
+    poller.status_writes._report_double_execution = report
     supports_writer_callback = (
         "on_status_written"
         in inspect.signature(
-            poller._update_action_status_to_completed,
+            poller.status_writes.update_action_status_to_completed,
         ).parameters
     )
     logger = logging.getLogger(_POLLER_LOGGER)
     logger.addHandler(capture)
     try:
         if supports_writer_callback:
-            poller._update_action_status_to_completed(
+            poller.status_writes.update_action_status_to_completed(
                 _ACTION_ID,
                 on_status_written=lambda: order.append("ack"),
             )
         else:
-            poller._retrieve_action_details = lambda _action_id: None
-            poller._mark_action_completed(
+            poller.status_writes.records.retrieve_action_details = lambda _action_id: None
+            poller.execution.completion.mark_action_completed(
                 _ACTION_ID,
                 {},
                 on_status_written=lambda: order.append("ack"),
@@ -376,8 +397,8 @@ def test_the_counter_counts_the_detection() -> None:
     """A counter on the poller's existing metrics surface."""
     _state, poller, _capture, _envelope_out = _run_failed_then_succeeded()
     _check(
-        poller.total_double_executions_detected == 1,
-        f"the telemetry counter counts the detection (got {poller.total_double_executions_detected})",
+        poller.status_writes.total_double_executions_detected == 1,
+        f"the telemetry counter counts the detection (got {poller.status_writes.total_double_executions_detected})",
     )
     _check(
         poller.get_metrics().get("total_double_executions_detected") == 1,
@@ -398,7 +419,7 @@ def test_a_clean_completion_stays_silent() -> None:
     logger = logging.getLogger(_POLLER_LOGGER)
     logger.addHandler(capture)
     try:
-        poller._update_action_status_to_completed(_ACTION_ID)
+        poller.status_writes.update_action_status_to_completed(_ACTION_ID)
     finally:
         logger.removeHandler(capture)
 
@@ -407,8 +428,8 @@ def test_a_clean_completion_stays_silent() -> None:
         f"a clean completion stays silent (the instrument must not cry wolf) — warnings were {capture.warnings()!r}",
     )
     _check(
-        poller.total_double_executions_detected == 0,
-        f"a clean completion leaves the counter alone (got {poller.total_double_executions_detected})",
+        poller.status_writes.total_double_executions_detected == 0,
+        f"a clean completion leaves the counter alone (got {poller.status_writes.total_double_executions_detected})",
     )
     _check(
         state.update_payloads and state.update_payloads[-1].get("error_message", "missing") is None,
@@ -429,7 +450,7 @@ def test_an_unreadable_row_is_announced_not_swallowed() -> None:
     logger = logging.getLogger(_POLLER_LOGGER)
     logger.addHandler(capture)
     try:
-        poller._update_action_status_to_completed(_ACTION_ID)
+        poller.status_writes.update_action_status_to_completed(_ACTION_ID)
     finally:
         logger.removeHandler(capture)
 

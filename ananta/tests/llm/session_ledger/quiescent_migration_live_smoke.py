@@ -42,7 +42,8 @@ from typing import Any, LiteralString, cast
 REPO_ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 sys.path.insert(
-    0, str(REPO_ROOT / "plugins" / "postgres_state_management_plugin" / "src"),
+    0,
+    str(REPO_ROOT / "plugins" / "postgres_state_management_plugin" / "src"),
 )
 
 from ananta.constants import SOLET_NAME_ENV_VAR  # noqa: E402
@@ -79,10 +80,7 @@ def _check(condition: object, label: str) -> None:
         print(f"  FAIL  {label}")
 
 
-_PROFILE_PG_CONFIG = (
-    REPO_ROOT / "profile" / "config" / "plugins"
-    / "postgres_state_management_plugin.json"
-)
+_PROFILE_PG_CONFIG = REPO_ROOT / "profile" / "config" / "plugins" / "postgres_state_management_plugin.json"
 
 
 def _load_pg_config() -> PostgresConfig:
@@ -97,7 +95,7 @@ class _LiveStateAdapter:
     """Minimal stand-in over a real provider — list_quiescent uses only query_state.
 
     ``query_state`` is the production ``plugin.query_state`` → ``read_state`` →
-    ``provider.select`` path verbatim (raw bind, ``_serialize_for_json``,
+    ``provider.select`` path verbatim (raw bind, ``statement_values.serialize_for_json``,
     ``{records}`` envelope). ``transactional`` is present only for repo ctor.
     """
 
@@ -204,24 +202,23 @@ def _summary_row(*, session_id: str) -> dict[str, Any]:
 def _seed(provider: PostgresProvider, tracker: list[tuple[str, str]]) -> dict[str, str]:
     _insert(provider, tracker, "source", _source_row())
     ids = {
-        "survive": _insert(provider, tracker, "session", _session_row(
-            suffix="q-survive", canonical=None, summary_text=None)),
-        "summarized": _insert(provider, tracker, "session", _session_row(
-            suffix="q-summarized", canonical=None, summary_text=None)),
-        "sentinel": _insert(provider, tracker, "session", _session_row(
-            suffix="q-sentinel", canonical=None, summary_text=_SENTINEL)),
-        "sibling": _insert(provider, tracker, "session", _session_row(
-            suffix="q-sibling", canonical="ext-shared", summary_text=None)),
+        "survive": _insert(provider, tracker, "session", _session_row(suffix="q-survive", canonical=None, summary_text=None)),
+        "summarized": _insert(provider, tracker, "session", _session_row(suffix="q-summarized", canonical=None, summary_text=None)),
+        "sentinel": _insert(provider, tracker, "session", _session_row(suffix="q-sentinel", canonical=None, summary_text=_SENTINEL)),
+        "sibling": _insert(provider, tracker, "session", _session_row(suffix="q-sibling", canonical="ext-shared", summary_text=None)),
     }
     _insert(provider, tracker, "summary", _summary_row(session_id=ids["summarized"]))
     return ids
 
 
 def test_list_quiescent_read_then_route(
-    repo: SessionLedgerRepository, ids: dict[str, str],
+    repo: SessionLedgerRepository,
+    ids: dict[str, str],
 ) -> None:
     rows = repo.list_quiescent_sessions(
-        quiescence_minutes=1, limit=50, trivial_sentinel=_SENTINEL,
+        quiescence_minutes=1,
+        limit=50,
+        trivial_sentinel=_SENTINEL,
     )
     by_id = {str(r["id"]): r for r in rows}
 
@@ -249,8 +246,7 @@ def test_list_quiescent_read_then_route(
             "survivor carries source_kind projected from the real __source read",
         )
         _check(
-            survivor.get("summary_text") is None
-            and isinstance(survivor.get("last_event_at"), str),
+            survivor.get("summary_text") is None and isinstance(survivor.get("last_event_at"), str),
             "survivor carries summary_text (None) + last_event_at as an ISO string",
         )
 
@@ -258,10 +254,7 @@ def test_list_quiescent_read_then_route(
 def main() -> int:
     if os.environ.get("LEDGER_READ_LIVE_SMOKE") != "1":
         print("=== quiescent_migration_live_smoke ===")
-        print(
-            "  SKIP  set LEDGER_READ_LIVE_SMOKE=1 to run "
-            "(needs the live solet DB)"
-        )
+        print("  SKIP  set LEDGER_READ_LIVE_SMOKE=1 to run (needs the live solet DB)")
         print('BORN_CLONE_SKIP_WITNESS={"reason":"opt_in_toggle_not_enabled","toggle":"LEDGER_READ_LIVE_SMOKE"}')
         return 77
 

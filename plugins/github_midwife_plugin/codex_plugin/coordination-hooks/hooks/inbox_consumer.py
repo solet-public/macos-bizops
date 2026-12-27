@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Stop hook -- CDX-06 parts A and C: the Codex peer-inbox consumer, and its
-own honesty attestation.
+"""Stop hook -- CDX-06 part A: the Codex peer-inbox consumer.
 
 Ruling 4 (2026-08-24, operator rulings on the test-seed/dependencies/Codex-
 deafness batch): "Yes, fix the Codex so it never goes deaf." Root cause
@@ -23,8 +22,8 @@ nine consecutive forced continuations in one test run.
 This hook never parks for a FUTURE delivery. `solet wake --max-wait 0` is a
 bounded observation of the ALREADY-ARMED sidecar spool. Native qualified
 driving and bounded reconciliation own future delivery. The paired eight-second
-registration leaves a small startup margin around the two-second wake and
-honesty-report subprocess limits.
+registration leaves a small startup margin around the two-second wake
+subprocess limit.
 
 `solet wake` is the SAME primitive Claude's `wake_waiter.py` blocks on, read
 non-blockingly here instead: it reads the session's ALREADY-ARMED sidecar
@@ -35,21 +34,12 @@ reports the NEW lines since the last time anything read it. A pending result
 forces one continued model turn, which is the sole reader of the durable inbox.
 This hook never invokes ``inbox`` or otherwise drains message content.
 
-Part C, the honesty field: `report_inbox_consumption` is called only after a
-successful `pending` or `empty` observation. That call, not the block/continue
-decision, is what lets
-`session_inbox_consumption_status` distinguish "this session's consumer has
-never run" (no row, `resolved=False`) from "it ran and found nothing" (a
-fresh `checked_at`, null `pending_found_at`) from "it ran and found
-something" (both timestamps present) -- so a `queued_watcher` delivery can
-never again be mistaken for a delivery that was actually consumed.
-
 Armed ONLY when ALL of the following hold (silent no-op otherwise), same
 mechanical-precondition posture as `wake_waiter.py` and
 `context_status_reporter.py`'s `_fleet_environment()`:
-  - AGENT_INSTANCE_ID is set (the reporting session's own id);
+  - AGENT_INSTANCE_ID is set (the session's own id);
   - AGENT_SESSION_ID is set (the per-session watch spool path derives from
-    it, and it is the routing-join field on the honesty report);
+    it);
   - AGENT_WAKE_CLI is set and points to an executable file (the operator's
     launcher names the CLI to run).
 An operator-launched (non-fleet) Codex session or a `host=operator` seat
@@ -58,11 +48,9 @@ therefore does nothing here -- expected, not an error.
 Exit contract: this hook ALWAYS exits 0. `decision:block` in the JSON stdout
 payload is what asks Codex to continue, not a nonzero exit -- unlike
 Claude's Stop-hook contract (exit 2 = wake), Codex's is JSON-body-driven
-(confirmed live in the isolated proof above). A broken wake or report path
+(confirmed live in the isolated proof above). A broken wake path
 must never trap the session in a failing Stop hook. A wake timeout, exception,
-malformed output, or non-contract exit is `unknown`: it is logged to stderr
-and does not report a successful check. A report failure never changes a
-completed pending/empty observation.
+malformed output, or non-contract exit is `unknown`: it is logged to stderr.
 
 Python since 2026-08-08 (see `wake_waiter.py`'s own note): every runtime
 this plugin uses declares `python3` as a guaranteed prerequisite, but Claude
@@ -87,12 +75,8 @@ if sys.version_info < (3, 11):  # noqa: UP036 -- see module docstring; this
 import json
 import os
 import subprocess
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
-
-REPORT_PROCESS_KEY = "plugin::agent_messaging_plugin::report_inbox_consumption"
-RUNTIME = "codex"
 
 # Keep these values coupled to hooks.json. The Stop hook must remain finite
 # even if its configured bridge child hangs.
@@ -103,25 +87,7 @@ _WAKE_EXIT_EMPTY = 0
 
 CheckOutcome = Literal["pending", "empty", "unknown"]
 
-_NUDGE = (
-    "Your peer-message inbox has unread deliveries that arrived while this "
-    "session was not looking. Call the registered peer_inbox process for "
-    "your own agent_session_id (or run the coordination CLI's merged inbox "
-    "read) before ending this turn, and act on what you find."
-)
-
-
-def _reporter_surface(path: Path) -> str:
-    normalized = path.resolve().as_posix()
-    if "/.codex/plugins/cache/" in normalized:
-        return "plugin_cache"
-    if "/.ananta/releases/" in normalized:
-        return "release"
-    if "/plugins/github_midwife_plugin/codex_plugin/" in normalized:
-        return "vendored"
-    if "/.claude/hooks/" in normalized or "/.codex/hooks/" in normalized:
-        return "checkout"
-    return "unknown"
+_NUDGE = "Your peer-message inbox has unread deliveries that arrived while this session was not looking. Call the registered peer_inbox process for your own agent_session_id (or run the coordination CLI's merged inbox read) before ending this turn, and act on what you find."
 
 
 def _fleet_environment() -> tuple[str, str, Path] | None:
@@ -182,55 +148,11 @@ def _check_pending(cli: Path) -> CheckOutcome:
     return "unknown"
 
 
-def _report(
-    cli: Path,
-    *,
-    agent_instance_id: str,
-    agent_session_id: str,
-    checked_at: str,
-    pending: bool,
-) -> None:
-    """Record one successfully observed pending/empty state, best effort.
-
-    a failed report never blocks the hook's own decision, it only leaves the
-    honesty row stale, which `session_inbox_consumption_status` surfaces as
-    exactly that (an old `checked_at`), not as a crash."""
-    parameters: dict[str, Any] = {
-        "agent_instance_id": agent_instance_id,
-        "agent_session_id": agent_session_id,
-        "runtime": RUNTIME,
-        "checked_at": checked_at,
-        "reporter_surface": _reporter_surface(Path(__file__)),
-    }
-    if pending:
-        parameters["pending_found_at"] = checked_at
-        parameters["pending_reason"] = _NUDGE
-    try:
-        proc = subprocess.run(
-            [
-                str(cli),
-                "call",
-                REPORT_PROCESS_KEY,
-                json.dumps(parameters, separators=(",", ":"), sort_keys=True),
-            ],
-            capture_output=True,
-            check=False,
-            text=True,
-            timeout=_CHILD_TIMEOUT_S,
-        )
-    except Exception as exc:  # noqa: BLE001 -- report faults cannot cancel a pending continuation.
-        print(f"inbox_consumer: report_inbox_consumption call failed: {exc}", file=sys.stderr)
-        return
-    if proc.returncode != 0:
-        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
-        print(f"inbox_consumer: report_inbox_consumption call failed: {detail}", file=sys.stderr)
-
-
 def _run() -> dict[str, Any]:
     fleet = _fleet_environment()
     if fleet is None:
         return {}
-    agent_instance_id, agent_session_id, cli = fleet
+    _, _, cli = fleet
     try:
         hook_input: Any = json.load(sys.stdin)
     except json.JSONDecodeError as exc:
@@ -240,19 +162,11 @@ def _run() -> dict[str, Any]:
     if payload.get("hook_event_name") != "Stop":
         # Bound only to Stop; a misconfigured registration should not crash.
         return {}
-    checked_at = datetime.now(UTC).isoformat()
     outcome = _check_pending(cli)
     if outcome not in {"pending", "empty"}:
         if outcome != "unknown":
             print(f"inbox_consumer: invalid wake outcome: {outcome!r}", file=sys.stderr)
         return {}
-    _report(
-        cli,
-        agent_instance_id=agent_instance_id,
-        agent_session_id=agent_session_id,
-        checked_at=checked_at,
-        pending=outcome == "pending",
-    )
     if outcome == "pending":
         return {"decision": "block", "reason": _NUDGE}
     return {}

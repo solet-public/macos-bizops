@@ -23,19 +23,21 @@ guarantee; a submit receipt is not a terminal fact.
 
 :func:`read_accepted_user_turn` takes the same four key fields as ``read_session_supply``
 and nothing else. It reads the host's own durable record of the instance's first accepted
-user-role turn and answers its id, sequence, byte count and sha256, never its text. It
-writes nothing, so every read after a lost reply, a restart or the session's exit
-rebuilds the same evidence from that one host record.
+user-role turn and answers its id, sequence, byte count and sha256, and
+accepted_start_turns when known, never its text. It writes nothing, so every read after a
+lost reply, a restart or the session's exit returns the same id, sequence, byte count and
+sha256 from that one host record; accepted_start_turns can change.
 """
 
 from __future__ import annotations
 
 import hashlib
 import logging
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, cast
 
 from ananta.llm.agent_messaging.role_binding import AGENT_ROLE_BINDING_NAMESPACE
 from ananta.llm.agent_messaging.state_results import require_records
@@ -45,13 +47,13 @@ from .schema import LIFECYCLE_RETIRED, LIFECYCLE_TERMINATED, TABLE_SESSION_TRANS
 from .session_end import end_orphan_launch
 from .session_end_reason import end_reason_of
 from .session_hosts import (
-    DEFAULT_AGENT_RUNTIME,
     AcceptedTurnRecordingHost,
     AcceptedTurnUnavailableError,
     AgentRuntimeNotSupportedError,
     HostMechanismMissingError,
     HostNotDeclaredError,
     resolve_host_driver,
+    row_agent_runtime,
 )
 from .session_lifecycle_store import SessionNotFoundError, read_managed_session
 from .session_output_store import (
@@ -74,12 +76,15 @@ from .session_supply_store import (
     refused_fact,
     sha256_digest,
 )
+from .tmux_launch_fault import fault_site, fault_text
 
 if TYPE_CHECKING:
     from ananta.core.state.async_job_manager import AsyncJobManager
     from ananta.interfaces.state_management_interface import StateManagementInterface
 
 logger = logging.getLogger(__name__)
+
+_TURN_ID: Final = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 
 MAX_OUTPUT_BYTES: Final = 262144
 _ENDED: Final = frozenset({LIFECYCLE_TERMINATED, LIFECYCLE_RETIRED})
@@ -169,7 +174,7 @@ def submit_session_output(state: StateManagementInterface, supplier: dict[str, s
     except SupplyFailure:
         raise
     except Exception as exc:
-        logger.exception("submit_session_output for %r failed", caller)
+        logger.error("submit_session_output for %r failed: %s at %s", caller, fault_text(exc), fault_site(exc))
         raise failure("session_supply_failed", fault_message(exc)) from exc
 
 
@@ -179,7 +184,7 @@ def _canonical_output(output: object, failure: Callable[..., SupplyFailure]) -> 
     try:
         text = canonical_json(output)
     except (TypeError, ValueError) as exc:
-        raise failure("session_output_invalid", f"output is not canonical JSON: {exc}") from exc
+        raise failure("session_output_invalid", f"output is not canonical JSON: {fault_text(exc)}") from exc
     size = len(text.encode("utf-8"))
     if size > MAX_OUTPUT_BYTES:
         raise failure("session_output_too_large", f"output is {size} canonical bytes; the limit is {MAX_OUTPUT_BYTES}.", canonical_bytes=size, limit=MAX_OUTPUT_BYTES)
@@ -242,7 +247,7 @@ def read_session_supply(port: ReadPort, raw: Mapping[str, Any], call: CallIdenti
     try:
         return _read(port, reply, requested, call)
     except Exception as exc:
-        logger.exception("read_session_supply %r/%r failed", requested["asker"], requested["label"])
+        logger.error("read_session_supply %r/%r failed: %s at %s", requested["asker"], requested["label"], fault_text(exc), fault_site(exc))
         raise SupplyFailure("session_supply_failed", fault_message(exc), {**reply.base("failure"), "requested": requested}) from exc
 
 
@@ -344,8 +349,10 @@ def read_accepted_user_turn(state: StateManagementInterface, raw: Mapping[str, A
 
     Exactly one of ``{"state": "pending"}`` (no accepted turn is recorded for the key yet,
     also when no claim is stored), ``{"state": "unavailable"}`` (the session's host cannot
-    expose the original turn and its identity) or ``{"state": "accepted", "turn_id",
-    "sequence", "byte_count", "sha256"}``. Raises :class:`SupplyFailure` with
+    expose the original turn and its identity, its turn names another instance, its
+    ``turn_id`` is no short token or its record names no instance) or ``{"state":
+    "accepted", "turn_id", "sequence", "byte_count", "sha256"}``, with
+    ``accepted_start_turns`` when the host can count the start turn. Raises :class:`SupplyFailure` with
     ``unexpected_fields`` (a field other than the four key fields), ``session_supply_request_invalid``
     (a blank or missing key field), ``conflicting`` (the stored claim holds another
     invocation_digest or admitted another instance; a refused claim admitted none) or
@@ -363,7 +370,7 @@ def read_accepted_user_turn(state: StateManagementInterface, raw: Mapping[str, A
     except SupplyFailure:
         raise
     except Exception as exc:
-        logger.exception("read_accepted_user_turn %r/%r failed", requested["asker"], requested["label"])
+        logger.error("read_accepted_user_turn %r/%r failed: %s at %s", requested["asker"], requested["label"], fault_text(exc), fault_site(exc))
         raise SupplyFailure("session_supply_failed", fault_message(exc), {}) from exc
 
 
@@ -384,13 +391,35 @@ def _accepted_turn(state: StateManagementInterface, requested: Mapping[str, obje
         return {"state": "unavailable"}
     if turn is None:
         return {"state": "pending"}
-    return {"state": "accepted", "turn_id": turn.turn_id, "sequence": turn.sequence, "byte_count": len(turn.content), "sha256": hashlib.sha256(turn.content).hexdigest()}
+    if turn.agent_instance_id != instance:
+        logger.warning("read_accepted_user_turn unavailable: the accepted turn names another instance (agent_instance_id=%s)", instance)
+        return {"state": "unavailable"}
+    turn_id = cast("object", turn.turn_id)
+    if not (isinstance(turn_id, str) and _TURN_ID.fullmatch(turn_id)):
+        logger.warning("read_accepted_user_turn unavailable: the turn_id is not a short token (agent_instance_id=%s)", instance)
+        return {"state": "unavailable"}
+    reply: dict[str, object] = {"state": "accepted", "turn_id": turn.turn_id, "sequence": turn.sequence, "byte_count": len(turn.content), "sha256": hashlib.sha256(turn.content).hexdigest()}
+    return _with_start_turns(reply, host, instance)
+
+
+def _with_start_turns(reply: dict[str, object], host: AcceptedTurnRecordingHost, instance: str) -> dict[str, object]:
+    """The reply with the host's count of start turns; with no count, or a fault, the reply as it is."""
+    try:
+        count = host.accepted_start_turns(instance)
+    except Exception as exc:  # noqa: BLE001 -- counting never changes the answer
+        logger.warning("read_accepted_user_turn: the start turn was not counted (agent_instance_id=%s, %s)", instance, type(exc).__name__)
+        return reply
+    return reply if count is None else {**reply, "accepted_start_turns": count}
 
 
 def _turn_host(row: Mapping[str, Any]) -> AcceptedTurnRecordingHost | None:
-    """The session's host when it keeps a durable accepted-turn record; None when it cannot."""
+    """The session's host when it keeps a durable accepted-turn record; None when it cannot.
+
+    A row with no runtime raises ``agent_runtime_missing``: it is never read as one runtime's host.
+    """
+    agent_runtime = row_agent_runtime(row)
     try:
-        driver, _resolved = resolve_host_driver(str(row.get("host") or ""), str(row.get("agent_runtime") or DEFAULT_AGENT_RUNTIME))
+        driver, _resolved = resolve_host_driver(str(row.get("host") or ""), agent_runtime)
     except (AgentRuntimeNotSupportedError, HostNotDeclaredError, HostMechanismMissingError):
         return None
     return driver if isinstance(driver, AcceptedTurnRecordingHost) else None

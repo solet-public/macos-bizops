@@ -40,7 +40,6 @@ Run from the repository root: ``.venv/bin/python3 plugins/actr_memory_plugin/tes
 
 from __future__ import annotations
 
-import asyncio
 import copy
 import inspect
 import json
@@ -55,7 +54,8 @@ ROOT = Path(__file__).resolve().parents[3]
 for source in ("ananta/src", "plugins/actr_memory_plugin/src"):
     sys.path.insert(0, str(ROOT / source))
 
-from actr_memory_plugin import backend, memory_store, vector_segments  # noqa: E402
+from actr_memory_plugin import memory_store, vector_segments, vector_upkeep  # noqa: E402
+from actr_memory_plugin.embedder import MemoryEmbedder  # noqa: E402
 from ananta.error_handling import FrameworkError  # noqa: E402
 from ananta.interfaces.embedding_service_interface import TokenBudget  # noqa: E402
 from ananta.services.memory_service.actr.vector_schema import MEMORY_VECTOR_NAMESPACE  # noqa: E402
@@ -163,6 +163,7 @@ class FakeKeyValue:
     def __init__(self) -> None:
         self.rows: dict[tuple[str, str, str], str] = {}
         self.writes = 0
+        self.key_values = self
 
     def get_key_value(self, namespace: str, key: str, scope: str = "GLOBAL") -> dict[str, Any]:
         stored = self.rows.get((namespace, key, scope))
@@ -190,13 +191,9 @@ class PopulateMemoryVectorsTests(unittest.TestCase):
         self.embedder = FakeEmbedder()
         self.vectors = FakeVectors()
         self.kv = FakeKeyValue()
-        service = backend.ACTRMemoryBackend.__new__(backend.ACTRMemoryBackend)
-        service.actr_enabled = True
-        service.embedding_service = self.embedder
-        service.vector_service = self.vectors
-        service.state_service = self.kv
+        service = vector_upkeep.VectorUpkeep(self.kv, self.vectors, True, MemoryEmbedder(self.embedder))
         self.service = service
-        reads = patch.object(backend, "get_all_memories", side_effect=self._read_memories)
+        reads = patch.object(vector_upkeep, "get_all_memories", side_effect=self._read_memories)
         reads.start()
         self.addCleanup(reads.stop)
         # The old namespace already holds the platform's vectors; the verb must leave it exactly as it is.
@@ -283,7 +280,7 @@ class PopulateMemoryVectorsTests(unittest.TestCase):
     def test_t5_a_refused_memory_is_reported_and_a_later_run_embeds_only_it(self) -> None:
         self._seed_five()
         self.embedder.refuse.add("content c")
-        with self.assertRaises(FrameworkError) as raised, self.assertLogs(backend.logger, level="ERROR"):
+        with self.assertRaises(FrameworkError) as raised, self.assertLogs(vector_upkeep.logger, level="ERROR"):
             self._populate(dry_run=False)
         self.assertEqual(raised.exception.error_code, "memory.populate_incomplete")
         report = cast(dict[str, Any], raised.exception.details)
@@ -335,7 +332,7 @@ class PopulateMemoryVectorsTests(unittest.TestCase):
         for index in range(6):
             self._add(f"mem-{index}", f"content {index}")
         self.embedder.crash_on = "content 3"
-        with patch.object(backend, "_REINDEX_BATCH_LIMIT", 2):
+        with patch.object(vector_upkeep, "_REINDEX_BATCH_LIMIT", 2):
             with self.assertRaises(Crash):
                 self._populate(dry_run=False)
             self.assertEqual(self.kv.record(), ["mem-0", "mem-1", "mem-2", "mem-3"], "the second batch was recorded before any of it was stored")
@@ -352,13 +349,13 @@ class PopulateMemoryVectorsTests(unittest.TestCase):
     def test_t9_the_verb_is_exposed_on_every_surface(self) -> None:
         from actr_memory_plugin.async_jobs import REGISTERED_MEMORY_OPERATIONS
         from actr_memory_plugin.plugin import ACTRMemoryPlugin
-        from ananta.core.actions.action_processor import _REGISTERED_JOB_OPERATIONS
+        from ananta.core.actions.registered_operations import REGISTERED_JOB_OPERATIONS
         from ananta.interfaces.memory_service_interface import MemoryServiceInterface
         from ananta.services.memory_service import MemoryService
         from ananta.services.memory_service.interfaces.public import MemoryServiceAPI
 
         self.assertIn(VERB, REGISTERED_MEMORY_OPERATIONS)
-        self.assertEqual(_REGISTERED_JOB_OPERATIONS["memory_service"], REGISTERED_MEMORY_OPERATIONS, "core and the plugin select the same job operations")
+        self.assertEqual(REGISTERED_JOB_OPERATIONS["memory_service"], REGISTERED_MEMORY_OPERATIONS, "core and the plugin select the same job operations")
         self.assertIn(VERB, MemoryServiceInterface.__abstractmethods__)
         definition = getattr(MemoryServiceAPI, VERB)._service_interface_metadata.to_process_dict()
         self.assertTrue(definition["is_async"])
@@ -372,13 +369,13 @@ class PopulateMemoryVectorsTests(unittest.TestCase):
         owned = Mock()
         getattr(owned, VERB).return_value = {"dry_run": True}
         plugin = ACTRMemoryPlugin.__new__(ACTRMemoryPlugin)
-        plugin._backend = owned
+        plugin._backend = Mock(vector_upkeep=owned)
         self.assertEqual(getattr(plugin, VERB)(), {"dry_run": True})
-        asyncio.run(getattr(plugin, f"{VERB}_async")(dry_run=False, max_memories=7))
+        getattr(plugin, VERB)(dry_run=False, max_memories=7)
         self.assertEqual(
             [each.kwargs for each in getattr(owned, VERB).call_args_list],
             [{"dry_run": True, "max_memories": 100}, {"dry_run": False, "max_memories": 7}],
-            "the wrapper and its async twin pass dry_run and max_memories through",
+            "the plugin method passes dry_run and max_memories through",
         )
         service = MemoryService.__new__(MemoryService)
         service._memory_plugin = Mock()
@@ -389,10 +386,9 @@ class PopulateMemoryVectorsTests(unittest.TestCase):
             [{"dry_run": True, "max_memories": 100}, {"dry_run": False, "max_memories": 7}],
             "the service forwards max_memories and its default",
         )
-        for layer in (MemoryServiceInterface, MemoryServiceAPI, MemoryService, ACTRMemoryPlugin, backend.ACTRMemoryBackend):
+        for layer in (MemoryServiceInterface, MemoryServiceAPI, MemoryService, ACTRMemoryPlugin, vector_upkeep.VectorUpkeep):
             with self.subTest(layer=layer.__name__):
                 self.assertEqual(inspect.signature(getattr(layer, VERB)).parameters["max_memories"].default, 100, "no layer drops or re-defaults max_memories")
-        self.assertEqual(inspect.signature(getattr(ACTRMemoryPlugin, f"{VERB}_async")).parameters["max_memories"].default, 100)
 
     def test_t10_a_call_works_at_most_max_memories_and_reports_what_remains(self) -> None:
         self._seed_five()
@@ -430,7 +426,7 @@ class PopulateMemoryVectorsTests(unittest.TestCase):
         self._seed_five()
         for dry_run in (True, False):
             for limit in (-1, 0, 501, True, "5", 1.5):
-                with self.subTest(dry_run=dry_run, limit=limit), patch.object(backend, "get_all_memories") as reads:
+                with self.subTest(dry_run=dry_run, limit=limit), patch.object(vector_upkeep, "get_all_memories") as reads:
                     with self.assertRaises(FrameworkError) as raised:
                         self._populate(dry_run=dry_run, max_memories=limit)
                     self.assertEqual(raised.exception.error_code, "memory.populate_limit_invalid")
@@ -458,7 +454,7 @@ class PopulateMemoryVectorsTests(unittest.TestCase):
         )
         self.assertEqual((self.vectors.writes(), self.kv.writes, self.embedder.inputs), ([], 0, []), "a dry run writes nothing")
         self.embedder.refuse.add("content a")
-        with self.assertRaises(FrameworkError) as raised, self.assertLogs(backend.logger, level="ERROR"):
+        with self.assertRaises(FrameworkError) as raised, self.assertLogs(vector_upkeep.logger, level="ERROR"):
             self._populate(dry_run=False, max_memories=2)
         self.assertEqual(raised.exception.error_code, "memory.populate_incomplete")
         details = cast(dict[str, Any], raised.exception.details)
@@ -473,5 +469,5 @@ class PopulateMemoryVectorsTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    print("populate module:", backend.__file__, flush=True)
+    print("populate module:", vector_upkeep.__file__, flush=True)
     unittest.main(verbosity=2)

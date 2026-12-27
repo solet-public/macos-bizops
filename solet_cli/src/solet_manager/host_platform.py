@@ -13,15 +13,20 @@ one-line Swift probe (prb_66bfd36b).  That fact is advisory data
 (rul_becb4bed): a probe that cannot run, times out or answers in an unexpected
 shape leaves ``HostPlatform.model`` as ``None`` (unknown), never an exception
 and never a guess, so a missing Swift toolchain cannot stop a setup.
+
+The host also carries whether LM Studio's ``lms`` is there: setup uses an
+installed LM Studio and never installs one.
 """
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 from dataclasses import dataclass, replace
+from pathlib import Path
 
-__all__ = ["HostPlatform", "HostPlatformError", "ModelAvailability", "read_host_platform"]
+__all__ = ["HostPlatform", "HostPlatformError", "ModelAvailability", "lm_studio_cli_present", "read_host_platform"]
 
 _VERSION = re.compile(r"^(\d+)(?:\.\d+){0,2}$")
 _MACHINE = re.compile(r"^[a-z0-9_]{1,32}$")
@@ -58,6 +63,7 @@ class HostPlatform:
     product_version: str
     machine: str
     model: ModelAvailability | None = None  # None: not measured or unknown
+    lm_studio: bool = False
 
     def __post_init__(self) -> None:
         if _VERSION.fullmatch(self.product_version) is None:
@@ -75,10 +81,16 @@ def read_host_platform() -> HostPlatform:
 
     The Apple model is read only where it can exist and never raises: see :func:`_read_model`.
     """
-    host = HostPlatform(_probe(("/usr/bin/sw_vers", "-productVersion")), _probe(("/usr/bin/uname", "-m")))
+    host = HostPlatform(_probe(("/usr/bin/sw_vers", "-productVersion")), _probe(("/usr/bin/uname", "-m")), lm_studio=lm_studio_cli_present(Path.home()))
     if host.macos_major < _MODEL_MIN_MACOS or host.machine != _MODEL_MACHINE:
         return host
     return replace(host, model=_read_model())
+
+
+def lm_studio_cli_present(home: Path) -> bool:
+    """Whether an executable, non-symlink ``lms`` is at LM Studio's own location under ``home``."""
+    cli = home / ".lmstudio/bin/lms"
+    return cli.is_file() and not cli.is_symlink() and os.access(cli, os.X_OK)
 
 
 def _read_model() -> ModelAvailability | None:

@@ -24,6 +24,8 @@ Feedback is the driving agent's job, done on the operator's behalf and with the 
 
 Your clone came from a GitHub repository, and that repository is the channel. `git remote get-url origin` names it; never hardcode a repository URL, because the seed's home can move and a hardcoded target sends your report nowhere.
 
+When you work in another project's folder, go to the solet's own folder first: `<name> clone-root` prints it from anywhere, and it needs no running solet. The commands and the `workbench/` drafts on this page belong there; the `/feedback` skill does this step itself.
+
 **Every outbound item is a GitHub issue.** There is one door, and the form you pick is what distinguishes the classes:
 
 | What you have | Where it goes |
@@ -38,7 +40,7 @@ The seed accepts bug reports and does not accept code. That is a deliberate post
 
 This is a redirect, not a brush-off. **The description is the part the maintainers can act on**, and it is genuinely wanted: a defect report with the command, the output and the release is worth more to them than a patch, because they can implement the fix in a form they are able to stand behind and ship to every deployment.
 
-It also does not constrain you. This code is Apache-2.0: you already have the right to modify and redistribute it, and a solet is meant to be grown rather than collaboratively edited. Carry whatever divergence you need locally — and tell upstream about it, per the local-divergence rule below, so the loop closes.
+It also does not constrain you. This code is Apache-2.0: you already have the right to modify and redistribute it, and a solet is meant to be grown rather than collaboratively edited. Carry whatever divergence you need locally — and tell upstream about it, per the local-divergence rule below, so the loop closes. A change you commit in the clone stops the plain update at the next release; the way to keep it is the hand merge in the Seed Update Runbook (`05_seed_update_runbook.md`, Part C, Step 2b).
 
 ### Filing an item as an issue
 

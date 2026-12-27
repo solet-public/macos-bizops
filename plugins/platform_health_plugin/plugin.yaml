@@ -15,6 +15,12 @@ description: |
   "Process not found or malformed in registry"; session_ledger SQL
   "operator does not exist: integer = boolean".
 
+  Also compacts logs: `compact_logs` gzips finished dated main logs into
+  data/logs/archive and deletes files older than log_retention_days, tried every six hours by cron.
+  The same run deletes LM Studio's dated server logs (~/.lmstudio/server-logs)
+  older than a fixed 30 days; the newest and any open file stay. It returns
+  lm_files_deleted, lm_files_open and lm_errors.
+
 optional: true
 
 implements:

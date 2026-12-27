@@ -1,7 +1,7 @@
 """How a finished job's completion can be reached, stamped onto the job row.
 
 Measured 2026-08-14: a job completion never returns over the bridge that
-dispatched it. ``AsyncJobManager._handle_completion_actions`` submits the
+dispatched it. ``JobCompletionDispatch.handle_completion_actions`` submits the
 plugin's configured continuation — every async plugin in this tree names
 ``service_interface::inference_service::process_results`` / ``process_error``
 — whose only egress is a ``post_message`` into an IO channel. A flow created
@@ -35,7 +35,7 @@ FLOWS_TABLE = "flows"
 BRIDGE_PROCESS_CALL_TRIGGER = "bridge_process_call"
 """``trigger_type`` stamped by the bridge's ``/process/call`` surface.
 
-Set in ``PlatformSurface._submit_process_call`` — the local ``solet call`` CLI
+Set in ``ProcessSubmission.submit_process_call`` — the local ``solet call`` CLI
 and every direct MCP ``process_call`` create their flow this way.
 """
 
@@ -70,9 +70,7 @@ def classify_reach(trigger_type: str) -> str:
     return REACH_CHANNEL_FLOW
 
 
-def read_flow_trigger_type(
-    state_service: StateServiceProtocol, namespace: str, flow_id: str
-) -> str | None:
+def read_flow_trigger_type(state_service: StateServiceProtocol, namespace: str, flow_id: str) -> str | None:
     """The flow's ``trigger_type``, or None when the row cannot be read."""
     result = state_service.read_state(
         namespace=namespace,
@@ -152,8 +150,7 @@ def record_completion_reach(
         )
     except Exception:  # noqa: BLE001 — never block a completion on its own stamp
         logger.error(
-            "failed to stamp completion reach for job %s; the key stays absent "
-            "(unmeasured), delivery continues",
+            "failed to stamp completion reach for job %s; the key stays absent (unmeasured), delivery continues",
             job_id,
             exc_info=True,
         )

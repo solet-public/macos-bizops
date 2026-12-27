@@ -10,37 +10,36 @@ never written to ManagedSessionSpec, the ledger row or the spawn detail.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING
 
+from .session_hosts import PROVIDER_ENV_CAPABILITY, resolve_host_driver, runtime_capability
 from .verb_errors import VerbError
 
 if TYPE_CHECKING:
     from .session_lifecycle_verbs import SpawnSessionRequest
-
-# tmux applies the overlay to the pane, and headless applies it to the Claude child.
-HOSTS_APPLYING_PROVIDER_ENV: Final[frozenset[str]] = frozenset({"headless", "tmux"})
 
 
 def refuse_unapplied_provider_env(req: SpawnSessionRequest, resolved_host: str) -> None:
     """Refuse a per-spawn provider overlay the resolved host cannot apply.
 
     Called after host resolution and before any worktree, ledger or dispatch side
-    effect. A non-empty overlay passes only when the runtime is ``claude_code`` and
-    the resolved host is in ``HOSTS_APPLYING_PROVIDER_ENV``. The refusal names the
-    overlay KEYS and the host only, never values, which may be credentials.
+    effect. A non-empty overlay passes only when the resolved host's driver declares
+    ``applies_provider_env``. The refusal names the overlay KEYS and the host only,
+    never values, which may be credentials.
     """
     if not req.provider_env:
         return
     keys = sorted(req.provider_env)
-    if req.agent_runtime != "claude_code":
+    if runtime_capability(req.agent_runtime, PROVIDER_ENV_CAPABILITY) is not True:
         raise VerbError(
             "provider_unsupported_for_runtime",
-            f"provider_env is a Claude provider overlay; agent_runtime={req.agent_runtime!r} does not accept it (keys={keys}).",
+            f"provider_env selects a provider backend; agent_runtime={req.agent_runtime!r} does not accept it (keys={keys}).",
         )
-    if resolved_host not in HOSTS_APPLYING_PROVIDER_ENV:
+    driver, _host = resolve_host_driver(resolved_host, req.agent_runtime)
+    if driver.capability_report().get(PROVIDER_ENV_CAPABILITY) is not True:
         raise VerbError(
             "provider_selection_not_applied_by_host",
-            f"provider_env (keys={keys}) is not applied by host {resolved_host!r}; spawn on a host that applies it (headless or tmux), or omit provider_env.",
+            f"provider_env (keys={keys}) is not applied by host {resolved_host!r}; spawn on a host that applies it, or omit provider_env.",
         )
 
 

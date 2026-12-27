@@ -49,7 +49,6 @@ from agent_messaging_plugin.headless_adapter import (  # noqa: E402
     HeadlessHostDriver,
 )
 from agent_messaging_plugin.schema import (  # noqa: E402
-    CONDITION_SESSION_TERMINAL,
     LIFECYCLE_IDLE,
     LIFECYCLE_LIVE,
     LIFECYCLE_OVERDUE,
@@ -68,10 +67,8 @@ from agent_messaging_plugin.session_lifecycle_store import (  # noqa: E402
 )
 from agent_messaging_plugin.session_lifecycle_verbs import (  # noqa: E402
     DEFAULT_REPORT_BY_SECONDS,
-    ArmSessionDependencyRequest,
     SpawnSessionRequest,
     VerbError,
-    arm_session_dependency,
     clear_session,
     compact_session,
     drive_session,
@@ -118,6 +115,7 @@ _WORKSPACE = tempfile.mkdtemp(prefix="lifecycle-verbs-smoke-workspace-")
 def _spawn_req(**overrides: object) -> SpawnSessionRequest:
     """A generic request on the operator host; each case names what it varies."""
     base: dict[str, object] = {
+        "agent_runtime": session_hosts.AGENT_RUNTIME_CLAUDE_CODE,
         "model": "fixture-model",
         "effort": "high",
         "workspace": _WORKSPACE,
@@ -336,6 +334,7 @@ def test_list_and_status() -> None:
             host="operator",
             session_origin="registered",
             workspace="/tmp/session-status-workspace",
+            agent_runtime="claude_code",
         ),
     )
     private_fields = {"coordination_state", "dispatch_id", "brief_ref", "assignment", "provisioning_mode"}
@@ -443,19 +442,19 @@ class _FakeDriverNoChannel:
 
 
 def _install_fake_hosts() -> None:
-    session_hosts._REGISTRY[_TEST_HOST] = _FakeDriverWithChannel()  # noqa: SLF001 -- test-only monkeypatch  # pyright: ignore[reportArgumentType]
-    session_hosts._REGISTRY[_TEST_HOST_NO_CHANNEL] = _FakeDriverNoChannel()  # noqa: SLF001
+    session_hosts._REGISTRY[(session_hosts.AGENT_RUNTIME_CLAUDE_CODE, _TEST_HOST)] = _FakeDriverWithChannel()  # noqa: SLF001 -- test-only monkeypatch  # pyright: ignore[reportArgumentType]
+    session_hosts._REGISTRY[(session_hosts.AGENT_RUNTIME_CLAUDE_CODE, _TEST_HOST_NO_CHANNEL)] = _FakeDriverNoChannel()  # noqa: SLF001
 
 
 def _remove_fake_hosts() -> None:
-    session_hosts._REGISTRY.pop(_TEST_HOST, None)  # noqa: SLF001
-    session_hosts._REGISTRY.pop(_TEST_HOST_NO_CHANNEL, None)  # noqa: SLF001
+    session_hosts._REGISTRY.pop((session_hosts.AGENT_RUNTIME_CLAUDE_CODE, _TEST_HOST), None)  # noqa: SLF001
+    session_hosts._REGISTRY.pop((session_hosts.AGENT_RUNTIME_CLAUDE_CODE, _TEST_HOST_NO_CHANNEL), None)  # noqa: SLF001
 
 
 def test_omitted_host_resolves_to_tmux_before_spawn() -> None:
     """A raw spawn with no host must select tmux before it allocates a lane."""
     state = _state()
-    key = (session_hosts.DEFAULT_AGENT_RUNTIME, "tmux")
+    key = (session_hosts.AGENT_RUNTIME_CLAUDE_CODE, "tmux")
     original_driver = session_hosts._REGISTRY[key]  # noqa: SLF001 -- test seam
     previous_env_host = os.environ.pop("FLEET_SESSION_HOST", None)
     fake_driver = _FakeDriverWithChannel()
@@ -540,8 +539,6 @@ def _spawn_error_code(state: StateManagementInterface, req: SpawnSessionRequest)
     return None
 
 
-# -- session_terminal fire+deliver (2026-08-04, acceptance Test C fix slice) --
-
 _TEST_HOST_RAISING = "test-driver-host-raising-channel"
 
 
@@ -572,273 +569,6 @@ class _FakeDriverRaisingChannel:
 
     def verify_config(self) -> list[str]:
         return []
-
-
-def _arm_session_terminal(
-    state: StateManagementInterface,
-    *,
-    waiter_instance_id: str,
-    dying_instance_id: str,
-) -> None:
-    armed = arm_session_dependency(
-        state,
-        ArmSessionDependencyRequest(
-            waiter_instance_id=waiter_instance_id,
-            condition_kind=CONDITION_SESSION_TERMINAL,
-            condition_ref=dying_instance_id,
-        ),
-    )
-    _check(armed.get("armed") is True, "the session_terminal edge armed cleanly via the real verb")
-
-
-def test_terminate_fires_and_delivers_session_terminal_edge() -> None:
-    """Coordinator-seat ruling (1), 2026-08-04: terminate_session now OWNS firing +
-    best-effort delivering armed session_terminal edges. Named failing
-    mutation: removing the drive_on_delivery call inside
-    _fire_session_terminal_dependencies reds ONLY the channel assertion
-    below (session_terminal_edges_fired stays 1) -- proving fire and
-    deliver are independently exercised, not one assertion covering both."""
-    _install_fake_hosts()
-    try:
-        state = _state()
-        insert_managed_session(
-            state,
-            ManagedSessionSpec(
-                agent_instance_id="agi-dying-1",
-                host="operator",
-            ),
-        )
-        transition_lifecycle_state(
-            state,
-            agent_instance_id="agi-dying-1",
-            from_state=LIFECYCLE_SPAWNING,
-            to_state=LIFECYCLE_LIVE,
-            directed_by="operator:none",
-        )
-        insert_managed_session(
-            state,
-            ManagedSessionSpec(
-                agent_instance_id="agi-waiter-1",
-                host=_TEST_HOST,
-                session_origin="spawned",
-            ),
-        )
-        transition_lifecycle_state(
-            state,
-            agent_instance_id="agi-waiter-1",
-            from_state=LIFECYCLE_SPAWNING,
-            to_state=LIFECYCLE_LIVE,
-            directed_by="operator:none",
-        )
-        _arm_session_terminal(
-            state,
-            waiter_instance_id="agi-waiter-1",
-            dying_instance_id="agi-dying-1",
-        )
-        driver = session_hosts._REGISTRY[_TEST_HOST]  # noqa: SLF001
-
-        result = terminate_session(state, agent_instance_id="agi-dying-1", directed_by="operator:none")
-        _check(result["already_terminal"] is False, "the dying session transitions to terminated")
-        _check(
-            result.get("session_terminal_edges_fired") == 1,
-            f"terminate_session reports exactly 1 edge fired (got {result})",
-        )
-        _check(
-            len(driver.channel.sent) == 1 and "drain peer_inbox" in driver.channel.sent[0],
-            f"the waiter's driver channel receives exactly one drive-on-delivery notice (got {driver.channel.sent})",
-        )
-    finally:
-        _remove_fake_hosts()
-
-
-def test_retire_composes_terminate_no_double_delivery() -> None:
-    """Coordinator-seat ruling (2): retire_session composes terminate_session as its
-    OWN first step and must not ALSO fire/deliver a second time. Named
-    failing mutation: restoring retire_session's own separate
-    _fire_session_terminal_dependencies call (the pre-fix design) would
-    double the channel.sent count (edges already fired-guarded server-side,
-    so it would not double-count `dependencies_fired`, but a NEW edge armed
-    between the two calls in the old design could have double-delivered --
-    this test pins the single-call-site invariant directly)."""
-    _install_fake_hosts()
-    try:
-        state = _state()
-        insert_managed_session(
-            state,
-            ManagedSessionSpec(
-                agent_instance_id="agi-dying-2",
-                host="operator",
-            ),
-        )
-        transition_lifecycle_state(
-            state,
-            agent_instance_id="agi-dying-2",
-            from_state=LIFECYCLE_SPAWNING,
-            to_state=LIFECYCLE_LIVE,
-            directed_by="operator:none",
-        )
-        insert_managed_session(
-            state,
-            ManagedSessionSpec(
-                agent_instance_id="agi-waiter-2",
-                host=_TEST_HOST,
-                session_origin="spawned",
-            ),
-        )
-        transition_lifecycle_state(
-            state,
-            agent_instance_id="agi-waiter-2",
-            from_state=LIFECYCLE_SPAWNING,
-            to_state=LIFECYCLE_LIVE,
-            directed_by="operator:none",
-        )
-        _arm_session_terminal(
-            state,
-            waiter_instance_id="agi-waiter-2",
-            dying_instance_id="agi-dying-2",
-        )
-        driver = session_hosts._REGISTRY[_TEST_HOST]  # noqa: SLF001
-
-        result = retire_session(state, agent_instance_id="agi-dying-2", directed_by="operator:none")
-        _check(
-            result["already_retired"] is False and result["dependencies_fired"] == 1 and result["host_action"] == "none_available",
-            f"retire_session reports exactly 1 edge fired via composition, and that the operator-hosted process was not stopped (got {result})",
-        )
-        _check(
-            len(driver.channel.sent) == 1,
-            f"the waiter's channel receives exactly ONE notice, not two, under composition (got {driver.channel.sent})",
-        )
-    finally:
-        _remove_fake_hosts()
-
-
-def test_terminate_delivery_fault_is_contained() -> None:
-    """Position 4 (containment, carried from slice 1): a raising driver
-    channel must never fail terminate_session itself -- the fire (ledger
-    write) already succeeded before delivery was even attempted. Named
-    failing mutation: removing drive_on_delivery's own internal try/except
-    (session_lifecycle_verbs.py) would let this RuntimeError propagate and
-    red this entire test with an unhandled exception."""
-    session_hosts._REGISTRY[_TEST_HOST_RAISING] = _FakeDriverRaisingChannel()  # noqa: SLF001  # pyright: ignore[reportArgumentType]
-    try:
-        state = _state()
-        insert_managed_session(
-            state,
-            ManagedSessionSpec(
-                agent_instance_id="agi-dying-3",
-                host="operator",
-            ),
-        )
-        transition_lifecycle_state(
-            state,
-            agent_instance_id="agi-dying-3",
-            from_state=LIFECYCLE_SPAWNING,
-            to_state=LIFECYCLE_LIVE,
-            directed_by="operator:none",
-        )
-        insert_managed_session(
-            state,
-            ManagedSessionSpec(
-                agent_instance_id="agi-waiter-3",
-                host=_TEST_HOST_RAISING,
-                session_origin="spawned",
-            ),
-        )
-        transition_lifecycle_state(
-            state,
-            agent_instance_id="agi-waiter-3",
-            from_state=LIFECYCLE_SPAWNING,
-            to_state=LIFECYCLE_LIVE,
-            directed_by="operator:none",
-        )
-        _arm_session_terminal(
-            state,
-            waiter_instance_id="agi-waiter-3",
-            dying_instance_id="agi-dying-3",
-        )
-        raised = False
-        result: dict[str, Any] = {}
-        try:
-            result = terminate_session(state, agent_instance_id="agi-dying-3", directed_by="operator:none")
-        except Exception:  # noqa: BLE001 -- the whole point is it must NOT raise
-            raised = True
-        _check(not raised, "a raising waiter driver channel does not propagate out of terminate_session")
-        _check(
-            result.get("already_terminal") is False and result.get("session_terminal_edges_fired") == 1,
-            f"terminate_session still succeeds and still reports the edge fired (got {result})",
-        )
-    finally:
-        session_hosts._REGISTRY.pop(_TEST_HOST_RAISING, None)  # noqa: SLF001
-
-
-def test_already_terminal_catches_orphaned_edge() -> None:
-    """Coordinator-seat ruling (3), included: a repeat terminate_session call on an
-    already-terminal row still sweeps for an edge armed AFTER the session
-    died -- the success path only runs once per transition and could never
-    catch this orphan class otherwise. Named failing mutation: removing the
-    firing call from the already_terminal branch reds this test's
-    session_terminal_edges_fired/channel assertions while leaving the
-    already_terminal=True assertion green (proving the two are
-    independently exercised)."""
-    _install_fake_hosts()
-    try:
-        state = _state()
-        insert_managed_session(
-            state,
-            ManagedSessionSpec(
-                agent_instance_id="agi-dying-4",
-                host="operator",
-            ),
-        )
-        transition_lifecycle_state(
-            state,
-            agent_instance_id="agi-dying-4",
-            from_state=LIFECYCLE_SPAWNING,
-            to_state=LIFECYCLE_LIVE,
-            directed_by="operator:none",
-        )
-        # Terminate FIRST, with no edge armed yet -- nothing to fire.
-        first = terminate_session(state, agent_instance_id="agi-dying-4", directed_by="operator:none")
-        _check(
-            first["already_terminal"] is False and first.get("session_terminal_edges_fired") == 0,
-            f"the first terminate call fires nothing -- no edge was armed yet (got {first})",
-        )
-
-        insert_managed_session(
-            state,
-            ManagedSessionSpec(
-                agent_instance_id="agi-waiter-4",
-                host=_TEST_HOST,
-                session_origin="spawned",
-            ),
-        )
-        transition_lifecycle_state(
-            state,
-            agent_instance_id="agi-waiter-4",
-            from_state=LIFECYCLE_SPAWNING,
-            to_state=LIFECYCLE_LIVE,
-            directed_by="operator:none",
-        )
-        # Arm the edge AFTER the target already died -- the orphan case.
-        _arm_session_terminal(
-            state,
-            waiter_instance_id="agi-waiter-4",
-            dying_instance_id="agi-dying-4",
-        )
-        driver = session_hosts._REGISTRY[_TEST_HOST]  # noqa: SLF001
-
-        second = terminate_session(state, agent_instance_id="agi-dying-4", directed_by="operator:none")
-        _check(second["already_terminal"] is True, "the repeat call still reports already_terminal")
-        _check(
-            second.get("session_terminal_edges_fired") == 1,
-            f"the repeat call catches the orphaned edge (got {second})",
-        )
-        _check(
-            len(driver.channel.sent) == 1,
-            f"the orphaned edge's waiter is still notified (got {driver.channel.sent})",
-        )
-    finally:
-        _remove_fake_hosts()
 
 
 # -- spawn_session first-turn (phase 2 slice 6) --
@@ -922,7 +652,7 @@ def test_spawn_session_first_turn_failure_is_visible_not_blocking() -> None:
 
 def test_spawn_session_first_turn_send_raising_is_contained() -> None:
     state = _state()
-    session_hosts._REGISTRY[_TEST_HOST_RAISING] = _FakeDriverRaisingChannel()  # noqa: SLF001  # pyright: ignore[reportArgumentType]
+    session_hosts._REGISTRY[(session_hosts.AGENT_RUNTIME_CLAUDE_CODE, _TEST_HOST_RAISING)] = _FakeDriverRaisingChannel()  # noqa: SLF001  # pyright: ignore[reportArgumentType]
     try:
         result = spawn_session(
             state,
@@ -933,15 +663,15 @@ def test_spawn_session_first_turn_send_raising_is_contained() -> None:
             "a driver channel that raises on send() reports first_turn_delivered=False",
         )
         _check(
-            "driver channel exploded" in result["first_turn_error"],
-            f"the underlying exception text is surfaced (got {result['first_turn_error']!r})",
+            "RuntimeError" in result["first_turn_error"] and "driver channel exploded" not in result["first_turn_error"],
+            f"first_turn_error names the fault's class and not its text (got {result['first_turn_error']!r})",
         )
         _check(
             result["lifecycle_state"] == LIFECYCLE_SPAWNING,
             "the spawn itself is NOT blocked by a raising driver channel",
         )
     finally:
-        session_hosts._REGISTRY.pop(_TEST_HOST_RAISING, None)  # noqa: SLF001
+        session_hosts._REGISTRY.pop((session_hosts.AGENT_RUNTIME_CLAUDE_CODE, _TEST_HOST_RAISING), None)  # noqa: SLF001
 
 
 def test_clear_session_sends_and_can_park() -> None:
@@ -954,6 +684,7 @@ def test_clear_session_sends_and_can_park() -> None:
                 agent_instance_id="agi-clear-1",
                 host=_TEST_HOST,
                 session_origin="spawned",
+                agent_runtime="claude_code",
             ),
         )
         transition_lifecycle_state(
@@ -963,7 +694,7 @@ def test_clear_session_sends_and_can_park() -> None:
             to_state=LIFECYCLE_LIVE,
             directed_by="operator:none",
         )
-        driver = session_hosts._REGISTRY[_TEST_HOST]  # noqa: SLF001
+        driver = session_hosts._REGISTRY[(session_hosts.AGENT_RUNTIME_CLAUDE_CODE, _TEST_HOST)]  # noqa: SLF001
 
         result = clear_session(
             state,
@@ -1036,6 +767,7 @@ def test_compact_session_sends_no_park() -> None:
                 agent_instance_id="agi-compact-1",
                 host=_TEST_HOST,
                 session_origin="spawned",
+                agent_runtime="claude_code",
             ),
         )
         transition_lifecycle_state(
@@ -1045,7 +777,7 @@ def test_compact_session_sends_no_park() -> None:
             to_state=LIFECYCLE_LIVE,
             directed_by="operator:none",
         )
-        driver = session_hosts._REGISTRY[_TEST_HOST]  # noqa: SLF001
+        driver = session_hosts._REGISTRY[(session_hosts.AGENT_RUNTIME_CLAUDE_CODE, _TEST_HOST)]  # noqa: SLF001
         result = compact_session(state, agent_instance_id="agi-compact-1")
         _check(
             driver.channel.sent == ["/compact"],
@@ -1074,9 +806,10 @@ def test_drive_session_dispatches_and_unparks() -> None:
                 agent_instance_id="agi-drive-1",
                 host=_TEST_HOST,
                 session_origin="spawned",
+                agent_runtime="claude_code",
             ),
         )
-        driver = session_hosts._REGISTRY[_TEST_HOST]  # noqa: SLF001
+        driver = session_hosts._REGISTRY[(session_hosts.AGENT_RUNTIME_CLAUDE_CODE, _TEST_HOST)]  # noqa: SLF001
 
         # Dispatch-at-spawn: a 'spawning' row is drivable (the brief can be
         # sent the moment spawn_session returns); the registration hook
@@ -1193,9 +926,10 @@ def test_drive_session_errors() -> None:
             ManagedSessionSpec(
                 agent_instance_id="agi-drive-err",
                 host=_TEST_HOST,
+                agent_runtime="claude_code",
             ),
         )
-        driver = session_hosts._REGISTRY[_TEST_HOST]  # noqa: SLF001
+        driver = session_hosts._REGISTRY[(session_hosts.AGENT_RUNTIME_CLAUDE_CODE, _TEST_HOST)]  # noqa: SLF001
         empty = None
         try:
             drive_session(state, agent_instance_id="agi-drive-err", text="  ", directed_by="x")
@@ -1230,6 +964,7 @@ def test_drive_session_errors() -> None:
                 agent_instance_id="agi-drive-nochan",
                 host=_TEST_HOST_NO_CHANNEL,
                 session_origin="spawned",
+                agent_runtime="claude_code",
             ),
         )
         unsupported = None
@@ -1277,6 +1012,7 @@ def test_clear_and_compact_errors() -> None:
             ManagedSessionSpec(
                 agent_instance_id="agi-terminal",
                 host=_TEST_HOST,
+                agent_runtime="claude_code",
             ),
         )
         transition_lifecycle_state(
@@ -1311,6 +1047,7 @@ def test_clear_and_compact_errors() -> None:
                 agent_instance_id="agi-no-channel",
                 host=_TEST_HOST_NO_CHANNEL,
                 session_origin="spawned",
+                agent_runtime="claude_code",
             ),
         )
         transition_lifecycle_state(
@@ -1337,6 +1074,7 @@ def test_clear_and_compact_errors() -> None:
                 agent_instance_id="agi-operator",
                 host="operator",
                 session_origin="registered",
+                agent_runtime="claude_code",
             ),
         )
         transition_lifecycle_state(
@@ -1365,6 +1103,7 @@ def test_terminate_idempotent() -> None:
         ManagedSessionSpec(
             agent_instance_id="agi-t",
             host="operator",
+            agent_runtime="claude_code",
         ),
     )
     transition_lifecycle_state(
@@ -1429,7 +1168,7 @@ def test_terminate_session_kills_the_real_headless_process() -> None:
     returns ok (a green here must fail if the driver.terminate() call is
     ever dropped again -- 'a green lies four ways', name the failing
     mutation). Swaps a real HeadlessHostDriver (harmless popen_fn, no real
-    claude binary) into session_hosts._REGISTRY['headless'] for the
+    claude binary) into session_hosts._REGISTRY[(claude_code, 'headless')] for the
     duration of the test."""
     with tempfile.TemporaryDirectory() as tmp:
         mcp_config = Path(tmp) / ".mcp.json"
@@ -1455,8 +1194,8 @@ def test_terminate_session_kills_the_real_headless_process() -> None:
             cwd=Path(tmp),
             popen_fn=_real_short_lived_popen_fn,
         )
-        prior = session_hosts._REGISTRY.get("headless")  # noqa: SLF001 -- test-only monkeypatch
-        session_hosts._REGISTRY["headless"] = real_driver  # noqa: SLF001
+        prior = session_hosts._REGISTRY.get((session_hosts.AGENT_RUNTIME_CLAUDE_CODE, "headless"))  # noqa: SLF001 -- test-only monkeypatch
+        session_hosts._REGISTRY[(session_hosts.AGENT_RUNTIME_CLAUDE_CODE, "headless")] = real_driver  # noqa: SLF001
         try:
             state = _state()
             agent_instance_id = "agi-real-reap"
@@ -1465,6 +1204,7 @@ def test_terminate_session_kills_the_real_headless_process() -> None:
                 ManagedSessionSpec(
                     agent_instance_id=agent_instance_id,
                     host="headless",
+                    agent_runtime="claude_code",
                 ),
             )
             transition_lifecycle_state(
@@ -1507,9 +1247,9 @@ def test_terminate_session_kills_the_real_headless_process() -> None:
             )
         finally:
             if prior is not None:
-                session_hosts._REGISTRY["headless"] = prior  # noqa: SLF001
+                session_hosts._REGISTRY[(session_hosts.AGENT_RUNTIME_CLAUDE_CODE, "headless")] = prior  # noqa: SLF001
             else:
-                session_hosts._REGISTRY.pop("headless", None)  # noqa: SLF001
+                session_hosts._REGISTRY.pop((session_hosts.AGENT_RUNTIME_CLAUDE_CODE, "headless"), None)  # noqa: SLF001
 
 
 def test_retire_idempotent_and_redrivable() -> None:
@@ -1519,6 +1259,7 @@ def test_retire_idempotent_and_redrivable() -> None:
         ManagedSessionSpec(
             agent_instance_id="agi-r",
             host="operator",
+            agent_runtime="claude_code",
         ),
     )
     # ManagedSessionSpec has no agent_session_id field (it arrives later, at
@@ -1573,6 +1314,7 @@ def test_report_alive() -> None:
         ManagedSessionSpec(
             agent_instance_id="agi-a",
             host="operator",
+            agent_runtime="claude_code",
         ),
     )
     transition_lifecycle_state(
@@ -1691,6 +1433,7 @@ def test_report_alive_parked_refusal_is_distinct_from_the_terminal_one() -> None
             ManagedSessionSpec(
                 agent_instance_id=instance_id,
                 host="operator",
+                agent_runtime="claude_code",
             ),
         )
         transition_lifecycle_state(
@@ -1772,6 +1515,7 @@ def test_rearm_report_by_honors_spawn_window() -> None:
             agent_instance_id="agi-window",
             host="operator",
             report_by_seconds=900,
+            agent_runtime="claude_code",
         ),
     )
     transition_lifecycle_state(
@@ -1796,6 +1540,7 @@ def test_rearm_report_by_honors_spawn_window() -> None:
         ManagedSessionSpec(
             agent_instance_id="agi-nowindow",
             host="operator",
+            agent_runtime="claude_code",
         ),
     )
     transition_lifecycle_state(
@@ -1831,6 +1576,7 @@ def test_insert_managed_session_arms_report_by_for_non_operator_hosts() -> None:
         ManagedSessionSpec(
             agent_instance_id="agi-op-nowindow",
             host="operator",
+            agent_runtime="claude_code",
         ),
     )
     op_row = read_managed_session(state, "agi-op-nowindow")
@@ -1846,6 +1592,7 @@ def test_insert_managed_session_arms_report_by_for_non_operator_hosts() -> None:
         ManagedSessionSpec(
             agent_instance_id="agi-headless-nowindow",
             host="headless",
+            agent_runtime="claude_code",
         ),
     )
     headless_row = read_managed_session(state, "agi-headless-nowindow")
@@ -1869,6 +1616,7 @@ def test_insert_managed_session_arms_report_by_for_non_operator_hosts() -> None:
         ManagedSessionSpec(
             agent_instance_id="agi-tmux-nowindow",
             host="tmux",
+            agent_runtime="claude_code",
         ),
     )
     tmux_row = read_managed_session(state, "agi-tmux-nowindow")
@@ -1884,6 +1632,7 @@ def test_insert_managed_session_arms_report_by_for_non_operator_hosts() -> None:
             agent_instance_id="agi-headless-window",
             host="headless",
             report_by_seconds=900,
+            agent_runtime="claude_code",
         ),
     )
     explicit_row = read_managed_session(state, "agi-headless-window")
@@ -1901,7 +1650,7 @@ def test_insert_managed_session_arms_report_by_for_non_operator_hosts() -> None:
 def test_drive_session_rearm_honors_spawn_window() -> None:
     """Same fix, the drive_session call site."""
     state = _state()
-    session_hosts._REGISTRY[_TEST_HOST] = _FakeDriverWithChannel()  # noqa: SLF001 -- test-only monkeypatch  # pyright: ignore[reportArgumentType]
+    session_hosts._REGISTRY[(session_hosts.AGENT_RUNTIME_CLAUDE_CODE, _TEST_HOST)] = _FakeDriverWithChannel()  # noqa: SLF001 -- test-only monkeypatch  # pyright: ignore[reportArgumentType]
     try:
         insert_managed_session(
             state,
@@ -1910,6 +1659,7 @@ def test_drive_session_rearm_honors_spawn_window() -> None:
                 host=_TEST_HOST,
                 session_origin="spawned",
                 report_by_seconds=900,
+                agent_runtime="claude_code",
             ),
         )
         transition_lifecycle_state(
@@ -1931,7 +1681,7 @@ def test_drive_session_rearm_honors_spawn_window() -> None:
             f"drive_session re-arms a 900s-window row to ~900s out (got {delta:.0f}s), not the {DEFAULT_REPORT_BY_SECONDS}s default",
         )
     finally:
-        session_hosts._REGISTRY.pop(_TEST_HOST, None)  # noqa: SLF001
+        session_hosts._REGISTRY.pop((session_hosts.AGENT_RUNTIME_CLAUDE_CODE, _TEST_HOST), None)  # noqa: SLF001
 
 
 def main() -> int:
@@ -1956,10 +1706,6 @@ def main() -> int:
     test_rearm_report_by_honors_spawn_window()
     test_insert_managed_session_arms_report_by_for_non_operator_hosts()
     test_drive_session_rearm_honors_spawn_window()
-    test_terminate_fires_and_delivers_session_terminal_edge()
-    test_retire_composes_terminate_no_double_delivery()
-    test_terminate_delivery_fault_is_contained()
-    test_already_terminal_catches_orphaned_edge()
     test_spawn_session_first_turn_preserves_agent_runtime()
     test_spawn_session_first_turn_failure_is_visible_not_blocking()
     test_spawn_session_first_turn_send_raising_is_contained()

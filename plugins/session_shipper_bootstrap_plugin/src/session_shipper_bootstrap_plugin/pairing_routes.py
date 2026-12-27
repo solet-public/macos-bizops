@@ -2,7 +2,7 @@
 """Pairing route module + umbrella for the bridge plugin's one-time §13.6 mount.
 
 Exposes :func:`register_session_ledger_pairing_routes` — the single
-import target the bridge plugin's ``_build_fastapi_app`` calls. It
+import target ``BridgeServers._build_fastapi_app`` calls. It
 widens M4's chatgpt-export upload route by ALSO mounting the two
 pairing routes:
 

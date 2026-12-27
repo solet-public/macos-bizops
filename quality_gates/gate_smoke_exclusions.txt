@@ -21,7 +21,6 @@ plugins/actr_memory_plugin/tests/actr_vector_rebuild_live_smoke.py  # owner: iss
 plugins/actr_memory_plugin/tests/cron_remediation_smoke.py  # owner: iss_fb75bf89 reason: pre-existing smoke awaiting offline-suitability review expires: 2027-03-20
 plugins/actr_memory_plugin/tests/delete_memories_by_ids_live_smoke.py  # owner: iss_fb75bf89 reason: requires a live external or production service expires: 2027-03-20
 plugins/actr_memory_plugin/tests/setup_schedules_canonical_smoke.py  # owner: iss_fb75bf89 reason: pre-existing smoke awaiting offline-suitability review expires: 2027-03-20
-plugins/agent_messaging_plugin/tests/action_cost_profile_smoke.py  # owner: iss_fb75bf89 reason: pre-existing smoke awaiting offline-suitability review expires: 2027-03-20
 plugins/agent_messaging_plugin/tests/events_after_page_limit_smoke.py  # owner: iss_fb75bf89 reason: pre-existing smoke awaiting offline-suitability review expires: 2027-03-20
 plugins/agent_messaging_plugin/tests/forwarder_reconnect_announcement_smoke.py  # owner: iss_fb75bf89 reason: pre-existing smoke awaiting offline-suitability review expires: 2027-03-20
 plugins/agent_messaging_plugin/tests/mcp_descriptor_parity_smoke.py  # owner: iss_fb75bf89 reason: pre-existing smoke awaiting offline-suitability review expires: 2027-03-20
@@ -35,7 +34,6 @@ plugins/audio_processing_plugin/tests/ffmpeg_argv_smoke.py  # owner: iss_fb75bf8
 plugins/aws_midwife_plugin/tests/_task17_18_container_smoke.py  # owner: iss_fb75bf89 reason: pre-existing smoke awaiting offline-suitability review expires: 2027-03-20
 plugins/aws_midwife_plugin/tests/_task20_execution_role_policy_smoke.py  # owner: iss_fb75bf89 reason: pre-existing smoke awaiting offline-suitability review expires: 2027-03-20
 plugins/aws_midwife_plugin/tests/newborn_name_target_group_budget_smoke.py  # owner: iss_fb75bf89 reason: pre-existing smoke awaiting offline-suitability review expires: 2027-03-20
-plugins/aws_midwife_plugin/tests/sacrificial_newborn_smoke.py  # owner: iss_fb75bf89 reason: pre-existing smoke awaiting offline-suitability review expires: 2027-03-20
 plugins/aws_midwife_plugin/tests/session_tag_propagation_smoke.py  # owner: iss_fb75bf89 reason: pre-existing smoke awaiting offline-suitability review expires: 2027-03-20
 plugins/aws_self_deployment_plugin/tests/cross_host_blue_green_smoke.py  # owner: iss_fb75bf89 reason: pre-existing smoke awaiting offline-suitability review expires: 2027-03-20
 plugins/aws_undertaker_plugin/tests/aws_undertaker_smoke.py  # owner: iss_fb75bf89 reason: pre-existing smoke awaiting offline-suitability review expires: 2027-03-20
@@ -66,8 +64,6 @@ plugins/default_knowledge_plugin/tests/w5p_orphan_invariant_smoke.py  # owner: i
 plugins/default_scheduling_plugin/tests/action_factory_injection_smoke.py  # owner: iss_fb75bf89 reason: pre-existing smoke awaiting offline-suitability review expires: 2027-03-20
 plugins/default_scheduling_plugin/tests/clear_scheduled_action_orphan_smoke.py  # owner: iss_fb75bf89 reason: pre-existing smoke awaiting offline-suitability review expires: 2027-03-20
 plugins/default_scheduling_plugin/tests/cron_action_contract_validator_smoke.py  # owner: iss_fb75bf89 reason: pre-existing smoke awaiting offline-suitability review expires: 2027-03-20
-plugins/default_thinking_plugin/tests/default_thinking_update_state_migration_live_smoke.py  # owner: iss_fb75bf89 reason: requires a live external or production service expires: 2027-03-20
-plugins/github_midwife_plugin/codex_plugin/coordination-hooks/tests/context_status_reporter_smoke.py  # owner: iss_fb75bf89 reason: pre-existing smoke awaiting offline-suitability review expires: 2027-03-20
 plugins/github_midwife_plugin/tests/cli_resolution_cask_retry_smoke.py  # owner: iss_fb75bf89 reason: pre-existing smoke awaiting offline-suitability review expires: 2027-03-20
 plugins/github_midwife_plugin/tests/install_launchagent_profile_input_smoke.py  # owner: iss_fb75bf89 reason: pre-existing smoke awaiting offline-suitability review expires: 2027-03-20
 plugins/iterm2_coding_agent_management_plugin/tests/iterm2_plugin_smoke.py  # owner: iss_fb75bf89 reason: pre-existing smoke awaiting offline-suitability review expires: 2027-03-20

@@ -39,7 +39,8 @@ pre-seed scram-verifies the newborn's db, (2) runs
 `venv_provision.seed_newborn_credential` -- a subprocess in the newborn's OWN
 venv (SOLET_NAME=<newborn>) that self-seeds the newborn's OWN role via
 the same `seed_db_password` path the CLI uses -- and (3) post-seed proves the
-newborn's role cannot reach the parent's db (isolation self-proof). There is
+newborn's role cannot reach the parent's db (isolation self-proof, only when
+both are recorded on one port). There is
 no parent-provisions-child credential copy. Only the CLI path
 (`genesis.main`, fresh-machine self-seed, running in the newborn's OWN
 process) calls `seed_db_password` directly.
@@ -92,11 +93,7 @@ _NAME_PARAM = ParameterMetadata(
     type=ParameterType.STRING,
 )
 _PROFILE_TEMPLATE_PARAM = ParameterMetadata(
-    description=(
-        "Profile template the newborn boots under (resolves against this "
-        "plugin's knowledge_base/profile_templates/<name>.yaml, e.g. "
-        "'macos-free-solet')."
-    ),
+    description=("Profile template the newborn boots under (resolves against this plugin's knowledge_base/profile_templates/<name>.yaml, e.g. 'macos-free-solet')."),
     required=True,
     type=ParameterType.STRING,
 )
@@ -120,12 +117,7 @@ _ENVIRONMENT_CONFIG_PARAM = ParameterMetadata(
     type=ParameterType.OBJECT,
 )
 _DRY_RUN_PARAM = ParameterMetadata(
-    description=(
-        "When true, returns a planned BirthResult (status='dry_run', message "
-        "names the resolved existing-clone target and whether the venv would be "
-        "provisioned) without mutating filesystem, Postgres, venv, or launchd "
-        "state."
-    ),
+    description=("When true, returns a planned BirthResult (status='dry_run', message names the resolved existing-clone target and whether the venv would be provisioned) without mutating filesystem, Postgres, venv, or launchd state."),
     required=False,
     type=ParameterType.BOOLEAN,
     default=False,
@@ -166,7 +158,9 @@ def _birth_return_schema() -> ReturnValueSchema:
 
 
 def _compute_idempotency_key(
-    name: str, profile_template: str, environment_config: dict[str, Any],
+    name: str,
+    profile_template: str,
+    environment_config: dict[str, Any],
 ) -> str:
     payload = f"{name}|{profile_template}|{sorted(environment_config.items())}".encode()
     return hashlib.sha256(payload).hexdigest()[:16]
@@ -215,8 +209,7 @@ class GithubMidwifePlugin(PluginBase, EdgeProcessProvider, MidwifeServiceInterfa
         return {
             "birth_solet": EdgeProcessDefinition(
                 name="birth_solet",
-                result_processor_template_customizations=MergeResultProcessorCustomizations(
-                ),
+                result_processor_template_customizations=MergeResultProcessorCustomizations(),
                 error_processor_template_customizations=MergeErrorProcessorCustomizations(
                     retryable=False,
                 ),
@@ -251,11 +244,7 @@ class GithubMidwifePlugin(PluginBase, EdgeProcessProvider, MidwifeServiceInterfa
         """
         target_raw = environment_config.get("target")
         if not target_raw:
-            raise ValueError(
-                "github_midwife_plugin.birth_solet requires "
-                "environment_config['target'] (an existing seed/clone directory "
-                "-- assemble a seed into it first if it does not exist yet)."
-            )
+            raise ValueError("github_midwife_plugin.birth_solet requires environment_config['target'] (an existing seed/clone directory -- assemble a seed into it first if it does not exist yet).")
         target = Path(str(target_raw)).expanduser().resolve()
         self._require_existing_clone(target)
         idempotency_key = _compute_idempotency_key(name, profile_template, environment_config)
@@ -288,10 +277,7 @@ class GithubMidwifePlugin(PluginBase, EdgeProcessProvider, MidwifeServiceInterfa
                 iam_roles_created=(),
                 rds_endpoint="",
                 kms_key_arn="",
-                message=(
-                    f"dry_run=True; would run genesis against existing clone {target}"
-                    + (" (provisioning the venv first)" if provision_venv else "")
-                ),
+                message=(f"dry_run=True; would run genesis against existing clone {target}" + (" (provisioning the venv first)" if provision_venv else "")),
             )
 
         try:
@@ -346,19 +332,16 @@ class GithubMidwifePlugin(PluginBase, EdgeProcessProvider, MidwifeServiceInterfa
         here, at the door).
         """
         if venv_provision.probe_target_absent_or_empty(target):
-            raise ValueError(
-                f"{target} is absent or empty -- birth_solet no longer "
-                "clones a pinned upstream (acquisition mode retired 2026-07-18); "
-                "assemble a seed into it first (assemble_seed / mint_and_birth_local)."
-            )
+            raise ValueError(f"{target} is absent or empty -- birth_solet no longer clones a pinned upstream (acquisition mode retired 2026-07-18); assemble a seed into it first (assemble_seed / mint_and_birth_local).")
         if not all((target / marker).is_dir() for marker in REQUIRED_CLONE_MARKERS):
-            raise ValueError(
-                f"{target} is not a valid platform clone (missing one of "
-                f"{REQUIRED_CLONE_MARKERS}) -- refusing to guess or clobber."
-            )
+            raise ValueError(f"{target} is not a valid platform clone (missing one of {REQUIRED_CLONE_MARKERS}) -- refusing to guess or clobber.")
 
     def _run_genesis_against_clone(
-        self, name: str, target: Path, profile_template: str, provision_venv: bool,
+        self,
+        name: str,
+        target: Path,
+        profile_template: str,
+        provision_venv: bool,
     ) -> dict[str, Any]:
         if provision_venv:
             # §7 birth VARIANT (the mint_and_birth_local local-birth chain): a
@@ -381,11 +364,7 @@ class GithubMidwifePlugin(PluginBase, EdgeProcessProvider, MidwifeServiceInterfa
         # the parent's SOLET_NAME (this verb runs in the parent's process).
         parent_db = os.environ.get("SOLET_NAME", "").strip()
         if not parent_db:
-            raise GenesisError(
-                "SOLET_NAME is not set in the birthing (parent) process -- "
-                "cannot determine the sibling database the newborn must prove it "
-                "is isolated from."
-            )
+            raise GenesisError("SOLET_NAME is not set in the birthing (parent) process -- cannot determine the sibling database the newborn must prove it is isolated from.")
 
         def _credential_provisioner() -> None:
             # The newborn's OWN database + pgvector extension + its own role +
@@ -395,13 +374,16 @@ class GithubMidwifePlugin(PluginBase, EdgeProcessProvider, MidwifeServiceInterfa
             # ungated (passwordless) db -- fail-loud BEFORE seeding; (2) the
             # newborn self-seeds its OWN role via its own venv subprocess; (3)
             # that same subprocess proves the newborn's role cannot reach the
-            # parent's db (post-seed isolation self-proof). Runs after
+            # parent's db (post-seed isolation self-proof, only when both are
+            # recorded on one port). Runs after
             # validate_name, before first boot.
-            venv_provision.verify_newborn_db_scram_gated(name, run=subprocess.run)
+            venv_provision.verify_newborn_db_scram_gated(name, run=subprocess.run, clone_root=target)
             venv_provision.seed_newborn_credential(name, newborn_venv, parent_db, run=subprocess.run)
 
         return run_genesis(
-            name=name, clone_root=target, profile_name=profile_template,
+            name=name,
+            clone_root=target,
+            profile_name=profile_template,
             credential_provisioner=_credential_provisioner,
         )
 

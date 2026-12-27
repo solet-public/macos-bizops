@@ -246,7 +246,7 @@ class IntegrityTests(_FixtureCase):
         seam = _Seam(fixture)
         seam.fail = _once(lambda argv: argv[1] == "paste-buffer" and "-d" not in argv)
         details: list[str] = []
-        outcome = control._send_codex_drain_notice(_channel(seam), NOTICE, details.append)  # noqa: SLF001
+        outcome = control._send_drain_notice(_channel(seam), NOTICE, details.append)  # noqa: SLF001
         self.assertEqual(outcome, "driver_turn_observed")
         self.assertIn(f"saved_draft={DRAFT!r}", details[0], "COMPOSER_RESTORE_ALARM_TEXT")
         self.assertIn("composer=recovery_needed", details[0])

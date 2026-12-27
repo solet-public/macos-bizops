@@ -38,7 +38,6 @@ REQUIRED ACTIONS (must be implemented):
 
 4. get_supported_capabilities() - Declares plugin's delivery capabilities
    - MUST return a set of IOCapability values
-   - Used by IOInterfaceService to determine artifact delivery method
    - Common: TEXT, RICH_TEXT, FILE_UPLOAD, IMAGE_UPLOAD, URL_ONLY
 
 INBOUND INPUT HANDLING (transport-specific):
@@ -181,12 +180,12 @@ class IOInterfacePlugin(ABC):
 
     # Instance attributes for dependency injection
     name: str  # Plugin name (required for IOInterfacePluginProtocol)
-    _flow_manager: FlowManager | None
-    _memory_service: Any
+    _flow_manager: FlowManager | None = None
+    _memory_service: Any = None
     _at_command_processor: AtCommandProcessorProtocol | None
-    _compilation_context_builder: CompilationContextBuilder | None
-    _session_manager: ISessionManager | None
-    _context_management_service: ContextManagementService | None
+    _compilation_context_builder: CompilationContextBuilder | None = None
+    _session_manager: ISessionManager | None = None
+    _context_management_service: ContextManagementService | None = None
 
     @abstractmethod
     def start_interface(
@@ -302,9 +301,7 @@ class IOInterfacePlugin(ABC):
         """
         self._at_command_processor = at_command_processor
 
-    def set_compilation_context_builder(
-        self, compilation_context_builder: CompilationContextBuilder
-    ) -> None:
+    def set_compilation_context_builder(self, compilation_context_builder: CompilationContextBuilder) -> None:
         """Inject compilation context builder for action submission.
 
         Called automatically during plugin initialization if plugin implements
@@ -334,9 +331,7 @@ class IOInterfacePlugin(ABC):
         """
         self._session_manager = session_manager
 
-    def set_context_management_service(
-        self, context_management_service: ContextManagementService
-    ) -> None:
+    def set_context_management_service(self, context_management_service: ContextManagementService) -> None:
         """Inject context management service.
 
         Called automatically during plugin initialization if plugin implements
@@ -356,8 +351,7 @@ class IOInterfacePlugin(ABC):
         """Return the set of delivery capabilities supported by this plugin.
 
         This method MUST be implemented by all IO interface plugins to declare
-        their supported capabilities. The IOInterfaceService uses this to
-        determine how to deliver artifacts (inline files vs text fallback).
+        their supported capabilities.
 
         Common capabilities:
         - IOCapability.TEXT: Basic text messages (all plugins should support)

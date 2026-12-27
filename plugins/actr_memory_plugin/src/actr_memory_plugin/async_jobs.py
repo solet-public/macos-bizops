@@ -133,7 +133,7 @@ class AsyncJobs:
                 if not isinstance(state.get(name), str) or not state[name]:
                     raise ValueError(f"{name} missing from state context")
             manager = _manager(plugin)
-            owner = manager._operation_owner(plugin.name)
+            owner = manager.operation_owner(plugin.name)
             descriptor = {"operation": action_name, "payload": "local_closure", "replayable": False}
             receipt = manager.create_job(plugin_name=plugin.name, action_name=action_name, request_data={"notes": f"{plugin.name}.{action_name}", "parameters": descriptor}, job_metadata={"session_id": state["session_id"], "flow_id": state["flow_id"]})
             if receipt.get("action_status") != "completed":
@@ -157,7 +157,7 @@ def run_memory_action(plugin: Any, action_name: str, parameters: dict[str, Any])
     """Run the unchanged synchronous backend contract on the memory worker."""
     service = plugin._get_backend()
     if action_name == "learn_action":
-        result = service.learn(
+        result = service.ingestion.learn(
             path=parameters.get("path", ""),
             pattern=parameters.get("pattern", "*.md"),
             recursive=parameters.get("recursive", True),
@@ -165,9 +165,9 @@ def run_memory_action(plugin: Any, action_name: str, parameters: dict[str, Any])
             tags=parameters.get("tags", []),
         )
     elif action_name == "import_memories_action":
-        result = service.import_memories(file_path=parameters.get("file_path", ""))
+        result = service.transfer.import_memories(file_path=parameters.get("file_path", ""))
     else:
-        result = service.purge_memories(confirm=parameters.get("confirm", False))
+        result = service.purge.purge_memories(confirm=parameters.get("confirm", False))
     if "error" in result:
         return plugin._build_response("error", {}, {"type": "plugin_error", "code": ErrorCode.OPERATION_FAILED, "message": result["error"], "plugin_name": PLUGIN_NAME})
     return plugin._build_response("completed", result)

@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
 """Smoke test for `delete_all_in_namespace` end-to-end (no pytest).
 
-Task #51 — the `_clear_process_vectors` API mismatch fix. Verifies:
+Task #51 — the `clear_process_vectors` API mismatch fix. Verifies:
 
 1. `PGVectorProvider.delete_all_in_namespace` issues a single bare
    `DELETE FROM <schema>.<namespace>__embeddings` via state_service, no
    WHERE clause, no `is_deleted` filter.
 2. `PGVectorServicePlugin.delete_all_in_namespace` wraps the provider result
    in an ActionResult.
-3. `DiscoveryService._clear_process_vectors` routes through
+3. `ProcessVectors.clear_process_vectors` routes through
    `vector_service.delete_all_in_namespace` (NOT `state_service.delete_records`),
    surfaces a non-completed status as `RuntimeError` (no swallowing), and is
    a no-op when no vector_service is bound.
 4. The "plant stale embedding -> assert gone after clear" pattern works through
    the new path: a recorder vector_service captures the namespace argument and
-   reports a non-zero deleted_count, which the discovery service logs.
+   reports a non-zero deleted_count, which the discovery service's vectors part logs.
 
 Run:
     .venv/bin/python3 plugins/pgvector_service_plugin/tests/delete_all_in_namespace_smoke.py
@@ -51,8 +51,7 @@ def _no_pool(_config: PGVectorConfig) -> Any:
     untouched by making its construction raise.
     """
     raise AssertionError(
-        "connection pool built on the delete_all_in_namespace path — it must "
-        "route through state_service.execute_sql only",
+        "connection pool built on the delete_all_in_namespace path — it must route through state_service.execute_sql only",
     )
 
 
@@ -91,12 +90,14 @@ class StubStateService:
         calling_service: str = "StateService",
         calling_namespace: str = "ananta.services.state_service",
     ) -> dict[str, Any]:
-        self.calls.append({
-            "sql": sql_query,
-            "params": sql_params,
-            "calling_service": calling_service,
-            "calling_namespace": calling_namespace,
-        })
+        self.calls.append(
+            {
+                "sql": sql_query,
+                "params": sql_params,
+                "calling_service": calling_service,
+                "calling_namespace": calling_namespace,
+            }
+        )
         if not self._succeed:
             return {
                 KEY_ACTION_STATUS: "error",
@@ -213,40 +214,29 @@ class RecorderVectorService:
         }
 
 
-def _build_discovery_service(vector_service: Any) -> Any:
-    """Construct a minimal DiscoveryService with stubbed state_service."""
-    from ananta.services.discovery_service.service import DiscoveryService
+def _build_process_vectors(vector_service: Any) -> Any:
+    """Construct the discovery service's ProcessVectors with a stubbed state_service."""
+    from ananta.services.discovery_service.process_vectors import ProcessVectors
 
     class StubStateForDiscovery:
-        def create_schema(self, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
-            return {"status": "success"}
-
-        def read_state(self, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
-            return {"data": {"result": {"records": []}}}
-
-        def write_state(self, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
-            return {KEY_ACTION_STATUS: STATUS_COMPLETED, KEY_DATA: {}}
-
         def delete_records(self, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
             raise AssertionError(
-                "discovery_service._clear_process_vectors MUST NOT call "
-                "state_service.delete_records — bug fix regression",
+                "ProcessVectors.clear_process_vectors MUST NOT call state_service.delete_records — bug fix regression",
             )
 
-    return DiscoveryService(
-        app_home=str(REPO_ROOT),
+    return ProcessVectors(
         state_service=StubStateForDiscovery(),  # type: ignore[arg-type]
-        plugin_manager=None,
-        process_registry=None,
         embedding_service=None,
         vector_service=vector_service,
+        vector_namespace="discovery_processes",
+        find_process=lambda _process_key: None,
     )
 
 
 def test_discovery_routes_through_vector_service() -> int:
     """clear_process_vectors goes through vector_service, NOT state_service."""
     recorder = RecorderVectorService(deleted_count=130)
-    svc = _build_discovery_service(recorder)
+    svc = _build_process_vectors(recorder)
     svc.clear_process_vectors()
     if recorder.calls != ["discovery_processes"]:
         return _fail("discovery_namespace_arg", f"got {recorder.calls!r}")
@@ -261,7 +251,7 @@ def test_discovery_surfaces_clear_failure() -> int:
     fix-Task-51 makes the failure visible.
     """
     recorder = RecorderVectorService(succeed=False)
-    svc = _build_discovery_service(recorder)
+    svc = _build_process_vectors(recorder)
     try:
         svc.clear_process_vectors()
     except RuntimeError as e:
@@ -274,7 +264,7 @@ def test_discovery_surfaces_clear_failure() -> int:
 
 def test_discovery_noop_without_vector_service() -> int:
     """clear_process_vectors is a no-op when no vector_service is bound."""
-    svc = _build_discovery_service(vector_service=None)
+    svc = _build_process_vectors(vector_service=None)
     svc.clear_process_vectors()  # must not raise
     _pass("discovery_noop_without_vector_service")
     return 0
@@ -290,7 +280,7 @@ def test_plant_clear_assert_gone() -> int:
     delete_all_in_namespace call; 'gone' is reflected in the recorder's deleted_count.
     """
     recorder = RecorderVectorService(deleted_count=42)  # 42 planted stale rows
-    svc = _build_discovery_service(recorder)
+    svc = _build_process_vectors(recorder)
     svc.clear_process_vectors()
     if recorder.calls != ["discovery_processes"]:
         return _fail("plant_clear_namespace", f"got {recorder.calls!r}")

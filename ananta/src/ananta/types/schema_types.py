@@ -104,6 +104,15 @@ class IndexDefinition:
     # blue-green adoption + RDS-mirror path without silent swap to
     # btree.
     index_with_options: dict[str, object] | None = None
+    # Expression index keys: maps a key name used in ``columns`` to the SQL
+    # expression the index is built on, e.g. ``{"tags_jsonb": "(tags::jsonb)"}``.
+    # Declaration text written in a plugin's schema, like ``where``; never
+    # caller input. Spell each expression exactly as PostgreSQL prints that
+    # key with ``pg_get_indexdef(index, k, true)``: adoption compares the text
+    # whole, so any other spelling diverges loudly on first adoption.
+    # ``column_operator_classes`` is keyed by the same key name. Default None
+    # keeps every existing IndexDefinition a plain column index.
+    expression_columns: dict[str, str] | None = None
 
 
 @dataclass

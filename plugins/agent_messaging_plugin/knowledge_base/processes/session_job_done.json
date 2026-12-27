@@ -1,0 +1,16 @@
+{
+  "process_key": "plugin::agent_messaging_plugin::session_job_done",
+  "display_name": "Report a quiet managed Claude turn",
+  "description": "The managed Claude Stop hook reports that the turn ended with neither background tasks nor scheduled wake-ups and that after a 30-second wait, the latest main transcript assistant, user or queue-operation row shows an assistant turn end at least 30 seconds old. The solet checks the caller's opt-in, role and channel state, and its direct pickup evidence before ending it through the normal host stop path. A live channel, a held role, no returned message, pending mail, or unavailable evidence leaves the session running.",
+  "embedding_description": "Report a quiet turn from the managed Claude Stop hook. The solet can stop the calling session if it opted in with ends_when_done and holds no role, its inbox returned a direct message, no direct pickup is pending, and it has no live channel that can carry messages.",
+  "processor_policy_category": "edge",
+  "result_processor_customizations": {
+    "action_label": "Quiet turn reported",
+    "result_type": "session_job_done_result",
+    "result_description": "ended is true when this call ended the caller's session and recorded end_reason finished. Otherwise the caller's session was left alone."
+  },
+  "error_processor_customizations": {
+    "action_context": "The Claude Stop hook submits the signal asynchronously after both work lists were present and empty.",
+    "recovery_guidance": "The hook leaves the session available when it cannot confirm or submit the signal."
+  }
+}

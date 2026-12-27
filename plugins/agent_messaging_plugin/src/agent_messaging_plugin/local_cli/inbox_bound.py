@@ -21,12 +21,14 @@ from pathlib import Path
 from typing import Any, Final, Protocol, cast
 
 import click
+from ananta.core.runtime.port_manager import get_runtime_dir
 from ananta.llm.agent_messaging.peer_inbox_cursor import (
     decode_peer_inbox_since_cursor,
     encode_peer_inbox_since_cursor,
 )
 
 from .client import BridgeCallError
+from .spool import watch_instance_digest
 
 
 class InboxPageReader(Protocol):
@@ -369,3 +371,58 @@ def save_direct_progress(path: Path, cursor: str | None) -> bool:
         click.echo(f"solet-bridge inbox: output succeeded but the direct read cursor {path} could not be saved ({exc}); the same direct rows will be shown again.", err=True)
         return False
     return True
+
+
+_SHOWN_IDS_KEPT: Final[int] = 1000
+
+
+def direct_shown_path(solet_name: str, agent_session_id: str) -> Path:
+    """The ids of the direct messages this session has read, for its turn-end check."""
+    return get_runtime_dir(solet_name) / f"{solet_name}.inbox-{watch_instance_digest(agent_session_id)}.direct-shown"
+
+
+def load_direct_shown(path: Path) -> set[str]:
+    try:
+        with path.open(encoding="utf-8") as handle:
+            fcntl.flock(handle, fcntl.LOCK_SH)
+            return set(handle.read().split())
+    except FileNotFoundError:
+        return set()
+
+
+def _shown_entry_id(entry: Any) -> str | None:
+    if not isinstance(entry, dict) or not isinstance(message := entry.get("message"), dict):
+        return None
+    message_id = message.get("id")
+    if not isinstance(message_id, str) or not message_id or any(char.isspace() for char in message_id):
+        return None
+    return message_id
+
+
+def save_direct_shown(path: Path, entries: list[Any]) -> None:
+    """Add the ids of direct rows whose output was flushed; the newest ``_SHOWN_IDS_KEPT`` stay.
+
+    A file that cannot be written costs one repeated notice, so it is said and
+    the read stays a success.
+    """
+    ids = [message_id for entry in entries if (message_id := _shown_entry_id(entry))]
+    if not ids:
+        return
+    try:
+        with path.open("a+", encoding="utf-8") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            handle.seek(0)
+            try:
+                previous = handle.read().split()
+            except UnicodeDecodeError as exc:
+                click.echo(f"solet-bridge inbox: {path} contains unreadable ids ({exc}); replacing them with this read.", err=True)
+                previous = []
+            kept = [*dict.fromkeys([*previous, *ids])][-_SHOWN_IDS_KEPT:]
+            handle.seek(0)
+            handle.truncate()
+            handle.write("\n".join(kept) + "\n")
+    except OSError as exc:
+        click.echo(
+            f"solet-bridge inbox: output succeeded but {path} could not be saved ({exc}); the next turn end can name these messages once more.",
+            err=True,
+        )

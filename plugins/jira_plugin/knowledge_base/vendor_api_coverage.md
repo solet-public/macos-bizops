@@ -12,7 +12,7 @@ Embedding Description: Inventory of Jira Cloud platform, Software Agile, and Ser
 
 Surveyed 2026-11-07 against the vendor [platform v3 index](https://developer.atlassian.com/cloud/jira/platform/rest/v3/intro/), [Software index](https://developer.atlassian.com/cloud/jira/software/rest/intro/), and [Service Management index](https://developer.atlassian.com/cloud/jira/service-desk/rest/intro/). API permissions and scopes granted by Atlassian determine access, including writes and deletes. An available API is a gap until implemented; no gap is labelled no-API merely because this plugin lacks a verb.
 
-Build 1 delivers the bindings and typed operation inventory below; live commissioning remains unverified. Existing issue/comment/attachment verbs are a partial v2 surface, not full v3 coverage. Complete new typed operation families: Projects, Board, Sprint, Backlog, Project versions and Issue worklogs. Every other family remains an explicit next-build gap.
+Build 1 delivers the bindings and typed operation inventory below; live commissioning remains unverified. Existing issue/comment/attachment verbs are a partial v2 surface, not full v3 coverage. Complete new typed operation families: Projects, Board, Sprint, Backlog, Project versions and Issue worklogs. Partial typed families: Issue properties, User search and Issues. Every other family remains an explicit next-build gap.
 
 | API | Family | Current coverage | Gap and next verb | Build |
 |---|---|---|---|---|
@@ -50,7 +50,7 @@ Build 1 delivers the bindings and typed operation inventory below; live commissi
 | REST v3 | Issue notification schemes | Not yet implemented | Complete `issue_notification_schemes` lifecycle, all documented operations and parameters | 3 |
 | REST v3 | Issue panels | Not yet implemented | Complete `issue_panels` lifecycle, all documented operations and parameters | 3 |
 | REST v3 | Issue priorities | Not yet implemented | Complete `issue_priorities` lifecycle, all documented operations and parameters | 3 |
-| REST v3 | Issue properties | Not yet implemented | Complete `issue_properties` lifecycle, all documented operations and parameters | 3 |
+| REST v3 | Issue properties | Partial: `issue_properties` getIssuePropertyKeys, getIssueProperty, setIssueProperty, deleteIssueProperty | The bulk property operations | 3 |
 | REST v3 | Issue redaction | Not yet implemented | Complete `issue_redaction` lifecycle, all documented operations and parameters | 3 |
 | REST v3 | Issue remote links | Not yet implemented | Complete `issue_remote_links` lifecycle, all documented operations and parameters | 3 |
 | REST v3 | Issue resolutions | Not yet implemented | Complete `issue_resolutions` lifecycle, all documented operations and parameters | 3 |
@@ -65,7 +65,7 @@ Build 1 delivers the bindings and typed operation inventory below; live commissi
 | REST v3 | Issue watchers | Not yet implemented | Complete `issue_watchers` lifecycle, all documented operations and parameters | 3 |
 | REST v3 | Issue worklog properties | Not yet implemented | Complete `issue_worklog_properties` lifecycle, all documented operations and parameters | 3 |
 | REST v3 | Issue worklogs | `worklogs`: all 10 documented operations, including writes/deletes where provided | Live commissioning; other product families remain later builds | 1 |
-| REST v3 | Issues | Partial legacy verbs; v3 gap | Complete `issues` lifecycle, all documented operations and parameters | 2 |
+| REST v3 | Issues | Partial: legacy v2 verbs; `issues` createIssue, editIssue, getIssue | Every other operation of the group | 2 |
 | REST v3 | JQL | Not yet implemented | Complete `jql` lifecycle, all documented operations and parameters | 3 |
 | REST v3 | JQL functions (apps) | Not yet implemented | Complete `jql_functions_(apps)` lifecycle, all documented operations and parameters | 3 |
 | REST v3 | Jira expressions | Not yet implemented | Complete `jira_expressions` lifecycle, all documented operations and parameters | 3 |
@@ -106,7 +106,7 @@ Build 1 delivers the bindings and typed operation inventory below; live commissi
 | REST v3 | Time tracking | Not yet implemented | Complete `time_tracking` lifecycle, all documented operations and parameters | 3 |
 | REST v3 | UI modifications (apps) | Not yet implemented | Complete `ui_modifications_(apps)` lifecycle, all documented operations and parameters | 3 |
 | REST v3 | User properties | Not yet implemented | Complete `user_properties` lifecycle, all documented operations and parameters | 3 |
-| REST v3 | User search | Not yet implemented | Complete `user_search` lifecycle, all documented operations and parameters | 3 |
+| REST v3 | User search | Partial: `user_search` findUsers | Every other operation of the group | 3 |
 | REST v3 | Users | Not yet implemented | Complete `users` lifecycle, all documented operations and parameters | 3 |
 | REST v3 | Webhooks | Not yet implemented | Complete `webhooks` lifecycle, all documented operations and parameters | 3 |
 | REST v3 | Workflow scheme drafts | Not yet implemented | Complete `workflow_scheme_drafts` lifecycle, all documented operations and parameters | 3 |
@@ -182,7 +182,7 @@ Live API-token, two-site, OAuth and JSM license smokes remain unmeasured. Hermet
 
 Spec correction: Atlassian Software OpenAPI types getAllBoards.type and getAllSprints.state as empty objects, but the vendor parameter prose lists scrum/kanban/simple and future/active/closed values. Scalar, comma-separated and list forms are accepted and sent as comma-separated filters. Software fields item schemas are likewise empty objects while the prose describes field names; string/comma-separated/list-of-string forms are accepted. Evidence: https://developer.atlassian.com/cloud/jira/software/rest/api-group-board/ and https://developer.atlassian.com/cloud/jira/software/rest/api-group-sprint/ plus the pinned Software specification (sha256 4e108d54b99064475c6ba0f986cce46dcace81336e034b58a5400b93174b927a). These are explicit advisory corrections; the original inventory is preserved.
 
-Platform specification sha256: `e75a52daf7eb0b44470c43649684d5843a70b372ea42762d2feb8e6fa60ffe2a`. Request-only schemas preserve all documented optional body members and open properties. Property operations accept arbitrary JSON through body_json; their path IDs follow each operation's vendor string/integer schema.
+Platform specification sha256: `e75a52daf7eb0b44470c43649684d5843a70b372ea42762d2feb8e6fa60ffe2a`, and for the Issue properties, User search and Issues operations `79fbaba4331dd35327b3487699d0b653daab3a4169f5aa70d1e7bb2ba8602aa2`. Request-only schemas preserve all documented optional body members and open properties. Property operations accept arbitrary JSON through body_json; their path IDs follow each operation's vendor string/integer schema.
 
 Service Management specification sha256: `c6fc7d933820e097e0a8b52cbefe12fd733cd593bf3e159ce3a1e5ba530bd547`. Exact vendor groups are included above alongside request/queue/SLA/customer/organization subfamilies.
 

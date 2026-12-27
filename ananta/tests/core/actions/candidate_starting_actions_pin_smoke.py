@@ -13,8 +13,8 @@ ONE shared in-memory ``action_events`` table that applies the state grammar's ow
 filter function. The fetch (``_get_queued_actions``), the conditional claim
 (``_mark_action_processing``: id plus ``status='queued'``) and ``_poll_once`` are
 the real ones; only the handler is replaced, to record which colour ran what.
-Rows are written by the real writer pieces: ``EventOrchestrator._submit_starting_actions``,
-``ActionFactory._preserve_action_metadata`` and ``ActionEventRecorder._build_action_data``.
+Rows are written by the real writer pieces: ``StartingActions.submit``,
+``ActionBuilder.preserve_action_metadata`` and ``ActionEventRecorder._build_action_data``.
 
 Asserts:
 
@@ -59,15 +59,21 @@ from types import SimpleNamespace
 ANANTA_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ANANTA_ROOT / "src"))
 
+from ananta.core.actions.action_completion import ActionCompletion  # noqa: E402
+from ananta.core.actions.action_execution import ActionExecution  # noqa: E402
 from ananta.core.actions.action_factory import ActionFactory  # noqa: E402
-from ananta.core.actions.action_queue_poller import (  # noqa: E402
-    ActionQueuePoller,
-    QueuedAction,
-)
+from ananta.core.actions.action_failure import ActionFailure  # noqa: E402
+from ananta.core.actions.action_queue_poller import ActionQueuePoller  # noqa: E402
+from ananta.core.actions.action_queue_types import QueuedAction  # noqa: E402
+from ananta.core.actions.action_records import ActionRecords  # noqa: E402
+from ananta.core.actions.action_status_writes import ActionStatusWrites  # noqa: E402
+from ananta.core.actions.detached_deploys import DetachedDeploys  # noqa: E402
+from ananta.core.actions.queue_reader import QueueReader  # noqa: E402
 from ananta.core.event_orchestrator import EventOrchestrator  # noqa: E402
 from ananta.core.orchestration.managers.action_event_recorder import (  # noqa: E402
     ActionEventRecorder,
 )
+from ananta.core.starting_actions import StartingActions  # noqa: E402
 from ananta.services.state_service.ordered_query import _filter_matches  # noqa: E402
 
 START_INTERFACE = "plugin::agent_messaging_plugin::start_interface"
@@ -123,10 +129,7 @@ class _SharedQueue:
         return str(row["id"])
 
     def _matching(self, filters: dict[str, object]) -> list[dict[str, object]]:
-        return [
-            row for row in self.rows
-            if all(_filter_matches(row.get(col), spec) for col, spec in filters.items())
-        ]
+        return [row for row in self.rows if all(_filter_matches(row.get(col), spec) for col, spec in filters.items())]
 
     def query_ordered(self, namespace: str, data: dict[str, object]) -> dict[str, object]:
         assert namespace == "core" and data["table"] == "action_events"
@@ -148,7 +151,10 @@ class _SharedQueue:
         return {"action_status": "completed", "data": {"records": []}}
 
     def update_state(
-        self, namespace: str, query: dict[str, object], updates: dict[str, object],
+        self,
+        namespace: str,
+        query: dict[str, object],
+        updates: dict[str, object],
     ) -> dict[str, object]:
         assert namespace == "core" and query["table"] == "action_events"
         filters = query["filters"]
@@ -171,23 +177,39 @@ class _Colour:
         self.release_deploy = asyncio.Event()
         self.own_rows_only = False
         poller = ActionQueuePoller.__new__(ActionQueuePoller)
+        poller.deploys = object.__new__(DetachedDeploys)
+        poller.execution = object.__new__(ActionExecution)
+        poller.failure = object.__new__(ActionFailure)
+        poller.queue_reader = object.__new__(QueueReader)
+        poller.status_writes = object.__new__(ActionStatusWrites)
+        poller.status_writes.records = object.__new__(ActionRecords)
+        poller.execution.failure = poller.failure
+        poller.failure.status_writes = poller.status_writes
+        poller.failure.records = poller.status_writes.records
+        poller.queue_reader.deploys = poller.deploys
+        poller.queue_reader.records = poller.status_writes.records
+        poller.queue_reader.failure = poller.failure
+        poller.deploys.records = poller.status_writes.records
         poller.state_service = queue  # type: ignore[assignment]
-        poller.max_actions_per_poll = 10
-        poller._solet_version = "local"
-        poller._claim_instance_id = instance_id
-        poller._last_observed_queue_depth = 0
+        poller.queue_reader.state_service = poller.state_service
+        poller.status_writes.state_service = poller.state_service
+        poller.status_writes.records.state_service = poller.state_service
+        poller.queue_reader.max_actions_per_poll = 10
+        poller.queue_reader._solet_version = "local"
+        poller.queue_reader._claim_instance_id = instance_id
+        poller.queue_reader.last_observed_queue_depth = 0
         poller.total_actions_processed = 0
         poller.total_poll_cycles = 0
         # Assigned, not set through the setter, so the base tree (which has no
         # setter) still runs this harness and fails on behaviour.
-        poller._own_rows_only_getter = lambda: self.own_rows_only
+        poller.queue_reader._own_rows_only_getter = lambda: self.own_rows_only
 
         async def handler(action: QueuedAction) -> None:
             if action.process_key == APPLY:
                 await self.release_deploy.wait()
             self.ran.append(action.id)
 
-        poller._process_action = handler  # type: ignore[method-assign]
+        poller.execution.process_action = handler  # type: ignore[method-assign]
         self.poller = poller
 
     async def poll(self) -> None:
@@ -198,7 +220,7 @@ class _Colour:
 def _write_starting_actions(queue: _SharedQueue, process_keys: list[str]) -> list[str]:
     """Submit starting actions through the real writer pieces into ``queue``."""
     written: list[str] = []
-    factory = ActionFactory.__new__(ActionFactory)
+    factory = ActionFactory()
     recorder = ActionEventRecorder.__new__(ActionEventRecorder)
 
     def submit(action_def: dict[str, object], context: dict[str, object]) -> str:
@@ -208,24 +230,31 @@ def _write_starting_actions(queue: _SharedQueue, process_keys: list[str]) -> lis
             "parameters": {},
             "notes": "starting action",
         }
-        factory._preserve_action_metadata(action, action_def)
+        factory.builder.preserve_action_metadata(action, action_def)
         record = recorder._build_action_data(
-            action, 0, 0, str(action_def["name"]), "flow-boot", "sess-boot", None,
+            action,
+            0,
+            0,
+            str(action_def["name"]),
+            "flow-boot",
+            "sess-boot",
+            None,
         )
         action_id = queue.insert(record)
         written.append(action_id)
         return action_id
 
-    orch = EventOrchestrator.__new__(EventOrchestrator)
-    orch.action_factory = SimpleNamespace(  # type: ignore[assignment]
+    submitter = SimpleNamespace(
         update_process_registry=lambda _registry: None,
         submit_action_definition=submit,
     )
-    orch._process_registry = {}
-    orch.current_flow_id = "flow-boot"
-    orch.current_session_id = "sess-boot"
-    orch._submit_starting_actions(
-        [{"name": f"boot_{i}", "process_key": key} for i, key in enumerate(process_keys)], {},
+    StartingActions().submit(
+        [{"name": f"boot_{i}", "process_key": key} for i, key in enumerate(process_keys)],
+        {},
+        submitter,  # type: ignore[arg-type]
+        {},
+        "sess-boot",
+        "flow-boot",
     )
     return written
 
@@ -241,7 +270,8 @@ def _writer_pin(queue: _SharedQueue, action_id: str) -> str:
 
 def _unpinned(queue: _SharedQueue, process_key: str, *, age: timedelta = timedelta()) -> str:
     return queue.insert(
-        {"process_key": process_key, "parameters": "{}", "notes": "live work"}, age=age,
+        {"process_key": process_key, "parameters": "{}", "notes": "live work"},
+        age=age,
     )
 
 
@@ -284,7 +314,7 @@ def test_old_colour_leaves_candidate_rows() -> None:
         deploy = _unpinned(queue, APPLY)
         await blue.poll()
         _check(
-            blue.poller._running_deploy() is not None,
+            blue.poller.deploys.running_deploy() is not None,
             "blue claimed the deploy and it is in flight, detached",
         )
         # Green boots: its starting actions go through the real writer, so the
@@ -368,19 +398,22 @@ def test_pin_not_version_decides() -> None:
     queue = _SharedQueue()
     blue = _Colour("blue", BLUE, queue)
     green = _Colour("green", GREEN, queue)
-    row = {"excluded_versions": ["local", f"instance:{GREEN}"]}
+    row: dict[str, object] = {"excluded_versions": ["local", f"instance:{GREEN}"]}
     _check(
-        blue.poller._solet_version == green.poller._solet_version,
+        blue.poller.queue_reader._solet_version == green.poller.queue_reader._solet_version,
         "both colours run the same SOLET_VERSION",
     )
-    _check(not blue.poller._claimable(row), "blue may not claim green's pinned row")
-    _check(green.poller._claimable(row), "green may claim it despite its own version entry")
+    _check(not blue.poller.queue_reader._claimable(row), "blue may not claim green's pinned row")
     _check(
-        blue.poller._version_excluded(row["excluded_versions"]),
+        green.poller.queue_reader._claimable(row),
+        "green may claim it despite its own version entry",
+    )
+    _check(
+        blue.poller.queue_reader._version_excluded(row["excluded_versions"]),
         "a poller that predates pins (version check only) skips the pinned row",
     )
     _check(
-        blue.poller._claimable({"excluded_versions": None}),
+        blue.poller.queue_reader._claimable({"excluded_versions": None}),
         "control: an unpinned row with no exclusion is claimable",
     )
 
@@ -414,24 +447,26 @@ def test_orchestrator_wiring() -> None:
     print("\n[8] the orchestrator binds claims_own_rows_only into the poller")
     orch = EventOrchestrator.__new__(EventOrchestrator)
     poller = ActionQueuePoller.__new__(ActionQueuePoller)
+    poller.execution = object.__new__(ActionExecution)
+    poller.execution.completion = object.__new__(ActionCompletion)
+    poller.queue_reader = object.__new__(QueueReader)
     orch.is_active_color = True
     orch.claims_own_rows_only = False
     orch.action_coordinator = SimpleNamespace(  # type: ignore[assignment]
-        action_manager=object(),
         action_factory=object(),
         event_processor=object(),
-        action_preparation_service=None,
         action_queue_poller=poller,
         _process_registry_manager=None,
         _process_registry={},
-        _framework_services_initialized=True,
-        _plugins_ready=True,
     )
     orch._delegate_action_attributes()
     orch.claims_own_rows_only = True
-    _check(poller._claims_own_rows_only(), "the poller reads the orchestrator's flag (on)")
+    _check(poller.queue_reader._claims_own_rows_only(), "the poller reads the orchestrator's flag (on)")
     orch.claims_own_rows_only = False
-    _check(not poller._claims_own_rows_only(), "the poller reads the orchestrator's flag (off)")
+    _check(
+        not poller.queue_reader._claims_own_rows_only(),
+        "the poller reads the orchestrator's flag (off)",
+    )
 
 
 def _run(test: Callable[[], None]) -> None:

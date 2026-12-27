@@ -6,7 +6,7 @@ Every access goes through ``StateManagementInterface`` primitives — operator
 mandate: NO raw SQL/DDL. The binding's ``TableSchema`` is declared + registered
 in the plugin ``schema.py``; the cross-layer column contract lives in core
 ``ananta.llm.agent_messaging.role_binding`` (shared so the core read path —
-``AgentMessagingService.list_silent_for_roles`` — and this write path can never
+``RoleReading.read_role_section`` — and this write path can never
 drift on the column names).
 
 Identity model (KB ``03_inter_agent_messaging``):
@@ -31,7 +31,7 @@ import json
 import logging
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from ananta.llm.agent_messaging.role_binding import (
     AGENT_ROLE_BINDING_NAMESPACE,
@@ -68,6 +68,7 @@ from ._role_refresh_evidence import RoleRefreshEvidence, advise_missing_attribut
 
 if TYPE_CHECKING:
     from ananta.interfaces.state_management_interface import StateManagementInterface
+    from ananta.interfaces.state_service_protocol import StateServiceProtocol
 
 logger = logging.getLogger(__name__)
 
@@ -315,7 +316,7 @@ def sole_role_for_reply_address(
 ) -> str:
     """The sender's role when it is usable as a durable REPLY ADDRESS, else ``""``.
 
-    Distinct from ``platform_surface._role_for_instance`` **on purpose, and the two
+    Distinct from ``process_submission._role_for_instance`` **on purpose, and the two
     must not be merged.** That one answers "tag this flow with a role" and takes
     ``sorted(roles)[0]`` — arbitrary-but-deterministic, and a wrong answer costs a
     log line. This one answers "where should a reply be SENT", where the same
@@ -1018,7 +1019,7 @@ class CutoverParityError(RuntimeError):
 def _cutover_migration_done(state: StateManagementInterface) -> bool:
     """True once the one-shot cutover-migration marker was durably set (post-parity)."""
     data = require_completed(
-        state.get_key_value(AGENT_ROLE_BINDING_NAMESPACE, _MIGRATION_MARKER_KEY),
+        cast("StateServiceProtocol", state).key_values.get_key_value(AGENT_ROLE_BINDING_NAMESPACE, _MIGRATION_MARKER_KEY),
         "get cutover migration marker",
     )
     return bool(data.get("found"))
@@ -1046,7 +1047,7 @@ def run_cutover_migration_at_readiness(
     if not parity.get("ok"):
         raise CutoverParityError(parity, migrate_result)
     require_completed(
-        state.set_key_value(AGENT_ROLE_BINDING_NAMESPACE, _MIGRATION_MARKER_KEY, "done"),
+        cast("StateServiceProtocol", state).key_values.set_key_value(AGENT_ROLE_BINDING_NAMESPACE, _MIGRATION_MARKER_KEY, "done"),
         "set cutover migration marker",
     )
     return {"status": "completed", "migrate": migrate_result, "parity": parity}

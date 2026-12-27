@@ -31,7 +31,6 @@ from __future__ import annotations
 
 import logging
 import sys
-from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -45,6 +44,7 @@ if TYPE_CHECKING:
     from ananta.interfaces.state_management_interface import StateManagementInterface
 
 from _real_state_fake import RealShapeState  # noqa: E402
+from ananta.llm.agent_messaging.role_delivery import escalate_capped_role_messages  # noqa: E402
 from ananta.llm.agent_messaging.schema import (  # noqa: E402
     COL_CONSUMED,
     COL_EMIT_COUNT,
@@ -56,9 +56,8 @@ from ananta.llm.agent_messaging.schema import (  # noqa: E402
     NAMESPACE,
     TABLE_AGENT_ROLE_MESSAGE,
 )
-from ananta.llm.agent_messaging.service import escalate_capped_role_messages  # noqa: E402
 
-from agent_messaging_plugin import plugin as plugin_module  # noqa: E402
+from agent_messaging_plugin import plugin_startup  # noqa: E402
 from agent_messaging_plugin.plugin import AgentMessagingPlugin  # noqa: E402
 from agent_messaging_plugin.role_message_capped_backfill import (  # noqa: E402
     MARKER_KEY,
@@ -74,7 +73,6 @@ _failed: list[str] = []
 _CAP = 3
 # A configured cap other than the default, so T5 proves boot passes the setting.
 _BOOT_CAP = 4
-_CONSUMED_BACKFILL_MARKER = "agent_role_message_consumed_backfill_v1_complete"
 _NOW = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
 
 
@@ -221,9 +219,7 @@ class _BootPlugin(AgentMessagingPlugin):
     def __init__(self, state: Any) -> None:
         self.orchestrator_ref = _OrchStub(state)
         self.name = "agent_messaging_plugin"
-
-    def _build_bridge_runtime_config(self) -> Any:
-        return replace(plugin_module._BridgeRuntimeConfig(), re_emit_cap=_BOOT_CAP)  # pyright: ignore[reportPrivateUsage]
+        self.config_provider = cast(Any, {"re_emit_cap": _BOOT_CAP})
 
 
 class _Records(logging.Handler):
@@ -243,19 +239,16 @@ def _t5_boot_wiring() -> None:
     print(f"T5. boot runs the backfill once with the configured cap ({_BOOT_CAP}); a failure logs and boot continues")
     inner = RealShapeState()
     _seed(inner)
-    # A live profile ran the consumed backfill long ago; without its marker it
-    # would grandfather these seeded rows before the capped backfill sees them.
-    inner.set_key_value(NAMESPACE, _CONSUMED_BACKFILL_MARKER, "true")
     counting = _CountingState(inner)
     plugin = _BootPlugin(counting)
-    plugin_logger = logging.getLogger("agent_messaging_plugin.plugin")
+    plugin_logger = logging.getLogger("agent_messaging_plugin.plugin_startup")
     handler = _Records()
     plugin_logger.addHandler(handler)
     try:
         inner.fail_next("update")
         raised: BaseException | None = None
         try:
-            plugin._run_startup_backfills()  # pyright: ignore[reportPrivateUsage]
+            plugin_startup._run_startup_backfills(plugin.name, plugin.orchestrator_ref, plugin._resolve_config_provider)
         except Exception as error:  # noqa: BLE001 - the smoke records any escape
             raised = error
         _check(raised is None, f"a failing backfill does not stop boot (raised={raised!r})")
@@ -270,7 +263,7 @@ def _t5_boot_wiring() -> None:
         )
 
         counting.updates.clear()
-        plugin._run_startup_backfills()  # pyright: ignore[reportPrivateUsage]
+        plugin_startup._run_startup_backfills(plugin.name, plugin.orchestrator_ref, plugin._resolve_config_provider)
         _check(_capped_updates(counting) == 1, f"the next boot runs the backfill once ({_capped_updates(counting)})")
         marker = _marker(inner)
         marker_d = cast("dict[str, Any]", marker) if isinstance(marker, dict) else {}
@@ -280,7 +273,7 @@ def _t5_boot_wiring() -> None:
         _check(marked == {"arm-_over_cap"}, f"the marked row is arm-_over_cap ({sorted(marked)})")
 
         counting.updates.clear()
-        plugin._run_startup_backfills()  # pyright: ignore[reportPrivateUsage]
+        plugin_startup._run_startup_backfills(plugin.name, plugin.orchestrator_ref, plugin._resolve_config_provider)
         _check(_capped_updates(counting) == 0, "a later boot does not mark again")
     finally:
         plugin_logger.removeHandler(handler)

@@ -69,12 +69,7 @@ class LayerPolicy:
 
     @property
     def is_empty(self) -> bool:
-        return (
-            self.knowledge_layers is None
-            and self.min_knowledge_layer is None
-            and self.max_knowledge_layer is None
-            and self.include_unlayered is None
-        )
+        return self.knowledge_layers is None and self.min_knowledge_layer is None and self.max_knowledge_layer is None and self.include_unlayered is None
 
     def as_arguments(self) -> dict[str, Any]:
         """Render as a flat ``{arg_name: value}`` dict suitable for
@@ -99,8 +94,6 @@ class ParsedPlanStep:
     number: int
     lines: tuple[str, ...]
     process_keys: tuple[str, ...]
-    playbook_id: str | None = None
-    playbook_section_id: str | None = None
     guidance_article: str | None = None
     guidance_section_id: str | None = None
     support_articles: tuple[str, ...] = ()
@@ -142,18 +135,12 @@ class ParsedPlanStep:
     @property
     def continuation_keys(self) -> tuple[str, ...]:
         """Non-companion process keys — these justify a step continuing."""
-        return tuple(
-            k for k in self.process_keys
-            if not any(k.endswith(s) for s in COMPANION_SUFFIXES)
-        )
+        return tuple(k for k in self.process_keys if not any(k.endswith(s) for s in COMPANION_SUFFIXES))
 
     @property
     def companion_keys(self) -> tuple[str, ...]:
         """Companion process keys — bookkeeping and communication."""
-        return tuple(
-            k for k in self.process_keys
-            if any(k.endswith(s) for s in COMPANION_SUFFIXES)
-        )
+        return tuple(k for k in self.process_keys if any(k.endswith(s) for s in COMPANION_SUFFIXES))
 
     @property
     def has_planning_extension(self) -> bool:
@@ -171,9 +158,7 @@ class ParsedPlanStep:
         _EXTENSION_KEYWORDS = ("extend", "replace")
         for line in self.lines:
             lower = line.lower()
-            if "upsert_plan" in lower and any(
-                kw in lower for kw in _EXTENSION_KEYWORDS
-            ):
+            if "upsert_plan" in lower and any(kw in lower for kw in _EXTENSION_KEYWORDS):
                 return True
         return False
 
@@ -234,9 +219,7 @@ class ParsedPlan:
     @property
     def is_complete(self) -> bool:
         """True when every step is either completed or skipped."""
-        return bool(self.steps) and all(
-            s.is_completed or s.is_skipped for s in self.steps
-        )
+        return bool(self.steps) and all(s.is_completed or s.is_skipped for s in self.steps)
 
     def step_by_number(self, number: int) -> ParsedPlanStep | None:
         """Look up a step by its number."""

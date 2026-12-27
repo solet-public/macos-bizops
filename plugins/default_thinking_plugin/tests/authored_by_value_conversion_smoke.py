@@ -30,6 +30,7 @@ Run:
 from __future__ import annotations
 
 import importlib
+import logging
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -46,7 +47,9 @@ from default_thinking_plugin.artifact_authoring import (  # noqa: E402
     ArtifactAuthoringService,
 )
 from default_thinking_plugin.constants import ErrorCode  # noqa: E402
+from default_thinking_plugin.plan_cursors import PlanCursors  # noqa: E402
 from default_thinking_plugin.plugin import DefaultThinkingPlugin  # noqa: E402
+from default_thinking_plugin.thinking_parts import build_thinking_parts  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Collaborator stubs
@@ -135,7 +138,17 @@ def build_plugin_delegate() -> tuple[Any, RecordingKnowledgeWriter]:
     """Real plugin delegate over the real service (``__new__`` + injection)."""
     service, knowledge_writer, _, _ = build_service()
     plugin: Any = DefaultThinkingPlugin.__new__(DefaultThinkingPlugin)
-    plugin._artifact_authoring_service = (  # noqa: SLF001 — harness binding
+    plugin._parts = build_thinking_parts(
+        get_orchestrator=lambda: plugin.orchestrator_ref,
+        logger=logging.getLogger("authored_by_value_conversion_smoke"),
+        state_service=None,
+        system_prompt="",
+        identity_text="",
+        cursors=PlanCursors(),
+        register_authored_work_breakdown_structure=plugin.register_authored_work_breakdown_structure,
+        upsert_plan=plugin.upsert_plan,
+    )
+    plugin._parts.storage.artifact_authoring_service = (  # harness binding
         lambda session_id, _service=service: _service
     )
     return plugin, knowledge_writer
@@ -219,19 +232,13 @@ def test_ris_authored_content_creates(c: Checker) -> None:
         "returned content is the authored document",
     )
     c.check(
-        [path for path, _ in knowledge_writer.writes]
-        == [f"intake_states/{INTAKE_ID}.md"],
+        [path for path, _ in knowledge_writer.writes] == [f"intake_states/{INTAKE_ID}.md"],
         f"exactly one KB write at the intake_states/ path ({knowledge_writer.writes!r})",
     )
-    records = [
-        data["record"]
-        for _, data in state_store.writes
-        if data.get("table") == "thinking_intake_state"
-    ]
+    records = [data["record"] for _, data in state_store.writes if data.get("table") == "thinking_intake_state"]
     c.check(len(records) == 1, f"exactly one thinking_intake_state record ({records!r})")
     c.check(
-        (f"resolved_intake_state:{INTAKE_ID}", "resolved_intake_state")
-        in focus_manager.upserts,
+        (f"resolved_intake_state:{INTAKE_ID}", "resolved_intake_state") in focus_manager.upserts,
         "document lands in focus like every stored intake state",
     )
 
@@ -299,7 +306,9 @@ def test_ris_plugin_delegate_wires_content_through(c: Checker) -> None:
     """4-layer wiring: the plugin delegate passes authored content down."""
     plugin, knowledge_writer = build_plugin_delegate()
     result = plugin.create_resolved_intake_state(
-        INTAKE_ID, AUTHORED_RIS, session_id="sess-smoke",
+        INTAKE_ID,
+        AUTHORED_RIS,
+        session_id="sess-smoke",
     )
     c.check(
         result["status"] == "created",
@@ -345,19 +354,14 @@ def test_manifest_authored_content_creates(c: Checker) -> None:
         f"manifest_id derived from the focused brief ({result['manifest_id']!r})",
     )
     c.check(
-        [path for path, _ in knowledge_writer.writes]
-        == ["manifests/wmf-fixture-001.md"],
+        [path for path, _ in knowledge_writer.writes] == ["manifests/wmf-fixture-001.md"],
         f"exactly one KB write at the manifests/ path ({knowledge_writer.writes!r})",
     )
     c.check(
         "resolved_intake_state" in focus_manager.defocused,
         "manifest creation still defocuses the consumed Resolved Intake State",
     )
-    records = [
-        data["record"]
-        for _, data in state_store.writes
-        if data.get("table") == "thinking_manifest"
-    ]
+    records = [data["record"] for _, data in state_store.writes if data.get("table") == "thinking_manifest"]
     c.check(len(records) == 1, f"exactly one thinking_manifest record ({records!r})")
 
 
@@ -404,15 +408,10 @@ def test_authored_artifact_brief_creates_from_content(c: Checker) -> None:
     )
     c.check(result["parent_id"] == "", "brief has no parent")
     c.check(
-        [path for path, _ in knowledge_writer.writes]
-        == ["briefs/brf-neuro-ambient-composition-020-001.md"],
+        [path for path, _ in knowledge_writer.writes] == ["briefs/brf-neuro-ambient-composition-020-001.md"],
         f"exactly one KB write at the briefs/ path ({knowledge_writer.writes!r})",
     )
-    records = [
-        data["record"]
-        for _, data in state_store.writes
-        if data.get("table") == "thinking_brief"
-    ]
+    records = [data["record"] for _, data in state_store.writes if data.get("table") == "thinking_brief"]
     c.check(len(records) == 1, f"exactly one thinking_brief record ({records!r})")
 
 
@@ -452,7 +451,10 @@ Authored ledger content for the fixture movement.
 def test_movement_design_authored_contents_create_both(c: Checker) -> None:
     service, knowledge_writer, state_store, _ = build_service()
     result = service.create_movement_design(
-        "wmf-fixture-001", "toccata", AUTHORED_PACKET, AUTHORED_LEDGER,
+        "wmf-fixture-001",
+        "toccata",
+        AUTHORED_PACKET,
+        AUTHORED_LEDGER,
     )
     c.check(result["status"] == "created", f"status is created ({result['status']!r})")
     c.check(
@@ -470,8 +472,7 @@ def test_movement_design_authored_contents_create_both(c: Checker) -> None:
     )
     tables = [data.get("table") for _, data in state_store.writes]
     c.check(
-        tables
-        == ["thinking_movement_design_packet", "thinking_phrase_design_ledger"],
+        tables == ["thinking_movement_design_packet", "thinking_phrase_design_ledger"],
         f"packet and ledger rows both recorded ({tables!r})",
     )
 
@@ -480,7 +481,10 @@ def test_movement_design_missing_ledger_fails_loud(c: Checker) -> None:
     service, knowledge_writer, _, _ = build_service()
     try:
         service.create_movement_design(
-            "wmf-fixture-001", "toccata", AUTHORED_PACKET, "",
+            "wmf-fixture-001",
+            "toccata",
+            AUTHORED_PACKET,
+            "",
         )
     except FrameworkError as exc:
         c.check(
@@ -505,7 +509,9 @@ def test_pipeline_spec_authored_payload_passes_through_raw(c: Checker) -> None:
     service, _, _, _ = build_service()
     payload = '{"piece": {"style_family": "neuro_ambient"}}'
     returned = service.invoke_pipeline_spec_authoring(
-        "psp-fixture-001", "wmf-fixture-001", payload,
+        "psp-fixture-001",
+        "wmf-fixture-001",
+        payload,
     )
     c.check(
         returned == payload,

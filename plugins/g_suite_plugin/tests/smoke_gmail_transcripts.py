@@ -23,13 +23,16 @@ from __future__ import annotations
 import base64
 import json
 import sys
-import tempfile
+from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import httplib2
+from ananta.file_locations.containment import PathRefusedError
+from ananta.file_locations.downloads import save_download
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "plugins" / "g_suite_plugin" / "src"))
@@ -39,7 +42,11 @@ from g_suite_plugin.gmail_actions import GmailIO, OutgoingAttachment  # noqa: E4
 from g_suite_plugin.gmail_registry import GMAIL_OPERATIONS  # noqa: E402
 from g_suite_plugin.plugin import GSuitePlugin  # noqa: E402
 from googleapiclient.discovery import build  # noqa: E402
-from gsuite_fakes import connect_accounts  # noqa: E402
+from gsuite_fakes import (  # noqa: E402
+    blob_saver,
+    connect_accounts,  # noqa: E402
+    download_world,
+)
 
 KB_DIR = REPO_ROOT / "plugins" / "g_suite_plugin" / "knowledge_base" / "processes"
 BASE = "/gmail/v1/users/me"
@@ -95,7 +102,7 @@ def _loader(blob_id: str) -> OutgoingAttachment:
     return OutgoingAttachment(filename="report.csv", mime_type="text/csv", content=b"a,b\n1,2\n")
 
 
-IO = GmailIO(attachment_loader=_loader, blob_writer=_writer)
+IO = GmailIO(attachment_loader=_loader, blob_writer=_writer, save=blob_saver)
 MSG = {"id": "18c1", "threadId": "18c0", "labelIds": ["INBOX", "UNREAD"]}
 FULL = {
     **MSG,
@@ -117,10 +124,10 @@ LABEL = {"id": "Label_7", "name": "Clients/Acme", "type": "user", "labelListVisi
 DRAFT = {"id": "r-55", "message": {"id": "18d1", "threadId": "18c0", "labelIds": ["DRAFT"]}}
 
 
-def _call(verb: str, params: dict[str, Any], *responses: tuple[int, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+def _call(verb: str, params: dict[str, Any], *responses: tuple[int, Any], io: GmailIO | None = None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     gmail, http = _gmail(*responses)
     action = GMAIL_OPERATIONS[verb][0]
-    return action(gmail, params, IO), http.requests
+    return action(gmail, params, io or IO), http.requests
 
 
 def _check_messages_0() -> None:
@@ -256,19 +263,20 @@ def check_attachment() -> None:
     data = b"%PDF-1.7 fake"
     result, reqs = _call("gmail_get_attachment", {"message_id": "18c1", "attachment_id": "ANGjdJ9", "filename": "q3.pdf", "mime_type": "application/pdf"}, (200, {"attachmentId": "ANGjdJ9", "size": len(data), "data": base64.urlsafe_b64encode(data).decode()}))
     _assert("attachment: GET .../messages/{mid}/attachments/{id}", reqs[0]["method"] == "GET" and reqs[0]["path"] == f"{BASE}/messages/18c1/attachments/ANGjdJ9")
-    _assert("attachment: bytes stored as blob by default", _BLOBS[result["attachment_blob_key"]] == (data, "q3.pdf", "application/pdf"))
-    with tempfile.TemporaryDirectory() as tmp:
-        target = Path(tmp) / "q3.pdf"
+    _assert("attachment: bytes go to the saver, here blob storage", _BLOBS[result["attachment_blob_key"]] == (data, "q3.pdf", "application/pdf"))
+    with download_world() as world:
+        files = replace(IO, save=partial(save_download, world.orchestrator))
+        target = world.root / "home/q3.pdf"
         body = {"attachmentId": "ANGjdJ9", "size": len(data), "data": base64.urlsafe_b64encode(data).decode()}
-        result, _ = _call("gmail_get_attachment", {"message_id": "18c1", "attachment_id": "ANGjdJ9", "path": str(target)}, (200, body))
+        result, _ = _call("gmail_get_attachment", {"message_id": "18c1", "attachment_id": "ANGjdJ9", "path": str(target)}, (200, body), io=files)
         _assert("attachment: written to the given path", target.read_bytes() == data and result["path"] == str(target))
         try:
-            _call("gmail_get_attachment", {"message_id": "18c1", "attachment_id": "ANGjdJ9", "path": str(target)}, (200, body))
+            _call("gmail_get_attachment", {"message_id": "18c1", "attachment_id": "ANGjdJ9", "path": str(target)}, (200, body), io=files)
             refused = False
-        except ValueError:
+        except PathRefusedError:
             refused = True
         _assert("attachment: existing file kept unless overwrite=true", refused)
-        _call("gmail_get_attachment", {"message_id": "18c1", "attachment_id": "ANGjdJ9", "path": str(target), "overwrite": True}, (200, body))
+        _call("gmail_get_attachment", {"message_id": "18c1", "attachment_id": "ANGjdJ9", "path": str(target), "overwrite": True}, (200, body), io=files)
         _assert("attachment: overwrite=true replaces", target.read_bytes() == data)
 
 

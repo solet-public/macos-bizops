@@ -50,10 +50,12 @@ import psycopg
 REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 sys.path.insert(
-    0, str(REPO_ROOT / "plugins" / "postgres_state_management_plugin" / "src"),
+    0,
+    str(REPO_ROOT / "plugins" / "postgres_state_management_plugin" / "src"),
 )
 sys.path.insert(
-    0, str(REPO_ROOT / "plugins" / "actr_memory_plugin" / "src"),
+    0,
+    str(REPO_ROOT / "plugins" / "actr_memory_plugin" / "src"),
 )
 
 # Pre-load config_manager (via importlib so the import sorter can't reorder it
@@ -61,7 +63,7 @@ sys.path.insert(
 # ``ananta.utils`` initializes — avoids the utils↔config circular import when the
 # backend is imported standalone.
 importlib.import_module("ananta.core.config.config_manager")
-from actr_memory_plugin.backend import ACTRMemoryBackend  # noqa: E402
+from actr_memory_plugin.session_events import SessionEvents  # noqa: E402
 from postgres_state_management_plugin.postgres_backend.config import (  # noqa: E402
     PostgresConfig,
 )
@@ -83,10 +85,7 @@ def _check(condition: object, label: str) -> None:
         print(f"  FAIL  {label}")
 
 
-_PROFILE_PG_CONFIG = (
-    REPO_ROOT / "profile" / "config" / "plugins"
-    / "postgres_state_management_plugin.json"
-)
+_PROFILE_PG_CONFIG = REPO_ROOT / "profile" / "config" / "plugins" / "postgres_state_management_plugin.json"
 
 
 def _load_pg_config(schema_name: str) -> PostgresConfig:
@@ -127,25 +126,19 @@ class _LiveStateAdapter:
         }
 
 
-def _backend(provider: PostgresProvider) -> ACTRMemoryBackend:
+def _backend(provider: PostgresProvider) -> SessionEvents:
     """Partial-construct the backend with only the ``state_service`` attribute
     ``clear_session_memory`` touches."""
-    backend = object.__new__(ACTRMemoryBackend)
+    backend = object.__new__(SessionEvents)
     backend.state_service = cast("Any", _LiveStateAdapter(provider))
     return backend
 
 
 _SEED_AT = "2026-06-01T00:00:00"
 
-# Mirrors ananta/src/ananta/config/core_schemas.py get_memory_events_schema
+# Mirrors ananta/src/ananta/config/core_schema_records.py get_memory_events_schema
 # (business columns) + the auto-injected standard fields.
-_DDL = (
-    "id text PRIMARY KEY, session_id text NOT NULL, source_namespace text NOT NULL, "
-    "event_type text NOT NULL, content text NOT NULL, metadata text, "
-    'timestamp timestamp NOT NULL, '
-    "is_deleted integer NOT NULL DEFAULT 0, "
-    "created_at timestamp NOT NULL, updated_at timestamp NOT NULL"
-)
+_DDL = "id text PRIMARY KEY, session_id text NOT NULL, source_namespace text NOT NULL, event_type text NOT NULL, content text NOT NULL, metadata text, timestamp timestamp NOT NULL, is_deleted integer NOT NULL DEFAULT 0, created_at timestamp NOT NULL, updated_at timestamp NOT NULL"
 _TABLE = "core__memory_events"
 
 
@@ -155,16 +148,18 @@ def _create_table(provider: PostgresProvider, schema: str) -> None:
 
 
 def _seed_event(
-    provider: PostgresProvider, schema: str, *, eid: str, session_id: str, source_namespace: str,
+    provider: PostgresProvider,
+    schema: str,
+    *,
+    eid: str,
+    session_id: str,
+    source_namespace: str,
 ) -> None:
     with provider.get_transactional_connection() as conn, conn.cursor() as cur:
         cur.execute(
             cast(
                 LiteralString,
-                f'INSERT INTO "{schema}"."{_TABLE}" '
-                "(id, session_id, source_namespace, event_type, content, timestamp, "
-                "is_deleted, created_at, updated_at) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                f'INSERT INTO "{schema}"."{_TABLE}" (id, session_id, source_namespace, event_type, content, timestamp, is_deleted, created_at, updated_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)',
             ),
             (eid, session_id, source_namespace, "user_input", "hi", _SEED_AT, 0, _SEED_AT, _SEED_AT),
         )
@@ -174,9 +169,7 @@ def _count(provider: PostgresProvider, schema: str, *, session_id: str | None = 
     if session_id is None:
         rows = provider.execute_query(f'SELECT COUNT(*) FROM "{schema}"."{_TABLE}"')
     else:
-        rows = provider.execute_query(
-            f'SELECT COUNT(*) FROM "{schema}"."{_TABLE}" WHERE session_id = %s', (session_id,)
-        )
+        rows = provider.execute_query(f'SELECT COUNT(*) FROM "{schema}"."{_TABLE}" WHERE session_id = %s', (session_id,))
     return int(cast("Any", rows[0][0])) if rows else -1
 
 
@@ -187,12 +180,9 @@ def test_clear_session_memory_hard_delete(provider: PostgresProvider, schema: st
     _seed_event(provider, schema, eid="e-a2", session_id="sess-A", source_namespace="ns2")
     _seed_event(provider, schema, eid="e-b1", session_id="sess-B", source_namespace="ns1")
     result = _backend(provider).clear_session_memory("sess-A")
-    _check(result.get("data", {}).get("deleted_count") == 2,
-           f"clear_session_memory returned deleted_count=2; got {result.get('data', {}).get('deleted_count')}")
-    _check(_count(provider, schema, session_id="sess-A") == 0,
-           "session A events HARD-deleted (physically absent, not is_deleted=1)")
-    _check(_count(provider, schema, session_id="sess-B") == 1,
-           "session B untouched (session_id= filter scoped the delete)")
+    _check(result.get("data", {}).get("deleted_count") == 2, f"clear_session_memory returned deleted_count=2; got {result.get('data', {}).get('deleted_count')}")
+    _check(_count(provider, schema, session_id="sess-A") == 0, "session A events HARD-deleted (physically absent, not is_deleted=1)")
+    _check(_count(provider, schema, session_id="sess-B") == 1, "session B untouched (session_id= filter scoped the delete)")
 
 
 def test_clear_session_memory_namespace_filter(provider: PostgresProvider, schema: str) -> None:
@@ -200,11 +190,8 @@ def test_clear_session_memory_namespace_filter(provider: PostgresProvider, schem
     _seed_event(provider, schema, eid="e-c1", session_id="sess-C", source_namespace="ns1")
     _seed_event(provider, schema, eid="e-c2", session_id="sess-C", source_namespace="ns2")
     result = _backend(provider).clear_session_memory("sess-C", namespace_filter="ns1")
-    _check(result.get("data", {}).get("deleted_count") == 1,
-           "namespace_filter scoped the delete to source_namespace=ns1 (count=1)")
-    rows = provider.execute_query(
-        f'SELECT source_namespace FROM "{schema}"."{_TABLE}" WHERE session_id = %s', ("sess-C",)
-    )
+    _check(result.get("data", {}).get("deleted_count") == 1, "namespace_filter scoped the delete to source_namespace=ns1 (count=1)")
+    rows = provider.execute_query(f'SELECT source_namespace FROM "{schema}"."{_TABLE}" WHERE session_id = %s', ("sess-C",))
     _check([r[0] for r in rows] == ["ns2"], "only the ns2 event survives the namespace-filtered clear")
 
 
@@ -230,8 +217,7 @@ def test_empty_filter_hard_delete_is_rejected(provider: PostgresProvider, schema
         namespace="core",
         query={"table": "memory_events", "filters": {}, "soft_delete": False},
     )
-    _check(result.get("action_status") != "completed",
-           "empty-filter HARD delete_records FAILS (no-predicate DELETE) — the delete-all fail-safe holds")
+    _check(result.get("action_status") != "completed", "empty-filter HARD delete_records FAILS (no-predicate DELETE) — the delete-all fail-safe holds")
 
 
 def main() -> int:

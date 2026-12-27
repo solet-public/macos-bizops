@@ -28,9 +28,11 @@ followed.
 from __future__ import annotations
 
 import os
+import shlex
 import stat
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NoReturn
 
 from solet_setup_contracts.provenance_v1 import (
     ProvenanceV1,
@@ -39,7 +41,8 @@ from solet_setup_contracts.provenance_v1 import (
     parse_provenance_v1,
 )
 
-from .errors import ManagedIdentityDriftError, OperationInProgressError
+from .contracts import ContractBundle, target_contract_directory
+from .errors import ContractError, ManagedIdentityDriftError, OperationAttemptMismatch, OperationInProgressError, SourceError
 from .existing_install_inspection import (
     ChannelInspectionIdentity,
     InspectionEffectTracker,
@@ -48,18 +51,20 @@ from .existing_install_inspection import (
     TargetFilesystemIdentity,
 )
 from .models import CheckpointStatus, InstanceRecord, JsonValue, TransactionStatus
+from .operation_executor import is_retry_safe_pre_probe_mismatch
+from .operation_reconciliation import load_transaction_for_operation_reconciliation
 from .paths import ManagerPaths
 from .registry import InstanceRegistry
+from .release_lock import load_seed_lock
 from .transaction import Transaction, load_transaction
 
 _PROVENANCE = "PROVENANCE.json"
+#: The ``solet create`` flag that finishes a retained create on the release it recorded (iss_bc6b6825).
+FINISH_RECORDED_CREATE_FLAG = "--finish-recorded-create"
 _SETTLED_STAGE = frozenset({CheckpointStatus.VERIFIED, CheckpointStatus.DECLINED, CheckpointStatus.NOT_APPLICABLE})
 _ANSWERED_CHECK = frozenset({CheckpointStatus.VERIFIED, CheckpointStatus.BLOCKED, CheckpointStatus.FAILED})
 _ELIGIBLE_STATUS = frozenset({TransactionStatus.VERIFIED, TransactionStatus.BLOCKED, TransactionStatus.FAILED})
-_FOREIGN_SEED_REPAIR = (
-    "This Solet was created from a different seed than the installed Manager serves; "
-    "it cannot be updated from this channel."
-)
+_FOREIGN_SEED_REPAIR = "This Solet was created from a different seed than the installed Manager serves; it cannot be updated from this channel."
 
 
 def find_create_origin_record(paths: ManagerPaths, name: str) -> InstanceRecord | None:
@@ -84,7 +89,10 @@ def require_update_eligible_create_origin(paths: ManagerPaths, record: InstanceR
     Refuse a create row whose transaction is missing or disagrees with it, then apply
     :func:`create_origin_eligibility`.
     """
-    transaction = load_transaction(paths.transaction_path(record.name))
+    try:
+        transaction = load_transaction(paths.transaction_path(record.name))
+    except OperationAttemptMismatch as mismatch:
+        _refuse_interrupted_step(paths, record, mismatch)
     if transaction is None:
         raise ManagedIdentityDriftError("create-origin transaction identity is unproven")
     if not create_transaction_matches_record(transaction, record):
@@ -105,17 +113,69 @@ def create_origin_eligibility(transaction: Transaction) -> CreateOriginEligibili
     ``awaiting_user`` or otherwise unanswered, is an install in flight: refused.  The recorded status
     must agree (``load_transaction`` already refuses one the roll-up contradicts).
     """
-    unsettled = _outside(transaction.stages, _SETTLED_STAGE)
-    unanswered = _outside(transaction.completion, _ANSWERED_CHECK)
-    recorded = transaction.status in _ELIGIBLE_STATUS and bool(transaction.stages) and bool(transaction.completion)
-    if unsettled or unanswered or not recorded:
+    if not create_is_over(transaction):
+        unsettled = _outside(transaction.stages, _SETTLED_STAGE)
+        unanswered = _outside(transaction.completion, _ANSWERED_CHECK)
         raise OperationInProgressError(
-            f"create-origin transaction remains nonterminal ({transaction.status.value}): "
-            f"install stages not final {unsettled}, completion checks not run {unanswered}",
-            repair=f"Resume with: solet create {transaction.name}",
+            f"create-origin transaction remains nonterminal ({transaction.status.value}): install stages not final {unsettled}, completion checks not run {unanswered}",
+            repair=_finish_create_repair(transaction),
         )
     unverified = _outside(transaction.completion, frozenset({CheckpointStatus.VERIFIED}))
     return CreateOriginEligibility(transaction.status, tuple(unverified))
+
+
+def create_is_over(transaction: Transaction) -> bool:
+    """Every install stage final and every completion check answered, whatever the answers were."""
+    recorded = transaction.status in _ELIGIBLE_STATUS and bool(transaction.stages) and bool(transaction.completion)
+    return recorded and not _outside(transaction.stages, _SETTLED_STAGE) and not _outside(transaction.completion, _ANSWERED_CHECK)
+
+
+def create_resume_command(name: str, target: str | Path, *, finish_recorded: bool) -> str:
+    """The shipped command that resumes a retained create, without its ``--dry-run`` or ``--yes``."""
+    flag = (FINISH_RECORDED_CREATE_FLAG,) if finish_recorded else ()
+    return shlex.join(("solet", "create", name, "--target", str(target), *flag))
+
+
+def _finish_create_repair(transaction: Transaction) -> str:
+    """Name the exact command: with the flag when the installed Manager serves another seed than the create recorded."""
+    from .create_enrollment import installed_seed_lock_path  # noqa: PLC0415 - it imports this module's importer
+
+    try:
+        installed = load_seed_lock(installed_seed_lock_path())
+    except SourceError:
+        differs, note = False, f" If create refuses the installed seed lock, add {FINISH_RECORDED_CREATE_FLAG}."
+    else:
+        differs, note = transaction.seed.identity_dict() != installed.identity_dict(), ""
+    command = create_resume_command(transaction.name, transaction.target, finish_recorded=differs)
+    return f"Finish the create with `{command} --dry-run`, then the same command with `--yes --approval-fingerprint` and the fingerprint it prints. Repeat until it reports verified, then run `solet-manager update {transaction.name} --dry-run`.{note}"
+
+
+def _refuse_interrupted_step(paths: ManagerPaths, record: InstanceRecord, mismatch: OperationAttemptMismatch) -> NoReturn:
+    """Name the interrupted step and the command, only for a journal ``solet create`` recovers; else stay corrupt."""
+    transaction, _mismatch = load_transaction_for_operation_reconciliation(paths.transaction_path(record.name))
+    if transaction is None or not create_transaction_matches_record(transaction, record) or not _create_recovers(transaction, mismatch):
+        raise mismatch
+    raise OperationInProgressError(
+        f"setup was interrupted during step {mismatch.operation!r} and never finished, so there is nothing to update yet",
+        repair=_finish_create_repair(transaction),
+    ) from mismatch
+
+
+def _create_recovers(transaction: Transaction, mismatch: OperationAttemptMismatch) -> bool:
+    """The conditions ``solet create`` applies before it re-probes an interrupted operation."""
+    if not is_retry_safe_pre_probe_mismatch(mismatch):
+        return False
+    try:
+        bundle = ContractBundle.load(
+            source_revision=transaction.flow_source_revision,
+            directory=target_contract_directory(Path(transaction.target)),
+            expected_digest=transaction.flow_contract_digest,
+            resume_compatibility=True,
+        )
+    except ContractError:
+        return False
+    idempotency = bundle.operations.get(mismatch.operation, {}).get("idempotency")
+    return isinstance(idempotency, dict) and idempotency.get("mode") == "probe_then_apply" and bool(idempotency.get("precondition_probe_refs"))
 
 
 def _outside(statuses: dict[str, CheckpointStatus], allowed: frozenset[CheckpointStatus]) -> list[str]:
@@ -172,8 +232,7 @@ def recorded_target_identity(record: InstanceRecord) -> RecordedTarget:
         ) from exc
     if resolved != recorded or not stat.S_ISDIR(observed.st_mode):
         raise ManagedIdentityDriftError(
-            f"the create-origin target {recorded} for {record.name!r} is no longer a real directory at its "
-            f"recorded path (it resolves to {resolved}); a symbolic link is never followed",
+            f"the create-origin target {recorded} for {record.name!r} is no longer a real directory at its recorded path (it resolves to {resolved}); a symbolic link is never followed",
             repair=f"Put the Manager-created checkout back at {recorded} as a real directory, then retry.",
         )
     return RecordedTarget(recorded, observed.st_dev, observed.st_ino)
@@ -223,18 +282,14 @@ class CreateOriginMetadataLoader:
             stamp = parse_provenance_v1(payload)
             digest = canonical_provenance_sha256(payload)
         except ProvenanceV1Error as exc:
-            raise ManagedIdentityDriftError(
-                f"the created instance's {_PROVENANCE} is not a strict provenance stamp: {exc}"
-            ) from exc
+            raise ManagedIdentityDriftError(f"the created instance's {_PROVENANCE} is not a strict provenance stamp: {exc}") from exc
         _require_channel_binding(self._record, installed.channel_identity, stamp)
         self.installed = installed
         identity = _recorded_release_identity(self._record, installed.channel_identity, stamp, digest)
         return InstalledInspectionMetadata(identity, installed.seed_lock, ())
 
 
-def _require_channel_binding(
-    record: InstanceRecord, channel: ChannelInspectionIdentity, stamp: ProvenanceV1
-) -> None:
+def _require_channel_binding(record: InstanceRecord, channel: ChannelInspectionIdentity, stamp: ProvenanceV1) -> None:
     for field, recorded, installed in (
         ("repository", record.seed_repository, channel.repository),
         ("profile", record.profile, channel.profile),
@@ -247,9 +302,7 @@ def _require_channel_binding(
             )
 
 
-def _recorded_release_identity(
-    record: InstanceRecord, channel: ChannelInspectionIdentity, stamp: ProvenanceV1, digest: str
-) -> ChannelInspectionIdentity:
+def _recorded_release_identity(record: InstanceRecord, channel: ChannelInspectionIdentity, stamp: ProvenanceV1, digest: str) -> ChannelInspectionIdentity:
     """The recorded release as the inspection contract; every channel/contract identity stays installed."""
     return ChannelInspectionIdentity(
         channel.channel_id,

@@ -30,7 +30,6 @@ from platform_dev_surface_plugin.repo.patch_store import PatchStore, get_patch_p
 from platform_dev_surface_plugin.repo_root import locate_repo_root
 
 if TYPE_CHECKING:
-    from ananta.core.actions.action_factory import ActionFactory
     from ananta.core.services.call_context import CallContext
     from ananta.types.schema_types import SchemaDefinition
 
@@ -88,23 +87,6 @@ class PlatformDevSurfacePlugin(PluginBase, QualityServiceInterface, RepoServiceI
         self._repo = RepoOperations(repo_root, PatchStore(state_service))  # type: ignore[arg-type]
         self.logger.info("%s ready — worktree root %s", PLUGIN_NAME, repo_root)
         self.set_ready()
-
-    def set_action_factory(self, action_factory: ActionFactory) -> None:
-        """The actual late-boot hook, after init_service_manager (F1)."""
-        super().set_action_factory(action_factory)
-        if self._quality is not None:
-            try:
-                from platform_dev_surface_plugin.quality.full_battery import retire_full_smoke_schedules
-
-                scheduler = self.orchestrator_ref.get_service("scheduling_service") if self.orchestrator_ref else None
-                retire_full_smoke_schedules(scheduler)
-            except Exception:
-                self.logger.exception("full smoke schedule retirement failed during late action-factory injection")
-
-    def set_active(self, active: bool) -> None:
-        """Inactive blue/green providers retain schedules but produce no work."""
-        if self._quality is not None:
-            self._quality.full_battery.active = active
 
     def _quality_ops(self) -> QualityOperations:
         if self._quality is None:
@@ -286,15 +268,3 @@ class PlatformDevSurfacePlugin(PluginBase, QualityServiceInterface, RepoServiceI
         if call_context is None:
             raise PermissionError("proof mutation requires server CallContext")
         return self._quality_ops().smoke_proof("reinstate", principal=_principal_label(call_context), key=key, request=request, expected_version=expected_version, reason=reason)
-
-    def trigger_full_smoke_battery(self, trigger: str = "manual", *, call_context: CallContext | None = None) -> dict[str, Any]:
-        """Request a full battery run of the newest master commit; it runs once, after any run in progress."""
-        self.logger.info("quality_service.trigger_full_smoke_battery by %s", _principal_label(call_context))
-        if call_context is None:
-            raise PermissionError("full battery trigger requires server CallContext")
-        return self._quality_ops().full_battery.trigger(trigger)
-
-    def list_full_smoke_campaigns(self, finished_after: str | None = None, limit: int = 50, *, call_context: CallContext | None = None) -> dict[str, Any]:
-        """Read closed full-battery campaign records, oldest first, without changing them."""
-        self.logger.info("quality_service.list_full_smoke_campaigns by %s", _principal_label(call_context))
-        return self._quality_ops().full_battery.list_campaigns(finished_after=finished_after, limit=limit)

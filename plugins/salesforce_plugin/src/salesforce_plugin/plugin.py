@@ -1064,11 +1064,10 @@ class SalesforcePlugin(PluginBase, EdgeProcessProvider):
             "a CSV file already on disk. Returns immediately with a job_id "
             "and status 'queued' (D0.3 deferred-completion shape) — this is the PLUGIN's own async "
             "job envelope, distinct from the Salesforce Bulk job id delivered when this job "
-            "completes. The Salesforce job is submitted with --async and NEVER waited on inline — "
-            "a bulk job can run minutes, well past this connector's per-call subprocess bound — so "
+            "completes. The Salesforce job is NEVER waited on inline — a bulk job can run for minutes — so "
             "poll bulk_job_status with the delivered job_id to track it to completion. csv_path "
             "must be an ABSOLUTE path contained under an registered path address "
-            "entry (register a path address to authorize each ingest). external_id_field is required when, and "
+            "entry (register a path address to authorize each ingest). The file may have LF or CRLF line endings. external_id_field is required when, and "
             "only when, operation is 'upsert'."
         ),
         processor_policy_category=ProcessorPolicyCategory.EDGE,
@@ -1148,6 +1147,7 @@ class SalesforcePlugin(PluginBase, EdgeProcessProvider):
             "under an registered path address (register a path address to authorize each "
             "write) — never returned inline. Call this only after bulk_job_status reports the job "
             "reached JobComplete (or Failed/Aborted, which can still carry partial results). "
+            "Asking for the results of a Failed or Aborted job may answer with an error that gives its state and reason. "
             "Returns immediately with a job_id and status 'queued' (D0.3 deferred-completion shape) "
             "— the three written paths are delivered when this dispatch's job completes."
         ),

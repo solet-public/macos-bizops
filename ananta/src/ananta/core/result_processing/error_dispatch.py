@@ -17,7 +17,7 @@ Per handoff Section 11 the two paths must share one dispatcher so the
 process-level error handler always sees the same shape.  Submission is
 delegated through Protocol collaborators to keep the dispatcher free of
 direct dependencies on
-:class:`~ananta.core.actions.action_queue_poller.ActionQueuePoller`.
+:class:`~ananta.core.actions.action_failure.ActionFailure`.
 """
 
 from __future__ import annotations
@@ -183,21 +183,22 @@ class ResultProcessingErrorDispatcher:
         # ``id`` and ``created_at`` are platform-managed standard fields
         # — never set them here; the StateService write_state path
         # assigns the row id and stamps ``created_at``.
-        violation_id = self.violation_recorder.record(row={
-            "core__action_events_id": completed.action_id,
-            "core__flows_id": completed.flow_id,
-            "core__sessions_id": completed.session_id,
-            "context_id": completed.context_id,
-            "process_key": completed.process_key,
-            "result_processor_kind": details.result_processor_kind.value,
-            "invariant": details.invariant,
-            "message": details.message,
-            "expected_json": json.dumps(dict(details.expected), default=str),
-            "observed_json": json.dumps(dict(details.observed), default=str),
-        })
+        violation_id = self.violation_recorder.record(
+            row={
+                "core__action_events_id": completed.action_id,
+                "core__flows_id": completed.flow_id,
+                "core__sessions_id": completed.session_id,
+                "context_id": completed.context_id,
+                "process_key": completed.process_key,
+                "result_processor_kind": details.result_processor_kind.value,
+                "invariant": details.invariant,
+                "message": details.message,
+                "expected_json": json.dumps(dict(details.expected), default=str),
+                "observed_json": json.dumps(dict(details.observed), default=str),
+            }
+        )
         logger.warning(
-            "RESULT_CONTRACT_VIOLATION_RECORDED: violation_id=%s "
-            "action=%s process=%s invariant=%s",
+            "RESULT_CONTRACT_VIOLATION_RECORDED: violation_id=%s action=%s process=%s invariant=%s",
             violation_id,
             completed.action_id,
             completed.process_key,
@@ -226,18 +227,12 @@ class ResultProcessingErrorDispatcher:
     ) -> None:
         details = violation.violation
         logger.warning(
-            "BRIDGE_DELIVERY_CONTRACT_VIOLATION: action=%s process=%s "
-            "invariant=%s — routing to inference (escape valve)",
+            "BRIDGE_DELIVERY_CONTRACT_VIOLATION: action=%s process=%s invariant=%s — routing to inference (escape valve)",
             completed.action_id,
             completed.process_key,
             details.invariant,
         )
-        error_message = (
-            f"BRIDGE_DELIVERY_CONTRACT_VIOLATION: {details.invariant}\n"
-            f"{details.message}\n\n"
-            f"Expected: {json.dumps(dict(details.expected), default=str)}\n"
-            f"Observed: {json.dumps(dict(details.observed), default=str)}"
-        )
+        error_message = f"BRIDGE_DELIVERY_CONTRACT_VIOLATION: {details.invariant}\n{details.message}\n\nExpected: {json.dumps(dict(details.expected), default=str)}\nObserved: {json.dumps(dict(details.observed), default=str)}"
         self.inference_submitter.submit_error_inference(
             error_message=error_message,
             process_key=completed.process_key,
@@ -283,11 +278,7 @@ class ResultProcessingErrorDispatcher:
         process-level error handler.  Token blocking for execution
         failures is owned by the caller (FRG token completion).
         """
-        if (
-            completed is not None
-            and completed.error_processor_kind
-            is ErrorProcessorKind.BRIDGE_DELIVERY
-        ):
+        if completed is not None and completed.error_processor_kind is ErrorProcessorKind.BRIDGE_DELIVERY:
             built = self.bridge_failure_context_builder.build(
                 completed=completed,
                 error_message=error_message,
@@ -302,9 +293,7 @@ class ResultProcessingErrorDispatcher:
                 )
                 return
             logger.warning(
-                "BRIDGE_DELIVERY_FAILURE_FALLBACK: action=%s process=%s "
-                "bridge contract violated; routing failure through "
-                "inference escape valve",
+                "BRIDGE_DELIVERY_FAILURE_FALLBACK: action=%s process=%s bridge contract violated; routing failure through inference escape valve",
                 completed.action_id,
                 process_key,
             )
@@ -342,9 +331,4 @@ def _format_violation_message(
     message = getattr(details, "message", "")
     expected = dict(getattr(details, "expected", {}))
     observed = dict(getattr(details, "observed", {}))
-    return (
-        f"RESULT_CONTRACT_VIOLATION ({violation_id}): {invariant}\n"
-        f"{message}\n\n"
-        f"Expected: {json.dumps(expected, default=str)}\n"
-        f"Observed: {json.dumps(observed, default=str)}"
-    )
+    return f"RESULT_CONTRACT_VIOLATION ({violation_id}): {invariant}\n{message}\n\nExpected: {json.dumps(expected, default=str)}\nObserved: {json.dumps(observed, default=str)}"

@@ -42,13 +42,12 @@ Reference:
 
 from __future__ import annotations
 
-import builtins
 from typing import TYPE_CHECKING, Any
 
-from ananta.core.domain.types import ActionResult
 from ananta.core.services.call_context import CallContext
-from ananta.interfaces.credential_contracts import MetadataRequest, MetadataResult, UseRequest, UseResult
-from ananta.services.vault_service.interfaces.public import ExternalKeychainReader, ExternalKeychainReadError
+from ananta.services.vault_service.proxy_oauth_clients import OAuthClientsProxy
+from ananta.services.vault_service.proxy_stored_values import StoredValuesProxy
+from ananta.services.vault_service.proxy_vault_itself import VaultItselfProxy
 
 if TYPE_CHECKING:  # pragma: no cover — typing only
     from ananta.interfaces.vault_service_interface import VaultServiceInterface
@@ -94,7 +93,6 @@ _LAYER_2_ONLY_METHODS: frozenset[str] = frozenset(
         "import_encrypted",
         # W-VAULT-CALLER-ENFORCE (sub-2) — admin verbs promoted from
         # plugin-process scope to service-interface scope.
-        "vault_init",
         "vault_create_recovery",
         "vault_rotate_passphrase",
     }
@@ -135,14 +133,13 @@ OPERATOR_ONLY_METHODS: frozenset[str] = frozenset(
         # W-VAULT-CALLER-ENFORCE (sub-2) — admin-only verbs promoted from
         # plugin-process scope to service-interface scope (master plan §1.3:
         # `service_interface::vault_service::*` is the ONLY entry surface).
-        "vault_init",
         "vault_create_recovery",
         "vault_rotate_passphrase",
     }
 )
 
 
-class VaultServiceProxy:
+class VaultServiceProxy(StoredValuesProxy, VaultItselfProxy, OAuthClientsProxy):
     """Caller-bound proxy over a vault service implementation.
 
     Each consumer plugin gets its OWN proxy instance, constructed by the
@@ -184,340 +181,6 @@ class VaultServiceProxy:
     def call_context(self) -> CallContext:
         """The bound CallContext (read-only)."""
         return self._call_context
-
-    # ─────────────────────────────────────────────────────────────────────
-    # Layer 1 — VaultServiceInterface (runtime ABC)
-    # ─────────────────────────────────────────────────────────────────────
-
-    def store(
-        self,
-        key: str,
-        value: str,
-        tags: builtins.list[str] | None = None,
-        metadata: dict[str, str] | None = None,
-    ) -> ActionResult:
-        return self._vault_service.store(
-            key,
-            value,
-            tags,
-            metadata,
-            call_context=self._call_context,
-        )
-
-    def retrieve(self, key: str) -> ActionResult:
-        """Internal migration path; never registered as a session process."""
-        return self._vault_service.retrieve(key, call_context=self._call_context)
-
-    def use(self, request: UseRequest) -> UseResult:
-        """Resolve and use a reference inside the provider under this caller."""
-        return self._vault_service.use(request, call_context=self._call_context)
-
-    def metadata(self, request: MetadataRequest) -> MetadataResult:
-        """Project approved metadata under the same bound caller context."""
-        return self._vault_service.metadata(request, call_context=self._call_context)
-
-    def read_external_keychain(self, service: str) -> str | None:
-        """Read an approved external credential under this bound caller."""
-        provider = self._vault_service
-        if not isinstance(provider, ExternalKeychainReader):
-            raise ExternalKeychainReadError("The bound vault cannot read external Keychain items.")
-        return provider.read_external_keychain(service, call_context=self._call_context)
-
-    def delete(self, key: str) -> ActionResult:
-        return self._vault_service.delete(key, call_context=self._call_context)
-
-    def list(self, tag: str | None = None) -> ActionResult:
-        return self._vault_service.list(tag, call_context=self._call_context)
-
-    def exists(self, key: str) -> ActionResult:
-        return self._vault_service.exists(key, call_context=self._call_context)
-
-    def rotate(self, key: str, new_value: str) -> ActionResult:
-        return self._vault_service.rotate(
-            key,
-            new_value,
-            call_context=self._call_context,
-        )
-
-    def rename(self, old_key: str, new_key: str) -> ActionResult:
-        return self._vault_service.rename(
-            old_key,
-            new_key,
-            call_context=self._call_context,
-        )
-
-    def store_random(
-        self,
-        key: str,
-        byte_length: int = 32,
-        tags: builtins.list[str] | None = None,
-        metadata: dict[str, str] | None = None,
-    ) -> ActionResult:
-        return self._vault_service.store_random(
-            key,
-            byte_length,
-            tags,
-            metadata,
-            call_context=self._call_context,
-        )
-
-    def status(self) -> ActionResult:
-        return self._vault_service.status(call_context=self._call_context)
-
-    def unlock(self, passphrase: str) -> ActionResult:
-        return self._vault_service.unlock(
-            passphrase,
-            call_context=self._call_context,
-        )
-
-    def lock(self) -> ActionResult:
-        return self._vault_service.lock(call_context=self._call_context)
-
-    def oauth_client_register(
-        self,
-        client_name: str,
-        scopes: builtins.list[str] | None = None,
-        redirect_uris: builtins.list[str] | None = None,
-        grant_types: builtins.list[str] | None = None,
-    ) -> ActionResult:
-        return self._vault_service.oauth_client_register(
-            client_name,
-            scopes,
-            redirect_uris,
-            grant_types,
-            call_context=self._call_context,
-        )
-
-    def oauth_client_revoke(self, client_id: str) -> ActionResult:
-        return self._vault_service.oauth_client_revoke(
-            client_id,
-            call_context=self._call_context,
-        )
-
-    def oauth_client_list(self) -> ActionResult:
-        return self._vault_service.oauth_client_list(
-            call_context=self._call_context,
-        )
-
-    def oauth_client_add_redirect_uri(
-        self,
-        client_id: str,
-        redirect_uri: str,
-    ) -> ActionResult:
-        return self._vault_service.oauth_client_add_redirect_uri(
-            client_id,
-            redirect_uri,
-            call_context=self._call_context,
-        )
-
-    # ─────────────────────────────────────────────────────────────────────
-    # Layer 2 — VaultServiceAPI public surface
-    # ─────────────────────────────────────────────────────────────────────
-
-    def store_from_env(
-        self,
-        key: str,
-        env_var: str,
-        tags: builtins.list[str] | None = None,
-        metadata: dict[str, str] | None = None,
-    ) -> ActionResult:
-        return self._vault_service.store_from_env(
-            key,
-            env_var,
-            tags,
-            metadata,
-            call_context=self._call_context,
-        )
-
-    def store_from_file(
-        self,
-        key: str,
-        file_path: str,
-        strip: bool = True,
-        tags: builtins.list[str] | None = None,
-        metadata: dict[str, str] | None = None,
-    ) -> ActionResult:
-        return self._vault_service.store_from_file(
-            key,
-            file_path,
-            strip,
-            tags,
-            metadata,
-            call_context=self._call_context,
-        )
-
-    def store_from_kv_file(
-        self,
-        key: str,
-        file_path: str,
-        field: str,
-        format: str | None = None,
-        strip: bool = True,
-        tags: builtins.list[str] | None = None,
-        metadata: dict[str, str] | None = None,
-    ) -> ActionResult:
-        return self._vault_service.store_from_kv_file(
-            key,
-            file_path,
-            field,
-            format,
-            strip,
-            tags,
-            metadata,
-            call_context=self._call_context,
-        )
-
-    def store_from_keychain(
-        self,
-        key: str,
-        service: str,
-        account: str | None = None,
-        keychain: str | None = None,
-        tags: builtins.list[str] | None = None,
-        metadata: dict[str, str] | None = None,
-    ) -> ActionResult:
-        return self._vault_service.store_from_keychain(
-            key,
-            service,
-            account,
-            keychain,
-            tags,
-            metadata,
-            call_context=self._call_context,
-        )
-
-    def ensure_encryption_keypair(self) -> ActionResult:
-        return self._vault_service.ensure_encryption_keypair(
-            call_context=self._call_context,
-        )
-
-    def get_public_key(self) -> ActionResult:
-        return self._vault_service.get_public_key(
-            call_context=self._call_context,
-        )
-
-    def export_encrypted(
-        self,
-        secret_name: str,
-        recipient_pubkey: str,
-        recipient_identifier: str | None = None,
-    ) -> ActionResult:
-        return self._vault_service.export_encrypted(
-            secret_name,
-            recipient_pubkey,
-            recipient_identifier,
-            call_context=self._call_context,
-        )
-
-    def import_encrypted(
-        self,
-        name: str,
-        ciphertext: str,
-        sender_identifier: str | None = None,
-        overwrite: bool = False,
-    ) -> ActionResult:
-        return self._vault_service.import_encrypted(
-            name,
-            ciphertext,
-            sender_identifier,
-            overwrite,
-            call_context=self._call_context,
-        )
-
-    # ─────────────────────────────────────────────────────────────────────
-    # Layer 2 — Vault admin (operator-only; promoted from plugin-process
-    # scope by W-VAULT-CALLER-ENFORCE sub-2). The proxy still forwards the
-    # bound caller context; the concrete impl rejects non-operator
-    # principals via @requires_operator_principal.
-    # ─────────────────────────────────────────────────────────────────────
-
-    def vault_init(self, passphrase: str) -> ActionResult:
-        return self._vault_service.vault_init(
-            passphrase,
-            call_context=self._call_context,
-        )
-
-    def vault_create_recovery(self, recovery_passphrase: str) -> ActionResult:
-        return self._vault_service.vault_create_recovery(
-            recovery_passphrase,
-            call_context=self._call_context,
-        )
-
-    def vault_rotate_passphrase(
-        self,
-        old_passphrase: str,
-        new_passphrase: str,
-    ) -> ActionResult:
-        return self._vault_service.vault_rotate_passphrase(
-            old_passphrase,
-            new_passphrase,
-            call_context=self._call_context,
-        )
-
-    # ─────────────────────────────────────────────────────────────────────
-    # Layer 3 — Transitional in-process OAuth helpers
-    #
-    # Removal target: W-OAUTH-EXTRACT (Tier 4). Until then, agent_messaging
-    # and the OAuth bridge code need these direct-call surfaces.
-    # ─────────────────────────────────────────────────────────────────────
-
-    def lookup_oauth_client(self, client_id: str) -> dict[str, Any] | None:
-        return self._vault_service.lookup_oauth_client(
-            client_id,
-            call_context=self._call_context,
-        )
-
-    def verify_oauth_client_credentials(
-        self,
-        client_id: str,
-        client_secret: str,
-    ) -> dict[str, Any] | None:
-        return self._vault_service.verify_oauth_client_credentials(
-            client_id,
-            client_secret,
-            call_context=self._call_context,
-        )
-
-    def issue_oauth_refresh_token(
-        self,
-        *,
-        client_id: str,
-        scopes: builtins.list[str],
-        audience: str,
-        ttl_seconds: int,
-    ) -> str:
-        return self._vault_service.issue_oauth_refresh_token(
-            client_id=client_id,
-            scopes=scopes,
-            audience=audience,
-            ttl_seconds=ttl_seconds,
-            call_context=self._call_context,
-        )
-
-    def consume_oauth_refresh_token(
-        self,
-        cleartext: str,
-    ) -> dict[str, Any] | None:
-        return self._vault_service.consume_oauth_refresh_token(
-            cleartext,
-            call_context=self._call_context,
-        )
-
-    def record_oauth_client_token_use(
-        self,
-        client_id: str,
-        *,
-        client_ip: str = "",
-        user_agent: str = "",
-        transport: str = "",
-    ) -> bool:
-        return self._vault_service.record_oauth_client_token_use(
-            client_id,
-            client_ip=client_ip,
-            user_agent=user_agent,
-            transport=transport,
-            call_context=self._call_context,
-        )
 
     # ─────────────────────────────────────────────────────────────────────
     # Transitional attribute passthrough — MIGRATION EXCEPTION

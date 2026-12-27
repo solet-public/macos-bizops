@@ -112,8 +112,7 @@ class PostgresStore:
     def update(self, conditions: Row, updates: Row) -> int:
         if not updates:
             raise EmptyUpdateError(
-                "update() requires a non-empty updates dict; "
-                "use touch() to bump updated_at only",
+                "update() requires a non-empty updates dict; use touch() to bump updated_at only",
             )
         try:
             return self._provider.update(
@@ -135,7 +134,7 @@ class PostgresStore:
         new id on every update — the in-memory backend preserves the
         existing id, so the Postgres backend must match.
 
-        This pattern also sidesteps the provider's ``_table_id_prefixes``
+        This pattern also sidesteps ``TableDefinitions._table_id_prefixes``
         dependency: plugin schemas installed via the DDL renderer (not
         via ``create_table``) never populate that map, so the provider's
         own upsert would raise on missing prefix.  Doing id generation
@@ -143,13 +142,10 @@ class PostgresStore:
         """
         if not conflict_columns:
             raise ValueError("upsert() requires non-empty conflict_columns")
-        conflict_conditions = {
-            col: data[col] for col in conflict_columns if col in data
-        }
+        conflict_conditions = {col: data[col] for col in conflict_columns if col in data}
         if len(conflict_conditions) != len(conflict_columns):
             raise ValueError(
-                "upsert data missing values for conflict_columns: "
-                f"need {conflict_columns}, got {sorted(conflict_conditions)}",
+                f"upsert data missing values for conflict_columns: need {conflict_columns}, got {sorted(conflict_conditions)}",
             )
         existing = self._provider.select(
             namespace=self._namespace,
@@ -248,7 +244,9 @@ class PostgresStore:
         return record
 
     def _unique_violation_from(
-        self, exc: psycopg.errors.UniqueViolation, record: Row,
+        self,
+        exc: psycopg.errors.UniqueViolation,
+        record: Row,
     ) -> UniqueViolationError:
         """Translate ``psycopg.UniqueViolation`` to the abstraction's error.
 
@@ -258,9 +256,7 @@ class PostgresStore:
         same type the in-memory backend raises.
         """
         diag = getattr(exc, "diag", None)
-        column_name = (
-            getattr(diag, "column_name", None) if diag is not None else None
-        )
+        column_name = getattr(diag, "column_name", None) if diag is not None else None
         # psycopg often surfaces the constraint name (e.g.,
         # "idx_secret_key") rather than the column; walk the unique
         # columns and match by column value present in the record.
@@ -273,14 +269,14 @@ class PostgresStore:
         )
 
     def _not_null_violation_from(
-        self, exc: psycopg.errors.NotNullViolation,
+        self,
+        exc: psycopg.errors.NotNullViolation,
     ) -> NotNullViolationError:
         diag = getattr(exc, "diag", None)
-        column = (
-            getattr(diag, "column_name", None) if diag is not None else None
-        ) or "unknown"
+        column = (getattr(diag, "column_name", None) if diag is not None else None) or "unknown"
         return NotNullViolationError(
-            column=column, table=self._schema.table_name,
+            column=column,
+            table=self._schema.table_name,
         )
 
     def _infer_unique_column(self, record: Row) -> str | None:
@@ -343,8 +339,7 @@ def _resolve_provider(state_service: object) -> PostgresProvider:
     provider = getter() if callable(getter) else getattr(inner, "provider", None)
     if provider is None or not hasattr(provider, "get_connection"):
         raise TypeError(
-            "state_service does not expose a PostgresProvider-shaped object; "
-            f"got {type(provider).__name__}",
+            f"state_service does not expose a PostgresProvider-shaped object; got {type(provider).__name__}",
         )
     return provider  # type: ignore[no-any-return]
 

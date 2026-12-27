@@ -80,6 +80,108 @@ _SUBPROC = (
     "asyncio.run(_main())\n"
 )
 
+_REAL_SUBPROC = r"""
+import asyncio, logging, os, sys, time
+from pathlib import Path
+from ananta.core import process_end as pe
+from ananta.core.runtime.stack_dump import install_stack_dump_handler
+
+mode, home, receipt = sys.argv[1:]
+install_stack_dump_handler(Path(home))
+logging.basicConfig(filename=Path(home) / "solet.log", level=logging.INFO)
+original = pe.is_draining
+def snapshot():
+    result = original()
+    Path(receipt).write_text("received")
+    return result
+pe.is_draining = snapshot
+class Orchestrator:
+    def __init__(self):
+        self.event = asyncio.Event()
+        self.shutdown_event = asyncio.Event()
+    async def shutdown(self):
+        if mode == "cleanup":
+            time.sleep(30)
+    async def cleanup(self):
+        pass
+async def main():
+    obj = Orchestrator()
+    end = pe.ProcessEnd(obj)
+    end.install_sigterm_handler()
+    if mode == "worker":
+        asyncio.get_running_loop().run_in_executor(None, time.sleep, 30)
+    print("READY", flush=True)
+    if mode == "loop":
+        time.sleep(30)
+    await obj.shutdown_event.wait()
+    await end.graceful_teardown()
+    return end
+sys.exit(asyncio.run(main()).exit_code)
+"""
+
+
+def _check_process_result(home: str, mode: str, draining: bool, code: int, elapsed: float) -> None:
+    assert code == (0 if draining else 1), (mode, code)
+    assert elapsed < (3 if mode == "normal" else 8), (mode, elapsed)
+    log = (Path(home) / "data/logs/faulthandler_stacks.log").read_text()
+    solet_log = (Path(home) / "solet.log").read_text()
+    if mode == "normal":
+        assert "SIGTERM end limit reached" not in log
+        assert "SIGTERM end limit reached" not in solet_log
+    else:
+        assert "SIGTERM end limit reached" in log
+        assert "SIGTERM end limit reached" in solet_log
+        assert "Thread" in log, log
+        assert {"worker": "_worker", "cleanup": "shutdown", "loop": "main"}[mode] in log, log
+
+
+def _check_real_process(mode: str, draining: bool, remove_mark: bool) -> None:
+    with tempfile.TemporaryDirectory(prefix="process-end-") as home:
+        mark = draining_sentinel_path(NAME)
+        if draining:
+            drain_sentinel.write(NAME)
+        else:
+            mark.unlink(missing_ok=True)
+        receipt = Path(home) / "receipt"
+        proc = subprocess.Popen(
+            [sys.executable, "-c", _REAL_SUBPROC, mode, home, str(receipt)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            env={**os.environ, "SOLET_NAME": NAME},
+        )
+        try:
+            assert proc.stdout is not None
+            assert proc.stdout.readline().strip() == "READY"
+            start = time.monotonic()
+            proc.send_signal(signal.SIGTERM)
+            deadline = start + 3
+            while not receipt.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert receipt.exists(), "signal receipt not observed"
+            if remove_mark:
+                mark.unlink()
+            code = proc.wait(timeout=8)
+            elapsed = time.monotonic() - start
+            _check_process_result(home, mode, draining, code, elapsed)
+            print(f"    {mode} draining={draining} removed={remove_mark}: {code} in {elapsed:.3f}s")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            mark.unlink(missing_ok=True)
+
+
+def _check_watchdog() -> None:
+    from ananta.core.process_end import _END_LIMIT_SECONDS, _GRACEFUL_TEARDOWN_TIMEOUT_SECONDS
+
+    assert _GRACEFUL_TEARDOWN_TIMEOUT_SECONDS < _END_LIMIT_SECONDS < DEFAULT_PRIOR_TERM_GRACE_SECONDS
+    for mode in ("worker", "cleanup", "loop"):
+        for remove_mark in (False, True):
+            _check_real_process(mode, True, remove_mark)
+    _check_real_process("worker", False, False)
+    _check_real_process("normal", True, False)
+
 
 def _check(name: str, fn: Callable[[], None], failures: list[str]) -> None:
     try:
@@ -120,18 +222,22 @@ def _check_real_exit_code_property() -> None:
     """The REAL ``EventOrchestrator.sigterm_exit_code`` for the three cases.
 
     ``__new__`` bypasses the heavy ``__init__`` — we only need the two bool
-    attrs the handler sets and the property that reads them.
+    attrs of its ``ProcessEnd`` that the handler sets, and the property that
+    reads them.
     """
     from ananta.core.event_orchestrator import EventOrchestrator
+    from ananta.core.process_end import ProcessEnd
 
     obj = EventOrchestrator.__new__(EventOrchestrator)
-    obj._sigterm_received = False
-    obj._draining_at_sigterm = False
+    end = ProcessEnd(obj)
+    obj._process_end = end
+    end._sigterm_received = False
+    end._draining_at_sigterm = False
     assert obj.sigterm_exit_code == 0, "no SIGTERM must exit 0"
-    obj._sigterm_received = True
-    obj._draining_at_sigterm = True
+    end._sigterm_received = True
+    end._draining_at_sigterm = True
     assert obj.sigterm_exit_code == 0, "drain SIGTERM must exit 0 (no respawn)"
-    obj._draining_at_sigterm = False
+    end._draining_at_sigterm = False
     assert obj.sigterm_exit_code == 1, "stray SIGTERM must exit non-zero (respawn)"
 
 
@@ -174,10 +280,7 @@ def _run_sigterm_subprocess(*, draining: bool) -> tuple[int, float]:
 def _check_real_sigterm_draining_exits_zero() -> None:
     code, secs = _run_sigterm_subprocess(draining=True)
     assert code == 0, f"drain SIGTERM exited {code}, expected 0 (would ghost-respawn)"
-    assert secs < DEFAULT_PRIOR_TERM_GRACE_SECONDS, (
-        f"drain exit took {secs:.2f}s — must be well inside the "
-        f"{DEFAULT_PRIOR_TERM_GRACE_SECONDS}s SIGKILL grace"
-    )
+    assert secs < DEFAULT_PRIOR_TERM_GRACE_SECONDS, f"drain exit took {secs:.2f}s — must be well inside the {DEFAULT_PRIOR_TERM_GRACE_SECONDS}s SIGKILL grace"
     print(f"    (drain SIGTERM exited 0 in {secs:.3f}s)")
 
 
@@ -200,6 +303,7 @@ def main() -> int:
         _check("path-match (plugin write ↔ core read)", _check_path_match, failures)
         _check("held() context window", _check_held_context, failures)
         _check("real sigterm_exit_code property", _check_real_exit_code_property, failures)
+        _check("real ProcessEnd watchdog and receipt-time disposition", _check_watchdog, failures)
         _check("real-SIGTERM drain → exit 0 within grace", _check_real_sigterm_draining_exits_zero, failures)
         _check("real-SIGTERM stray → exit non-zero", _check_real_sigterm_stray_exits_nonzero, failures)
 

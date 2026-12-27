@@ -702,7 +702,6 @@ def _check_platform_fixtures(inventory: list[census.PluginVerbs], scratch: Path)
         ("default_scheduling_plugin", "execute_in_seconds"),
         ("pgvector_service_plugin", "delete_vectors_action"),
         ("platform_health_plugin", "execute_registry_sweep"),
-        ("agent_messaging_plugin", "reinforce_by_slug"),
         ("comfyui_image_generation_plugin", "check_generation_status"),
     ]
     for name, verb in cases:

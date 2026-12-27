@@ -13,12 +13,18 @@ and, in the apply phase only:
 3. when not ready, writes nothing (an interrupted write is put back to the
    predecessor values) and defers.
 
+A ``bind`` transition has no replacement to prove: it writes only the one
+missing service binding of a listed plugin.
+
 A deferral or a refused conflict returns ``pending`` with ``retry_safe`` and a
 repair: the Manager records the row ``deferred`` and publishes
 ``needs_attention`` after promotion, so the next plain update retries.  The
 old plugin, its config and its package are never removed here: the old closure
 stays runnable until the replacement is active.  No database, credential,
 vault or LaunchAgent is touched, and LM Studio itself is never touched.
+
+The same operation removes roster entries the Manager proved were shipped by
+the installed release and are absent from the candidate's tracked tree.
 """
 
 from __future__ import annotations
@@ -50,6 +56,7 @@ from .plugin_transition_declaration import (
     owner_sentence,
     parse_declaration,
 )
+from .plugin_transition_roster import ObservationError, release_removal_actions, release_removed_plugins, remove_release_roster_entries, require_regular, require_removed_plugins_unbound, roster_insert, roster_remove
 from .profile_identity import PROFILE_TEMPLATE_BY_BUNDLE, ProvenanceError, declared_profile
 from .setup_adapter_contract import AdapterRequest, JsonObject, planned_action, public_text, result
 from .setup_adapter_runtime import Runtime
@@ -87,12 +94,7 @@ _RENDERERS: dict[str, Callable[[Path], str | None]] = {
     "coreai_embeddings": coreai_config_text,
     "apple_inference": apple_inference_config_text,
 }
-_ACQUIRE_SCRIPT = (
-    "import sys\n"
-    "from pathlib import Path\n"
-    "from coreai_embeddings_plugin.assets import DistributionManifest, acquire_asset\n"
-    "acquire_asset(Path(sys.argv[1]), DistributionManifest.from_file(Path(sys.argv[2])))\n"
-)
+_ACQUIRE_SCRIPT = "import sys\nfrom pathlib import Path\nfrom coreai_embeddings_plugin.assets import DistributionManifest, acquire_asset\nacquire_asset(Path(sys.argv[1]), DistributionManifest.from_file(Path(sys.argv[2])))\n"
 _PROOF_SCRIPT = (
     "import json, math, sys\n"
     "from pathlib import Path\n"
@@ -107,13 +109,6 @@ _PROOF_SCRIPT = (
     "print(json.dumps({'dimension': len(vector), 'norm': math.sqrt(sum(x * x for x in vector)), 'compute_unit': unit}))\n"
 )
 _IMPORT_SCRIPT = "import importlib, sys\nimportlib.import_module(sys.argv[1] + '.plugin')\n"
-
-
-class ObservationError(RuntimeError):
-    def __init__(self, code: str, repair: str) -> None:
-        super().__init__(repair)
-        self.code = code
-        self.repair = repair
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,15 +140,24 @@ class Deferral:
 def migration_plugin_transition(request: AdapterRequest, runtime: Runtime) -> JsonObject:
     try:
         declaration = load_declaration(request.target)
-        gate = host_gate(declaration, request.target, runtime)
         observation = observe(request.target)
+        removed = release_removed_plugins(request)
+        require_removed_plugins_unbound(removed, observation)
+        gate = host_gate(declaration, request.target, runtime)
         states = [(item, _classify(item, observation, request.target, gate)) for item in declaration.transitions]
-        items = [_summary_evidence(declaration, observation, gate), *(_transition_evidence(item, state) for item, state in states)]
+        items = [
+            _summary_evidence(declaration, observation, gate),
+            *(_transition_evidence(item, state) for item, state in states),
+        ]
         if request.phase == "probe":
-            return _probe_result(request, states, items, observation)
-        return _apply(request, runtime, declaration, items, gate)
+            return _probe_result(request, states, items, observation, removed)
+        return _apply(request, runtime, declaration, items, gate, removed)
     except DeclarationError as exc:
-        return blocked(request, "plugin_transition_declaration_invalid", f"{exc}. Reinstall the reviewed release, then re-preview.")
+        return blocked(
+            request,
+            "plugin_transition_declaration_invalid",
+            f"{exc}. Reinstall the reviewed release, then re-preview.",
+        )
     except ObservationError as exc:
         return blocked(request, exc.code, exc.repair)
 
@@ -259,18 +263,9 @@ def _identify_profile(target: Path, manifest_profile: str | None) -> tuple[str |
     return None, f"{cannot}: it is no release profile and PROVENANCE.json names no bundle"
 
 
-def _require_regular(path: Path, code: str) -> str:
-    if path.is_symlink() or not path.is_file():
-        raise ObservationError(code, f"{path} is missing or not a regular file; repair it, then re-preview.")
-    text = read_text(path)
-    if text is None:
-        raise ObservationError(code, f"{path} disappeared while it was read; re-preview.")
-    return text
-
-
 def _load_mapping(path: Path, code: str) -> dict[str, object]:
     try:
-        raw: object = yaml.safe_load(_require_regular(path, code))
+        raw: object = yaml.safe_load(require_regular(path, code))
     except yaml.YAMLError as exc:
         raise ObservationError(code, f"{path} is not valid YAML ({exc}); repair it, then re-preview.") from exc
     if not isinstance(raw, dict):
@@ -280,7 +275,7 @@ def _load_mapping(path: Path, code: str) -> dict[str, object]:
 
 def _load_json_object(path: Path, code: str) -> dict[str, object]:
     try:
-        raw: object = json.loads(_require_regular(path, code))
+        raw: object = json.loads(require_regular(path, code))
     except json.JSONDecodeError as exc:
         raise ObservationError(code, f"{path} is not valid JSON ({exc}); repair it, then re-preview.") from exc
     if not isinstance(raw, dict):
@@ -324,12 +319,26 @@ def _host_refusal(transition: Transition, gate: HostGate) -> str | None:
 # --- probe -----------------------------------------------------------------------
 
 
-def _probe_result(request: AdapterRequest, states: list[tuple[Transition, Classification]], items: list[JsonObject], observation: Observation) -> JsonObject:
+def _probe_result(
+    request: AdapterRequest,
+    states: list[tuple[Transition, Classification]],
+    items: list[JsonObject],
+    observation: Observation,
+    removed: frozenset[str],
+) -> JsonObject:
     open_states = [(item, state) for item, state in states if state.state in _OPEN_STATES]
-    if not open_states:
+    removals = sorted(removed.intersection(observation.roster))
+    if not open_states and not removals:
         return result(request, status="verified", evidence_items=items)
     actions = [action for item, state in open_states for action in _planned_actions(request.target, item, state, observation)]
-    return result(request, status="pending", actions=actions, evidence_items=items, repair="Approve the declared plugin transition shown in the preview.")
+    actions.extend(release_removal_actions(request.target, removals))
+    return result(
+        request,
+        status="pending",
+        actions=actions,
+        evidence_items=items,
+        repair="Approve the declared plugin transition shown in the preview.",
+    )
 
 
 def _planned_actions(target: Path, transition: Transition, state: Classification, observation: Observation) -> list[JsonObject]:
@@ -339,6 +348,8 @@ def _planned_actions(target: Path, transition: Transition, state: Classification
         return [planned_action(action_id=f"{prefix}.refuse", title=f"Refuse {transition.migration_id} and keep the current plugin: {state.detail}", mutation_kind="none", target="$TARGET/profile/config", evidence_ref=evidence_ref)]
     if state.state in {"rewrite", "cleanup"}:
         return _finish_actions(target, transition, state)
+    if transition.kind == "bind":
+        return [planned_action(action_id=f"{prefix}.binding", title=f"Bind {transition.service} to {transition.plugin}", mutation_kind="file_write", target=str(target / _BINDINGS), evidence_ref=evidence_ref)]
     actions: list[JsonObject] = []
     replacement = transition.target
     # The list must not depend on what apply is about to change: the Manager keys each
@@ -401,7 +412,14 @@ class Deadline:
         return Readiness(False, "update_time_budget_spent", f"this update step's {self.timeout_seconds} s budget was spent before {step}")
 
 
-def _apply(request: AdapterRequest, runtime: Runtime, declaration: Declaration, items: list[JsonObject], gate: HostGate) -> JsonObject:
+def _apply(
+    request: AdapterRequest,
+    runtime: Runtime,
+    declaration: Declaration,
+    items: list[JsonObject],
+    gate: HostGate,
+    removed: frozenset[str],
+) -> JsonObject:
     deferrals: list[Deferral] = []
     refused: set[tuple[str, str]] = set()
     deadline = Deadline.for_request(request)
@@ -410,14 +428,30 @@ def _apply(request: AdapterRequest, runtime: Runtime, declaration: Declaration, 
         if state.state not in _OPEN_STATES:
             continue
         if state.state == "conflict":
-            deferrals.append(Deferral(transition.migration_id, "plugin_transition_conflict", _conflict_repair(transition, state, request.name, repeat=(state.detail, state.repair) in refused)))
+            deferrals.append(
+                Deferral(
+                    transition.migration_id,
+                    "plugin_transition_conflict",
+                    _conflict_repair(
+                        transition,
+                        state,
+                        request.name,
+                        repeat=(state.detail, state.repair) in refused,
+                    ),
+                )
+            )
             refused.add((state.detail, state.repair))
             continue
         if state.state in {"rewrite", "cleanup"}:
             if state.gpu:
-                _rewrite_gpu_to_cpu(request.target / _PLUGIN_CONFIGS / f"{cast(TargetPlugin, transition.target).plugin}.json", runtime)
+                _rewrite_gpu_to_cpu(
+                    request.target / _PLUGIN_CONFIGS / f"{cast(TargetPlugin, transition.target).plugin}.json",
+                    runtime,
+                )
             if state.state == "cleanup":
-                _roster_remove(request.target, runtime, cast(SourcePlugin, transition.source).plugin)
+                roster_remove(request.target, runtime, cast(SourcePlugin, transition.source).plugin)
+        elif transition.kind == "bind":
+            _set_binding(request.target, runtime, cast(str, transition.service), cast(str, transition.plugin))
         else:
             deferred = _switch(transition, request, runtime, gate, deadline, items)
             if deferred is not None:
@@ -426,7 +460,16 @@ def _apply(request: AdapterRequest, runtime: Runtime, declaration: Declaration, 
         final = _classify(transition, observe(request.target), request.target, gate)
         if final.state != "done":
             return _write_unverified(request, items, transition, final)
+    _apply_release_removals(request.target, runtime, removed)
     return _apply_result(request, items, deferrals)
+
+
+def _apply_release_removals(target: Path, runtime: Runtime, removed: frozenset[str]) -> None:
+    if not removed:
+        return
+    observation = observe(target)
+    require_removed_plugins_unbound(removed, observation)
+    remove_release_roster_entries(target, runtime, *sorted(removed.intersection(observation.roster)))
 
 
 def _apply_result(request: AdapterRequest, items: list[JsonObject], deferrals: list[Deferral]) -> JsonObject:
@@ -448,7 +491,9 @@ def _switch(transition: Transition, request: AdapterRequest, runtime: Runtime, g
 
 
 def _write_unverified(request: AdapterRequest, items: list[JsonObject], transition: Transition, final: Classification) -> JsonObject:
-    return result(request, status="failed", error_kind="plugin_transition_write_unverified", retry_safe=False, exit_code=None, evidence_items=items, repair=f"{transition.migration_id} wrote its files but reads back as {final.state} ({final.detail}); keep the Manager backups and run `solet-manager doctor {request.name}`.")
+    return result(
+        request, status="failed", error_kind="plugin_transition_write_unverified", retry_safe=False, exit_code=None, evidence_items=items, repair=f"{transition.migration_id} wrote its files but reads back as {final.state} ({final.detail}); keep the Manager backups and run `solet-manager doctor {request.name}`."
+    )
 
 
 def _conflict_repair(transition: Transition, state: Classification, name: str, *, repeat: bool) -> str:
@@ -538,11 +583,11 @@ def _write_forward(transition: Transition, request: AdapterRequest, runtime: Run
             runtime.atomic_write(config_path, cast(str, _rendered(transition, target)), mode=0o600)
         else:
             _rewrite_gpu_to_cpu(config_path, runtime)
-        _roster_insert(target, runtime, replacement.plugin, after=None if source is None else source.plugin)
+        roster_insert(target, runtime, replacement.plugin, after=None if source is None else source.plugin)
     if transition.service is not None and replacement is not None:
         _set_binding(target, runtime, transition.service, replacement.plugin)
     if source is not None:
-        _roster_remove(target, runtime, source.plugin)
+        roster_remove(target, runtime, source.plugin)
 
 
 def _rewrite_gpu_to_cpu(path: Path, runtime: Runtime) -> None:
@@ -573,50 +618,7 @@ def _revert_partial(transition: Transition, request: AdapterRequest, runtime: Ru
         return
     if transition.service is not None and observation.bindings.get(transition.service) == replacement.plugin:
         _set_binding(request.target, runtime, transition.service, source.plugin)
-    _roster_remove(request.target, runtime, replacement.plugin)
-
-
-def _roster_lines(text: str, plugin: str) -> list[int]:
-    pattern = re.compile(rf"^(\s*)-\s+{re.escape(plugin)}\s*$")
-    return [index for index, line in enumerate(text.splitlines()) if pattern.match(line)]
-
-
-def _roster_insert(target: Path, runtime: Runtime, plugin: str, *, after: str | None) -> None:
-    path = target / _MANIFEST
-    text = _require_regular(path, "profile_manifest_unreadable")
-    if _roster_lines(text, plugin):
-        return
-    lines = text.splitlines(keepends=True)
-    anchors = _roster_lines(text, after) if after is not None else _all_roster_lines(text)
-    if not anchors or (after is not None and len(anchors) != 1):
-        raise ObservationError("profile_manifest_unwritable", f"cannot locate the roster entry to place {plugin} after; repair profile/config/manifest.yaml")
-    anchor = anchors[-1]
-    indent = re.match(r"^(\s*)-", lines[anchor])
-    entry = f"{indent.group(1) if indent else ''}- {plugin}\n"
-    _write_manifest(path, runtime, [*lines[: anchor + 1], entry, *lines[anchor + 1 :]])
-
-
-def _roster_remove(target: Path, runtime: Runtime, plugin: str) -> None:
-    path = target / _MANIFEST
-    text = _require_regular(path, "profile_manifest_unreadable")
-    matches = _roster_lines(text, plugin)
-    if not matches:
-        return
-    if len(matches) != 1:
-        raise ObservationError("profile_manifest_unwritable", f"{plugin} appears more than once in profile/config/manifest.yaml")
-    lines = text.splitlines(keepends=True)
-    _write_manifest(path, runtime, [line for index, line in enumerate(lines) if index != matches[0]])
-
-
-def _all_roster_lines(text: str) -> list[int]:
-    return [index for index, line in enumerate(text.splitlines()) if re.match(r"^\s*-\s+[a-z][a-z0-9_]*\s*$", line)]
-
-
-def _write_manifest(path: Path, runtime: Runtime, lines: list[str]) -> None:
-    content = "".join(lines)
-    if not isinstance(yaml.safe_load(content), dict):
-        raise ObservationError("profile_manifest_unwritable", "the rewritten roster does not parse; nothing was written")
-    runtime.atomic_write(path, content, mode=_mode(path))
+    roster_remove(request.target, runtime, replacement.plugin)
 
 
 def _set_binding(target: Path, runtime: Runtime, service: str, plugin: str) -> None:
@@ -649,6 +651,8 @@ def _transition_evidence(transition: Transition, state: Classification) -> JsonO
         facts["from"] = transition.source.plugin
     if isinstance(transition.target, TargetPlugin):
         facts["to"] = transition.target.plugin
+    if transition.plugin is not None:
+        facts["to"] = transition.plugin
     item = facts_evidence(f"plugin_transition.{transition.migration_id}", facts, verified=state.state not in _OPEN_STATES)
     item["summary"] = public_text(owner_sentence(transition, state), 512)
     return item

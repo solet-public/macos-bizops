@@ -19,21 +19,25 @@ Lane and recovery callers use this engine directly. The lane modules do not
 re-export moved names. `canonical_bytes`, `blob_oid`, `PacketWriter`,
 `LocalEntry`, `read_entry`, `Payload`, `open_store_directory`, `publish_packet`,
 `read_verified`, `read_payload` and `verify_payload_set` share one packet
-encoding, reader and publisher. Packets contain `manifest.json` and exactly
-the named `payload/<sha256>` regular files. A caller supplies the manifest's
-domain rules; the engine verifies the stored byte identities and exact sets.
+encoding, reader and publisher. Packets contain their manifest and exactly
+the named `payload/<sha256>` regular files. A recovery save holds the manifest
+as `manifest.json.gz`, and the clean-up compresses the plain list of an older
+save; lanes write `manifest.json`. The packet id is the sha256 of the plain
+manifest. Both files side by side mean that a compression was cut off, and the
+plain one is read. A caller supplies the manifest's domain rules; the engine
+verifies the stored byte identities and exact sets.
 
 `publish_packet(root, parts, manifest_bytes, payloads, writer, *, dir_mode,
-file_mode, pool, validate=None, retain_failed_staging=False)` stages and
-fsyncs before promotion. Recovery uses 0700 directories, 0400 files and
+file_mode, pool, validate=None, retain_failed_staging=False, compress=False)`
+stages and fsyncs before promotion. Recovery uses 0700 directories, 0400 files and
 `pool=("pool",)`: each pooled payload is hard-linked into its packets.
 `EPERM` or `EXDEV` on a hard link uses a verified copy and reports that
 digest in `Publication.copied_payloads`; other errors remain explicit failures.
 Root descriptor locks serialize pool publication with lifecycle and sweeping.
 The original unpooled lane publication uses atomic rename arbitration.
 
-The two optional keywords extend design section 3.1 under seat ruling
-`agm-_ec75421800754da4911d90bb4037e668`:
+Of the three optional keywords, `validate` and `retain_failed_staging` extend
+design section 3.1 under seat ruling `agm-_ec75421800754da4911d90bb4037e668`:
 
 - `validate(staging_component)` runs before promotion. Lane custody supplies
   its second inventory and staged manifest/history/index checks here.

@@ -12,27 +12,19 @@ This package provides:
 - Process key resolution
 
 Modules:
-- manager: High-level registry management
 - builder: Registry construction from plugins
 - introspector: Process metadata and capability querying
 - schema: Process definition schemas
 - util: Registry utilities
-- key_resolver: Process key resolution logic
 - validation_manager: Process validation management
-- registry_definition_manager: Registry definition management
-- registry_manager: Core registry operations
 """
 
 __all__ = [
-    "manager",
     "builder",
     "introspector",
     "schema",
     "util",
-    "key_resolver",
     "validation_manager",
-    "registry_definition_manager",
-    "registry_manager",
     # Builder collaborators (Step 9.A decomposition)
     "invocation_schema_generator",
     "kb_overlay_loader",

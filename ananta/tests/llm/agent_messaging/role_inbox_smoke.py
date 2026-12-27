@@ -172,7 +172,7 @@ def _make_service(
 ) -> AgentMessagingService:
     """Construct the service with a faithful state fake and optional empty inbox."""
     return AgentMessagingService(
-        repository=(_NoDirectInboxRepository() if include_direct_inbox else cast(Any, None)),
+        repository=cast(Any, _NoDirectInboxRepository() if include_direct_inbox else None),
         state_service=cast(StateManagementInterface, state),
         config=AgentMessagingConfig(),
     )
@@ -182,7 +182,7 @@ _INSTANCE = "agi-holder"
 
 
 def _seed_binding(state: _FakeState, role: str, instance: str = _INSTANCE) -> None:
-    # §9 CUTOVER: the role-inbox held-roles enumeration (`_enumerate_held_roles`)
+    # §9 CUTOVER: the role-inbox held-roles enumeration (`enumerate_held_roles`)
     # reads the v4 `role_binding` table (holder_kind='session'), NOT the legacy
     # `agent_role_binding`. Seed the v4 table so the enumeration resolves the role.
     state.upsert_state(
@@ -361,12 +361,12 @@ def test_multirole_kway_merge_pagination() -> None:
     cursor: str | None = None
     pages = 0
     while True:
-        entries, cursor, _, _ = service.list_silent_for_roles(
+        entries, cursor, _, _ = service.role_reading.read_role_section(
             agent_instance_id=_INSTANCE,
             include_important=False,
             limit=2,
             role_after=cursor,
-        )
+        )[0]
         pages += 1
         collected.extend(_page_ids(entries))
         if cursor is None:
@@ -398,18 +398,18 @@ def test_backlog_depths_repeat_and_cursor_completion() -> None:
                 created_at=f"2026-06-19T08:00:{index:02d}",
             )
         service = _make_service(state)
-        first, cursor, _, _ = service.list_silent_for_roles(
+        first, cursor, _, _ = service.role_reading.read_role_section(
             agent_instance_id=_INSTANCE,
             include_important=False,
             limit=5,
             role_after=None,
-        )
-        repeated, _, _, _ = service.list_silent_for_roles(
+        )[0]
+        repeated, _, _, _ = service.role_reading.read_role_section(
             agent_instance_id=_INSTANCE,
             include_important=False,
             limit=5,
             role_after=None,
-        )
+        )[0]
         expected_first = [f"msg-depth-{index:02d}" for index in range(count - 1, max(-1, count - 6), -1)]
         _check(
             _page_ids(first) == expected_first,
@@ -438,12 +438,12 @@ def test_backlog_depths_repeat_and_cursor_completion() -> None:
             )
         collected = _page_ids(first)
         while cursor is not None:
-            page, cursor, _, _ = service.list_silent_for_roles(
+            page, cursor, _, _ = service.role_reading.read_role_section(
                 agent_instance_id=_INSTANCE,
                 include_important=False,
                 limit=5,
                 role_after=cursor,
-            )
+            )[0]
             collected.extend(_page_ids(page))
         _check(
             collected == [f"msg-depth-{index:02d}" for index in range(count - 1, -1, -1)],
@@ -456,23 +456,23 @@ def test_held_role_set_change_resets() -> None:
     _seed_two_role_grid(state)
     service = _make_service(state)
 
-    _, cursor, _, _ = service.list_silent_for_roles(
+    _, cursor, _, _ = service.role_reading.read_role_section(
         agent_instance_id=_INSTANCE,
         include_important=False,
         limit=2,
         role_after=None,
-    )
+    )[0]
     _check(cursor is not None, "page 1 returns a next_role_cursor")
 
     # Holder ACQUIRES a third role mid-pagination, then replays the stale cursor.
     _seed_binding(state, "R3")
     _seed_role_msg(state, row_id="arm-009", role="R3", created_at="2026-06-19T09:05:00")
-    entries, _, _, _ = service.list_silent_for_roles(
+    entries, _, _, _ = service.role_reading.read_role_section(
         agent_instance_id=_INSTANCE,
         include_important=False,
         limit=2,
         role_after=cursor,
-    )
+    )[0]
     # Scope changed → reset to page 1 of the NEW scope → newest row (R3 09:05)
     # surfaces, NOT silently skipped past the stale cursor.
     _check(
@@ -486,12 +486,12 @@ def test_malformed_role_after_rejected() -> None:
     _seed_two_role_grid(state)
     service = _make_service(state)
     try:
-        service.list_silent_for_roles(
+        service.role_reading.read_role_section(
             agent_instance_id=_INSTANCE,
             include_important=False,
             limit=2,
             role_after="garbage!!",
-        )
+        )[0]
         _check(False, "malformed role_after → AgentRequestInvalidError (fail closed)")
     except AgentRequestInvalidError:
         _check(True, "malformed role_after → AgentRequestInvalidError (fail closed)")
@@ -516,23 +516,23 @@ def test_delivered_important_catchup() -> None:
     )
     service = _make_service(state)
 
-    silent, _, _, _ = service.list_silent_for_roles(
+    silent, _, _, _ = service.role_reading.read_role_section(
         agent_instance_id=_INSTANCE,
         include_important=False,
         limit=10,
         role_after=None,
-    )
+    )[0]
     _check(
         _page_ids(silent) == ["msg-arm-100"],
         "include_important=False: delivered IMPORTANT excluded, silent only",
     )
 
-    catchup, _, _, _ = service.list_silent_for_roles(
+    catchup, _, _, _ = service.role_reading.read_role_section(
         agent_instance_id=_INSTANCE,
         include_important=True,
         limit=10,
         role_after=None,
-    )
+    )[0]
     _check(
         set(_page_ids(catchup)) == {"msg-arm-100", "msg-arm-101"},
         "include_important=True: delivered IMPORTANT resurfaces (catch-up)",
@@ -555,12 +555,12 @@ def test_projection_fields() -> None:
         text="ping",
     )
     service = _make_service(state)
-    entries, _, _, _ = service.list_silent_for_roles(
+    entries, _, _, _ = service.role_reading.read_role_section(
         agent_instance_id=_INSTANCE,
         include_important=False,
         limit=10,
         role_after=None,
-    )
+    )[0]
     _check(len(entries) == 1, "projection: one entry returned")
     entry = entries[0]
     _check(
@@ -580,12 +580,12 @@ def test_projection_fields() -> None:
 def test_empty_holder() -> None:
     state = _FakeState()
     service = _make_service(state)
-    entries, cursor, floor_applied, history = service.list_silent_for_roles(
+    entries, cursor, floor_applied, history = service.role_reading.read_role_section(
         agent_instance_id="agi-nobody",
         include_important=False,
         limit=10,
         role_after=None,
-    )
+    )[0]
     _check(
         entries == () and cursor is None and floor_applied is False and history is None,
         "holder with no roles → ((), None, False, None)",
@@ -610,20 +610,20 @@ def test_drain_page_oldest_first() -> None:
     _seed_role_msg(state, row_id="d5", role="R1", created_at="2026-06-19T08:04:00", important=True, delivered=False)
     service = _make_service(state)
 
-    page = service.list_undelivered_for_instance(agent_instance_id=_INSTANCE, limit=10)
+    page = service.role_delivery.list_undelivered_for_instance(agent_instance_id=_INSTANCE, limit=10)
     ids = [str(r["message_id"]) for r in page]
     _check(
         ids == ["msg-d1", "msg-d2", "msg-d5"],
         "drain page: oldest-first across roles, excludes delivered + silent",
     )
 
-    capped = service.list_undelivered_for_instance(agent_instance_id=_INSTANCE, limit=2)
+    capped = service.role_delivery.list_undelivered_for_instance(agent_instance_id=_INSTANCE, limit=2)
     _check(
         [str(r["message_id"]) for r in capped] == ["msg-d1", "msg-d2"],
         "drain page: limit caps the oldest-first page",
     )
 
-    empty = service.list_undelivered_for_instance(agent_instance_id="agi-nobody", limit=10)
+    empty = service.role_delivery.list_undelivered_for_instance(agent_instance_id="agi-nobody", limit=10)
     _check(empty == [], "drain page: holder with no roles → []")
 
 
@@ -648,12 +648,12 @@ def test_floor_excludes_covered_rows_and_reports_applied() -> None:
     _seed_role_msg(state, row_id="f04", role="R1", created_at="2026-06-19T08:03:00")
     service = _make_service(state)
 
-    entries, cursor, floor_applied, history = service.list_silent_for_roles(
+    entries, cursor, floor_applied, history = service.role_reading.read_role_section(
         agent_instance_id=_INSTANCE,
         include_important=False,
         limit=10,
         role_after=None,
-    )
+    )[0]
     _check(
         _page_ids(entries) == ["msg-f04", "msg-f03"],
         "floor: default drain returns only rows newer than the mark",
@@ -674,19 +674,19 @@ def test_history_cursor_reveals_pre_mark_backlog() -> None:
     _seed_role_msg(state, row_id="f03", role="R1", created_at="2026-06-19T08:02:00")
     service = _make_service(state)
 
-    _, _, _, history = service.list_silent_for_roles(
+    _, _, _, history = service.role_reading.read_role_section(
         agent_instance_id=_INSTANCE,
         include_important=False,
         limit=10,
         role_after=None,
-    )
+    )[0]
     assert history is not None
-    entries, continuation, floor_applied, _ = service.list_silent_for_roles(
+    entries, continuation, floor_applied, _ = service.role_reading.read_role_section(
         agent_instance_id=_INSTANCE,
         include_important=False,
         limit=2,
         role_after=history,
-    )
+    )[0]
     # Design §5b.vii disclosed edge: strictly OLDER than the mark, not the
     # mark's own row (f02) — that row was already delivered to whichever
     # session set the mark, since attestation only ever follows processing.
@@ -708,12 +708,12 @@ def test_history_cursor_reveals_pre_mark_backlog() -> None:
         decoded.is_history_token and decoded.created_at_iso == "2026-06-19T08:00:00" and decoded.row_id == "f01a",
         "history continuation keeps history marker at last merged (created_at,id)",
     )
-    next_entries, _, _, _ = service.list_silent_for_roles(
+    next_entries, _, _, _ = service.role_reading.read_role_section(
         agent_instance_id=_INSTANCE,
         include_important=False,
         limit=2,
         role_after=continuation,
-    )
+    )[0]
     _check(_page_ids(next_entries) == ["msg-f00"], "history continuation reaches next older row")
 
 
@@ -728,23 +728,23 @@ def test_history_token_wrong_scope_resets_and_refloors() -> None:
     _seed_mark(state, role="R1", covered_created_at="2026-06-19T08:01:00", covered_id="f02")
     _seed_role_msg(state, row_id="f03", role="R1", created_at="2026-06-19T08:02:00")
     service = _make_service(state)
-    _, _, _, history = service.list_silent_for_roles(
+    _, _, _, history = service.role_reading.read_role_section(
         agent_instance_id=_INSTANCE,
         include_important=False,
         limit=10,
         role_after=None,
-    )
+    )[0]
     assert history is not None
 
     # Holder acquires a second role — held-role-set hash no longer matches
     # the token's issuing scope.
     _seed_binding(state, "R2")
-    entries, _, floor_applied, _ = service.list_silent_for_roles(
+    entries, _, floor_applied, _ = service.role_reading.read_role_section(
         agent_instance_id=_INSTANCE,
         include_important=False,
         limit=10,
         role_after=history,
-    )
+    )[0]
     _check(
         _page_ids(entries) == ["msg-f03"],
         "history token + scope change: resets to page-1 of the NEW scope, floor re-applied",
@@ -760,12 +760,12 @@ def test_floor_is_noop_without_a_mark() -> None:
     _seed_binding(state, "R1")
     _seed_role_msg(state, row_id="f01", role="R1", created_at="2026-06-19T08:00:00")
     service = _make_service(state)
-    entries, cursor, floor_applied, history = service.list_silent_for_roles(
+    entries, cursor, floor_applied, history = service.role_reading.read_role_section(
         agent_instance_id=_INSTANCE,
         include_important=False,
         limit=10,
         role_after=None,
-    )
+    )[0]
     _check(
         _page_ids(entries) == ["msg-f01"] and cursor is None and floor_applied is False and history is None,
         "no mark yet: today's behavior unchanged byte-for-byte (§12.3 fail-direction)",
@@ -791,12 +791,12 @@ def test_byte_ceiling_truncates_short_of_the_row_limit() -> None:
             text=big_text,
         )
     service = _make_service(state)
-    entries, cursor, floor_applied, history = service.list_silent_for_roles(
+    entries, cursor, floor_applied, history = service.role_reading.read_role_section(
         agent_instance_id=_INSTANCE,
         include_important=False,
         limit=10,
         role_after=None,
-    )
+    )[0]
     _check(
         0 < len(entries) < 10,
         "byte ceiling: page truncated SHORT of the row limit (proves byte-stop fired)",
@@ -805,12 +805,12 @@ def test_byte_ceiling_truncates_short_of_the_row_limit() -> None:
     _check(floor_applied is False, "byte-stop: no mark involved, floor did not apply")
     _check(history is None, "byte-stop: no history cursor (that's the floor-stop branch only)")
 
-    remaining, _, _, _ = service.list_silent_for_roles(
+    remaining, _, _, _ = service.role_reading.read_role_section(
         agent_instance_id=_INSTANCE,
         include_important=False,
         limit=10,
         role_after=cursor,
-    )
+    )[0]
     _check(
         len(entries) + len(remaining) == 6,
         "byte-stop: continuing the walk reaches every row across pages, none dropped",
@@ -830,12 +830,12 @@ def test_byte_ceiling_admits_at_least_one_oversized_entry() -> None:
         text=huge_text,
     )
     service = _make_service(state)
-    entries, cursor, _, _ = service.list_silent_for_roles(
+    entries, cursor, _, _ = service.role_reading.read_role_section(
         agent_instance_id=_INSTANCE,
         include_important=False,
         limit=10,
         role_after=None,
-    )
+    )[0]
     _check(
         _page_ids(entries) == ["msg-huge"],
         "byte ceiling: a single over-ceiling entry still ships alone, newest first (R4)",
@@ -924,7 +924,7 @@ def test_role_page_metadata_discloses_byte_ceiling() -> None:
         _inbox_request(limit=10),
     )
     _check(
-        0 < len(page.role_entries) < page.role_limit and page.next_role_cursor is not None and page.role_page_truncated is True and page.role_truncation_reason is RoleTruncationReason.BYTE_CEILING and page.role_byte_ceiling == 200_000,
+        0 < len(page.role_entries) < cast(int, page.role_limit) and page.next_role_cursor is not None and page.role_page_truncated is True and page.role_truncation_reason is RoleTruncationReason.BYTE_CEILING and page.role_byte_ceiling == 200_000,
         "a byte-limited short role page discloses its ceiling and cursor",
     )
 
@@ -953,12 +953,12 @@ def test_acknowledged_prefix_refills_to_older_unreceipted_rows() -> None:
                     "conflict_columns": ["external_id"],
                 },
             )
-    entries, cursor, _, _ = _make_service(state).list_silent_for_roles(
+    entries, cursor, _, _ = _make_service(state).role_reading.read_role_section(
         agent_instance_id=_INSTANCE,
         include_important=True,
         limit=2,
         role_after=None,
-    )
+    )[0]
     _check(
         _page_ids(entries) == ["msg-receipt-refill-1", "msg-receipt-refill-0"] and cursor is None,
         "acknowledged raw prefix refills to older unreceipted rows without false exhaustion",
@@ -982,7 +982,7 @@ def _assert_exact_page_ack(service: AgentMessagingService, request: PeerInboxReq
     )
     token = issued.role_read_page_token or ""
     try:
-        service.acknowledge_role_read_page(
+        service.page_acks.acknowledge_role_read_page(
             agent_session_id="foreign-session",
             agent_instance_id=_INSTANCE,
             token=token,
@@ -990,13 +990,13 @@ def _assert_exact_page_ack(service: AgentMessagingService, request: PeerInboxReq
         _check(False, "foreign session cannot ACK a server-issued page")
     except AgentRequestInvalidError:
         _check(True, "foreign session cannot ACK a server-issued page")
-    ack = service.acknowledge_role_read_page(
+    ack = service.page_acks.acknowledge_role_read_page(
         agent_session_id="sess-agi-holder",
         agent_instance_id=_INSTANCE,
         token=token,
     )
     _check(ack.status == "acked" and ack.receipt_count == 2, "ACK writes exact page receipts")
-    again = service.acknowledge_role_read_page(
+    again = service.page_acks.acknowledge_role_read_page(
         agent_session_id="sess-agi-holder",
         agent_instance_id=_INSTANCE,
         token=token,
@@ -1006,7 +1006,7 @@ def _assert_exact_page_ack(service: AgentMessagingService, request: PeerInboxReq
 
 def _assert_receipt_bounds(service: AgentMessagingService) -> None:
     try:
-        service.role_read_receipts(
+        service.page_acks.role_read_receipts(
             agent_instance_id=_INSTANCE,
             candidates=[("R1", "x")] * 1001,
         )
@@ -1014,7 +1014,7 @@ def _assert_receipt_bounds(service: AgentMessagingService) -> None:
     except AgentRequestInvalidError:
         _check(True, "receipt API rejects more than 1000 candidates")
     try:
-        service.role_read_receipts(
+        service.page_acks.role_read_receipts(
             agent_instance_id=_INSTANCE,
             candidates=[("R1", "x" * 300_000)],
         )
@@ -1070,7 +1070,7 @@ def _assert_incomplete_page_rejected(request: PeerInboxRequest) -> None:
     tamper_issued = tamper_service.peer_inbox(request)
     tamper_state._table(ROLE_NAMESPACE, TABLE_ROLE_READ_PAGE_ITEM).clear()
     try:
-        tamper_service.acknowledge_role_read_page(
+        tamper_service.page_acks.acknowledge_role_read_page(
             agent_session_id="sess-agi-holder",
             agent_instance_id=_INSTANCE,
             token=tamper_issued.role_read_page_token or "",
@@ -1124,7 +1124,7 @@ def test_tied_213_row_ack_walk_has_no_cursor_gap() -> None:
             seen.extend(_page_ids(page.role_entries))
             pages += 1
             if page.role_read_page_token:
-                service.acknowledge_role_read_page(
+                service.page_acks.acknowledge_role_read_page(
                     agent_session_id="sess-agi-holder",
                     agent_instance_id=_INSTANCE,
                     token=page.role_read_page_token,
@@ -1143,7 +1143,7 @@ def test_tied_213_row_ack_walk_has_no_cursor_gap() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 9. Q1 role-section fault-domain boundary (peer_inbox._collect_role_section)
+# 9. Q1 role-section fault-domain boundary (role_reading.collect_role_section)
 # ---------------------------------------------------------------------------
 
 
@@ -1171,7 +1171,7 @@ def _inbox_request(
 
 def test_q1_boundary_isolates_query_failure() -> None:
     service = _make_service(_RaisingState())
-    entries, cursor, floor_applied, history, status, error, _ = service._collect_role_section(_inbox_request())  # noqa: SLF001
+    entries, cursor, floor_applied, history, status, error, _ = service.role_reading.collect_role_section(_inbox_request())  # noqa: SLF001
     _check(
         entries == () and cursor is None and status is RoleSectionStatus.ERROR and floor_applied is False and history is None,
         "Q1: role-query failure → empty role section + status=ERROR (not raised)",
@@ -1188,7 +1188,7 @@ def test_q1_boundary_malformed_cursor_isolated() -> None:
     state = _FakeState()
     _seed_binding(state, "Architect")
     service = _make_service(state)
-    _, _, _, _, status, error, _ = service._collect_role_section(  # noqa: SLF001
+    _, _, _, _, status, error, _ = service.role_reading.collect_role_section(  # noqa: SLF001
         _inbox_request(role_after="not!a!valid!cursor"),
     )
     _check(
@@ -1202,7 +1202,7 @@ def test_q1_boundary_ok_passthrough() -> None:
     _seed_binding(state, "Architect")
     _seed_role_msg(state, row_id="q1", role="Architect", created_at="2026-06-19T08:00:00")
     service = _make_service(state)
-    entries, _, _, _, status, error, _ = service._collect_role_section(_inbox_request())  # noqa: SLF001
+    entries, _, _, _, status, error, _ = service.role_reading.collect_role_section(_inbox_request())  # noqa: SLF001
     _check(
         status is RoleSectionStatus.OK and error is None and len(entries) == 1,
         "Q1: healthy role section → status=OK, error=None, entries served",

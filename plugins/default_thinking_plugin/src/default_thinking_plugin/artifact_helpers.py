@@ -10,41 +10,6 @@ import json
 import logging
 import re
 
-# ── Playbook section helpers ──────────────────────────────────────
-
-SECTION_ID_RE = re.compile(r"<!--\s*section:\s*(\w+)\s*-->")
-
-
-def extract_section(playbook_text: str, section_id: str) -> str:
-    """Extract a section from a playbook by section ID.
-
-    Raises ValueError if the section ID is not found.
-    """
-    lines = playbook_text.splitlines(keepends=True)
-    start_idx: int | None = None
-    end_idx: int | None = None
-
-    for i, line in enumerate(lines):
-        match = SECTION_ID_RE.search(line)
-        if match:
-            if start_idx is not None:
-                end_idx = i
-                break
-            if match.group(1) == section_id:
-                start_idx = i + 1
-
-    if start_idx is None:
-        msg = f"Section ID '{section_id}' not found in playbook"
-        raise ValueError(msg)
-
-    return "".join(lines[start_idx:end_idx]).strip()
-
-
-def list_section_ids(playbook_text: str) -> list[str]:
-    """Return all section IDs found in a playbook, in document order."""
-    return SECTION_ID_RE.findall(playbook_text)
-
-
 # ── Artifact content helpers ──────────────────────────────────────
 
 
@@ -96,22 +61,6 @@ def extract_manifest_title(content: str) -> str:
         if line.startswith("Title:"):
             return line[len("Title:") :].strip()[:200]
     return content[:200]
-
-
-def extract_fenced_block(text: str, language: str) -> str:
-    """Extract content from a fenced code block with the given language tag.
-
-    Returns the content between ``` markers, or the full text if no
-    fence is found.
-    """
-    pattern = re.compile(
-        rf"```{re.escape(language)}\s*\n(.*?)\n```",
-        re.DOTALL,
-    )
-    match = pattern.search(text)
-    if match:
-        return match.group(1).strip()
-    return text.strip()
 
 
 # Reserve ~200 chars for the chunk preamble that the knowledge plugin
@@ -349,8 +298,6 @@ def extract_markdown_section(
     return ""
 
 
-
-
 # ── Post-generation structural validators (P4) ───────────────────
 
 
@@ -429,7 +376,8 @@ def _skip_blank_lines(lines: list[str], start: int) -> int:
 
 
 def _scan_arguments_block(
-    lines: list[str], start: int,
+    lines: list[str],
+    start: int,
 ) -> tuple[dict[str, object] | None, int]:
     """Scan past an ``Arguments:`` header; return (parsed dict, JSON line index).
 

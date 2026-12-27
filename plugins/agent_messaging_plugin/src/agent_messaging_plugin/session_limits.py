@@ -33,7 +33,7 @@ from .asker_change_signal import asker_change_signal
 from .model_capability_store import CatalogError, read_cells_page
 from .model_cell_enablement import _DIMENSIONS, _selector, matches
 from .schema import LIFECYCLE_RETIRED, LIFECYCLE_TERMINATED, LIFECYCLE_TRANSITIONS
-from .session_hosts import DEFAULT_AGENT_RUNTIME
+from .session_hosts import row_agent_runtime
 from .session_lifecycle_store import list_managed_sessions
 
 if TYPE_CHECKING:
@@ -170,11 +170,11 @@ def _checked_selector(raw: object) -> dict[str, str]:
 def selector_view(row: Mapping[str, Any], providers: Mapping[tuple[str, str, str], str]) -> dict[str, str]:
     """The dimensions of a session row, in the names a selector uses.
 
-    runtime is the row's agent_runtime, or the default runtime when the row has none. Each other dimension the row holds
+    runtime is the row's agent_runtime; a row with none raises ``agent_runtime_missing`` and is never counted as any runtime. Each other dimension the row holds
     non-empty is copied as text. provider comes from ``providers`` by the row's (runtime, model, effort), and is left out
     when no catalog cell has that key, so a limit that names a provider does not match a row it cannot place.
     """
-    runtime = str(row.get("agent_runtime") or DEFAULT_AGENT_RUNTIME)
+    runtime = row_agent_runtime(row)
     view = {"runtime": runtime}
     for name in _ROW_DIMENSIONS:
         held = row.get(name)

@@ -42,11 +42,13 @@ import sys
 import tempfile
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 sys.path.insert(0, str(REPO_ROOT / "plugins" / "agent_messaging_plugin" / "src"))
 
+from agent_messaging_plugin.env_contract import mint_session_identity_record  # noqa: E402
 from agent_messaging_plugin.headless_adapter import (  # noqa: E402
     HeadlessHostDriver,
     _arm_watcher,
@@ -151,6 +153,7 @@ def _run_rename_recipe(
     case: str,
     session_id: str,
     managed_id: str,
+    launcher: bool = True,
 ) -> tuple[subprocess.CompletedProcess[str], list[str], str]:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -180,12 +183,12 @@ def _run_rename_recipe(
             "CALL_LOG": str(call_log),
             "PEER_FILE": str(peer_file),
             "PROCESS_FILE": str(process_file),
-            "AGENT_SESSION_ID": session_id,
-            "AGENT_IDENTITY": "claude_code",
             "ARGUMENTS": "role-fixture",
             "ROLE": "role-fixture",
         }
-        if case != "bare-watcher":
+        if launcher:
+            env |= {"AGENT_SESSION_ID": session_id, "AGENT_IDENTITY": "claude_code"}
+        if launcher and case != "bare-watcher":
             env["AGENT_INSTANCE_ID"] = managed_id
         else:
             env.pop("AGENT_INSTANCE_ID", None)
@@ -209,7 +212,7 @@ def test_tmux_refuses_invalid_launch_inputs_before_host_calls() -> None:
 
         for case, solet_bin, claude_bin, instance_id, expected in (
             ("missing bridge", str(root / "missing" / "solet-bridge"), runtime, "agi-test", "bridge"),
-            ("missing runtime", bridge, str(root / "missing" / "claude"), "agi-test", "claude"),
+            ("missing runtime", bridge, str(root / "missing" / "claude"), "agi-test", "managed worker runtime"),
             ("invalid identity", bridge, runtime, "", "agent_instance_id"),
         ):
             host_calls.clear()
@@ -594,6 +597,34 @@ def test_rename_skill_and_template_stay_in_lockstep() -> None:
                 _qualify_rename_case(label, recipe, cli_name, case, branch, session_id, managed_id)
 
 
+def _check_direct_session(path: Path, cli_name: str) -> None:
+    """One rename text, run as a session that has Claude Code's own id and none of the launcher's names."""
+    claude_id = "0f7c2a1e-5b7d-4b6e-9a51-3f1de2c4b8a9"
+    record = mint_session_identity_record(claude_id, "fixture", "test")
+    names = ("AGENT_SESSION_ID", "AGENT_INSTANCE_ID", "AGENT_SESSION_LABEL", "AGENT_IDENTITY", "CLAUDE_CODE_SESSION_ID")
+    clean = {name: value for name, value in os.environ.items() if name not in names}
+    body = path.read_text(encoding="utf-8")
+    recipe = _rename_recipe(body, cli_name)
+    for case, branch in (("managed-watcher", "1a"), ("absence", "1b")):
+        with patch.dict(os.environ, {**clean, "CLAUDE_CODE_SESSION_ID": claude_id}, clear=True):
+            result, calls, identity = _run_rename_recipe(recipe, cli_name=cli_name, case=case, session_id="", managed_id=record["agent_instance_id"], launcher=False)
+        _check(_rename_case_contract_holds(result, calls, branch, identity, case != "absence"), f"{path.name}: {case} takes {branch} under the session's own identity: {result.stderr}")
+        _check(f"AGENT_SESSION_ID={record['agent_session_id']}" in result.stdout, f"{path.name}: {case} prints the session id `watch` uses")
+        _check(case == "absence" or f'"agent_session_id": "{record["agent_session_id"]}"' in calls[-1], f"{path.name}: {case} claims under that id or claims nothing")
+    with patch.dict(os.environ, clean, clear=True):
+        result, calls, _ = _run_rename_recipe(recipe, cli_name=cli_name, case="absence", session_id="", managed_id="", launcher=False)
+    _check(result.returncode != 0 and not calls and "named this session" in result.stderr, f"{path.name}: a session nobody named is refused in words, before any call")
+    _check("allowManagedHooksOnly" in body and "inbox`" in body, f"{path.name}: it says that waking needs hooks and how to look by hand")
+
+
+def test_rename_recipe_in_a_session_opened_directly() -> None:
+    """Without a launcher the recipe claims, or arms, under the identity `watch` itself gives that session."""
+    print("\n/rename in a Claude Code session that was opened directly")
+    _check_direct_session(_RENAME_TEMPLATE, "solet-fixture")
+    if _RENAME_SKILL.is_file():
+        _check_direct_session(_RENAME_SKILL, "solet-bridge")
+
+
 def test_watch_id_recipe_matches_the_code() -> None:
     print("\nrename managed and bare identities match the Python resolver")
     session_id = "ases-agi-574487c6c5c922c8533b70e39e981031"
@@ -619,6 +650,7 @@ def main() -> int:
         test_sidecar_argv_contract,
         test_presence_and_liveness_regress_independently,
         test_rename_skill_and_template_stay_in_lockstep,
+        test_rename_recipe_in_a_session_opened_directly,
         test_watch_id_recipe_matches_the_code,
     ]
     for test in tests:

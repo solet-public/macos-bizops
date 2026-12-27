@@ -312,8 +312,8 @@ class JobService(JobServiceAPI):
         """Terminal jobs whose ``flow_token_id`` is still non-terminal.
 
         READ-ONLY BY DESIGN, and that is the whole point. ``update_job`` writes
-        the ledger's terminal status BEFORE it calls ``_handle_completion_actions``
-        and ``_resolve_job_token``, all inside one try — so a handler that raises
+        the ledger's terminal status BEFORE it calls ``JobCompletionDispatch.handle_completion_actions``
+        and ``JobTokenSettlement.resolve_job_token``, all inside one try — so a handler that raises
         leaves a row that READS completed while nothing was submitted and its
         token never resolved. Such a row does not look stuck, which is exactly
         why the staleness sweep (built for jobs that never finished) cannot find

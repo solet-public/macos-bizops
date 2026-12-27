@@ -94,6 +94,7 @@ def _insert(state: StateManagementInterface, agent_instance_id: str) -> None:
             label=_LABEL,
             session_origin="registered",
             host="operator",
+            agent_runtime="claude_code",
         ),
     )
     transition_lifecycle_state(

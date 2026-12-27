@@ -4,7 +4,7 @@ Validates the spawn-path guarantee from the bridge-port-routing-and-
 session-lifecycle design record (dev-checkout workbench — not part of
 the shipped tree) §6 Slice 2 + Slice 2.5 (strict-I2 verdict):
 
-* **Plugin-mediated bridge-port discovery.** ``_lookup_bridge_port`` walks
+* **Plugin-mediated bridge-port discovery.** ``platform_links.lookup_bridge_port`` walks
   ``orchestrator_ref.plugin_manager.plugins[agent_messaging_plugin]
   .bridge_port`` and returns the integer — proving the file-mediated
   detour through ``<name>-<color>.bridge.port`` is gone.
@@ -26,10 +26,10 @@ the shipped tree) §6 Slice 2 + Slice 2.5 (strict-I2 verdict):
   fires with the original token before the unified budget elapses.
 
 Smokes inject a short ``budget_seconds`` (1.5s) via
-:meth:`MacosSelfDeploymentPlugin.set_budget_seconds_for_smoke` so
+:meth:`MacosSelfDeploymentPlugin.registration.budget_seconds` so
 SIGTERM-path scenarios complete in ~2s instead of 30s. The SIGTERM
 callback is patched via
-:meth:`MacosSelfDeploymentPlugin.set_sigterm_callback_for_smoke` so the
+:meth:`MacosSelfDeploymentPlugin.registration.sigterm_callback` so the
 test runner never actually receives SIGTERM.
 
 No ``pytest``; runs directly via
@@ -83,8 +83,12 @@ class _FakeAcceptingClient:
         self.heartbeat_calls: int = 0
 
     def register_color(
-        self, port: int, color: str, instance_id: str,
-        *, streamable_port: int | None = None,
+        self,
+        port: int,
+        color: str,
+        instance_id: str,
+        *,
+        streamable_port: int | None = None,
     ) -> dict[str, Any]:
         del streamable_port
         self.register_calls.append((port, color, instance_id))
@@ -110,8 +114,12 @@ class _FakeFailingClient:
         self.register_attempts: int = 0
 
     def register_color(
-        self, port: int, color: str, instance_id: str,
-        *, streamable_port: int | None = None,
+        self,
+        port: int,
+        color: str,
+        instance_id: str,
+        *,
+        streamable_port: int | None = None,
     ) -> dict[str, Any]:
         del port, color, instance_id, streamable_port
         self.register_attempts += 1
@@ -141,9 +149,9 @@ def _build_plugin(
     "start_interface never fires."
     """
     plugin = MacosSelfDeploymentPlugin()
-    plugin._solet_name = "example"
-    plugin._self_color = "blue"
-    plugin._self_instance_id = "example-blue-smoke0001"
+    plugin.self_runtime.solet_name = "example"
+    plugin.self_runtime.color = "blue"
+    plugin.self_runtime.instance_id = "example-blue-smoke0001"
     fake_messaging = SimpleNamespace(bridge_port=bridge_port)
     plugin.orchestrator_ref = SimpleNamespace(  # type: ignore[assignment]
         plugin_manager=SimpleNamespace(
@@ -161,22 +169,22 @@ def _expect(condition: bool, message: str) -> None:
 
 
 def _scenario_lookup_returns_bridge_port() -> None:
-    print("Scenario 1: _lookup_bridge_port returns agent_messaging_plugin.bridge_port")
+    print("Scenario 1: platform_links.lookup_bridge_port returns agent_messaging_plugin.bridge_port")
     plugin = _build_plugin(bridge_port=12345)
     _expect(
-        plugin._lookup_bridge_port() == 12345,  # noqa: PLR2004
+        plugin.platform_links.lookup_bridge_port() == 12345,  # noqa: PLR2004
         "lookup returns the bound port held in-process",
     )
 
     plugin_none = _build_plugin(bridge_port=None)
     _expect(
-        plugin_none._lookup_bridge_port() is None,
+        plugin_none.platform_links.lookup_bridge_port() is None,
         "lookup returns None when bridge_port is unset (pre-start_interface)",
     )
 
     plugin_no_orch = MacosSelfDeploymentPlugin()
     _expect(
-        plugin_no_orch._lookup_bridge_port() is None,
+        plugin_no_orch.platform_links.lookup_bridge_port() is None,
         "lookup returns None when orchestrator_ref is missing",
     )
 
@@ -185,7 +193,7 @@ def _scenario_successful_register_within_budget() -> None:
     print("Scenario 2: accepting router → register succeeds, no SIGTERM")
     plugin = _build_plugin(bridge_port=8123)
     client = _FakeAcceptingClient()
-    plugin._router_client = client  # type: ignore[assignment]
+    plugin.self_runtime.router_client = client  # type: ignore[assignment]
 
     sigterm_event = threading.Event()
     captured_tokens: list[str] = []
@@ -194,15 +202,15 @@ def _scenario_successful_register_within_budget() -> None:
         captured_tokens.append(token)
         sigterm_event.set()
 
-    plugin.set_sigterm_callback_for_smoke(fake_sigterm)
-    plugin.set_budget_seconds_for_smoke(_SMOKE_BUDGET_SECONDS)
+    plugin.registration.sigterm_callback = fake_sigterm
+    plugin.registration.budget_seconds = _SMOKE_BUDGET_SECONDS
 
-    plugin._spawn_heartbeat_thread()
+    plugin.registration.spawn_heartbeat_thread()
     # Wait long enough for register + at least one heartbeat tick attempt.
     time.sleep(min(1.0, _SMOKE_BUDGET_SECONDS))
-    plugin._heartbeat_stop.set()
-    if plugin._heartbeat_thread is not None:
-        plugin._heartbeat_thread.join(timeout=5.0)
+    plugin.registration.heartbeat_stop.set()
+    if plugin.registration.heartbeat_thread is not None:
+        plugin.registration.heartbeat_thread.join(timeout=5.0)
 
     _expect(
         len(client.register_calls) >= 1,
@@ -224,13 +232,11 @@ def _scenario_successful_register_within_budget() -> None:
 
 def _scenario_register_budget_expiry() -> None:
     print(
-        "Scenario 3: port available + failing router → "
-        f"FAILED_REGISTRATION_BOUNDED_WINDOW_EXPIRED within "
-        f"{_SMOKE_BUDGET_SECONDS}s + {_SMOKE_SLACK_SECONDS}s slack",
+        f"Scenario 3: port available + failing router → FAILED_REGISTRATION_BOUNDED_WINDOW_EXPIRED within {_SMOKE_BUDGET_SECONDS}s + {_SMOKE_SLACK_SECONDS}s slack",
     )
     plugin = _build_plugin(bridge_port=8123)
     client = _FakeFailingClient()
-    plugin._router_client = client  # type: ignore[assignment]
+    plugin.self_runtime.router_client = client  # type: ignore[assignment]
 
     sigterm_event = threading.Event()
     captured_tokens: list[str] = []
@@ -239,19 +245,18 @@ def _scenario_register_budget_expiry() -> None:
         captured_tokens.append(token)
         sigterm_event.set()
 
-    plugin.set_sigterm_callback_for_smoke(fake_sigterm)
-    plugin.set_budget_seconds_for_smoke(_SMOKE_BUDGET_SECONDS)
+    plugin.registration.sigterm_callback = fake_sigterm
+    plugin.registration.budget_seconds = _SMOKE_BUDGET_SECONDS
 
-    plugin._spawn_heartbeat_thread()
+    plugin.registration.spawn_heartbeat_thread()
     fired = sigterm_event.wait(timeout=_SMOKE_BUDGET_SECONDS + _SMOKE_SLACK_SECONDS)
-    plugin._heartbeat_stop.set()
-    if plugin._heartbeat_thread is not None:
-        plugin._heartbeat_thread.join(timeout=5.0)
+    plugin.registration.heartbeat_stop.set()
+    if plugin.registration.heartbeat_thread is not None:
+        plugin.registration.heartbeat_thread.join(timeout=5.0)
 
     _expect(
         fired,
-        f"SIGTERM callback fired within "
-        f"{_SMOKE_BUDGET_SECONDS + _SMOKE_SLACK_SECONDS}s",
+        f"SIGTERM callback fired within {_SMOKE_BUDGET_SECONDS + _SMOKE_SLACK_SECONDS}s",
     )
     _expect(
         client.register_attempts >= 2,  # noqa: PLR2004
@@ -259,23 +264,20 @@ def _scenario_register_budget_expiry() -> None:
     )
     _expect(
         captured_tokens == [FAILED_REGISTRATION_BOUNDED_WINDOW_EXPIRED],
-        f"token {FAILED_REGISTRATION_BOUNDED_WINDOW_EXPIRED!r} fired exactly once "
-        f"(captured={captured_tokens!r})",
+        f"token {FAILED_REGISTRATION_BOUNDED_WINDOW_EXPIRED!r} fired exactly once (captured={captured_tokens!r})",
     )
 
 
 def _scenario_bind_wait_expiry() -> None:
     print(
-        "Scenario 4: port never appears → "
-        f"FAILED_REGISTRATION_LOCAL_BRIDGE_PORT_NEVER_APPEARED within "
-        f"{_SMOKE_BUDGET_SECONDS}s + {_SMOKE_SLACK_SECONDS}s slack",
+        f"Scenario 4: port never appears → FAILED_REGISTRATION_LOCAL_BRIDGE_PORT_NEVER_APPEARED within {_SMOKE_BUDGET_SECONDS}s + {_SMOKE_SLACK_SECONDS}s slack",
     )
     # bridge_port stays None for the entire run — models the case where
     # agent_messaging_plugin.start_interface never fires (or fires after
     # the budget). Strict-I2 verdict: this MUST SIGTERM, not silent-exit.
     plugin = _build_plugin(bridge_port=None)
     client = _FakeAcceptingClient()  # router is fine; never reached
-    plugin._router_client = client  # type: ignore[assignment]
+    plugin.self_runtime.router_client = client  # type: ignore[assignment]
 
     sigterm_event = threading.Event()
     captured_tokens: list[str] = []
@@ -284,19 +286,18 @@ def _scenario_bind_wait_expiry() -> None:
         captured_tokens.append(token)
         sigterm_event.set()
 
-    plugin.set_sigterm_callback_for_smoke(fake_sigterm)
-    plugin.set_budget_seconds_for_smoke(_SMOKE_BUDGET_SECONDS)
+    plugin.registration.sigterm_callback = fake_sigterm
+    plugin.registration.budget_seconds = _SMOKE_BUDGET_SECONDS
 
-    plugin._spawn_heartbeat_thread()
+    plugin.registration.spawn_heartbeat_thread()
     fired = sigterm_event.wait(timeout=_SMOKE_BUDGET_SECONDS + _SMOKE_SLACK_SECONDS)
-    plugin._heartbeat_stop.set()
-    if plugin._heartbeat_thread is not None:
-        plugin._heartbeat_thread.join(timeout=5.0)
+    plugin.registration.heartbeat_stop.set()
+    if plugin.registration.heartbeat_thread is not None:
+        plugin.registration.heartbeat_thread.join(timeout=5.0)
 
     _expect(
         fired,
-        f"SIGTERM callback fired within "
-        f"{_SMOKE_BUDGET_SECONDS + _SMOKE_SLACK_SECONDS}s",
+        f"SIGTERM callback fired within {_SMOKE_BUDGET_SECONDS + _SMOKE_SLACK_SECONDS}s",
     )
     _expect(
         len(client.register_calls) == 0,
@@ -304,8 +305,7 @@ def _scenario_bind_wait_expiry() -> None:
     )
     _expect(
         captured_tokens == [FAILED_REGISTRATION_LOCAL_BRIDGE_PORT_NEVER_APPEARED],
-        f"token {FAILED_REGISTRATION_LOCAL_BRIDGE_PORT_NEVER_APPEARED!r} fired exactly once "
-        f"(captured={captured_tokens!r})",
+        f"token {FAILED_REGISTRATION_LOCAL_BRIDGE_PORT_NEVER_APPEARED!r} fired exactly once (captured={captured_tokens!r})",
     )
 
 

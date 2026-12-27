@@ -11,6 +11,7 @@ Offline only; no entry-point installation or live Solet is required.
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import logging
 import sys
@@ -29,9 +30,8 @@ from ananta.core.orchestration.managers.plugin_lifecycle_manager import (  # noq
 from ananta.core.orchestration.runtime_manager import RuntimeManager  # noqa: E402
 from ananta.core.plugins.plugin_base import PluginBase  # noqa: E402
 from ananta.core.plugins.plugin_manager import PluginManager  # noqa: E402
-from ananta.core.services.service_transition_coordinator import (  # noqa: E402
-    ServiceTransitionCoordinator,
-)
+
+from ananta import cli  # noqa: E402
 
 _passed = 0
 _failed: list[str] = []
@@ -104,9 +104,7 @@ class _LifecyclePluginManager:
         self.plugins: dict[str, object] = {}
         self.discover_calls: list[tuple[object | None, set[str] | None]] = []
 
-    def discover_plugins(
-        self, config_manager: object | None = None, *, allowed_plugins: set[str] | None = None
-    ) -> None:
+    def discover_plugins(self, config_manager: object | None = None, *, allowed_plugins: set[str] | None = None) -> None:
         self.discover_calls.append((config_manager, allowed_plugins))
 
     def set_orchestrator_ref(self, _orchestrator: object) -> None:
@@ -174,8 +172,8 @@ def _case_boot_completeness_is_loud_not_fatal() -> None:
     )
 
 
-def _case_manifest_propagation_and_clone_removal() -> None:
-    print("\n4: published lifecycle path keeps manifest gating; async clone is absent")
+def _case_manifest_propagation() -> None:
+    print("\n4: published lifecycle path keeps manifest gating")
     manager = PluginLifecycleManager()
     plugin_manager = _LifecyclePluginManager()
     orchestrator = SimpleNamespace(APP_HOME="/unused")
@@ -188,10 +186,66 @@ def _case_manifest_propagation_and_clone_removal() -> None:
         plugin_manager.discover_calls == [(None, {"allowed"})],
         "lifecycle discovery forwards the manifest allowlist",
     )
-    _check(
-        not hasattr(ServiceTransitionCoordinator, "execute_full_transition"),
-        "unused async execute_full_transition clone is deleted",
-    )
+
+
+def _case_one_plugin_set_and_registry_refusal() -> None:
+    print("\n5: the start makes no PluginManager of its own and still refuses an empty process registry")
+    args = argparse.Namespace(log_level="info", log_outputs=None, actions="", plugin_config={}, max_consecutive_errors=3, max_actions_per_cycle=1, default_inference_provider=None)
+    made: list[str] = []
+    records: list[str] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record.getMessage())
+
+    def _counting_init(_self: object, *_args: object, **_kwargs: object) -> None:
+        made.append("PluginManager")
+        raise RuntimeError("a PluginManager was made")
+
+    def _start(process_count: int | None) -> tuple[list[str], str]:
+        events: list[str] = []
+
+        def _registry_data() -> dict[str, object]:
+            events.append("check")
+            return {"processes": {str(number): {} for number in range(process_count or 0)}}
+
+        registry_manager = None if process_count is None else SimpleNamespace(get_registry_data=_registry_data)
+        orchestrator = SimpleNamespace(
+            _process_registry_manager=registry_manager,
+            config=None,
+            APP_HOME=None,
+            initialize_database_after_schema_creation=lambda: events.append("database"),
+        )
+        records.clear()
+        with (
+            patch.object(cli, "_initialize_logging_sync", return_value=logger),
+            patch.object(cli, "_initialize_orchestrator_sync", return_value=orchestrator),
+            patch.object(cli, "install_loop_lag_monitor"),
+            patch.object(PluginManager, "__init__", _counting_init),
+        ):
+            try:
+                cli.initialize_components_sync(Path("unused"), args)
+            except RuntimeError as exc:
+                return events, str(exc)
+        return events, ""
+
+    logger = logging.getLogger("discovery_regime_start")
+    handler = _Capture()
+    logger.addHandler(handler)
+    try:
+        events, error = _start(11)
+        _check(not made, "initialize_components_sync makes no PluginManager")
+        _check(events == ["check", "database"] and not error, "eleven processes: the database step runs once, after the check")
+        for count, text in (
+            (10, "ProcessRegistryManager exists but registry is empty."),
+            (None, "ProcessRegistryManager not found in orchestrator - system initialization failed"),
+        ):
+            events, error = _start(count)
+            _check(error == f"Infrastructure setup failed: {text}", f"registry {count}: the start is refused with its text")
+            _check("database" not in events, f"registry {count}: the database step does not run")
+            _check(not records, f"registry {count}: this layer only raises; the refusal is written once, by the top")
+    finally:
+        logger.removeHandler(handler)
 
 
 def main() -> int:
@@ -200,7 +254,8 @@ def main() -> int:
     _case_serving_guard_and_teardown()
     _case_serving_transition()
     _case_boot_completeness_is_loud_not_fatal()
-    _case_manifest_propagation_and_clone_removal()
+    _case_manifest_propagation()
+    _case_one_plugin_set_and_registry_refusal()
     print(f"\nPASSED: {_passed}")
     print(f"FAILED: {len(_failed)}")
     return 1 if _failed else 0

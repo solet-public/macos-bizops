@@ -148,6 +148,7 @@ class _FakeStateService:
         self.read_state_responses: list[dict[str, Any]] = []
         self.execute_sql_responses: list[dict[str, Any]] = []
         self.raise_in_txn: Exception | None = None
+        self.fields = self
 
     @contextlib.contextmanager
     def transactional(self) -> Any:

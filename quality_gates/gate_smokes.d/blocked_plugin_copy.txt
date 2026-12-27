@@ -1,0 +1,2 @@
+# A hooks plugin that Claude lists as enabled but did not load does not own the receipt.
+plugins/github_midwife_plugin/tests/blocked_plugin_copy_smoke.py

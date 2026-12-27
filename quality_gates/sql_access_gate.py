@@ -43,9 +43,7 @@ cross-import / direct-process-call category can carry its own exemption). The
 relational owner is the postgres/rds state PLUGINS **plus the state-service
 core-impl layer in ananta/src** (the wrapper + strategy layer that FORWARD
 execute_sql/transactional; they are permanent, so they are exempt like the
-plugins, NOT allowlisted). The single inline ``StateServiceAdapter`` forwarder
-that no dir-prefix can cleanly catch carries one line-level ``# false-positive:``
-allowlist entry instead.
+plugins, NOT allowlisted).
 
 Scope (mirrors the KB "Peer Pre-Completion Gate Procedure" plus the
 radon/god-class/wint2 gates): ``ananta/src/``, ``plugins/*/src/``,

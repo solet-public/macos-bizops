@@ -108,7 +108,7 @@ def _check(condition: object, label: str) -> None:
 
 
 def _load_pg_config(schema_name: str) -> PostgresConfig:
-    return PostgresConfig(**load_fixture("messaging_threads").connection_config(schema_name))
+    return PostgresConfig.model_validate(load_fixture("messaging_threads").connection_config(schema_name))
 
 
 def _envelope(data: dict[str, Any]) -> dict[str, Any]:
@@ -159,7 +159,7 @@ def _create_schema_tables(provider: PostgresProvider) -> None:
     schema_name = provider.config.schema_name
     ops = [op for table in schema.tables.values() for op in emit_create_table_ops(NAMESPACE, table, schema_name)]
     with provider.get_transactional_connection() as conn, conn.cursor() as cur:
-        provider.apply_schema_change_ops(cur, schema, ops)
+        provider.tables.apply_schema_change_ops(cur, schema, ops)
 
 
 def _seed_group(

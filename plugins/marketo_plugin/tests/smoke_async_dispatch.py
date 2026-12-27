@@ -22,7 +22,7 @@ absent from any reachable return shape bricks the verb on every
 ExecutionContext.store_result call). It is NOT a regression guard on
 AsyncJobManager's own internals (a separate, platform-level component) — a
 lightweight fake stands in for it here, matching its documented method
-signatures and return shapes (async_job_manager.py's own docstrings).
+signatures and return shapes (the job creation and record docstrings).
 
 Hermetic — no live instance, no live state service.
 
@@ -91,7 +91,7 @@ def _tmp_tsv_path() -> str:
 
 
 class _FakeAsyncJobManager:
-    """Matches AsyncJobManager's documented call shapes (async_job_manager.py
+    """Matches AsyncJobManager's documented call shapes (the job creation and record
     docstrings), in-memory, no state service — exercises THIS PLUGIN's
     contract with the manager, not the manager's own internals."""
 
@@ -325,7 +325,7 @@ def test_worker_ignores_jobs_from_other_plugins() -> None:
 
 # ---------------------------------------------------------------------------
 # Boot-ordering race (CON-07 / public issue #23, §47.5): orchestrator_ref is
-# set before EventOrchestrator._delegate_service_attributes() has run, so
+# set before the start sequence has run `init_service_manager`, so
 # `async_job_manager` does not exist on it yet — not None, ABSENT. A direct
 # `self.orchestrator_ref.async_job_manager` read raises AttributeError in
 # that window; every sibling connector (external_postgres_plugin,
@@ -336,8 +336,8 @@ def test_worker_ignores_jobs_from_other_plugins() -> None:
 
 
 class _BareOrchestrator:
-    """Stand-in for an EventOrchestrator before service-attribute delegation
-    has run: genuinely has no `async_job_manager` attribute (not None)."""
+    """Stand-in for an EventOrchestrator before its services
+    are set: genuinely has no `async_job_manager` attribute (not None)."""
 
 
 def test_worker_survives_orchestrator_before_service_delegation() -> None:

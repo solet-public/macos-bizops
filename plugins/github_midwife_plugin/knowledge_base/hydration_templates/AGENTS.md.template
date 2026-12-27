@@ -31,6 +31,10 @@ ingestion is enabled it is also the path for session-ledger recall:
 {{SOLET_NAME}} call service_interface::session_ledger_service::search_event_content '{"query": "<topic>", "limit": 8}'
 ```
 
+The newest messages may not be found yet: a message is searchable only after
+it was imported and indexed. The answer says up to when under `recency`, also
+when it is empty; an empty answer about something later proves nothing.
+
 Background-job verbs — connector writes and exports (Google Workspace,
 Snowflake, external Postgres, and similar) — return
 `{"job_id": ..., "status": "queued"}` immediately; the finished result is

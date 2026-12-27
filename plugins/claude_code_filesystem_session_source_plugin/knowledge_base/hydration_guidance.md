@@ -50,21 +50,7 @@ or exception; they do not run importing work on their caller's loop thread.
 Calls already on the owner worker remain on that worker. Periodic heartbeats
 retain their already-running no-op.
 
-The session bridge likewise hands direct `drain_once` calls to its owned
-single-worker executor (`session-bridge-drain_0`), with admission held through
-completion so only one job can be submitted. Its periodic worker uses that same
-path. Stop drains and
-closes the executor off-loop; a later direct call or service start reopens it.
-Spool enumeration, metadata/stat work, cursor changes, file draining and deletion
-yield between entry/time slices while retaining chronological order and the
-watermark anchor. Startup environment settings are
-`SOLET_SESSION_SPOOL_ENTRY_LIMIT` (128),
-`SOLET_SESSION_SPOOL_SLICE_SECONDS` (0.002),
-`SOLET_SESSION_SPOOL_YIELD_SECONDS` (0.001), and
-`SOLET_SESSION_BRIDGE_DRAIN_INTERVAL_SECONDS` (5.0). Values must be positive and
-finite; the entry limit must be integral. These are worker execution guarantees;
-the synchronous caller still waits for its result. They do not claim that every
-caller becomes an asynchronous API.
+For defined work in progress, see “Checking on work in progress” in the work register’s shipped docs/work_done_by_plan_steps.md for how to read the plan and its recorded step evidence.
 
 ## Setup
 
@@ -78,7 +64,7 @@ MCP.
 1. **Do not edit `service_bindings.json` for `session_ledger_service`.** The session ledger is constructed by platform startup, not bound through `profile/config/service_bindings.json`; adding `session_ledger_service` there is invalid config because it is not a `ServiceName`. Verify the ledger with `<name> call service_interface::session_ledger_service::list_sources '{}'` and check whether `claude_code_local`, `claude_code_history`, or `claude_code_tasks` already have registered rows.
 2. **Set `ledger_allowed_roots`** in `<clone>/profile/config/plugins/session_ledger_service.json` to include only the operator-approved local paths. For Claude Code these are usually `~/.claude/projects`, `~/.claude/history.jsonl`, and `~/.claude/tasks`; ask before adding any path that differs. Some seed profiles pre-populate these roots, but this file remains the consent boundary for filesystem ingestion. If you change this file, restart the solet before registering sources; the session-ledger service reads `ledger_allowed_roots` at construction time, and `reload_plugin_config` is not enough.
 3. **Register any missing source rows** via `<name> call service_interface::session_ledger_service::register_source '{"source_kind": "claude_code_local", "root_uri": "~/.claude/projects"}'` for project transcripts. If desired, also register `source_kind="claude_code_history", root_uri="~/.claude/history.jsonl"` and `source_kind="claude_code_tasks", root_uri="~/.claude/tasks"` with the same command shape. Registration is idempotent; an existing row should be treated as already wired, not an error.
-4. **Run an initial backfill** with `<name> call service_interface::session_ledger_service::trigger_poll '{}'` so existing history is ingested immediately, then verify with `<name> call service_interface::session_ledger_service::list_sources '{}'`, `<name> call service_interface::session_ledger_service::list_sessions '{"vendor": "claude_code", "limit": 5}'`, or `<name> call service_interface::session_ledger_service::search_sessions '{"query": "<known recent topic>", "limit": 5}'` that rows actually landed.
+4. **Leave the import to the periodic poll.** Existing history is imported in the background; there is nothing to start or wait for. Check with `<name> call service_interface::session_ledger_service::list_sources '{}'` that each row you registered is enabled. To see later that sessions have arrived, use `<name> call service_interface::session_ledger_service::list_sessions '{"vendor": "claude_code", "limit": 5}'` or `<name> call service_interface::session_ledger_service::search_sessions '{"query": "<known recent topic>", "limit": 5}'`; finding nothing yet is not a failed setup.
 
 If the operator also uses Codex, see `plugins/codex_filesystem_session_source_plugin/knowledge_base/hydration_guidance.md` for the equivalent source rows. The shared setup is `ledger_allowed_roots`, not a session-ledger service binding.
 

@@ -272,7 +272,7 @@ def fixture_vault(expected_key: str, retrieved: list[str]) -> VaultServiceInterf
         def status(self, *, call_context: CallContext | None = None) -> ActionResult:
             _unexpected_vault()
 
-        def unlock(self, passphrase: str, *, call_context: CallContext | None = None) -> ActionResult:
+        def unlock(self, *, call_context: CallContext | None = None) -> ActionResult:
             _unexpected_vault()
 
         def lock(self, *, call_context: CallContext | None = None) -> ActionResult:
@@ -352,7 +352,7 @@ def ledger_fixture(key: str, schema: str = PG_SCHEMA) -> Generator[LedgerFixture
         state = StateService(_FixturePluginManager(plugin), app_home=str(app_home), state_plugin_name=plugin.name)
         schemas = SchemaManager(state, plugin)
         schemas.initialize_schemas([get_session_ledger_schema()])
-        state.set_schema_manager(schemas)
+        state.fields.set_schema_manager(schemas)
         _restore_identity(previous)
         yield LedgerFixture(state, plugin, app_home, keys, expected)
     finally:

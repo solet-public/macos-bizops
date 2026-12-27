@@ -21,7 +21,7 @@ from macos_self_deployment_plugin.release_manager import VENV_BIN_DIRNAME, VENV_
 from macos_self_deployment_plugin.router_client import RouterClient, RouterClientError
 from macos_self_deployment_plugin.schema_snapshot_producer import SchemaSnapshotFn, build_schema_snapshot_fn
 from macos_self_deployment_plugin.swap_executor import build_failed_result
-from macos_self_deployment_plugin.swap_orchestrator_types import PreflightFailureFn, PreflightProbeFn, ReleaseManagerProtocol, SchemaPreflightFn, _SwapPlan
+from macos_self_deployment_plugin.swap_orchestrator_types import PreflightFailureFn, PreflightProbeFn, ReleaseManagerProtocol, SchemaPreflightFn, ServingSnapshotFn, _SwapPlan
 
 PRE_BUILD_PROBE_RELEASE_ID: Final[str] = "pre-build-source-tree"
 
@@ -238,9 +238,10 @@ def _resolve_current_snapshot(
     release_manager: ReleaseManagerProtocol,
     snapshot_fn: SchemaSnapshotFn,
 ) -> dict[str, object] | None:
-    """Resolve the OLD side of the §3 diff — read it, or DERIVE it (B1·1).
+    """Resolve the current release's snapshot — read it, or DERIVE it (B1·1).
 
-    The current release's persisted snapshot is the OLD side. When the current
+    The current release's persisted snapshot is the OLD side of the §3 diff
+    unless the serving process is asked (:func:`_compare_schemas`). When the current
     release predates the producer (its ``VERSION`` has none) but a current
     release EXISTS, DERIVE the snapshot by running the SAME collector
     (``snapshot_fn``) against ``current/code`` — so a pre-producer current (e.g.
@@ -280,6 +281,78 @@ def _resolve_current_snapshot(
             old_candidate.manifest_plugins,
         )
     return current_snapshot
+
+
+def _collect_serving_snapshot(
+    serving_snapshot_fn: ServingSnapshotFn | None,
+    release_manager: ReleaseManagerProtocol,
+) -> dict[str, object] | None:
+    """The running process's snapshot when the pointer names another release, else ``None``."""
+    if serving_snapshot_fn is None or not release_pointer_diverges(os.environ.get(ENV_SOLET_RELEASE_ID, ""), release_manager.current_release):
+        return None
+    try:
+        return serving_snapshot_fn()
+    except Exception as exc:  # noqa: BLE001 — any plugin's declaration may raise; it refuses, named
+        msg = f"the tables of the running process could not be collected: {type(exc).__name__}: {exc}"
+        raise ReleaseManagerError(msg) from exc
+
+
+def _describe_return_point(
+    candidate: CandidatePaths,
+    release_manager: ReleaseManagerProtocol,
+    schema_preflight: SchemaPreflightFn,
+    snapshot_fn: SchemaSnapshotFn,
+    logger: logging.Logger,
+) -> str:
+    """Tell what a return to the pointer's release would meet; it refuses nothing."""
+    pointer = release_manager.current_release
+    try:
+        verdict = schema_preflight(
+            candidate,
+            current_snapshot=_resolve_current_snapshot(release_manager, snapshot_fn),
+            current_release_exists=True,
+        )
+        met = verdict.summary()
+    except ReleaseManagerError as exc:
+        met = f"not known, its tables could not be read: {exc}"
+    note = f"The running process was the measure. After this deploy the previous pointer names {pointer}, which was not running; a return to it would meet: {met}"
+    logger.warning(note)
+    return note
+
+
+def _compare_schemas(
+    candidate: CandidatePaths,
+    release_manager: ReleaseManagerProtocol,
+    schema_preflight: SchemaPreflightFn,
+    snapshot_fn: SchemaSnapshotFn,
+    serving_snapshot_fn: ServingSnapshotFn | None,
+    logger: logging.Logger,
+) -> tuple[str, str]:
+    """§3 gate: ``(refusal message or "", note on the return point or "")``.
+
+    The old side is what really runs: the serving process's own tables when the
+    pointer names another release, otherwise the pointer's release. Raises
+    :class:`ReleaseManagerError` when that side cannot be resolved.
+    """
+    serving_snapshot = _collect_serving_snapshot(serving_snapshot_fn, release_manager)
+    current_snapshot = _resolve_current_snapshot(release_manager, snapshot_fn) if serving_snapshot is None else serving_snapshot
+    verdict = schema_preflight(
+        candidate,
+        current_snapshot=current_snapshot,
+        current_release_exists=release_manager.current_release is not None,
+    )
+    if verdict.is_additive:
+        if serving_snapshot is None:
+            return "", ""
+        return "", _describe_return_point(candidate, release_manager, schema_preflight, snapshot_fn, logger)
+    message = f"schema preflight refused deploy — durable rollback only protects code over an additive schema. {verdict.summary()}"
+    serving_release_id = os.environ.get(ENV_SOLET_RELEASE_ID, "")
+    if serving_snapshot is None:
+        divergence = describe_release_pointer_divergence(serving_release_id, release_manager.current_release)
+    else:
+        running = f"release {serving_release_id}" if serving_release_id else "started from the working folder"
+        divergence = f"The tables of the running process ({running}) were the measure; the current pointer names {release_manager.current_release}, another release."
+    return f"{message} {divergence}" if divergence else message, ""
 
 
 def _derive_next_color(
@@ -381,6 +454,8 @@ def prepare_swap(
     self_color: str,
     self_instance_id: str,
     reconciliation_provenance: dict[str, str] | None = None,
+    serving_snapshot_fn: ServingSnapshotFn | None = None,
+    allow_dirty: bool = False,
 ) -> _SwapPlan | RestartResult:
     """Pre-spawn phase: confirm self active + materialize + preflight candidate.
 
@@ -438,12 +513,14 @@ def prepare_swap(
         app_home=app_home,
         source_root=resolve_project_root(app_home),
     )
+    dirty_kwargs: dict[str, Any] = {"allow_dirty": True} if allow_dirty else {}
     try:
         candidate = release_manager.build_candidate(
             manifest_etag=expected_etag,
             manifest_plugins=_capture_manifest_plugins(app_home),
             schema_snapshot_fn=snapshot_fn,
             **_provenance_kwargs(reconciliation_provenance),
+            **dirty_kwargs,
         )
     except ReleaseManagerError as exc:
         return failure(
@@ -469,7 +546,7 @@ def prepare_swap(
     # unchanged/additive schema. A non-additive diff is refused HERE, before
     # any spawn. The rejected candidate dir is left for the NEXT build's GC.
     try:
-        current_snapshot = _resolve_current_snapshot(release_manager, snapshot_fn)
+        refusal, return_point_note = _compare_schemas(candidate, release_manager, schema_preflight, snapshot_fn, serving_snapshot_fn, logger)
     except ReleaseManagerError as exc:
         return failure(
             reason=reason,
@@ -477,20 +554,11 @@ def prepare_swap(
             message=f"schema preflight could not resolve the current snapshot: {exc}",
             reason_code=RestartReasonCode.SCHEMA_PREFLIGHT_REFUSED,
         )
-    verdict = schema_preflight(
-        candidate,
-        current_snapshot=current_snapshot,
-        current_release_exists=release_manager.current_release is not None,
-    )
-    if not verdict.is_additive:
-        message = f"schema preflight refused deploy — durable rollback only protects code over an additive schema. {verdict.summary()}"
-        divergence = describe_release_pointer_divergence(os.environ.get(ENV_SOLET_RELEASE_ID, ""), release_manager.current_release)
-        if divergence:
-            message = f"{message} {divergence}"
+    if refusal:
         return failure(
             reason=reason,
             expected_etag=expected_etag,
-            message=message,
+            message=refusal,
             reason_code=RestartReasonCode.SCHEMA_PREFLIGHT_REFUSED,
         )
     # GTE-06 L2 fresh-source probe — the LAST pre-spawn gate (design
@@ -515,4 +583,5 @@ def prepare_swap(
         next_color=next_color,
         candidate=candidate,
         probe_evidence=probe_outcome.payload,
+        return_point_note=return_point_note,
     )

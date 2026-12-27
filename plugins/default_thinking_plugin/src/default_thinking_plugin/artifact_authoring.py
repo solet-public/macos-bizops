@@ -25,7 +25,6 @@ from .artifact_id_derivation import (
     derive_brief_id,
 )
 from .artifact_registry import (
-    AuthoredArtifactConfig,
     get_authored_config,
 )
 from .constants import ErrorCode
@@ -159,10 +158,7 @@ class ArtifactAuthoringService:
 
         brief_id = _load_focused_brief_id(self._focus_manager)
         if not brief_id:
-            raise ArtifactIdDerivationError(
-                "create_work_manifest: no focused Complete Brief Form — "
-                "brief authoring must complete before manifest creation"
-            )
+            raise ArtifactIdDerivationError("create_work_manifest: no focused Complete Brief Form — brief authoring must complete before manifest creation")
         manifest_id = f"wmf-{brief_id.removeprefix('brf-')}"
 
         existing_result = self._state_store.read_state(
@@ -178,9 +174,7 @@ class ArtifactAuthoringService:
             kb_path = existing_records[0].get("knowledge_base_path", f"manifests/{manifest_id}.md")
             existing_content = self._knowledge_writer.read(kb_path)
             if existing_content:
-                self._logger.info(
-                    "Work Manifest %s already exists — returning existing artifact", manifest_id
-                )
+                self._logger.info("Work Manifest %s already exists — returning existing artifact", manifest_id)
                 self._focus_manager.upsert(
                     existing_content,
                     doc_tag=f"work_manifest:{manifest_id}",
@@ -280,7 +274,8 @@ class ArtifactAuthoringService:
 
         config = get_authored_config(artifact_type)
         artifact_id, parent_id = self.derive_authored_ids(
-            artifact_type, content,
+            artifact_type,
+            content,
         )
 
         content = normalize_authored_markdown(content)
@@ -334,10 +329,14 @@ class ArtifactAuthoringService:
         _require_non_empty(manifest_id, "manifest_id")
         _require_non_empty(movement_type, "movement_type")
         _require_authored_content(
-            "create_movement_design", packet_content, param="packet_content",
+            "create_movement_design",
+            packet_content,
+            param="packet_content",
         )
         _require_authored_content(
-            "create_movement_design", ledger_content, param="ledger_content",
+            "create_movement_design",
+            ledger_content,
+            param="ledger_content",
         )
 
         packet_result = self._author_movement_design_packet(
@@ -376,38 +375,6 @@ class ArtifactAuthoringService:
         _require_non_empty(manifest_id, "manifest_id")
         _require_authored_content("create_authored_artifact[pipeline_spec]", content)
         return content
-
-    def patch_authored_artifact(
-        self,
-        artifact_type: str,
-        artifact_id: str,
-        content: str,
-    ) -> dict[str, Any]:
-        """Revise an existing authored artifact document."""
-        _require_non_empty(artifact_type, "artifact_type")
-        _require_non_empty(artifact_id, "artifact_id")
-        _require_non_empty(content, "content")
-
-        config = get_authored_config(artifact_type)
-        if config.db_table not in _SKIP_SECTION_VALIDATION_TABLES:
-            validate_section_sizes(content, artifact_id)
-
-        kb_path = self._resolve_existing_kb_path(config, artifact_id)
-
-        self._knowledge_writer.write(kb_path, content)
-        self._focus_manager.upsert(
-            content,
-            doc_tag=f"{config.focus_label}:{artifact_id}",
-            label=config.focus_label,
-        )
-
-        self._logger.info(
-            "Authored artifact [%s] %s updated at %s",
-            artifact_type,
-            artifact_id,
-            kb_path,
-        )
-        return {"artifact_id": artifact_id, "status": "updated"}
 
     # ── Storage helpers ──────────────────────────────────────────────
 
@@ -484,26 +451,10 @@ class ArtifactAuthoringService:
             return derive_brief_id(content), ""
         brief_id = _load_focused_brief_id(self._focus_manager)
         if not brief_id:
-            raise ArtifactIdDerivationError(
-                f"create_authored_artifact[{artifact_type}]: no focused "
-                "Complete Brief Form — cannot derive run identifiers"
-            )
+            raise ArtifactIdDerivationError(f"create_authored_artifact[{artifact_type}]: no focused Complete Brief Form — cannot derive run identifiers")
         manifest_id = f"wmf-{brief_id.removeprefix('brf-')}"
         artifact_id = derive_authored_artifact_id(manifest_id, artifact_type)
         return artifact_id, manifest_id
-
-    def _resolve_existing_kb_path(
-        self,
-        config: AuthoredArtifactConfig,
-        artifact_id: str,
-    ) -> str:
-        """Look up the existing knowledge base path or derive one."""
-        return _resolve_kb_path(
-            config,
-            artifact_id,
-            self._state_store,
-            self._namespace,
-        )
 
     # ── Movement design sub-steps ────────────────────────────────────
 
@@ -584,6 +535,7 @@ class ArtifactAuthoringService:
 
 # ── Context loading helpers (extracted from class for size budget) ────
 
+
 def _load_focused_brief_id(focus_manager: FocusManager) -> str:
     """Return the focused Complete Brief's id from its focus tag.
 
@@ -608,24 +560,6 @@ def _load_focused_brief_id(focus_manager: FocusManager) -> str:
                 return tag.split(":", 1)[1]
     return ""
 
-def _resolve_kb_path(
-    config: AuthoredArtifactConfig,
-    artifact_id: str,
-    ss: StateStore,
-    namespace: str,
-) -> str:
-    """Look up existing KB path for an artifact, or derive one."""
-    result = ss.read_state(
-        namespace=namespace,
-        query={"table": config.db_table, "filters": {"id": artifact_id, "is_deleted": 0}},
-    )
-    records = result.get("data", {}).get("records", [])
-    if records:
-        path = str(records[0].get("knowledge_base_path", ""))
-        if path:
-            return path
-    return config.kb_path_template.format(artifact_id=artifact_id)
-
 
 def _require_non_empty(value: str, name: str) -> None:
     """Raise FrameworkError if value is empty or falsy."""
@@ -645,11 +579,7 @@ def _require_authored_content(
     """Fail loud when a converted verb is invoked without authored content."""
     if not content or not content.strip():
         raise FrameworkError(
-            message=(
-                f"{verb} requires authored-by-value `{param}` — the qwen "
-                "thinking-model authoring path was retired (DEP-01); a "
-                "frontier agent must author the artifact and pass it by value."
-            ),
+            message=(f"{verb} requires authored-by-value `{param}` — the qwen thinking-model authoring path was retired (DEP-01); a frontier agent must author the artifact and pass it by value."),
             error_code=ErrorCode.AUTHORED_CONTENT_REQUIRED,
         )
 

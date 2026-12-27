@@ -81,6 +81,7 @@ def _fixture_state() -> StateManagementInterface:
                 label=label,
                 asker=asker,
                 kind=kind,
+                agent_runtime="claude_code",
             ),
         )
         transition_lifecycle_state(

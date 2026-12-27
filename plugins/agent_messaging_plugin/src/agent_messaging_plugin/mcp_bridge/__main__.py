@@ -35,18 +35,17 @@ from mcp.server.stdio import stdio_server
 from mcp.types import TextContent, Tool
 
 from ..bridge_diagnostics import BridgeDiagnostics, ClientReason
-from ..channel_support import bridge_wake_capable
+from ..bridge_failures import log_mcp_failure, mcp_failure_scope
+from ..client_runtimes import client_runtime
 from ..env_contract import (
     AGENT_IDENTITY_ENV,
     AGENT_INSTANCE_ID_ENV,
     AGENT_ROLE_ENV,
-    AGENT_SESSION_ID_ENV,
     AGENT_SESSION_LABEL_ENV,
     enforce_no_legacy_agent_env,
-    resolve_session_identity,
 )
-from ..platform_surface import log_mcp_failure, mcp_failure_scope
-from .forwarder import CLIENT_IO, Forwarder
+from .bridge_transport import CLIENT_IO
+from .forwarder import Forwarder
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -56,33 +55,9 @@ logger = logging.getLogger(__name__)
 SERVER_NAME: Final[str] = "solet"
 SERVER_VERSION: Final[str] = "1.0.0"
 BRIDGE_SERVICE_NAME: Final[str] = "bridge"
-DEFAULT_AGENT_ID: Final[str] = "claude_code"
 PORT_DISCOVERY_RETRY_S: Final[float] = 2.0
 
-# Discriminator for the Codex agent kind. A Codex session spawns the bridge as
-# its child, so CODEX_THREAD_ID is inherited.
-CODEX_AGENT_ID: Final[str] = "codex"
 AGENT_ROLE_AUTOBIND_ENV: Final[str] = "AGENT_ROLE_AUTOBIND"
-
-# Per-agent-kind ordered carriers for the stable logical-session key
-# (`agent_session_id`), highest precedence first. Resolution is keyed on the
-# bridge's agent_id so one agent kind can NEVER adopt another's session id:
-# `refresh_role_binding_cas` re-points roles filtered on `agent_session_id`
-# ALONE, so a bridge nested under a foreign-kind parent that inherited the
-# parent's carrier would re-point the WRONG session's roles (the hazard is
-# bidirectional). A Codex bridge prefers its own `CODEX_THREAD_ID` —
-# authoritative, definitionally this Codex conversation and never stale for a
-# Codex child — then an exported `AGENT_SESSION_ID`. EVERY OTHER kind
-# uses `AGENT_SESSION_ID` only and NEVER adopts `CODEX_THREAD_ID`.
-# Unknown agent_ids take the default (non-codex) chain. All-absent → ""
-# preserves the degraded, self-refresh-disabled binding.
-SESSION_ID_ENV_VARS_BY_AGENT: Final[dict[str, tuple[str, ...]]] = {
-    CODEX_AGENT_ID: (
-        "CODEX_THREAD_ID",
-        AGENT_SESSION_ID_ENV,
-    ),
-}
-DEFAULT_SESSION_ID_ENV_VARS: Final[tuple[str, ...]] = (AGENT_SESSION_ID_ENV,)
 
 SERVER_INSTRUCTIONS: Final[str] = "\n".join(
     [
@@ -536,8 +511,8 @@ def _resolve_agent_session_id(agent_id: str) -> str:
     """Resolve the stable logical-session key from this bridge's per-agent-kind
     carrier chain.
 
-    Keyed on `agent_id` (`SESSION_ID_ENV_VARS_BY_AGENT`, else
-    `DEFAULT_SESSION_ID_ENV_VARS`) so cross-agent id adoption cannot happen:
+    The chain is the runtime's own client declaration, keyed on `agent_id`, so
+    cross-agent id adoption cannot happen:
     `refresh_role_binding_cas` re-points roles filtered on `agent_session_id`
     ALONE, so a bridge that adopted a foreign kind's inherited/leaked session id
     would re-point the WRONG session's roles. A Codex bridge prefers its own
@@ -549,7 +524,7 @@ def _resolve_agent_session_id(agent_id: str) -> str:
     into `Forwarder` and thus every register POST, so any accepted carrier
     enables reconnect self-refresh.
     """
-    carriers = SESSION_ID_ENV_VARS_BY_AGENT.get(agent_id, DEFAULT_SESSION_ID_ENV_VARS)
+    carriers = client_runtime(agent_id).session_id_env_vars
     for env_var in carriers:
         value = os.environ.get(env_var, "")
         if value:
@@ -626,14 +601,14 @@ def _resolve_bridge_identity(agent_id: str, solet_name: str) -> BridgeIdentity:
     # read, instead of a throwaway id per bridge start. None whenever a launcher
     # identity is exported, so launcher spawns take exactly the lines below.
     file_identity = (
-        resolve_session_identity(
+        resolver(
             os.environ,
             runtime_dir=get_runtime_dir(solet_name),
             solet_name=solet_name,
             created_by="mcp_bridge",
             warn=_log,
         )
-        if agent_id == DEFAULT_AGENT_ID
+        if (resolver := client_runtime(agent_id).env_less_identity) is not None
         else None
     )
     agent_instance_id = os.environ.get(AGENT_INSTANCE_ID_ENV) or (file_identity.agent_instance_id if file_identity else _generate_agent_instance_id())
@@ -704,29 +679,29 @@ def _json_dumps(payload: Any) -> str:
 
 
 async def _tool_current_identity(fw: Forwarder, _a: dict[str, Any]) -> dict[str, Any]:
-    return await fw.current_identity()
+    return await fw.calls.current_identity()
 
 
 async def _tool_download(fw: Forwarder, a: dict[str, Any]) -> dict[str, Any]:
-    return await fw.download(
+    return await fw.calls.download(
         blob_id=str(a["blob_id"]),
         output_path=str(a["output_path"]),
     )
 
 
 async def _tool_process_search(fw: Forwarder, a: dict[str, Any]) -> dict[str, Any]:
-    return await fw.process_search(
+    return await fw.calls.process_search(
         query=str(a["query"]),
         max_results=int(a.get("max_results", 10)),
     )
 
 
 async def _tool_process_schema(fw: Forwarder, a: dict[str, Any]) -> dict[str, Any]:
-    return await fw.process_schema(process_key=str(a["process_key"]))
+    return await fw.calls.process_schema(process_key=str(a["process_key"]))
 
 
 async def _tool_process_call(fw: Forwarder, a: dict[str, Any]) -> dict[str, Any]:
-    return await fw.process_call(
+    return await fw.calls.process_call(
         process_key=str(a["process_key"]),
         arguments=dict(a.get("arguments") or {}),
         reason=a.get("reason"),
@@ -734,22 +709,22 @@ async def _tool_process_call(fw: Forwarder, a: dict[str, Any]) -> dict[str, Any]
 
 
 async def _tool_process_result(fw: Forwarder, a: dict[str, Any]) -> dict[str, Any]:
-    return await fw.process_result(action_id=str(a["action_id"]))
+    return await fw.calls.process_result(action_id=str(a["action_id"]))
 
 
 async def _tool_peer_register(fw: Forwarder, a: dict[str, Any]) -> dict[str, Any]:
-    return await fw.peer_register(
+    return await fw.calls.peer_register(
         agent_id=str(a["agent_id"]),
         session_label=a.get("session_label"),
     )
 
 
 async def _tool_peer_list(fw: Forwarder, _a: dict[str, Any]) -> dict[str, Any]:
-    return await fw.peer_list()
+    return await fw.calls.peer_list()
 
 
 async def _tool_peer_send(fw: Forwarder, a: dict[str, Any]) -> dict[str, Any]:
-    return await fw.peer_send(
+    return await fw.calls.peer_send(
         peer_id=str(a["peer_id"]),
         content=list(a.get("content") or []),
         peer_agent_instance_id=a.get("peer_agent_instance_id"),
@@ -761,7 +736,7 @@ async def _tool_peer_send_by_name(
     fw: Forwarder,
     a: dict[str, Any],
 ) -> dict[str, Any]:
-    return await fw.peer_send_by_name(
+    return await fw.calls.peer_send_by_name(
         name=str(a["name"]),
         content=str(a["content"]),
     )
@@ -771,7 +746,7 @@ async def _tool_peer_inbox(fw: Forwarder, a: dict[str, Any]) -> dict[str, Any]:
     # A4 (2026-08-04): include_important retired from the tool schema -- the
     # catch-up view is the only meaningful one now that delivery is
     # unconditional. Always True; never read from the caller.
-    return await fw.peer_inbox(
+    return await fw.calls.peer_inbox(
         after=a.get("after"),
         since=a.get("since"),
         since_cursor=a.get("since_cursor"),
@@ -804,7 +779,7 @@ async def _dispatch_tool(
     name: str,
     args: dict[str, Any],
 ) -> dict[str, Any]:
-    """Route an MCP tool call to the matching Forwarder method."""
+    """Route an MCP tool call to the matching BridgeCalls method."""
     with mcp_failure_scope("stdio"):
         try:
             handler = _TOOL_DISPATCH.get(name)
@@ -832,7 +807,10 @@ async def _run() -> None:
     if not solet_name:
         msg = "SOLET_NAME env var is required to discover the bridge port"
         raise RuntimeError(msg)
-    agent_id = os.environ.get(AGENT_IDENTITY_ENV) or DEFAULT_AGENT_ID
+    agent_id = os.environ.get(AGENT_IDENTITY_ENV, "").strip()
+    if not agent_id:
+        msg = f"agent_identity_missing: {AGENT_IDENTITY_ENV} env var is required to register this bridge's peer kind (runtime); every shipped bridge config sets it, and a missing one is never read as Claude"
+        raise RuntimeError(msg)
     identity = _resolve_bridge_identity(agent_id, solet_name)
     agent_instance_id = identity.agent_instance_id
     agent_session_id = identity.agent_session_id
@@ -846,14 +824,9 @@ async def _run() -> None:
         f"starting MCP bridge: agent_id={agent_id} agent_instance_id={agent_instance_id} parent_pid={parent_pid}",
     )
 
-    # INF-01 §D.9: a coding-agent session serves the sys:autonomic lane
-    # (vertex forwards + completion requests) only if its bridge surfaces
-    # non-native event types into the host conversation. That holds for
-    # Claude Code (claude-channel notifications render in-session); the
-    # patched Codex CLI consumes ONLY notifications/homunculus/peer_message
-    # (forwarder._notification_method_for), so a codex holder would be
-    # deaf — organism turns would park until the serve-timeout sweep.
-    provides_inference = agent_id == DEFAULT_AGENT_ID
+    # Bound-flow delivery needs a runtime that surfaces vertex events in-session.
+    declared = client_runtime(agent_id)
+    provides_inference = declared.provides_inference
     # wake_capable is declared from this bridge's own environment, never probed
     # from another process: false for Codex (no native wake path once the
     # patched build retires; a Codex delivery still reaches the recipient
@@ -862,7 +835,7 @@ async def _run() -> None:
     # events, so the pane notice is that session's only wake). The delivery
     # drive reads it to decide whether a delivery-waiting pane notice is typed.
     # See models.py's BridgeBinding.wake_capable for the full rationale.
-    wake_capable = bridge_wake_capable(is_claude_code=agent_id == DEFAULT_AGENT_ID, env=os.environ)
+    wake_capable = declared.wake_capable(os.environ)
     forwarder = Forwarder(
         base_url=base_url,
         solet_name=solet_name,

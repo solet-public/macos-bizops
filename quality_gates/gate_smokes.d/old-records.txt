@@ -1,0 +1,2 @@
+# Finished records older than 30 days are deleted once a week; on the private PostgreSQL, skipped without it.
+plugins/platform_health_plugin/tests/old_records_smoke.py

@@ -7,7 +7,6 @@ from .base_interfaces import (
     ISessionManager,
     ISystemPlatformManager,
 )
-from .bootstrappable_service_interface import BootstrappableServiceInterface
 
 __all__ = [
     "ISessionManager",
@@ -17,5 +16,4 @@ __all__ = [
     "IPluginLifecycleManager",
     "ISystemPlatformManager",
     "IRuntimePlatformManager",
-    "BootstrappableServiceInterface",
 ]

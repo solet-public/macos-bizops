@@ -43,6 +43,7 @@ from agent_messaging_plugin.schema import (  # noqa: E402
 )
 from agent_messaging_plugin.schema import TABLE_MANAGED_SESSION as SESSIONS  # noqa: E402
 from agent_messaging_plugin.schema import TABLE_MODEL_CAPABILITY_CELL as CELLS  # noqa: E402
+from agent_messaging_plugin.session_hosts import AgentRuntimeMissingError  # noqa: E402
 from agent_messaging_plugin.session_lifecycle_store import read_managed_session, set_host_ref  # noqa: E402
 from agent_messaging_plugin.session_origin_backfill import backfill_session_origins  # noqa: E402
 
@@ -149,11 +150,14 @@ class SessionLimitsSmoke(unittest.TestCase):
     def test_c2_a_limit_of_zero_for_everything_refuses_every_candidate_with_no_rows(self) -> None:
         state = fixture()
         limit_id = put(state, {}, 0, "start nothing new", second=1)
-        for who in (candidate("codex"), candidate("claude_code", "claude-sonnet-5-5", "xhigh"), candidate(None, "claude-sonnet-5-5", "xhigh")):
+        for who in (candidate("codex"), candidate("claude_code", "claude-sonnet-5-5", "xhigh")):
             answer = room(state, who)
             self.assertFalse(answer.room)
             self.assertEqual(refused_by(answer), [limit_id])
             self.assertEqual((answer.refusals[0].count, answer.refusals[0].in_use), (0, ()))
+        # A candidate that states no runtime is refused by name, never read as Claude (chg_cc341da9).
+        with self.assertRaisesRegex(AgentRuntimeMissingError, "^agent_runtime_missing"):
+            room(state, candidate(None, "claude-sonnet-5-5", "xhigh"))
         self.assertEqual(state.rows(NS, SESSIONS), [])
 
     def test_c3_a_lapsed_limit_does_not_apply_and_reads_as_lapsed(self) -> None:
@@ -183,11 +187,17 @@ class SessionLimitsSmoke(unittest.TestCase):
         state = fixture()
         seed_legacy(typed(state), with_default=True)
         self.assertEqual(backfill_session_origins(typed(state))["updated"], 5)
+        put(state, {}, 2, "two spawned sessions", second=1)
+        # A counted row with no runtime is refused by name, never counted as Claude (chg_cc341da9).
+        with self.assertRaisesRegex(AgentRuntimeMissingError, "^agent_runtime_missing: session 'old-"):
+            room(state, candidate())
+        # The shipped column default wrote claude_code on every legacy row; the live store holds no row without a runtime.
+        for row in state.rows(NS, SESSIONS):
+            row["agent_runtime"] = "claude_code"
         rows = {row["agent_instance_id"]: row for row in state.rows(NS, SESSIONS)}
         for identity, origin in (("old-spawn", "spawned"), ("old-registration", "registered"), ("old-canary", "synthetic")):
             row = rows[identity]
             self.assertEqual((row["session_origin"], row["host"], row["workspace"], row["spawned_by_instance_id"]), (origin, "tmux", "", ""))
-        put(state, {}, 2, "two spawned sessions", second=1)
         answer = room(state, candidate())
         self.assertFalse(answer.room)
         self.assertEqual((answer.refusals[0].count, answer.refusals[0].in_use), (2, ("old-generic-spawn", "old-spawn")))
@@ -203,9 +213,11 @@ class SessionLimitsSmoke(unittest.TestCase):
         refusal = room(state, candidate("codex")).refusals[0]
         self.assertEqual((refusal.count, refusal.in_use), (5, ("agi-0", "agi-1", "agi-2", "agi-3", "agi-4")))
 
-    def test_c7_provider_model_family_and_the_default_runtime_are_selectors(self) -> None:
+    def test_c7_provider_and_model_family_are_selectors_and_a_missing_runtime_is_refused(self) -> None:
         providers = {("claude_code", "claude-sonnet-5-5", "xhigh"): "anthropic"}
-        self.assertEqual(limits.selector_view({"agent_runtime": None, "model": "claude-sonnet-5-5", "effort": "xhigh"}, providers), {"runtime": "claude_code", "model": "claude-sonnet-5-5", "effort": "xhigh", "provider": "anthropic"})
+        self.assertEqual(limits.selector_view({"agent_runtime": "claude_code", "model": "claude-sonnet-5-5", "effort": "xhigh"}, providers), {"runtime": "claude_code", "model": "claude-sonnet-5-5", "effort": "xhigh", "provider": "anthropic"})
+        with self.assertRaisesRegex(AgentRuntimeMissingError, "^agent_runtime_missing: session 'agi-none'"):
+            limits.selector_view({"agent_instance_id": "agi-none", "agent_runtime": None, "model": "claude-sonnet-5-5", "effort": "xhigh"}, providers)
         self.assertEqual(limits.selector_view({"agent_runtime": "codex", "model": "gpt-6-sol", "effort": ""}, providers), {"runtime": "codex", "model": "gpt-6-sol"})
         by_provider = fixture()
         add_cell(by_provider, "codex", "gpt-6-sol", "medium", "openai")
@@ -220,11 +232,16 @@ class SessionLimitsSmoke(unittest.TestCase):
         put(by_family, {"model_family_prefix": "gpt-6"}, 1, "one gpt-6", second=1)
         self.assertEqual(room(by_family, candidate("codex", "gpt-6-sol")).refusals[0].in_use, ("agi-sol",))
         self.assertTrue(room(by_family, candidate("codex", "gpt-5.6-luna")).room)
-        by_default = fixture()
-        add_session(by_default, "agi-default", runtime=None, model="claude-sonnet-5-5", effort="xhigh")
-        put(by_default, {"runtime": "claude_code"}, 1, "one claude_code", second=1)
-        for runtime in ("claude_code", None):
-            self.assertEqual(room(by_default, candidate(runtime, "claude-sonnet-5-5", "xhigh")).refusals[0].in_use, ("agi-default",))
+        # A counted row with no runtime is refused by name, never counted as Claude (chg_cc341da9).
+        unstated = fixture()
+        add_session(unstated, "agi-unstated", runtime=None, model="claude-sonnet-5-5", effort="xhigh")
+        put(unstated, {"runtime": "claude_code"}, 1, "one claude_code", second=1)
+        with self.assertRaisesRegex(AgentRuntimeMissingError, "^agent_runtime_missing: session 'agi-unstated'"):
+            room(unstated, candidate("claude_code", "claude-sonnet-5-5", "xhigh"))
+        stated = fixture()
+        add_session(stated, "agi-claude", runtime="claude_code", model="claude-sonnet-5-5", effort="xhigh")
+        put(stated, {"runtime": "claude_code"}, 1, "one claude_code", second=1)
+        self.assertEqual(room(stated, candidate("claude_code", "claude-sonnet-5-5", "xhigh")).refusals[0].in_use, ("agi-claude",))
 
     def test_c8_set_correct_and_retire_keep_every_revision(self) -> None:
         state = fixture()
@@ -447,7 +464,7 @@ def _failed_job(fx: _Fixture, job_id: str, code: str) -> dict[str, Any]:
 
 def _assert_timeout_refusal(data: dict[str, Any], limit: str, instance: str, timeout: TimeoutExpired) -> None:
     assert (data["limit"], data["count"], data["in_use"], data["words"]) == (limit, 1, [instance], _LIMIT_WORDS), data
-    assert data.get("advisories") == [_unverified(instance, f"TimeoutExpired: {timeout}")], data
+    assert data.get("advisories") == [_unverified(instance, f"TimeoutExpired after {timeout.timeout}s")], data
 
 
 if __name__ == "__main__":

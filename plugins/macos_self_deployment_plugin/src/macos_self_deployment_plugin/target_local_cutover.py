@@ -28,7 +28,7 @@ from macos_self_deployment_plugin.constants import (
     ROUTER_SOCKET_SUFFIX,
 )
 from macos_self_deployment_plugin.cutover_journal_binding import ReceiptJournalStore
-from macos_self_deployment_plugin.plugin import (
+from macos_self_deployment_plugin.cutover_preflight import (
     classify_cutover_schema_preflight,
     run_cutover_preflight_probe,
 )

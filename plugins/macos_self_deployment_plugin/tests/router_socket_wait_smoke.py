@@ -199,9 +199,7 @@ def main() -> int:
         results.append(("appears_mid_poll", _case_appears_mid_poll(tmp)))
         results.append(("absent_raises", _case_absent_raises(tmp)))
         results.append(("stale_file_raises", _case_stale_file_raises(tmp)))
-        results.append(
-            ("unlinked_socket_diagnosis", _case_unlinked_socket_diagnosis(tmp))
-        )
+        results.append(("unlinked_socket_diagnosis", _case_unlinked_socket_diagnosis(tmp)))
 
     print("\nsummary")
     passed = sum(1 for _, ok in results if ok)

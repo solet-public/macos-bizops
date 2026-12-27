@@ -20,6 +20,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 sys.path.insert(0, str(REPO_ROOT / "plugins" / "agent_messaging_plugin" / "src"))
 
+from agent_messaging_plugin.bridge_failures import BridgeError  # noqa: E402
 from agent_messaging_plugin.mcp_bridge.__main__ import _dispatch_tool  # noqa: E402
 from agent_messaging_plugin.mcp_streamable.dispatch import (  # noqa: E402
     DispatchContext,
@@ -28,13 +29,10 @@ from agent_messaging_plugin.mcp_streamable.dispatch import (  # noqa: E402
 from agent_messaging_plugin.mcp_streamable.router import (  # noqa: E402
     _dispatch_and_build_response,
 )
-from agent_messaging_plugin.platform_surface import (  # noqa: E402
-    BridgeError,
-    PlatformSurface,
-)
+from agent_messaging_plugin.platform_surface import PlatformSurface  # noqa: E402
 from agent_messaging_plugin.process_exposure import ProcessExportPolicy  # noqa: E402
 
-KEY = "plugin::agent_messaging_plugin::record_fleet_liveness_run"
+KEY = "plugin::agent_messaging_plugin::fleet_status"
 SECRET = "SENSITIVE-token-cookie-reason-payload"
 BRIDGE = "agc-0123456789ab"
 
@@ -82,6 +80,7 @@ class Surface(PlatformSurface):
             discovery_service=self.discovery,
             export_policy=ProcessExportPolicy(allow_patterns=("plugin::*",)),
         )
+        self.submission.submit_process_call = self._submit_process_call
 
     def _submit_process_call(self, **kwargs: Any) -> dict[str, Any]:
         del kwargs
@@ -98,6 +97,7 @@ class Forwarder:
 
     def __init__(self, surface: Surface) -> None:
         self.surface = surface
+        self.calls = self
 
     async def process_schema(self, *, process_key: str) -> dict[str, Any]:
         return self.surface.process_schema(process_key, bridge_id=self.bridge_id)

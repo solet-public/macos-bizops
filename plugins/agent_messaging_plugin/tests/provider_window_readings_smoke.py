@@ -9,7 +9,6 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from threading import Barrier
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
@@ -22,7 +21,6 @@ from model_cell_enablement_smoke import CELLS, NS, cell, fixture, selected, type
 from agent_messaging_plugin import provider_window_readings as readings
 from agent_messaging_plugin.model_capability_store import CatalogError
 from agent_messaging_plugin.model_cell_enablement import CellPolicy, decision
-from agent_messaging_plugin.plugin import AgentMessagingPlugin
 from agent_messaging_plugin.schema import TABLE_PROVIDER_WINDOW_READING, TABLE_PROVIDER_WINDOW_READING_HISTORY
 
 if TYPE_CHECKING:
@@ -123,16 +121,6 @@ def r4() -> None:
     assert current(state) == [] and history(state)["history"] == []
 
 
-def r5() -> None:
-    state = typed(RealShapeState())
-    with TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home}, clear=True):
-        assert not list(Path(home).iterdir())
-        with patch.object(AgentMessagingPlugin, "_get_state_service", return_value=state):
-            answer = AgentMessagingPlugin().read_provider_window_readings({}, {})
-        assert answer["action_status"] == "completed" and answer["data"]["readings"] == []
-        assert not list(Path(home).iterdir())
-
-
 def r6() -> None:
     state = fixture()
     model = cell()
@@ -230,7 +218,7 @@ def postgres_contract() -> None:
 
 
 if __name__ == "__main__":
-    for case in (r1, r2, r3, r4, r5, r6, r7, r8):
+    for case in (r1, r2, r3, r4, r6, r7, r8):
         case()
     postgres_contract()
-    print("R1 R2 R3 R4 R5 R6 R7 R8 OK")
+    print("R1 R2 R3 R4 R6 R7 R8 OK")

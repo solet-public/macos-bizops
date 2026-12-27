@@ -36,7 +36,7 @@ sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 sys.path.insert(0, str(REPO_ROOT / "plugins" / "agent_messaging_plugin" / "src"))
 
 from agent_messaging_plugin import delivery_notice as notice_module  # noqa: E402
-from agent_messaging_plugin import tmux_adapter as tmux_module  # noqa: E402
+from agent_messaging_plugin import tmux_driver_channel as channel_module  # noqa: E402
 from agent_messaging_plugin.delivery_notice import NOTICE_PREFIX, NOTICE_SUFFIX, delivery_notice  # noqa: E402
 from agent_messaging_plugin.session_hosts import DriverChannelSendError  # noqa: E402
 
@@ -107,7 +107,7 @@ class _Clock:
 
 
 def _channel(runner: _Runner, **kwargs: Any) -> Any:
-    return tmux_module._BoundarySendKeysDriverChannel(  # noqa: SLF001
+    return channel_module._BoundarySendKeysDriverChannel(  # noqa: SLF001
         tmux_bin="tmux",
         session="s1",
         run_fn=runner,

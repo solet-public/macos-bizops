@@ -1,0 +1,4 @@
+# What a session start stores, answers or logs for a fault names the fault's class and a
+# number it carries, never its text: no process output, argv, environment value, path or
+# turn. Records-only (fake hosts and processes, no real tmux). Offline.
+plugins/agent_messaging_plugin/tests/start_path_fault_text_smoke.py

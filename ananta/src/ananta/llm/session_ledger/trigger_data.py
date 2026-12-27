@@ -30,7 +30,7 @@ def build_process_call_trigger_data(
     """Return the canonical trigger_data dict for an authenticated process_call.
 
     The shape is the platform-side contract that
-    ``action_processor._inject_session_context`` reads to lift
+    ``ActionCallContext.inject_session_context`` reads to lift
     ``authenticated_principal`` onto the service-handler ``state`` dict.
     Callers MUST construct this from a verified bridge claim, never from
     caller-supplied parameters.

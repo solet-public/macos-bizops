@@ -14,6 +14,7 @@ from importlib.resources import files
 from typing import Any
 
 from ananta.core.actions.action_metadata import ParameterMetadata, ParameterType
+from ananta.file_locations.downloads import DOWNLOAD_PARAMETERS
 
 # Build 3 products, then the build 4 editor APIs (Docs v1, Sheets v4, Slides v1).
 WORKSPACE_PRODUCTS: tuple[str, ...] = ("drive", "people", "tasks", "docs", "sheets", "slides")
@@ -65,4 +66,6 @@ def process_parameters(verb: str) -> dict[str, ParameterMetadata]:
     if method.get("supportsMediaUpload"):
         result["blob_key"] = ParameterMetadata(type=ParameterType.STRING, required=False, description="Blob containing file content; optional for metadata-only create/update. Use blob storage to ingest local files first.")
         result["mime_type"] = ParameterMetadata(type=ParameterType.STRING, required=False, description="Upload MIME type; defaults to the stored blob MIME type.")
+    if method.get("supportsMediaDownload"):
+        result.update(DOWNLOAD_PARAMETERS)
     return result

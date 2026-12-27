@@ -1,0 +1,18 @@
+{
+  "process_key": "plugin::jira_plugin::user_search",
+  "display_name": "Jira: User Search",
+  "description": "Find the account id of a person by name or email. Holds one operation, findUsers, of the vendor group User search. Find the account id of a person whose name or email you know. findUsers takes query; maxResults and startAt are numbers (a string such as \"50\" is refused). It returns active users only and reaches no further than the thousandth. The answer is a bare list, so next_query is empty even when there are more people: ask again with a higher startAt and the same maxResults until a page comes back empty. An empty first list may also mean that the account lacks the permission \"Browse users and groups\": Jira answers so and gives no error. An OAuth binding needs the scope read:jira-user. Use a found id as \"assignee\": {\"id\": \"<accountId>\"} in fields of createIssue or editIssue of the issues verb. Returns job_id/status queued; completion includes site, HTTP status and native response. Examples (arguments of this verb; add site for a site other than the default): Example: {\"operation\": \"findUsers\", \"query\": {\"query\": \"Alex Example\", \"startAt\": 0, \"maxResults\": 50}}",
+  "embedding_description": "Look up the Atlassian account id of a Jira person by display name or email address, so that an issue can be assigned to them or they can be named in a field. Searches active users on the selected site and returns their accountId and display name, with startAt and maxResults for more matches.",
+  "result_processor_customizations": {
+    "action_label": "Jira user_search queued",
+    "result_type": "jira_user_search_result",
+    "result_description": "Queued job_id/status and site; completion includes site, operation, status, response and next_query.",
+    "presentation_guidance": "Queued does not prove the vendor applied a write. Report vendor results and errors."
+  },
+  "error_processor_customizations": {
+    "action_context": "Jira user_search operation",
+    "error_interpretation": "jira.invalid_params for invalid vendor shapes; auth_failed/permission_denied/not_found/conflict/rate_limited for vendor status; unknown_site for missing binding.",
+    "recovery_guidance": "Verify site and vendor permissions, correct fields and honor Retry-After. Do not retry mutations without checking their result.",
+    "retryable": false
+  }
+}

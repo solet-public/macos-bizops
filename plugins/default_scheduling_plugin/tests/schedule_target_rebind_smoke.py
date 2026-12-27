@@ -91,6 +91,7 @@ class FakeState:
         self.pages = 0
         self.bump_epoch = False
         self.namespaces: list[str] = []
+        self.fields = self
 
     def rows(self, namespace: str, query: dict[str, Any]) -> list[dict[str, Any]]:
         self.namespaces.append(namespace)
@@ -453,7 +454,7 @@ def check_shapes() -> None:
     assert legacy_after is not None
     check(not legacy_after.actions and action_definitions(legacy_after)[0]["arguments"]["content"] == TEXT, "legacy_semantics_preserved")
     assert state is not None
-    preexisting = state.prepare_record(NAMESPACE, "schedules", schedule("preexisting").model_dump())
+    preexisting = state.fields.prepare_record(NAMESPACE, "schedules", schedule("preexisting").model_dump())
     state.tables["schedules"]["preexisting"] = preexisting
     rebind(plugin, "preexisting", 0)
     check([event["operation"] for event in repo.history("preexisting")["events"]] == ["observed_baseline", "rebind"], "observed_baseline_not_invented_creator")

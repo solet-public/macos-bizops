@@ -97,7 +97,7 @@ class Fixture:
                     installed = owner.install_plugin_schema(definition.namespace, to_json(definition))
                     check(installed["status"] in ("installed", "installed_and_adopted", "adopted"), "declared_schema_installed")
             state = StateService(plugin_manager=SimpleNamespace(get_plugin=lambda _name, current=owner: current), state_plugin_name="postgres_state_management_plugin")  # pyright: ignore[reportArgumentType]
-            state.set_schema_manager(SimpleNamespace(get_schema=lambda namespace: schemas[namespace]))  # pyright: ignore[reportArgumentType]
+            state.fields.set_schema_manager(SimpleNamespace(get_schema=lambda namespace: schemas[namespace]))  # pyright: ignore[reportArgumentType]
             self.states.append(state)
             plugin = SchedulingPlugin()
             plugin.logger.disabled = True
@@ -298,7 +298,7 @@ def check_restore_and_pages(fixture: Fixture) -> None:
 
 def _check_pg_pages(fixture: Fixture) -> None:
     plugin, repo = fixture.plugins[0], fixture.repos[0]
-    prepare = fixture.states[0].prepare_record
+    prepare = fixture.states[0].fields.prepare_record
 
     def same_timestamp(namespace: str, table_name: str, record: dict[str, Any]) -> dict[str, Any]:
         prepared = prepare(namespace, table_name, record)
@@ -307,7 +307,7 @@ def _check_pg_pages(fixture: Fixture) -> None:
         return prepared
 
     ids: list[str] = []
-    with patch.object(fixture.states[0], "prepare_record", same_timestamp):
+    with patch.object(fixture.states[0].fields, "prepare_record", same_timestamp):
         for count in (99, 100, 101):
             while len(ids) < count:
                 ids.append(repo.save_schedule(schedule(f"pg-page-{len(ids):04d}")))
@@ -402,7 +402,7 @@ def _check_registry_job(harness: RegistryHarness, ids: list[str], verb: str, par
     with patch.object(plugin, "_load_schedules", parked):
         try:
             action = harness.action("plugin", verb, parameters)
-            receipt, _ = harness.dispatch(action)
+            receipt = harness.dispatch(action)
             job_id = harness.owned_job(action, receipt)
             assert entered.wait(2), "private_registry_admission"
             readback = cast(dict[str, Any], manager.get_job(job_id))["data"]["job"]
@@ -411,7 +411,7 @@ def _check_registry_job(harness: RegistryHarness, ids: list[str], verb: str, par
             current = plugin._store_for(ids[0]).load_schedule(ids[0])
             assert current is not None
             rebind_action = harness.action("plugin", "rebind_scheduled_action", {"schedule_id": ids[0], "action_index": 0, "target_kind": "role", "target_value": "ordinary-fixture", "expected_revision": current.revision, "reason": "ordinary dispatch during registry walk"})
-            rebind_result, _ = harness.dispatch(rebind_action)
+            rebind_result = harness.dispatch(rebind_action)
             assert rebind_result["action_status"] == "completed", "private_ordinary_dispatch_during_walk"
         finally:
             release.set()
@@ -434,13 +434,13 @@ def check_registry_jobs(fixture: Fixture, ids: list[str]) -> None:
         _check_registry_job(harness, ids, verb, parameters)
     check(cast(dict[str, Any], service.list_schedules())["data"]["count"] == len(ids), "private_service_dependency_stays_synchronous")
     invalid = harness.action("plugin", "get_schedules_by_tag", {"tag": ""})
-    failed, _ = harness.dispatch(invalid)
+    failed = harness.dispatch(invalid)
     result = _job_outcome(manager, harness.owned_job(invalid, failed))
     assert result["action_status"] == "error" and result["error"]["type"] == "scheduling_error", "private_terminal_error_envelope"
     guard_jobs: list[str] = []
     for _ in range(2):
         guard = harness.guard_action()
-        receipt, _ = harness.dispatch(guard)
+        receipt = harness.dispatch(guard)
         guard_jobs.append(harness.owned_job(guard, receipt))
     outcomes = [_job_outcome(manager, job_id)["data"]["status"] for job_id in guard_jobs]
     assert outcomes == ["created", "already_present"], "private_guard_serial_no_recursive_job"
@@ -465,7 +465,7 @@ def check_bounded_census(fixture: Fixture) -> None:
                 sid = repo.save_schedule(schedule("bounded-census"))
                 repo.update_schedule_status(sid, "error", "fixture failure")
                 state = fixture.states[0]
-                event = state.prepare_record("core", "action_events", {"core__sessions_id": "fixture-session", "core__flows_id": "fixture-flow", "sequence": 1, "process_key": "plugin::agent_messaging_plugin::report_alive", "notes": "owned orphan fixture", "status": "processing"})
+                event = state.fields.prepare_record("core", "action_events", {"core__sessions_id": "fixture-session", "core__flows_id": "fixture-flow", "sequence": 1, "process_key": "plugin::agent_messaging_plugin::report_alive", "notes": "owned orphan fixture", "status": "processing"})
                 with state.transactional() as transaction:
                     action_id = transaction.write_state("core", {"table": "action_events", "record": event})
                 rows = [
@@ -477,7 +477,9 @@ def check_bounded_census(fixture: Fixture) -> None:
                 ]
                 for name, parameters in rows:
                     action = harness.action("plugin", name, parameters)
-                    result, elapsed = harness.dispatch(action)
+                    started = time.perf_counter()
+                    result = harness.dispatch(action)
+                    elapsed = (time.perf_counter() - started) * 1000
                     assert result["action_status"] == "completed", (name, result)
                     if name in {"execute_in_seconds", "get_schedule_binding_history", "recover_scheduled_action"}:
                         outcome = _job_outcome(harness.manager, result["data"]["job_id"])

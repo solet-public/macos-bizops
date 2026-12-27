@@ -17,8 +17,9 @@ Env wins: when any launcher identity name is present nothing is read or
 overlaid, so a launcher-started session behaves exactly as before. The overlay
 also needs the solet's coordination receipt at the clone convention
 ``<root>/profile/data/coordination-hooks/claude/installation.v1.json`` (root:
-``CLAUDE_PROJECT_DIR``, else the checkout holding ``.claude/hooks/``); without
-it the hook stays inert, as before.
+the clone of a receipt named by ``AGENT_COORDINATION_RECEIPT_PATH``, which is
+how a VS Code session in any folder names its solet; else ``CLAUDE_PROJECT_DIR``,
+else the checkout holding ``.claude/hooks/``); without it the hook stays inert.
 
 ``agent_messaging_plugin.env_contract`` is the venv-side twin that writes the
 record; ``desktop_session_identity_smoke.py`` pins the two to the same values.
@@ -40,7 +41,7 @@ SCHEMA = "solet_claude_session_identity_v1"
 DIRNAME = "claude-session-identity"
 AGENT_ID = "claude_code"
 RECEIPT_RELATIVE = Path("profile/data/coordination-hooks/claude/installation.v1.json")
-CLAIM_PATH = "solet-bridge watch --role <Name> (run it in the background; the CLI alone claims the role)"
+CLAIM_PATH = "solet-bridge watch --role <Name> --agent-id claude_code (run it in the background; the CLI alone claims the role)"
 _LAUNCHER_NAMES = ("AGENT_INSTANCE_ID", "AGENT_SESSION_ID", "AGENT_SESSION_LABEL")
 _SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 _FIELDS = ("agent_instance_id", "agent_session_id", "session_label")
@@ -85,15 +86,23 @@ def _read(path: Path, claude_session_id: str) -> dict[str, str] | None:
     return {name: str(item) for name, item in fields.items()}
 
 
-def _receipt(environ: MutableMapping[str, str], hook_file: str) -> tuple[Path, Path, str] | None:
-    """``(receipt, root, solet_name)`` from the first clone carrying a receipt."""
+def _roots(environ: MutableMapping[str, str], hook_file: str) -> list[Path]:
+    """The clones to look in: the named receipt's, the project, the checkout."""
     roots: list[Path] = []
+    named = Path(environ.get("AGENT_COORDINATION_RECEIPT_PATH", ""))
+    if named.is_absolute() and named.parts[-len(RECEIPT_RELATIVE.parts) :] == RECEIPT_RELATIVE.parts:
+        roots.append(named.parents[len(RECEIPT_RELATIVE.parts) - 1])
     if environ.get("CLAUDE_PROJECT_DIR"):
         roots.append(Path(environ["CLAUDE_PROJECT_DIR"]))
     here = Path(hook_file).resolve().parent
     if here.name == "hooks" and here.parent.name == ".claude":
         roots.append(here.parent.parent)
-    for root in roots:
+    return roots
+
+
+def _receipt(environ: MutableMapping[str, str], hook_file: str) -> tuple[Path, Path, str] | None:
+    """``(receipt, root, solet_name)`` from the first clone carrying a receipt."""
+    for root in _roots(environ, hook_file):
         receipt = root / RECEIPT_RELATIVE
         try:
             value = json.loads(receipt.read_text(encoding="utf-8"))

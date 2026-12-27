@@ -93,9 +93,9 @@ def _at(year: int, month: int, day: int, hour: int = 10) -> datetime:
 
 
 def _serialize_for_json(value: Any) -> Any:
-    """The postgres provider's own row serialization (postgres_backend/provider.py ``_serialize_for_json``), copied.
+    """The postgres provider's own row serialization (postgres_backend/statement_values.py ``serialize_for_json``), copied.
 
-    ``select_ordered`` returns ``[_serialize_for_json(row) for row in results]``, so on the live path
+    ``select_ordered`` returns ``[serialize_for_json(row) for row in results]``, so on the live path
     every datetime column, ``flows.completed_at`` included, reaches the writer as ISO-8601 text.
     """
     if isinstance(value, datetime | date):

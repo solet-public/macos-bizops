@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from quality_gates import run_smokes, smoke_identity
 from quality_gates.smoke_identity import FrozenTree, closure, dependency_graph, digest, safe_path, validate_request, verify_worktree
 from quality_gates.smoke_pass_store import SmokePassStore
-from quality_gates.smoke_proof import finish_full_proofs, prepare_full_proofs, run_selected_smokes, select_smokes
+from quality_gates.smoke_proof import run_selected_smokes, select_smokes
 from quality_gates.tests._focused_smoke_selector_fixture import FrozenProofFixture
 
 
@@ -404,17 +404,6 @@ class KeyScopeTests(unittest.TestCase):
             self.assertEqual((proofs[self._LISTED]["proof"], proofs[self._LISTED]["reused"], proofs[_FIRST]["reused"]), (None, False, True))
             self.assertEqual({path.name for path in store.root.iterdir() if len(path.name) == 64}, {rows[_FIRST]["key"]})
             self.assertEqual(second["counts"]["clean_reusable"], 1)
-
-    def test_a_full_campaign_publishes_nothing_for_a_never_reused_smoke(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            fixture = self._never_fixture(Path(directory))
-            store = SmokePassStore(fixture.root / "proofs")
-            green = {"smoke_results": [{"smoke": smoke, "verdict": "passed", "attempts": [{"output": "3 passed", "verdict": "passed"}]} for smoke in (_FIRST, self._LISTED)]}
-            with fixture.patches(), patch("quality_gates.smoke_identity.delta_entries", return_value=[]), patch("quality_gates.smoke_proof.SmokePassStore", return_value=store):
-                context = prepare_full_proofs(fixture.root, fixture.candidate.commit, principal="campaign", attribution={})
-                proofs = finish_full_proofs(fixture.root, context, green, {"state": "verified"}, principal="campaign")
-            self.assertEqual({row["smoke"]: row["proof"] is None for row in proofs}, {_FIRST: False, self._LISTED: True})
-            self.assertEqual(len([path for path in store.root.iterdir() if len(path.name) == 64]), 1)
 
     def test_a_failed_and_a_skipped_smoke_run_again(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

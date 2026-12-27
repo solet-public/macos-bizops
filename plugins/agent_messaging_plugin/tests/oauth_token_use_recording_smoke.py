@@ -92,7 +92,9 @@ class _FakeClientStore:
         return {k: v for k, v in rec.items() if k != "secret"}
 
     def verify_oauth_client_credentials(
-        self, client_id: str, client_secret: str,
+        self,
+        client_id: str,
+        client_secret: str,
     ) -> dict[str, Any] | None:
         rec = self.records.get(client_id)
         if rec is None or rec.get("secret") != client_secret:
@@ -126,19 +128,26 @@ class _FakeRefreshStore:
         self._n = 0
 
     def issue_oauth_refresh_token(
-        self, *, client_id: str, scopes: list[str], audience: str,
+        self,
+        *,
+        client_id: str,
+        scopes: list[str],
+        audience: str,
         ttl_seconds: int,
     ) -> str:
         self._n += 1
         token = f"refresh-{client_id}-{self._n}"
         self.tokens[token] = {
-            "client_id": client_id, "scopes": scopes, "audience": audience,
+            "client_id": client_id,
+            "scopes": scopes,
+            "audience": audience,
             "ttl_seconds": ttl_seconds,
         }
         return token
 
     def consume_oauth_refresh_token(
-        self, cleartext: str,
+        self,
+        cleartext: str,
     ) -> dict[str, Any] | None:
         return self.tokens.pop(cleartext, None)
 
@@ -162,7 +171,9 @@ class _FakeStorage:
         return list(self.rows.values())
 
     def update_client_redirect_uris(
-        self, client_id: str, redirect_uris: list[str],
+        self,
+        client_id: str,
+        redirect_uris: list[str],
     ) -> bool:
         row = self.rows.get(client_id)
         if row is None:
@@ -171,7 +182,9 @@ class _FakeStorage:
         return True
 
     def record_client_token_use(
-        self, client_id: str, fields: Any,
+        self,
+        client_id: str,
+        fields: Any,
     ) -> bool:
         row = self.rows.get(client_id)
         if row is None:
@@ -214,20 +227,28 @@ class _ContextRecordingVault:
     """
 
     def __init__(
-        self, store: _FakeClientStore, refresh_store: _FakeRefreshStore,
+        self,
+        store: _FakeClientStore,
+        refresh_store: _FakeRefreshStore,
     ) -> None:
         self.store = store
         self.refresh_store = refresh_store
         self.contexts: dict[str, CallContext | None] = {}
 
     def lookup_oauth_client(
-        self, client_id: str, *, call_context: CallContext | None = None,
+        self,
+        client_id: str,
+        *,
+        call_context: CallContext | None = None,
     ) -> dict[str, Any] | None:
         self.contexts["lookup_oauth_client"] = call_context
         return self.store.lookup_oauth_client(client_id)
 
     def verify_oauth_client_credentials(
-        self, client_id: str, client_secret: str, *,
+        self,
+        client_id: str,
+        client_secret: str,
+        *,
         call_context: CallContext | None = None,
     ) -> dict[str, Any] | None:
         self.contexts["verify_oauth_client_credentials"] = call_context
@@ -251,17 +272,27 @@ class _ContextRecordingVault:
         )
 
     def issue_oauth_refresh_token(
-        self, *, client_id: str, scopes: list[str], audience: str,
-        ttl_seconds: int, call_context: CallContext | None = None,
+        self,
+        *,
+        client_id: str,
+        scopes: list[str],
+        audience: str,
+        ttl_seconds: int,
+        call_context: CallContext | None = None,
     ) -> str:
         self.contexts["issue_oauth_refresh_token"] = call_context
         return self.refresh_store.issue_oauth_refresh_token(
-            client_id=client_id, scopes=scopes, audience=audience,
+            client_id=client_id,
+            scopes=scopes,
+            audience=audience,
             ttl_seconds=ttl_seconds,
         )
 
     def consume_oauth_refresh_token(
-        self, cleartext: str, *, call_context: CallContext | None = None,
+        self,
+        cleartext: str,
+        *,
+        call_context: CallContext | None = None,
     ) -> dict[str, Any] | None:
         self.contexts["consume_oauth_refresh_token"] = call_context
         return self.refresh_store.consume_oauth_refresh_token(cleartext)
@@ -326,9 +357,7 @@ def case_1_client_credentials_records_all_fields() -> None:
         headers={"User-Agent": _UA},
     )
     assert r.status_code == 200, f"{r.status_code}: {r.text}"
-    assert len(store.use_calls) == 1, (
-        f"expected exactly one token-use record, got {store.use_calls}"
-    )
+    assert len(store.use_calls) == 1, f"expected exactly one token-use record, got {store.use_calls}"
     call = store.use_calls[0]
     assert call["client_id"] == rec["client_id"], call
     assert call["transport"] == "client_credentials", call
@@ -357,9 +386,7 @@ def case_2_authorization_code_records_transport() -> None:
     )
     assert r.status_code == 200, f"{r.status_code}: {r.text}"
     assert len(store.use_calls) == 1, store.use_calls
-    assert store.use_calls[0]["transport"] == "authorization_code", (
-        store.use_calls
-    )
+    assert store.use_calls[0]["transport"] == "authorization_code", store.use_calls
 
 
 def case_3_refresh_records_transport() -> None:
@@ -413,9 +440,7 @@ def case_4_failed_request_records_nothing() -> None:
         headers={"User-Agent": _UA},
     )
     assert r.status_code == 401, f"{r.status_code}: {r.text}"
-    assert store.use_calls == [], (
-        f"a REJECTED token request recorded a use: {store.use_calls}"
-    )
+    assert store.use_calls == [], f"a REJECTED token request recorded a use: {store.use_calls}"
 
 
 def case_5_recording_failure_does_not_break_issuance() -> None:
@@ -432,10 +457,7 @@ def case_5_recording_failure_does_not_break_issuance() -> None:
             "client_secret": "shh",
         },
     )
-    assert r.status_code == 200, (
-        f"a raising bookkeeping write broke a valid issuance: "
-        f"{r.status_code}: {r.text}"
-    )
+    assert r.status_code == 200, f"a raising bookkeeping write broke a valid issuance: {r.status_code}: {r.text}"
     assert r.json().get("access_token"), r.json()
 
 
@@ -457,17 +479,20 @@ def case_6_registry_writes_fields_and_truncates_user_agent() -> None:
     storage.rows["c1"] = {"client_id": "c1", "client_name": "n"}
     reg = _registry(storage)
     long_ua = "U" * (MAX_LAST_USE_USER_AGENT_LEN + 500)
-    assert reg.record_token_use(
-        "c1", client_ip="10.0.0.9", user_agent=long_ua,
-        transport="client_credentials",
-    ) is True
+    assert (
+        reg.record_token_use(
+            "c1",
+            client_ip="10.0.0.9",
+            user_agent=long_ua,
+            transport="client_credentials",
+        )
+        is True
+    )
     row = storage.rows["c1"]
     assert row["last_used_at"], f"last_used_at not written: {row}"
     assert row["last_use_ip"] == "10.0.0.9", row
     assert row["last_use_transport"] == "client_credentials", row
-    assert len(row["last_use_user_agent"]) == MAX_LAST_USE_USER_AGENT_LEN, (
-        f"User-Agent not truncated: {len(row['last_use_user_agent'])}"
-    )
+    assert len(row["last_use_user_agent"]) == MAX_LAST_USE_USER_AGENT_LEN, f"User-Agent not truncated: {len(row['last_use_user_agent'])}"
 
 
 def case_7_registry_unknown_client_returns_false_without_raising() -> None:
@@ -483,11 +508,12 @@ def case_8_list_clients_projects_evidence_fields() -> None:
         "created_at": "2026-07-04T17:02:59",
     }
     reg = _registry(storage)
-    reg.record_token_use("c1", client_ip="127.0.0.1", user_agent="UA",
-                         transport="authorization_code")
+    reg.record_token_use("c1", client_ip="127.0.0.1", user_agent="UA", transport="authorization_code")
     projected = reg.list_clients()[0]
     for field in (
-        "last_used_at", "last_use_ip", "last_use_user_agent",
+        "last_used_at",
+        "last_use_ip",
+        "last_use_user_agent",
         "last_use_transport",
     ):
         assert field in projected, f"{field} missing from projection"
@@ -514,10 +540,7 @@ def case_9_programming_error_is_not_swallowed() -> None:
             "client_secret": "shh",
         },
     )
-    assert r.status_code == 500, (
-        "a TypeError in bookkeeping was swallowed instead of surfacing; "
-        f"got {r.status_code}"
-    )
+    assert r.status_code == 500, f"a TypeError in bookkeeping was swallowed instead of surfacing; got {r.status_code}"
 
 
 def case_10_authorization_code_through_real_vault_proxy() -> None:
@@ -557,33 +580,18 @@ def case_10_authorization_code_through_real_vault_proxy() -> None:
     assert len(store.use_calls) == 1, store.use_calls
     assert store.use_calls[0]["transport"] == "authorization_code", store.use_calls
     bound = vault.contexts.get("record_oauth_client_token_use")
-    assert bound is proxy.call_context, (
-        "token-use record did not carry the proxy's bound call_context: "
-        f"{bound!r}"
-    )
+    assert bound is proxy.call_context, f"token-use record did not carry the proxy's bound call_context: {bound!r}"
 
 
 def case_11_vault_proxy_satisfies_oauth_store_protocols() -> None:
     """Every OAuth store protocol method has an enumerated proxy forwarder."""
     for protocol in (OAuthClientStore, RefreshTokenStore):
-        names = {
-            name for name, value in vars(protocol).items()
-            if callable(value) and not name.startswith("_")
-        }
+        names = {name for name, value in vars(protocol).items() if callable(value) and not name.startswith("_")}
         assert names, f"{protocol.__name__} declares no methods"
-        missing_on_proxy = sorted(
-            name for name in names
-            if not callable(vars(VaultServiceProxy).get(name))
-        )
-        assert not missing_on_proxy, (
-            f"VaultServiceProxy lacks {protocol.__name__} methods "
-            f"{missing_on_proxy}"
-        )
+        missing_on_proxy = sorted(name for name in names if not callable(getattr(VaultServiceProxy, name, None)))
+        assert not missing_on_proxy, f"VaultServiceProxy lacks {protocol.__name__} methods {missing_on_proxy}"
         missing_in_layer_3 = sorted(names - _LAYER_3_HELPERS)
-        assert not missing_in_layer_3, (
-            f"{protocol.__name__} methods absent from _LAYER_3_HELPERS: "
-            f"{missing_in_layer_3}"
-        )
+        assert not missing_in_layer_3, f"{protocol.__name__} methods absent from _LAYER_3_HELPERS: {missing_in_layer_3}"
 
 
 CASES = [
@@ -592,16 +600,12 @@ CASES = [
     ("refresh_token records transport", case_3_refresh_records_transport),
     ("failed request records nothing", case_4_failed_request_records_nothing),
     ("recording failure does not break issuance", case_5_recording_failure_does_not_break_issuance),
-    ("registry writes fields + truncates UA",
-     case_6_registry_writes_fields_and_truncates_user_agent),
-    ("registry unknown client returns False",
-     case_7_registry_unknown_client_returns_false_without_raising),
+    ("registry writes fields + truncates UA", case_6_registry_writes_fields_and_truncates_user_agent),
+    ("registry unknown client returns False", case_7_registry_unknown_client_returns_false_without_raising),
     ("list_clients projects evidence fields", case_8_list_clients_projects_evidence_fields),
     ("programming error is NOT swallowed", case_9_programming_error_is_not_swallowed),
-    ("authorization_code through real VaultServiceProxy",
-     case_10_authorization_code_through_real_vault_proxy),
-    ("VaultServiceProxy satisfies OAuth store protocols",
-     case_11_vault_proxy_satisfies_oauth_store_protocols),
+    ("authorization_code through real VaultServiceProxy", case_10_authorization_code_through_real_vault_proxy),
+    ("VaultServiceProxy satisfies OAuth store protocols", case_11_vault_proxy_satisfies_oauth_store_protocols),
 ]
 
 

@@ -38,10 +38,11 @@ import json
 import re
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import ModuleType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     from github_midwife_plugin.feedback_draft import DraftInput
@@ -236,7 +237,7 @@ def _envelope_module(root: Path) -> ModuleType:
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
-    _check("callable imported from requested root", Path(module.__file__).resolve() == path.resolve())
+    _check("callable imported from requested root", Path(cast(str, module.__file__)).resolve() == path.resolve())
     return module
 
 
@@ -308,7 +309,7 @@ def _check_schema_parity(root: Path, module: ModuleType, facts: object) -> None:
     for index, envelope in enumerate(fixtures):
         # Fact binding is a separate contextual rule; these fixtures keep valid facts fixed.
         diagnostics = module.validate_envelope(envelope, facts)
-        _check(f"schema/callable parity fixture {index}", validator.is_valid(envelope) == (not diagnostics), str(diagnostics))
+        _check(f"schema/callable parity fixture {index}", validator.is_valid(cast(Any, envelope)) == (not diagnostics), str(diagnostics))
 
 
 def _check_invalid_drafts(module: ModuleType, facts: object, body: str, headings: list[str]) -> None:
@@ -440,7 +441,7 @@ def _draft_module(root: Path) -> ModuleType:
     import github_midwife_plugin.feedback_draft as module
 
     _check("real draft import origin", Path(module.__file__).resolve() == source / "github_midwife_plugin/feedback_draft.py")
-    _check("draft uses real validator origin", Path(sys.modules[module.validate_feedback.__module__].__file__).resolve() == source / "github_midwife_plugin/feedback_envelope.py")
+    _check("draft uses real validator origin", Path(cast(str, sys.modules[module.validate_feedback.__module__].__file__)).resolve() == source / "github_midwife_plugin/feedback_envelope.py")
     return module
 
 
@@ -526,6 +527,22 @@ def _draft_cli(root: Path, raw: str, exit_code: int) -> dict[str, Any]:
     return output
 
 
+def _check_skill_works_from_any_folder(root: Path) -> None:
+    """Every command block that needs the clone goes there first, and stops when the clone cannot be named."""
+    go = 'CLONE="$({{SOLET_NAME}} clone-root)" && cd "$CLONE" || exit 1\n'
+    blocks = re.findall(r"^```bash\n(.*?)^```", (root / _SKILL_RELPATH).read_text(encoding="utf-8"), re.MULTILINE | re.DOTALL)
+    needs_clone = [block for block in blocks if "git " in block or "workbench/" in block]
+    _check("the skill has command blocks that need the clone", len(needs_clone) >= 7, str(len(needs_clone)))
+    for block in needs_clone:
+        before, found, _rest = block.partition(go)
+        _check("a block goes to the solet's folder before it reads or writes there", bool(found) and "git " not in before and "workbench/" not in before, block)
+    with tempfile.TemporaryDirectory() as folder:
+        line = go.replace("{{SOLET_NAME}}", "named")
+        for stub, expected in (("echo /", (0, "/")), ("return 1", (1, ""))):
+            run = subprocess.run(["bash", "-c", f"named() {{ {stub}; }}\n{line}pwd"], cwd=folder, text=True, capture_output=True, check=False, timeout=10)
+            _check(f"the line with a launcher that does {stub!r}", (run.returncode, run.stdout.strip()) == expected, run.stdout + run.stderr)
+
+
 def _check_draft_examples(root: Path, module: ModuleType) -> dict[str, Any]:
     requests: list[dict[str, Any]] = []
     for relative in (_RUNBOOK_RELPATH, _SKILL_RELPATH):
@@ -573,7 +590,7 @@ def _check_draft_cli_negatives(root: Path, request: dict[str, Any]) -> None:
     _check("producer bounds bytes before JSON parse", limited["diagnostics"][0]["message"] == "request exceeds UTF-8 byte limit")
     # A parent is produced before its remote issue number exists. Only the
     # caller can select the next Part N and later bind that real issue number.
-    parent = {
+    parent: dict[str, Any] = {
         **request,
         "class": "feedback-round",
         "item": "Part 61",
@@ -583,7 +600,7 @@ def _check_draft_cli_negatives(root: Path, request: dict[str, Any]) -> None:
     }
     _draft_cli(root, json.dumps(parent), 0)
     _draft_cli(root, json.dumps({**parent, "round": 92}), 1)
-    child = {**request, "item": "§61.1", "title": "§61.1 — test", "round": 123, "sections": {**request["sections"], "Item number": "§61.1"}}
+    child: dict[str, Any] = {**request, "item": "§61.1", "title": "§61.1 — test", "round": 123, "sections": {**request["sections"], "Item number": "§61.1"}}
     output = _draft_cli(root, json.dumps(child), 0)
     _check("real parent association in generated child", "Round: #123" in output["body"])
     _draft_cli(root, json.dumps({**child, "sections": {**child["sections"], "Item number": "§60.1"}}), 1)
@@ -609,6 +626,7 @@ def main(argv: list[str]) -> int:
         _check_forms(root)
         _check_feedback_envelope(root)
         _check_feedback_draft(root)
+        _check_skill_works_from_any_folder(root)
     except SmokeFailureError as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
         print(f"  ({len(_CHECKS_RUN)} checks attempted before failure)", file=sys.stderr)

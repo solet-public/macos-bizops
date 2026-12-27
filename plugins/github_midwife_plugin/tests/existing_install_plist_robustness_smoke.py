@@ -33,7 +33,7 @@ sys.path[:0] = [str(Path(__file__).resolve().parent), str(_REPO / "solet_cli" / 
 import existing_install_operations_smoke as base  # noqa: E402
 from existing_install_operations_smoke import FakeRuntime, _apply, _probe, _request, _state, _target  # noqa: E402
 from existing_install_plist_adopt_smoke import _adopt_fixture, _dax_plist  # noqa: E402
-from github_midwife_plugin import existing_install_migrations, existing_install_operations, existing_install_plugin_transitions  # noqa: E402
+from github_midwife_plugin import existing_install_migrations, existing_install_operations, existing_install_plugin_transitions, plugin_transition_roster  # noqa: E402
 from github_midwife_plugin.existing_install_migrations import NotTextError, read_text  # noqa: E402
 from github_midwife_plugin.managed_render import sha256_bytes, sha256_text  # noqa: E402
 from github_midwife_plugin.setup_adapter import dispatch_request  # noqa: E402
@@ -174,7 +174,7 @@ def _check_non_utf8_shell_and_manifest(root: Path) -> None:
 def _check_read_text_is_typed(root: Path) -> None:
     path = root / "not-text.bin"
     path.write_bytes(b"bplist00\xff\xfe")
-    for label, call in (("read_text", lambda: read_text(path)), ("transitions._require_regular", lambda: existing_install_plugin_transitions._require_regular(path, "code"))):  # noqa: SLF001
+    for label, call in (("read_text", lambda: read_text(path)), ("plugin_transition_roster.require_regular", lambda: plugin_transition_roster.require_regular(path, "code"))):
         _check(_raises(call, NotTextError), f"{label}: bytes that are not UTF-8 raise the typed NotTextError, not UnicodeDecodeError")
     _check(read_text(root / "absent.txt") is None, "control: an absent file still reads as None")
     path.write_text("plain text\n")
@@ -244,8 +244,9 @@ _READ_SITES: frozenset[tuple[str, str]] = frozenset(
         ("existing_install_migrations.py", "_apply_claude_json"),
         ("existing_install_migrations.py", "_validate_connector_text"),
         ("existing_install_migrations.py", "_cache_root"),
+        ("existing_install_migrations.py", "_registry_entries"),
         ("existing_install_migrations.py", "read_json"),
-        ("existing_install_plugin_transitions.py", "_require_regular"),
+        ("plugin_transition_roster.py", "require_regular"),
         ("existing_install_plugin_transitions.py", "_plugin_config"),
     }
 )
@@ -265,7 +266,7 @@ def _check_read_site_census() -> None:
     """
     package = Path(existing_install_migrations.__file__).parent
     found: set[tuple[str, str]] = set()
-    for name in ("existing_install_migrations.py", "existing_install_plugin_transitions.py", "existing_install_operations.py"):
+    for name in ("existing_install_migrations.py", "existing_install_plugin_transitions.py", "existing_install_operations.py", "plugin_transition_roster.py"):
         found |= _read_site_callers(package / name)
     _check(frozenset(found) == _READ_SITES, f"the read_text/read_json callers are exactly the listed ones: new {sorted(found - _READ_SITES)}, gone {sorted(_READ_SITES - found)}")
     handlers = existing_install_operations.operation_handlers()

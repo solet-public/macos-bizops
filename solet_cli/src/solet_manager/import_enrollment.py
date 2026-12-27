@@ -15,8 +15,8 @@ from .create_origin_enrollment import (
     require_create_origin_target,
     require_update_eligible_create_origin,
 )
-from .enrolled_target import enrollment_summary, identity_mismatches, identity_repair
-from .errors import ImportNotAllowedError, ManagedIdentityDriftError, RegistryUniquenessError, StateError
+from .enrolled_target import advise_rebind, enrollment_summary, identity_mismatches, identity_repair, name_taken_repair
+from .errors import ImportNotAllowedError, ManagedIdentityDriftError, ManagerError, RegistryUniquenessError, StateError
 from .existing_install_inspection import (
     ChannelInspectionIdentity,
     ExistingInstallInspectionRequest,
@@ -114,6 +114,8 @@ class ImportPreview:
     superseded_operation_id: str | None = None
     #: Every earlier import operation of this instance in the supersede chain, oldest first.
     predecessor_operation_ids: tuple[str, ...] = ()
+    #: ``rebind``: the one inventory row this enrollment takes the place of.
+    replaces_instance_id: str | None = None
 
     def to_command_result(self) -> CommandResult:
         return CommandResult(
@@ -198,12 +200,13 @@ def _import_fingerprint(bundle_digest: str, instance_id: str, operation_id: str)
     return canonical_sha256([bundle_digest, instance_id, operation_id, list(_NON_TOUCH)])
 
 
-def _current_import_operation(paths: ManagerPaths, instance_id: str, import_key: str, bundle_digest: str) -> tuple[str, tuple[str, ...], str | None]:
+def _current_import_operation(paths: ManagerPaths, instance_id: str, import_key: str, bundle_digest: str, *, spent_verified: bool) -> tuple[str, tuple[str, ...], str | None]:
     """The operation this preview enrolls under, its predecessors, and the stale one it must abandon.
 
     An unfinished journal approved under different Manager-side facts is stale: the same instance proves
     again, but its channel, contract or inspection bundle changed (a Manager upgrade between an interrupted
-    enrollment and its retry).  Its successor is derived from it; an abandoned journal is simply passed.
+    enrollment and its retry).  Its successor is derived from it; an abandoned journal is simply passed, as
+    is one that has a successor.  ``spent_verified`` (a new rebind) passes a finished one too.
     """
     predecessors: list[str] = []
     operation_id = compute_operation_id(import_key)
@@ -215,10 +218,12 @@ def _current_import_operation(paths: ManagerPaths, instance_id: str, import_key:
         status = journal["status"]
         approval = cast(dict[str, JsonValue], journal["approval"])
         stale = status in _UNFINISHED_IMPORT_STATUSES and approval["fingerprint"] != _import_fingerprint(bundle_digest, instance_id, operation_id)
-        if status != "abandoned" and not stale:
+        successor = compute_operation_id(import_key, supersedes=operation_id)
+        spent = status == "abandoned" or (spent_verified and status == "verified") or paths.operation_path(instance_id, successor).exists()
+        if not spent and not stale:
             return operation_id, tuple(predecessors), None
         predecessors.append(operation_id)
-        operation_id = compute_operation_id(import_key, supersedes=operation_id)
+        operation_id = successor
         if stale:
             return operation_id, tuple(predecessors), predecessors[-1]
     raise ValueError("corrupt_state")
@@ -276,6 +281,15 @@ class ImportInspection:
 
 
 def preview_import(request: ImportRequest, *, installed_loader: InstalledInspectionMetadataLoader | None = None) -> ImportPreview:
+    try:
+        return _preview_import(request, installed_loader)
+    except ManagerError as exc:
+        records = read_maintenance_inventory_v2(request.manager_paths.maintenance_inventory_path)
+        advise_rebind(exc, next((item for item in records if item.name == request.name), None), request.target)
+        raise
+
+
+def _preview_import(request: ImportRequest, installed_loader: InstalledInspectionMetadataLoader | None) -> ImportPreview:
     inspected = inspect_for_import(request, installed_loader=installed_loader)
     repair = import_refusal_repair(inspected.result)
     if repair is not None:
@@ -312,7 +326,19 @@ def _inspect(request: ImportRequest, loader: InstalledInspectionMetadataLoader) 
     )
 
 
-def preview_from_inspection(request: ImportRequest, inspected: ImportInspection) -> ImportPreview:
+def inspect_plain_clone(request: ImportRequest) -> ImportInspection:
+    """Inspect against the installed channel alone, whatever created the folder (``rebind``)."""
+    return ImportInspection(_inspect(request, _paired_installed_metadata), ManagementOrigin.IMPORT, None)
+
+
+def preview_replacement(request: ImportRequest, inspected: ImportInspection, *, replaces: str, origin: ManagementOrigin, resume: bool) -> ImportPreview:
+    """The preview of an enrollment that takes the place of row ``replaces`` and keeps its origin."""
+    preview = preview_from_inspection(request, replace(inspected, management_origin=origin), replaces=replaces, spent_verified=not resume)
+    _require_unclaimed_import_identity(preview)
+    return preview
+
+
+def preview_from_inspection(request: ImportRequest, inspected: ImportInspection, *, replaces: str | None = None, spent_verified: bool = False) -> ImportPreview:
     """The deterministic preview of an import the inspection already allows."""
     inspection = inspected.result
     bundle = build_inspection_bundle(request, inspection)
@@ -331,7 +357,7 @@ def preview_from_inspection(request: ImportRequest, inspected: ImportInspection)
     )
     instance_id = "ins_" + key.removeprefix("sha256:")[:32]
     bundle_digest = canonical_sha256(bundle)
-    operation_id, predecessors, superseded = _current_import_operation(request.manager_paths, instance_id, key, bundle_digest)
+    operation_id, predecessors, superseded = _current_import_operation(request.manager_paths, instance_id, key, bundle_digest, spent_verified=spent_verified)
     fingerprint = _import_fingerprint(bundle_digest, instance_id, operation_id)
     return ImportPreview(
         request,
@@ -345,6 +371,7 @@ def preview_from_inspection(request: ImportRequest, inspected: ImportInspection)
         inspected.channel_release_commit,
         superseded,
         predecessors,
+        replaces,
     )
 
 
@@ -373,7 +400,7 @@ def enroll_import_holding_instance_lock(preview: ImportPreview) -> ImportEnrollm
     """Enroll a preview the caller computed while already holding the instance lock.
 
     ``update`` enrolls a create-origin instance inline under its own instance lock (iss_836499b3);
-    the lock is not re-entrant, so this takes only the registry lock.  The caller has already
+    so this function takes only the registry lock.  The caller has already
     proven the preview current by an approved fingerprint that binds it.
     """
     with instance_lock(preview.request.manager_paths.registry_lock_path, create=True):
@@ -382,13 +409,14 @@ def enroll_import_holding_instance_lock(preview: ImportPreview) -> ImportEnrollm
 
 def _enroll_import_locked(preview: ImportPreview) -> ImportEnrollmentResult:
     """Enroll only while both Manager registry identities are stable."""
-    v1_match = _matching_v1_managed_import(preview)
+    rebinding = preview.replaces_instance_id is not None
+    v1_match = None if rebinding else _matching_v1_managed_import(preview)
     if v1_match is not None:
         preview = replace(preview, management_origin=ManagementOrigin.CREATE)
     if preview.superseded_operation_id is not None:
         _abandon_superseded_import(preview, preview.superseded_operation_id)
     _require_unclaimed_import_identity(preview)
-    if _is_finalized_matching_import(preview):
+    if not rebinding and _is_finalized_matching_import(preview):
         return _enrollment_result(preview, "already_managed", v1_match)
     bundle_digest = canonical_sha256(preview.bundle)
     already_managed = _write_prepared_import_journal(preview, bundle_digest)
@@ -446,7 +474,7 @@ def _require_unclaimed_import_identity(preview: ImportPreview) -> None:
     paths = preview.request.manager_paths
     snapshot = build_combined_registry_snapshot(
         InstanceRegistry(paths.registry_path).list(),
-        MaintenanceInventoryRegistry(paths.maintenance_inventory_path).list(),
+        tuple(item for item in MaintenanceInventoryRegistry(paths.maintenance_inventory_path).list() if item.instance_id != preview.replaces_instance_id),
     )
     record = _inventory_record(preview, canonical_sha256(preview.bundle), utc_now())
     incumbent = next(
@@ -490,7 +518,10 @@ def _require_new_import_identity(snapshot: CombinedRegistrySnapshot, record: Ins
             )
             detail = f"target identity differs ({', '.join(reasons)})" if reasons else "target identity matches; this is already an enrolled instance"
             exc.args = (f"{exc}; {enrollment_summary(held)}; {detail}.",)
-            exc.repair = identity_repair(held) if reasons else f"Use `solet-manager update {held.name} --dry-run` for this enrolled instance."
+            if not reasons:
+                exc.repair = f"Use `solet-manager update {held.name} --dry-run` for this enrolled instance."
+            else:
+                exc.repair = name_taken_repair(held) if "enrolled_path" in reasons else identity_repair(held)
         raise
 
 
@@ -558,7 +589,8 @@ def _write_prepared_import_journal(preview: ImportPreview, bundle_digest: str) -
 
 def _publish_inventory(preview: ImportPreview, bundle_digest: str) -> None:
     record = _inventory_record(preview, bundle_digest, utc_now())
-    records = read_maintenance_inventory_v2(preview.request.manager_paths.maintenance_inventory_path)
+    stored = read_maintenance_inventory_v2(preview.request.manager_paths.maintenance_inventory_path)
+    records = tuple(item for item in stored if item.instance_id != preview.replaces_instance_id)
     incumbent = next((item for item in records if item.instance_id == preview.instance_id), None)
     if incumbent is not None:
         if _same_import_identity(incumbent, record):

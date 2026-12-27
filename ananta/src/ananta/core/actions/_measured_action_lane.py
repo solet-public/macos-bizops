@@ -21,7 +21,7 @@ import logging
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import Context, copy_context
 from dataclasses import dataclass, field
@@ -34,7 +34,9 @@ from ananta.core.domain.types import ActionResult
 from ananta.core.plugins.plugin_contracts import ActionStatus
 
 if TYPE_CHECKING:
-    from ananta.core.actions.action_queue_poller import ActionQueuePoller, QueuedAction
+    from ananta.core.actions.action_queue_types import QueuedAction
+    from ananta.core.actions.detached_deploys import DetachedDeploys
+    from ananta.interfaces.state_service_protocol import StateServiceProtocol
 
 logger = logging.getLogger(__name__)
 # Main ruling agm-_d8377b3ecffe41fbbb9fc17ca7f14036. Measured in the
@@ -216,7 +218,7 @@ class _State:
     cursor_lanes: frozenset[str] = frozenset()
 
 
-_states: WeakKeyDictionary[ActionQueuePoller, _State] = WeakKeyDictionary()
+_states: WeakKeyDictionary[DetachedDeploys, _State] = WeakKeyDictionary()
 
 
 def color_gated_off(getter: Callable[[], bool] | None) -> bool:
@@ -280,7 +282,8 @@ def _valid_cursor(state: _State, active: frozenset[str]) -> tuple[object, str] |
 
 
 async def query_ordered(
-    poller: ActionQueuePoller,
+    deploys: DetachedDeploys,
+    state_service: StateServiceProtocol,
     namespace: str,
     data: dict[str, object],
 ) -> ActionResult:
@@ -290,17 +293,17 @@ async def query_ordered(
     preserve failures/raises, and retain mixed-page boundaries across batch10.
     One page at the shipped poll interval supplies bounded forward progress.
     """
-    state = _states.get(poller)
+    state = _states.get(deploys)
     active = _active_lanes(state)
     if state is None or not active:
         if state is not None:
             state.cursor, state.cursor_lanes = None, frozenset()
-        return await run_blocking(poller.state_service.query_ordered, namespace, data)
+        return await run_blocking(state_service.query_ordered, namespace, data)
     request = dict(data)
     cursor = _valid_cursor(state, active)
     if cursor is not None:
         request["after"] = list(cursor)
-    result = await run_blocking(poller.state_service.query_ordered, namespace, request)
+    result = await run_blocking(state_service.query_ordered, namespace, request)
     rows = _page(result)
     if rows is None:
         logger.warning("MEASURED_SCAN: failed/malformed page; retaining %r", state.cursor)
@@ -314,10 +317,10 @@ async def query_ordered(
     return {**result, "data": {**cast("dict[str, object]", result.get("data")), "records": eligible}}
 
 
-def held(poller: ActionQueuePoller, key: str) -> bool:
+def held(deploys: DetachedDeploys, key: str) -> bool:
     """Hold a lane's successors before CAS, including earlier skips this cycle."""
     lane = _LANE_OF.get(key)
-    state = _states.get(poller)
+    state = _states.get(deploys)
     slot = None if lane is None or state is None else state.slots.get(lane)
     if slot is None:
         return False
@@ -325,15 +328,19 @@ def held(poller: ActionQueuePoller, key: str) -> bool:
     return slot.barrier
 
 
-def start(poller: ActionQueuePoller, action: QueuedAction) -> bool:
+def start(
+    deploys: DetachedDeploys,
+    action: QueuedAction,
+    dispatch: Callable[[QueuedAction], Awaitable[int]],
+) -> bool:
     """Start a selected row in its lane only after the existing queued-status CAS succeeded."""
     lane = _LANE_OF.get(action.process_key)
     if lane is None:
         return False
-    state = _states.setdefault(poller, _State())
+    state = _states.setdefault(deploys, _State())
     slot = state.slots.setdefault(lane, _Slot())
     slot.action, slot.started, slot.advised = action, time.monotonic(), 0.0
-    slot.task = asyncio.create_task(_run(poller, action, state, slot))
+    slot.task = asyncio.create_task(_run(dispatch, action, state, slot))
     return True
 
 
@@ -343,9 +350,14 @@ def _protect(state: _State, action: QueuedAction, reason: str, traceback: bool) 
         logger.error("MEASURED_UNCERTAIN: action %s (%s): %s; row remains protected, later selected rows may run", action.id, action.process_key, reason, exc_info=traceback)
 
 
-async def _run(poller: ActionQueuePoller, action: QueuedAction, state: _State, slot: _Slot) -> None:
+async def _run(
+    dispatch: Callable[[QueuedAction], Awaitable[int]],
+    action: QueuedAction,
+    state: _State,
+    slot: _Slot,
+) -> None:
     try:
-        await poller._dispatch_claimed(action)
+        await dispatch(action)
     except asyncio.CancelledError:
         _protect(state, action, "cancelled; executor threads may continue running", True)
         raise
@@ -357,9 +369,9 @@ async def _run(poller: ActionQueuePoller, action: QueuedAction, state: _State, s
         logger.info("MEASURED_ACTION: action %s (%s) ended after %.1fs off the serial loop", action.id, action.process_key, time.monotonic() - slot.started)
 
 
-def live_ids(poller: ActionQueuePoller) -> frozenset[str]:
+def live_ids(deploys: DetachedDeploys) -> frozenset[str]:
     """Active and uncertain ids are protected; only the task owns admission."""
-    state = _states.get(poller)
+    state = _states.get(deploys)
     if state is None:
         return frozenset()
     active = {slot.action.id for slot in state.slots.values() if _active(slot) and slot.action is not None}
@@ -377,9 +389,9 @@ def _report_active(slot: _Slot, now: float) -> None:
     logger.error("MEASURED_STALLED: action %s (%s) active %.1fs", action.id, action.process_key, age)
 
 
-def report(poller: ActionQueuePoller) -> None:
+def report(deploys: DetachedDeploys) -> None:
     """Begin a new cycle, clearing every lane's FIFO barrier even after uncertainty."""
-    state = _states.get(poller)
+    state = _states.get(deploys)
     if state is None:
         return
     now = time.monotonic()
@@ -393,12 +405,12 @@ def report(poller: ActionQueuePoller) -> None:
         state.protected_advised = now
         logger.error("MEASURED_PROTECTED: %d uncertain rows; sample=%s", len(state.protected), tuple(islice(state.protected.items(), 5)))
     if not state.slots and not state.protected:
-        del _states[poller]
+        del _states[deploys]
 
 
-async def stop(poller: ActionQueuePoller) -> None:
+async def stop(deploys: DetachedDeploys) -> None:
     """Drain every lane's selected work through completion; keep uncertain rows protected."""
-    state = _states.get(poller)
+    state = _states.get(deploys)
     if state is None:
         return
     for slot in list(state.slots.values()):
@@ -414,4 +426,4 @@ async def stop(poller: ActionQueuePoller) -> None:
                 raise
     state.slots.clear()
     if not state.protected:
-        del _states[poller]
+        del _states[deploys]

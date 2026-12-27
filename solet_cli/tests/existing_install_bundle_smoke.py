@@ -246,6 +246,7 @@ def _check_shipped_in_clone_artifacts(bundle: Any) -> None:
             "shell_startup_block",
             "user_claude_md_section",
             "feedback_skill",
+            "rename_skill",
             "clone_exclude_block",
             "fleet_launcher",
             *retired,

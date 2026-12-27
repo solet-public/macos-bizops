@@ -20,6 +20,7 @@ sys.path.insert(0, str(REPO_ROOT / "plugins" / "agent_messaging_plugin" / "src")
 
 from agent_messaging_plugin import session_hosts  # noqa: E402
 from agent_messaging_plugin.session_hosts import (  # noqa: E402
+    AGENT_RUNTIME_CLAUDE_CODE,
     OPERATOR_HOST,
     HostCannotSpawnError,
     HostMechanismMissingError,
@@ -44,7 +45,7 @@ def _check(condition: object, label: str) -> None:
 def main() -> int:
     os.environ.pop("FLEET_SESSION_HOST", None)
 
-    driver, host = resolve_host_driver(OPERATOR_HOST)
+    driver, host = resolve_host_driver(OPERATOR_HOST, AGENT_RUNTIME_CLAUDE_CODE)
     _check(
         host == OPERATOR_HOST,
         "an explicit 'operator' override resolves to the operator driver",
@@ -61,12 +62,12 @@ def main() -> int:
         "operator.spawn() refuses with HostCannotSpawnError (degenerate, never spawns)",
     )
 
-    tmux_driver, tmux_host = resolve_host_driver(None)  # falls to DEFAULT_HOST='tmux'
+    tmux_driver, tmux_host = resolve_host_driver(None, AGENT_RUNTIME_CLAUDE_CODE)  # falls to DEFAULT_HOST='tmux'
     _check(
         tmux_host == "tmux",
         "no override + no env -> safe default 'tmux' -> a REGISTERED driver",
     )
-    headless_driver, headless_host = resolve_host_driver("headless")
+    headless_driver, _ = resolve_host_driver("headless", AGENT_RUNTIME_CLAUDE_CODE)
     os.environ.pop("FLEET_HEADLESS_PERMISSION_MODE", None)
     headless_cannot_spawn = False
     try:
@@ -79,8 +80,7 @@ def main() -> int:
         )
     _check(
         headless_cannot_spawn,
-        "an unconfigured headless driver fails closed with host_cannot_spawn "
-        "(config remedies), never a silent bypass-permissions default",
+        "an unconfigured headless driver fails closed with host_cannot_spawn (config remedies), never a silent bypass-permissions default",
     )
 
     # "screen" is explicitly documented unsupported (skeleton §2) and never
@@ -90,7 +90,7 @@ def main() -> int:
     os.environ["FLEET_SESSION_HOST"] = "screen"
     env_missing = False
     try:
-        resolve_host_driver(None)
+        resolve_host_driver(None, AGENT_RUNTIME_CLAUDE_CODE)
     except HostMechanismMissingError as exc:
         env_missing = True
         _check(
@@ -100,21 +100,20 @@ def main() -> int:
     _check(env_missing, "an env-declared host with no driver also fails loud, not silently")
     os.environ.pop("FLEET_SESSION_HOST", None)
 
-    tmux_driver, tmux_host = resolve_host_driver("tmux")
+    tmux_driver, tmux_host = resolve_host_driver("tmux", AGENT_RUNTIME_CLAUDE_CODE)
     _check(
-        tmux_host == "tmux" and tmux_driver is not None,
+        tmux_host == "tmux" and type(tmux_driver).__name__ == "TmuxHostDriver",
         "an explicit 'tmux' override resolves to the now-registered tmux driver (D2)",
     )
 
     blank_declared = False
     try:
-        resolve_host_driver("")
+        resolve_host_driver("", AGENT_RUNTIME_CLAUDE_CODE)
     except HostNotDeclaredError:
         blank_declared = True
     _check(
         blank_declared,
-        "an explicit blank host override raises HostNotDeclaredError, distinct "
-        "from HostMechanismMissingError",
+        "an explicit blank host override raises HostNotDeclaredError, distinct from HostMechanismMissingError",
     )
 
     _check(

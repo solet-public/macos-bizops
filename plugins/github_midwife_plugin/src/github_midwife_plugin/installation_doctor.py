@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -552,17 +553,15 @@ def _wait_for_target_readiness(
                 last_status=last_status,
                 probe_count=probe_count,
             )
-        outcome = runtime.run(
-            (str(request.target / ".venv/bin/solet-bridge"), "health"),
+        last_status = _probe_bridge_health(
+            request,
+            runtime,
             timeout_seconds=max(
                 1,
                 min(_READINESS_PROBE_TIMEOUT_SECONDS, math.ceil(remaining)),
             ),
-            cwd=request.target,
-            extra_env={"SOLET_NAME": request.name},
         )
         probe_count += 1
-        last_status = _bridge_health_status(outcome)
         observed_at = monotonic()
         if last_status == "healthy" and observed_at < deadline:
             return _ReadinessObservation(
@@ -612,6 +611,19 @@ def _readiness_target_identity_failure(request: AdapterRequest) -> JsonObject | 
         ],
         repair=(f"Restore the canonical non-symlink target at {target} and its target-bound launcher {executable}; the governed process was not called."),
     )
+
+
+def _probe_bridge_health(request: AdapterRequest, runtime: Runtime, *, timeout_seconds: int) -> str:
+    """Read the whole health answer: it grows with use, and only ``status`` is kept."""
+
+    outcome = runtime.run(
+        (str(request.target / ".venv/bin/solet-bridge"), "health"),
+        timeout_seconds=timeout_seconds,
+        cwd=request.target,
+        extra_env={"SOLET_NAME": request.name},
+        output_limit=sys.maxsize,
+    )
+    return _bridge_health_status(outcome)
 
 
 def _bridge_health_status(outcome: CommandOutcome) -> str:

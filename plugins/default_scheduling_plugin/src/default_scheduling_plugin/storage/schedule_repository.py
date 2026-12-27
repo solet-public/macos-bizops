@@ -166,7 +166,7 @@ class ScheduleRepository:
                 self.memory_schedules[saved.id] = saved
             return saved.id
         state = self._state()
-        record = state.prepare_record(self.namespace, "schedules", schedule.model_dump())
+        record = state.fields.prepare_record(self.namespace, "schedules", schedule.model_dump())
         saved = ScheduleData.model_validate(record)
         with state.transactional() as transaction:
             schedule_id = transaction.write_state(self.namespace, {"table": "schedules", "record": record})

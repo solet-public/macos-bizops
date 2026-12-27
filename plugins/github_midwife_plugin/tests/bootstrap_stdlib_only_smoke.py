@@ -51,6 +51,8 @@ from types import ModuleType
 from typing import Any
 from unittest.mock import patch
 
+from bootstrap_stdlib_scan_support import check_ast_scan_catches_a_real_third_party_import, check_bootstrap_is_stdlib_only
+
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _BOOTSTRAP_PATH = _REPO_ROOT / "bootstrap.py"
 _BOOTSTRAP_ADAPTER_PATHS = tuple(sorted((_REPO_ROOT / "bootstrap_adapter").glob("*.py")))
@@ -186,89 +188,6 @@ def _check_missing_solet_name_fails_loud() -> None:
             os.environ["SOLET_NAME"] = saved
 
 
-_AST_SCAN_SCRIPT = """
-import ast, sys
-mods = set()
-for path in sys.argv[1:]:
-    tree = ast.parse(open(path).read())
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                mods.add(alias.name.split(".")[0])
-        elif isinstance(node, ast.ImportFrom):
-            if node.module and node.level == 0:
-                mods.add(node.module.split(".")[0])
-allowed_local = {"bootstrap_adapter"}
-non_stdlib = sorted(m for m in mods if m not in sys.stdlib_module_names | allowed_local)
-if non_stdlib:
-    print("NON_STDLIB:" + ",".join(non_stdlib))
-    sys.exit(1)
-print("STDLIB_ONLY")
-sys.exit(0)
-"""
-
-
-def _check_bootstrap_is_stdlib_only() -> None:
-    expected = {
-        "__init__.py",
-        "models.py",
-        "protocol.py",
-        "dependency.py",
-        "homebrew.py",
-        "lm_studio.py",
-        "postgres.py",
-        "postgres_install.py",
-        "routes.py",
-    }
-    _check(
-        "stdlib scan covers the complete authorized bootstrap_adapter package",
-        {path.name for path in _BOOTSTRAP_ADAPTER_PATHS} == expected,
-        f"scanned={[path.name for path in _BOOTSTRAP_ADAPTER_PATHS]!r}",
-    )
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            _AST_SCAN_SCRIPT,
-            str(_BOOTSTRAP_PATH),
-            *(str(path) for path in _BOOTSTRAP_ADAPTER_PATHS),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
-    _check(
-        "bootstrap.py imports only stdlib modules",
-        result.returncode == 0 and "STDLIB_ONLY" in result.stdout,
-        f"stdout={result.stdout!r} stderr={result.stderr!r}",
-    )
-
-
-def _check_ast_scan_catches_a_real_third_party_import(root: Path) -> None:
-    """Negative control: prove the scan script actually flags a
-    non-stdlib import, so check 1's pass isn't vacuous.
-    """
-    poisoned = root / "poisoned_bootstrap.py"
-    poisoned.write_text(_BOOTSTRAP_PATH.read_text() + "\nimport requests\n")
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            _AST_SCAN_SCRIPT,
-            str(poisoned),
-            *(str(path) for path in _BOOTSTRAP_ADAPTER_PATHS),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
-    _check(
-        "the AST scan flags a fabricated third-party import (negative control)",
-        result.returncode == 1 and "requests" in result.stdout,
-        f"stdout={result.stdout!r} stderr={result.stderr!r}",
-    )
-
-
 def _fake_completed(returncode: int, stdout: str = "", stderr: str = "") -> subprocess.CompletedProcess[str]:
     return subprocess.CompletedProcess(args=[], returncode=returncode, stdout=stdout, stderr=stderr)
 
@@ -288,6 +207,8 @@ def _make_all_healthy_fake_run(
     False to drive the reconciled-db-missing-vector-extension path."""
 
     def _fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if Path(cmd[0]).name == "security":
+            return _fake_completed(44)  # no Keychain item of an earlier setup
         if cmd[-1:] == ["--version"] and Path(cmd[0]).name.startswith("python"):
             return _fake_completed(0, stdout="Python 3.13.7\n")
         if cmd[-1:] == ["--version"] and Path(cmd[0]).name == "solet-bridge":
@@ -328,6 +249,12 @@ def _make_all_healthy_fake_run(
             return _fake_completed(0, stdout="postgresql@17\npgvector\n")
         if cmd[1:] == ["--version"] and Path(cmd[0]).name == "psql":
             return _fake_completed(0, stdout="psql (PostgreSQL) 17.2\n")
+        if Path(cmd[0]).name == "nc":
+            return _fake_completed(0, stdout="\n")
+        if Path(cmd[0]).name == "lsof":
+            return _fake_completed(0, stdout="p321\n")
+        if Path(cmd[0]).name == "launchctl":
+            return _fake_completed(0, stdout="pid = 321\n")
         if Path(cmd[0]).name == "pg_isready":
             return _fake_completed(0)
         if "pg_available_extensions" in " ".join(cmd):
@@ -547,6 +474,21 @@ def _check_keg_only_postgres_matches_adapter(root: Path) -> None:
             confirm=lambda _message: True,
             http_get=_fake_http_get_correct_model,
         )
+
+        def foreign_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if Path(cmd[0]).name == "lsof":
+                return _fake_completed(0, stdout="p654\n")
+            if Path(cmd[0]).name == "ps":
+                return _fake_completed(0, stdout="1\n")
+            if Path(cmd[0]).name == "pg_isready":
+                return _fake_completed(1)
+            if Path(cmd[0]).name == "psql" and cmd[1:] != ["--version"]:
+                raise AssertionError("foreign server contacted")
+            return recording_run(cmd, **kwargs)
+
+        foreign = module.BootstrapContext(target, foreign_run, lambda _message: True)
+        refusal = module.ensure_postgres(foreign)
+        _check("foreign listener blocks standalone setup", refusal["status"] == "needs_user_action" and "5432" in refusal["detail"] and "psql" in refusal["detail"], str(refusal))
         layer_zero_state, layer_zero_detail = module.probe_postgres(context)
     finally:
         module.shutil.which = previous_which
@@ -1540,14 +1482,28 @@ def _check_pgvector_pin_lives_in_one_place() -> None:
         _check(f"{token[:30]!r} appears once across bootstrap.py and bootstrap_adapter", copies == 1, f"copies={copies}")
 
 
+def _check_homebrew_login() -> None:
+    from unittest.mock import Mock, patch
+
+    module = _load_bootstrap_module()
+    context = Mock(target=Path.cwd())
+    with (
+        patch.object(module, "postgres_observation", return_value=Mock(repair=None)),
+        patch.object(module, "reusable", return_value=False),
+        patch("bootstrap_adapter.postgres_compatibility.postgres_incompatibility", return_value="postgres_admin_connection_failed"),
+    ):
+        assert "bootstrap_adapter.postgres_choice" in module.probe_postgres(context)[1]
+
+
 def main() -> int:
+    _check_homebrew_login()
     try:
-        _check_bootstrap_is_stdlib_only()
+        check_bootstrap_is_stdlib_only(_check, _BOOTSTRAP_PATH, _BOOTSTRAP_ADAPTER_PATHS)
         _check_admin_role_is_dynamic_getuser()
         _check_database_consumes_solet_name()
         _check_missing_solet_name_fails_loud()
         with tempfile.TemporaryDirectory() as tmp:
-            _check_ast_scan_catches_a_real_third_party_import(Path(tmp))
+            check_ast_scan_catches_a_real_third_party_import(Path(tmp), _check, _BOOTSTRAP_PATH, _BOOTSTRAP_ADAPTER_PATHS)
         with tempfile.TemporaryDirectory() as tmp:
             _check_happy_path_dry_run(Path(tmp))
         with tempfile.TemporaryDirectory() as tmp:

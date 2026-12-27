@@ -185,8 +185,8 @@ def _assert_success(root: Path) -> None:
     record = fixture.record()
     assert record.runtime_release is not None
     _check((record.runtime_release.commit, record.source_release.commit) == (fixture.candidate.commit, fixture.candidate.commit), "runtime axis published to the candidate; source at N+1")
-    only_attest = all(call[0].endswith("attest_runtime_code") for call in fixture.host.bridge_calls)
-    _check((len(fixture.host.bridge_calls) >= 3, only_attest) == (True, True), "attestation calls are the only bridge traffic")
+    only_attest = all(call[0].endswith(("attest_runtime_code", "::describe_schema", "::count")) for call in fixture.host.bridge_calls)
+    _check((len(fixture.host.bridge_calls) >= 3, only_attest) == (True, True), "attestation and state reads are the only bridge traffic")
 
 
 def _assert_success_journal(fixture: Fixture, rec_id: str) -> None:

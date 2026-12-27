@@ -22,7 +22,7 @@ CONNECTOR_CASES: tuple[tuple[str, str, dict[str, Any]], ...] = (
     ("actr_memory_plugin", "import_memories_action", {}),
     ("actr_memory_plugin", "purge_memories_action", {"confirm": True}),
     ("jira_plugin", "add_attachment", {"key": "FIX-1", "blob_key": "fixture-blob"}),
-    ("jira_plugin", "download_attachment", {"attachment_id": "fixture-attachment"}),
+    ("jira_plugin", "download_attachment", {"attachment_id": "fixture-attachment", "as_blob": True}),
     ("schwab_market_data_plugin", "start_interface", {"host": "127.0.0.1", "port": 58731}),
     ("s3_blob_storage_plugin", "store_blob", {"namespace": "fixture", "content": b"fixture bytes", "metadata": {"filename": "fixture.txt", "mime_type": "text/plain"}}),
     ("s3_blob_storage_plugin", "delete_blob", {"namespace": "fixture"}),
@@ -70,7 +70,7 @@ def configure(fixture: Any, name: str, verb: str, parameters: dict[str, Any]) ->
 
 def _memory(fixture: Any, root: Path, verb: str, parameters: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
     backend = fixture.memory._backend
-    backend._export_allowed_roots = [str(root)]
+    backend.transfer.export_allowed_roots = [str(root)]
     fixture.enter_context(patch.dict(os.environ, {"APP_HOME": str(root)}))
     (root / "config").mkdir()
     (root / "config/identity.json").write_text(json.dumps({"identity": ["Synthetic fixture identity"]}))

@@ -102,8 +102,9 @@ class _HoldingReleaseManager:
         manifest_etag: str = "",
         manifest_plugins: tuple[str, ...] | None = None,
         schema_snapshot_fn: object = None,
+        reconciliation_provenance: dict[str, str] | None = None,
     ) -> CandidatePaths:
-        del manifest_etag, manifest_plugins, schema_snapshot_fn
+        del manifest_etag, manifest_plugins, schema_snapshot_fn, reconciliation_provenance
         self.build_calls += 1
         if self.build_calls == 1:
             self.entered.set()
@@ -271,9 +272,9 @@ class _HeldDeploy:
 
 def _plugin() -> MacosSelfDeploymentPlugin:
     plugin = MacosSelfDeploymentPlugin()
-    plugin._solet_name = _SOLET
-    plugin._self_color = COLOR_BLUE
-    plugin._self_instance_id = "blue-id"
+    plugin.self_runtime.solet_name = _SOLET
+    plugin.self_runtime.color = COLOR_BLUE
+    plugin.self_runtime.instance_id = "blue-id"
     return plugin
 
 
@@ -282,7 +283,7 @@ def test_stop_has_no_effects() -> None:
     sentinel = drain_sentinel.sentinel_path(_SOLET)
     watchdog_spawns: list[object] = []
     plugin = _plugin()
-    plugin.set_watchdog_spawner_for_smoke(lambda request: (watchdog_spawns.append(request), 99999)[1])
+    plugin.watchdog_spawner = lambda request: (watchdog_spawns.append(request), 99999)[1]
     with _HeldDeploy():
         result = plugin.stop_self(reason="stop during held deploy")
         sentinel_writes = 1 if sentinel.exists() else 0
@@ -457,7 +458,7 @@ def test_stop_spawn_failure_releases() -> None:
     sentinel.touch()
     spawned: list[object] = []
     again = _plugin()
-    again.set_watchdog_spawner_for_smoke(lambda request: (spawned.append(request), 1)[1])
+    again.watchdog_spawner = lambda request: (spawned.append(request), 1)[1]
     stopped = again.stop_self(reason="already stopped")
     assert stopped.status.value == "already_stopped" and sentinel.exists() and spawned == [], (stopped, spawned)
 

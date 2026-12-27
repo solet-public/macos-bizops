@@ -13,7 +13,6 @@ the top match and returns an appropriate number of results:
 The confidence assessment considers:
 1. Absolute score of top match (semantic similarity)
 2. Score gap between top and second match (differentiation)
-3. Usage history (learned preferences)
 """
 
 import logging
@@ -69,11 +68,6 @@ class ConfidenceThresholds:
     low_max_results: int = 10  # Unclear match, provide alternatives
     ambiguous_max_results: int = 10  # Similar scores, let LLM disambiguate
 
-    # Usage-based disambiguation thresholds
-    min_usage_for_boost: int = 5  # Minimum executions to consider usage
-    usage_dominance_factor: int = 5  # N times more usage = clear winner
-    usage_dominance_absolute: int = 50  # Absolute usage gap = clear winner
-
 
 @dataclass
 class ConfidenceAssessment:
@@ -88,7 +82,6 @@ class ConfidenceAssessment:
     score_gap: float | None  # None if only one match
     recommended_results: int
     reasoning: str
-    usage_influenced: bool = False
 
     def to_dict(self) -> dict[str, object]:
         """Convert to dictionary for logging/serialization."""
@@ -98,7 +91,6 @@ class ConfidenceAssessment:
             "score_gap": round(self.score_gap, 4) if self.score_gap else None,
             "recommended_results": self.recommended_results,
             "reasoning": self.reasoning,
-            "usage_influenced": self.usage_influenced,
         }
 
 
@@ -118,11 +110,10 @@ class DiscoveryConfidenceEngine:
     1. Single match: Confidence based purely on absolute score
     2. Multiple matches with clear gap: HIGH confidence if top is good
     3. Multiple matches with small gap: AMBIGUOUS if scores are high
-    4. Usage history can boost confidence when scores are close
 
     Usage:
         engine = DiscoveryConfidenceEngine()
-        assessment = engine.assess(matches, usage_stats)
+        assessment = engine.assess(matches)
         filtered = matches[:assessment.recommended_results]
     """
 
@@ -133,13 +124,11 @@ class DiscoveryConfidenceEngine:
     def assess(
         self,
         matches: list[ProcessScore],
-        usage_stats: dict[str, int] | None = None,
     ) -> ConfidenceAssessment:
         """Assess confidence in discovery results.
 
         Args:
             matches: List of ProcessScore objects, need not be sorted
-            usage_stats: Optional dict of process_key -> execution_count
 
         Returns:
             ConfidenceAssessment with confidence level and recommended result count
@@ -166,13 +155,9 @@ class DiscoveryConfidenceEngine:
         second_score = sorted_matches[1].score
         score_gap = top_score - second_score
 
-        # Check for usage-based winner
-        usage_winner = self._check_usage_winner(sorted_matches, usage_stats)
-
         return self._assess_multiple_matches(
             top_score=top_score,
             score_gap=score_gap,
-            usage_winner=usage_winner,
             match_count=len(sorted_matches),
         )
 
@@ -205,14 +190,11 @@ class DiscoveryConfidenceEngine:
         self,
         top_score: float,
         score_gap: float,
-        usage_winner: bool,
         match_count: int,
     ) -> ConfidenceAssessment:
         """Assess confidence when there are multiple matches."""
         # Determine confidence level
-        confidence, reasoning, usage_influenced = self._determine_confidence(
-            top_score, score_gap, usage_winner
-        )
+        confidence, reasoning = self._determine_confidence(top_score, score_gap)
 
         # Get recommended result count based on confidence
         recommended = self._get_result_count(confidence, match_count)
@@ -223,22 +205,20 @@ class DiscoveryConfidenceEngine:
             score_gap=score_gap,
             recommended_results=recommended,
             reasoning=reasoning,
-            usage_influenced=usage_influenced,
         )
 
     def _determine_confidence(
         self,
         top_score: float,
         score_gap: float,
-        usage_winner: bool,
-    ) -> tuple[DiscoveryConfidence, str, bool]:
+    ) -> tuple[DiscoveryConfidence, str]:
         """Determine confidence level from score and gap.
 
         Returns:
-            Tuple of (confidence, reasoning, usage_influenced)
+            Tuple of (confidence, reasoning)
         """
         # Try each confidence rule in priority order
-        result = self._check_high_confidence(top_score, score_gap, usage_winner)
+        result = self._check_high_confidence(top_score, score_gap)
         if result:
             return result
 
@@ -257,12 +237,9 @@ class DiscoveryConfidenceEngine:
         return (
             DiscoveryConfidence.NONE,
             f"Score ({top_score:.3f}) below acceptable threshold",
-            False,
         )
 
-    def _check_high_confidence(
-        self, top_score: float, score_gap: float, usage_winner: bool
-    ) -> tuple[DiscoveryConfidence, str, bool] | None:
+    def _check_high_confidence(self, top_score: float, score_gap: float) -> tuple[DiscoveryConfidence, str] | None:
         """Check for HIGH confidence conditions."""
         t = self.thresholds
 
@@ -271,7 +248,6 @@ class DiscoveryConfidenceEngine:
             return (
                 DiscoveryConfidence.HIGH,
                 f"Excellent match ({top_score:.3f}) with clear gap ({score_gap:.3f})",
-                False,
             )
 
         # Good score with clear gap
@@ -279,22 +255,11 @@ class DiscoveryConfidenceEngine:
             return (
                 DiscoveryConfidence.HIGH,
                 f"Good match ({top_score:.3f}) with clear gap ({score_gap:.3f})",
-                False,
-            )
-
-        # Usage winner with good score
-        if usage_winner and top_score >= t.good_score:
-            return (
-                DiscoveryConfidence.HIGH,
-                f"Usage-based winner ({top_score:.3f}) with dominant history",
-                True,
             )
 
         return None
 
-    def _check_ambiguous_confidence(
-        self, top_score: float, score_gap: float
-    ) -> tuple[DiscoveryConfidence, str, bool] | None:
+    def _check_ambiguous_confidence(self, top_score: float, score_gap: float) -> tuple[DiscoveryConfidence, str] | None:
         """Check for AMBIGUOUS confidence conditions."""
         t = self.thresholds
 
@@ -303,7 +268,6 @@ class DiscoveryConfidenceEngine:
             return (
                 DiscoveryConfidence.AMBIGUOUS,
                 f"Multiple excellent matches ({top_score:.3f}), small gap ({score_gap:.3f})",
-                False,
             )
 
         # Good scores but small gap
@@ -311,14 +275,11 @@ class DiscoveryConfidenceEngine:
             return (
                 DiscoveryConfidence.AMBIGUOUS,
                 f"Multiple good matches ({top_score:.3f}), small gap ({score_gap:.3f})",
-                False,
             )
 
         return None
 
-    def _check_medium_confidence(
-        self, top_score: float, score_gap: float
-    ) -> tuple[DiscoveryConfidence, str, bool] | None:
+    def _check_medium_confidence(self, top_score: float, score_gap: float) -> tuple[DiscoveryConfidence, str] | None:
         """Check for MEDIUM confidence conditions."""
         t = self.thresholds
 
@@ -326,14 +287,11 @@ class DiscoveryConfidenceEngine:
             return (
                 DiscoveryConfidence.MEDIUM,
                 f"Moderate match ({top_score:.3f}) with gap ({score_gap:.3f})",
-                False,
             )
 
         return None
 
-    def _check_low_confidence(
-        self, top_score: float, score_gap: float
-    ) -> tuple[DiscoveryConfidence, str, bool] | None:
+    def _check_low_confidence(self, top_score: float, score_gap: float) -> tuple[DiscoveryConfidence, str] | None:
         """Check for LOW confidence conditions."""
         t = self.thresholds
 
@@ -341,46 +299,9 @@ class DiscoveryConfidenceEngine:
             return (
                 DiscoveryConfidence.LOW,
                 f"Moderate match ({top_score:.3f}), no clear winner (gap={score_gap:.3f})",
-                False,
             )
 
         return None
-
-    def _check_usage_winner(
-        self,
-        matches: list[ProcessScore],
-        usage_stats: dict[str, int] | None,
-    ) -> bool:
-        """Check if top match is a clear winner by usage history.
-
-        A process is a usage winner if:
-        1. It has at least min_usage_for_boost executions
-        2. AND either:
-           - Has usage_dominance_factor times more usage than second
-           - OR has usage_dominance_absolute more executions than second
-        """
-        if not usage_stats or len(matches) < 2:
-            return False
-
-        t = self.thresholds
-        top_key = matches[0].process_key
-        second_key = matches[1].process_key
-
-        top_usage = usage_stats.get(top_key, 0)
-        second_usage = usage_stats.get(second_key, 0)
-
-        # Must have minimum usage to be considered
-        if top_usage < t.min_usage_for_boost:
-            return False
-
-        # Check for dominance (5x more usage OR 50+ more executions)
-        if top_usage >= second_usage * t.usage_dominance_factor:
-            return True
-
-        if top_usage - second_usage >= t.usage_dominance_absolute:
-            return True
-
-        return False
 
     def _get_result_count(
         self,

@@ -185,6 +185,7 @@ def _inputs(runtime: FakeRuntime, target: Path, *ids: str) -> dict[str, Any]:
         "shell_startup_block": str(runtime.home / ".zshrc"),
         "user_claude_md_section": str(runtime.home / ".claude" / "CLAUDE.md"),
         "feedback_skill": str(runtime.home / ".claude" / "skills" / "feedback" / "SKILL.md"),
+        "rename_skill": str(runtime.home / ".claude" / "skills" / "rename" / "SKILL.md"),
         "clone_exclude_block": str(target / ".git" / "info" / "exclude"),
         "fleet_launcher": str(target / "client" / f"{_NAME}-fleet.zsh"),
     }
@@ -379,14 +380,6 @@ def _skill_target(root: Path) -> Path:
     return target
 
 
-def _check_feedback_skill_declared() -> None:
-    """The shipped bundle declares the skill exactly as the refresh contract needs, with the r56 digest as its predecessor."""
-    shipped = {row["artifact_id"]: row for row in json.loads((_KB / "existing_install_flow.json").read_text())["managed_artifacts"]}
-    _check("feedback_skill" in shipped, "the shipped bundle declares the feedback skill")
-    _check(shipped["feedback_skill"] == _skill_artifact([sha256_bytes(_R56_SKILL.read_bytes())]), "declared record: user-scope whole file, front-matter-safe stamp, r56 digest as previous")
-    _check(b"--label defect" in _R56_SKILL.read_bytes() and b"--label defect" not in (_TEMPLATES / _SKILL_TEMPLATE).read_bytes(), "the r56 fixture is the broken skill and the shipped template is not")
-
-
 def _check_feedback_skill_refresh(root: Path) -> None:
     target = _skill_target(root)
     runtime = FakeRuntime(root / "home")
@@ -456,6 +449,9 @@ _FLEET_MARKER = "# One function per role the operator chose in Step 4a."
 _R56_FLEET = _PLUGIN_ROOT / "tests" / "fixtures" / "hydration_predecessors" / "fleet_functions_r56.fixture"
 _R58_FLEET = _R56_FLEET.with_name("fleet_functions_r58.fixture")
 _BEFORE_RETIREMENT_FLEET = _PLUGIN_ROOT / "tests/fixtures/fleet_functions_before_controller_retirement.zsh"
+# The r75 template, published before the fleet function exported AGENT_IDENTITY.
+_BEFORE_AGENT_IDENTITY_FLEET = _R56_FLEET.with_name("fleet_functions_before_agent_identity.fixture")
+_FLEET_PREDECESSORS = (_R56_FLEET, _R58_FLEET, _BEFORE_RETIREMENT_FLEET, _BEFORE_AGENT_IDENTITY_FLEET)
 _EXCLUDE_TEMPLATE = "clone_exclude_block.template"
 _ROLE_FUNCTIONS = "\nclaude-iris-lead() { _claude_for_iris Lead }\nclaude-iris-restart-lead() {\n  tmux kill-session -t =Lead 2>/dev/null\n  _claude_for_iris Lead\n}\n"
 
@@ -529,17 +525,22 @@ def _fleet_target(root: Path) -> Path:
     _git(target, "add", "-A")
     _git(target, "commit", "--quiet", "-m", "controller retirement predecessor")
     before_retirement = _git(target, "rev-parse", "HEAD")
+    (templates / _FLEET_TEMPLATE).write_bytes(_BEFORE_AGENT_IDENTITY_FLEET.read_bytes())
+    _git(target, "add", "-A")
+    _git(target, "commit", "--quiet", "-m", "r75 predecessor, before AGENT_IDENTITY")
+    before_agent_identity = _git(target, "rev-parse", "HEAD")
     for name in (_FLEET_TEMPLATE, _EXCLUDE_TEMPLATE):
         (templates / name).write_bytes((_TEMPLATES / name).read_bytes())
     bundle = _bundle(
         predecessor,
         artifacts=[
             _exclude_artifact(),
-            _fleet_artifact([sha256_bytes(path.read_bytes()) for path in (_R56_FLEET, _R58_FLEET, _BEFORE_RETIREMENT_FLEET)]),
+            _fleet_artifact([sha256_bytes(path.read_bytes()) for path in _FLEET_PREDECESSORS]),
         ],
     )
     bundle["supported_predecessors"].append({**bundle["supported_predecessors"][0], "commit": r58})
     bundle["supported_predecessors"].append({**bundle["supported_predecessors"][0], "commit": before_retirement})
+    bundle["supported_predecessors"].append({**bundle["supported_predecessors"][0], "commit": before_agent_identity})
     (target / "plugins/github_midwife_plugin/knowledge_base/existing_install_flow.json").write_text(json.dumps(bundle, indent=2))
     _git(target, "add", "-A")
     _git(target, "commit", "--quiet", "-m", "candidate")
@@ -552,8 +553,8 @@ def _check_fleet_declared() -> None:
     shipped = {row["artifact_id"]: row for row in rows}
     _check(shipped.get("clone_exclude_block") == _exclude_artifact(), "declared record: the clone's local ignore file as a managed block")
     _check(
-        shipped.get("fleet_launcher") == _fleet_artifact([sha256_bytes(path.read_bytes()) for path in (_R56_FLEET, _R58_FLEET, _BEFORE_RETIREMENT_FLEET)]),
-        "declared record: the fleet launcher, refreshed above the role-function line, r56 and r58 digests as previous",
+        shipped.get("fleet_launcher") == _fleet_artifact([sha256_bytes(path.read_bytes()) for path in _FLEET_PREDECESSORS]),
+        "declared record: the fleet launcher, refreshed above the role-function line, r56, r58, pre-retirement and r75 digests as previous",
     )
     _check([row["artifact_id"] for row in rows].index("clone_exclude_block") < [row["artifact_id"] for row in rows].index("fleet_launcher"), "the exclude block is written before the file it ignores")
     _check(b"_tmux_host_for_" not in _R56_FLEET.read_bytes() and b"_tmux_host_for_" in (_TEMPLATES / _FLEET_TEMPLATE).read_bytes(), "the r56 fixture is the launcher without tmux hosting and the shipped template is not")
@@ -578,7 +579,7 @@ def _check_fleet_refresh(root: Path) -> None:
     _apply(target, runtime, ref, "fleet_launcher")
     _check((fleet.exists(), len(runtime.writes)) == (False, writes), "no fleet file: apply creates nothing")
     _check_fleet_legacy_replaced(target, runtime, fleet, ref, current, previous)
-    for source in (_R56_FLEET, _R58_FLEET, _BEFORE_RETIREMENT_FLEET):
+    for source in _FLEET_PREDECESSORS:
         _check_fleet_stamped_previous(target, runtime, fleet, ref, current, source.read_bytes())
     _check_fleet_edited_is_left(target, runtime, fleet, ref, current, previous)
 
@@ -1034,7 +1035,6 @@ def main() -> int:
         _check_managed_block_table(root / "blocks")
         _check_stamped_previous(root / "previous")
         _check_whole_file_and_plist(root / "whole")
-        _check_feedback_skill_declared()
         _check_feedback_skill_refresh(root / "skill")
         _check_fleet_declared()
         _check_fleet_refresh(root / "fleet")

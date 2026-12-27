@@ -26,19 +26,27 @@ _CONTRACTS = Path(__file__).resolve().parents[2] / "plugins/github_midwife_plugi
 
 
 def _request(bundle: ContractBundle, probe: str, boundary: str) -> OperationRequest:
-    transaction = cast(Transaction, SimpleNamespace(
-        name="knowledge-fixture", target="/tmp/knowledge-fixture",
-        answers_fingerprint="a" * 64,
-    ))
+    transaction = cast(
+        Transaction,
+        SimpleNamespace(
+            name="knowledge-fixture",
+            target="/tmp/knowledge-fixture",
+            answers_fingerprint="a" * 64,
+        ),
+    )
     with (
         patch.object(stage_boundaries, "invoke_adapter", return_value=object()) as invoke,
         patch.object(stage_boundaries, "probe_public_inputs", return_value={}),
     ):
         stage_boundaries._invoke_boundary_probe(
-            bundle=bundle, transaction=transaction,
+            bundle=bundle,
+            transaction=transaction,
             registry=AdapterRegistry(target=Path(transaction.target)),
-            stage_id="completion", boundary=boundary, probe_id=probe,
-            answers={}, attempt=1,
+            stage_id="completion",
+            boundary=boundary,
+            probe_id=probe,
+            answers={},
+            attempt=1,
         )
     return cast(OperationRequest, invoke.call_args.kwargs["request"])
 
@@ -46,15 +54,15 @@ def _request(bundle: ContractBundle, probe: str, boundary: str) -> OperationRequ
 def _invalid_budgets(bundle: ContractBundle) -> None:
     executor = cast(dict[str, JsonValue], bundle.flow["executor_contracts"])
     original = deepcopy(cast(dict[str, JsonValue], executor["knowledge_readiness"]))
-    mutations: list[tuple[str, JsonValue]] = [
-        ("timeout_seconds", value) for value in (True, 0, 5, 901, 120.5, "120", None)
-    ]
-    mutations.extend([
-        ("launch_result_reserve_seconds", 0),
-        ("consumer_probe_purposes", ["completion"]),
-        ("consumer_probe_refs", ["embedding_request_succeeds"]),
-        ("release_signal", "all_kbs_hydrated"),
-    ])
+    mutations: list[tuple[str, JsonValue]] = [("timeout_seconds", value) for value in (True, 0, 5, 901, 120.5, "120", None)]
+    mutations.extend(
+        [
+            ("launch_result_reserve_seconds", 0),
+            ("consumer_probe_purposes", ["completion"]),
+            ("consumer_probe_refs", ["embedding_request_succeeds"]),
+            ("release_signal", "all_kbs_hydrated"),
+        ]
+    )
     for field, value in mutations:
         modified = deepcopy(original)
         modified[field] = value
@@ -109,7 +117,7 @@ def main() -> None:
     for probe, boundary, expected in (
         ("knowledge_retrieval_succeeds", "exit", 120),
         ("knowledge_retrieval_succeeds", "entry", 30),
-        ("router_ready", "exit", 30),
+        ("router_ready", "exit", 210),
         ("embedding_request_succeeds", "exit", startup.parent_budget_seconds),
     ):
         request = _request(bundle, probe, boundary)

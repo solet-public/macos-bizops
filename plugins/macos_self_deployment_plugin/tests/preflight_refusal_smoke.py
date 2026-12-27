@@ -54,7 +54,11 @@ from macos_self_deployment_plugin.schema_preflight import (  # noqa: E402
 )
 from macos_self_deployment_plugin.swap_orchestrator import SwapOrchestrator  # noqa: E402
 
-from plugins.macos_self_deployment_plugin.tests.release_pointer_divergence_smoke import ReleasePointerDivergenceSmoke  # noqa: E402
+from plugins.macos_self_deployment_plugin.tests.release_pointer_divergence_smoke import (  # noqa: E402
+    ReleasePointerDivergenceSmoke,
+    ServingProcessComparisonSmoke,
+    ServingSnapshotSmoke,
+)
 
 
 def _smoke_green_probe(*, candidate: CandidatePaths, app_home: Path) -> ProbeOutcome:
@@ -268,7 +272,8 @@ def run_smoke() -> int:
     for label in _failed:
         print(f"  FAILED: {label}")
     # Exercise the standalone regression through this registered smoke.
-    suite = unittest.defaultTestLoader.loadTestsFromTestCase(ReleasePointerDivergenceSmoke)
+    cases = (ReleasePointerDivergenceSmoke, ServingProcessComparisonSmoke, ServingSnapshotSmoke)
+    suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(case) for case in cases)
     divergence = unittest.TextTestRunner(verbosity=2).run(suite)
     return 1 if _failed or not divergence.wasSuccessful() else 0
 

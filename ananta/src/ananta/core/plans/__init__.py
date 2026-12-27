@@ -27,7 +27,6 @@ from ananta.core.plans.types import (
 )
 from ananta.core.plans.windowing import (
     build_plan_window,
-    extract_playbook_ref_from_plan,
     has_completed_wbs_before_step,
     has_wbs_execution_steps,
     render_plan_sections,
@@ -43,7 +42,6 @@ __all__ = [
     "advance_plan_markers",
     "build_plan_window",
     "build_skip_set",
-    "extract_playbook_ref_from_plan",
     "has_completed_wbs_before_step",
     "has_wbs_execution_steps",
     "normalize_content",

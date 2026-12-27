@@ -14,6 +14,8 @@ from pathlib import Path
 
 from .coordination_receipt_repair import RESULT_KIND as RECEIPT_REPAIR_KIND
 from .coordination_receipt_repair import repair_coordination_receipt
+from .enrollment_rebind import RESULT_KIND as REBIND_KIND
+from .enrollment_rebind import rebind_enrollment
 from .errors import InvocationError, ManagerError
 from .existing_install_doctor import run_doctor
 from .existing_install_inspection import (
@@ -35,6 +37,7 @@ _RESULT_KINDS = {
     "doctor": "existing_install_doctor",
     "repair-coordination-receipt": RECEIPT_REPAIR_KIND,
     "reconcile": "existing_install_reconcile",
+    "rebind": REBIND_KIND,
 }
 _CHECKPOINT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 
@@ -77,6 +80,13 @@ def build_parser() -> argparse.ArgumentParser:
     receipt_mode.add_argument("--yes", action="store_true")
     receipt.add_argument("--approval-fingerprint")
     receipt.add_argument("--json", action="store_true", dest="as_json")
+    rebind = commands.add_parser("rebind", help="Preview or accept a re-made solet folder at its enrolled path; writes Manager files only.")
+    rebind.add_argument("name")
+    rebind_mode = rebind.add_mutually_exclusive_group(required=True)
+    rebind_mode.add_argument("--dry-run", action="store_true")
+    rebind_mode.add_argument("--yes", action="store_true")
+    rebind.add_argument("--approval-fingerprint")
+    rebind.add_argument("--json", action="store_true", dest="as_json")
     reconcile = commands.add_parser("reconcile", help="Recover a terminal update: plan/mint a successor, abandon or retire before the fast-forward, or release a stale pointer.")
     reconcile.add_argument("name")
     reconcile_mode = reconcile.add_mutually_exclusive_group(required=True)
@@ -160,6 +170,12 @@ def _receipt_repair_result(args: argparse.Namespace, manager_paths: ManagerPaths
     return repair_coordination_receipt(request, apply=args.yes, approved=args.approval_fingerprint)
 
 
+def _rebind_result(args: argparse.Namespace, manager_paths: ManagerPaths) -> CommandResult:
+    if args.dry_run and args.approval_fingerprint is not None:
+        raise InvocationError("--dry-run takes no approval fingerprint")
+    return rebind_enrollment(_instance_name(args), manager_paths, apply=args.yes, approved=args.approval_fingerprint)
+
+
 def _update_result(args: argparse.Namespace, manager_paths: ManagerPaths) -> CommandResult:
     name = _instance_name(args)
     selections: dict[str, JsonValue] = {}
@@ -205,5 +221,6 @@ _COMMANDS: dict[str, Callable[[argparse.Namespace, ManagerPaths], CommandResult]
     "doctor": _doctor_result,
     "repair-coordination-receipt": _receipt_repair_result,
     "reconcile": _reconcile_result,
+    "rebind": _rebind_result,
     "inspect": _inspect_result,
 }

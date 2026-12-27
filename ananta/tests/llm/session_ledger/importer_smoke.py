@@ -407,6 +407,10 @@ class RuntimeRepository(SessionLedgerRepository):
         cursor = self.cursors.get((source_id, scope, scope_key))
         return dict(cursor) if cursor is not None else None
 
+    def read_poll_event_cursors(self, *, source_id: str) -> dict[str, dict[str, object]]:
+        self.trace.append("read:poll_event_cursors")
+        return {key: cursor for (source, scope, key), cursor in self.cursors.items() if (source, scope) == (source_id, CursorScope.EVENT_READ) and key is not None}
+
     def write_cursor(self, *, source_id: str, scope: CursorScope, cursor_payload: dict[str, Any], scope_key: str | None = None) -> None:
         self.trace.append("write:" + scope.value)
         assert source_id in self.held_sources, "cursor write must hold the selected source lease"
@@ -486,7 +490,6 @@ class _ContractSource(_TimedSource):
         self.partial = False
         self.fail = False
         self.no_raw = False
-        self.regular_pending = False
         self.selected = False
         self.no_candidate = False
         self.completed_calls: list[tuple[bool, bool, tuple[int, str] | None]] = []
@@ -556,7 +559,7 @@ class _ContractSource(_TimedSource):
         self.selected = True
         if self.no_candidate:
             return OversizedSelection()
-        return OversizedSelection(regular_pending=self.regular_pending, candidate=None if self.regular_pending else PollSessionRef("contract", None, None, _now()))
+        return OversizedSelection(candidate=PollSessionRef("contract", None, None, _now()))
 
 
 def _run_contract_mode(mode: str) -> tuple[_ContractSource, RuntimeRepository]:
@@ -615,33 +618,12 @@ def _assert_contract_hooks(mode: str, plugin: _ContractSource) -> None:
 def test_contract_checkpoints() -> None:
     """Exercise every completion-hook outcome using a fresh per-visit context.
 
-    Empty discovery must still checkpoint state; incomplete work must remain
-    pending. Invalid selection combinations are an internal contract error."""
+    Empty discovery checkpoints state and incomplete work remains pending."""
     for mode in ("normal", "empty", "metadata", "unstable", "failure", "persist_failure", "cursor_failure", "no_raw"):
         plugin, repo = _run_contract_mode(mode)
         _assert_contract_events(mode, plugin, repo)
         _assert_contract_hooks(mode, plugin)
-    try:
-        OversizedSelection(True, PollSessionRef("invalid", None, None, _now()))
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("contradictory selection is invalid")
     _check(True, "typed seam complete/partial/empty/no-raw/failure lifecycle")
-
-
-def _assert_oversized_regular(importer: SessionLedgerImporter, plugin: _ContractSource, repo: RuntimeRepository, original: dict[str, object]) -> None:
-    """Observe state-only invalidation after the authoritative leased recheck.
-
-    The original version and after pair are retained exactly. The subsequent
-    regular visit proves the shipped producer can consume the newly pending work."""
-    source_key = ("runtime-source", CursorScope.DISCOVERY, None)
-    assert repo.cursors[source_key] == {**original, "state": "backfilling"}, "fresh regular work changes state ONLY"
-    assert repo.trace.index("acquire") < repo.trace.index("select") < repo.trace.index("write:discovery")
-    assert not plugin.event_cursor_in, "fresh regular work forbids oversized read"
-    plugin.regular_pending = False
-    importer.poll_once()
-    assert plugin.event_cursor_in, "next normal heartbeat handles regular work"
 
 
 def _assert_oversized_outcome(mode: str, plugin: _ContractSource, repo: RuntimeRepository, original: dict[str, object]) -> None:
@@ -652,30 +634,27 @@ def _assert_oversized_outcome(mode: str, plugin: _ContractSource, repo: RuntimeR
     if mode == "refused":
         assert repo.trace == ["acquire"], "refused lease causes zero source/event cursor reads or writes"
         assert not plugin.selected
-    elif mode == "success":
-        assert repo.cursors["runtime-source", CursorScope.DISCOVERY, None] == original, "successful oversized work preserves regular cursor byte identity"
+    elif mode == "backfilling":
+        assert not plugin.selected, "an incomplete sweep cannot select oversized work"
+    else:
+        assert repo.trace.index("acquire") < repo.trace.index("select") < repo.trace.index("write:event_read")
         assert repo.cursors["runtime-source", CursorScope.EVENT_READ, "contract"]["_poll_completed_version"] == {"version": 1}
+    assert repo.cursors["runtime-source", CursorScope.DISCOVERY, None] == original, "oversized work preserves regular cursor byte identity"
     assert not repo.held
 
 
 def test_oversized_authoritative_lease() -> None:
-    """Reproduce R2 F1 at the importer entry, not merely inside the selector.
-
-    The trace includes acquisition and all cursor reads/writes, so moving the
-    state change before acquisition is an observable integrity violation."""
-    for mode in ("refused", "regular", "success"):
+    """Verify the source lease and completed sweep before selection and checkpoint."""
+    for mode in ("refused", "backfilling", "success"):
         plugin = _ContractSource()
         importer, repo, _ = runtime_importer(plugin, "synthetic")
         plugin.repo = repo
-        plugin.regular_pending = mode == "regular"
         repo.refuse = mode == "refused"
-        original: dict[str, object] = {"version": 7, "state": "caught_up", "after": [8, "preserve"]}
+        original: dict[str, object] = {"version": 7, "state": "backfilling" if mode == "backfilling" else "caught_up", "after": [8, "preserve"]}
         repo.cursors["runtime-source", CursorScope.DISCOVERY, None] = original.copy()
         importer.poll_one_oversized()
         _assert_oversized_outcome(mode, plugin, repo, original)
-        if mode == "regular":
-            _assert_oversized_regular(importer, plugin, repo, original)
-    _check(True, "F1 leased recheck, state-only invalidation, no-write contention, source cursor preservation")
+    _check(True, "leased oversized recheck after regular EOF, no-write contention, source cursor preservation")
 
 
 def _fixture_module(plugin: str, filename: str) -> ModuleType:

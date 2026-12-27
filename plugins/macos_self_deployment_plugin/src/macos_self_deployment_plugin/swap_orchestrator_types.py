@@ -23,7 +23,8 @@ class SchemaPreflightFn(Protocol):
     """The §3 gate: classify the candidate against the resolved current snapshot.
 
     ``current_snapshot`` is the orchestrator-resolved OLD side (read from the
-    current ``VERSION`` or DERIVED from ``current/code``); ``current_release_exists``
+    current ``VERSION``, DERIVED from ``current/code``, or declared by the
+    serving process); ``current_release_exists``
     distinguishes a genuine bootstrap from a derive that failed to a None.
     """
 
@@ -51,6 +52,10 @@ class PreflightProbeFn(Protocol):
     def __call__(self, *, candidate: CandidatePaths, app_home: Path) -> ProbeOutcome: ...
 
 
+ServingSnapshotFn = Callable[[], dict[str, object] | None]
+"""The serving process's declared-schema snapshot, or ``None`` with no platform."""
+
+
 class ReleaseManagerProtocol(Protocol):
     """The subset of :class:`~.release_manager.ReleaseManager` the swap uses.
 
@@ -75,6 +80,7 @@ class ReleaseManagerProtocol(Protocol):
         manifest_plugins: tuple[str, ...] | None = ...,
         schema_snapshot_fn: Callable[[Path], dict[str, object]] | None = ...,
         reconciliation_provenance: dict[str, str] | None = ...,
+        allow_dirty: bool = ...,
     ) -> CandidatePaths: ...
 
     def candidate_for(self, release_id: str) -> CandidatePaths: ...
@@ -100,6 +106,7 @@ class _SwapPlan:
     next_color: str
     candidate: CandidatePaths
     probe_evidence: dict[str, Any] | None = None
+    return_point_note: str = ""
 
 
 class PreflightFailureFn(Protocol):
@@ -115,4 +122,4 @@ class PreflightFailureFn(Protocol):
     ) -> RestartResult: ...
 
 
-__all__ = ["SchemaPreflightFn", "PreflightProbeFn", "ReleaseManagerProtocol", "_SwapPlan", "PreflightFailureFn"]
+__all__ = ["SchemaPreflightFn", "PreflightProbeFn", "ServingSnapshotFn", "ReleaseManagerProtocol", "_SwapPlan", "PreflightFailureFn"]

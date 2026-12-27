@@ -97,7 +97,7 @@ def _service(plugin: Any) -> Any:
 def _write_role(state: RealShapeState, plugin: Any, index: int, *, second: int) -> None:
     """A role reply written through the REAL persist path at a controlled clock."""
     state.now_iso = lambda: _at(second)
-    _service(plugin).persist_role_message(
+    _service(plugin).role_delivery.persist_role_message(
         recipient_kind="role",
         recipient_key=_ROLE,
         message_id=f"arm-r{index}",
@@ -142,7 +142,7 @@ def _world(*, mark_through: int | None = None) -> tuple[RealShapeState, Any]:
         _write_role(state, plugin, index, second=second)
     if mark_through is not None:
         index = (0, 1, 2, 4, 6).index(mark_through)
-        _service(plugin).mark_role_covered(
+        _service(plugin).role_reading.mark_role_covered(
             recipient_key=_ROLE,
             message_id=f"arm-r{index}",
             attested_by_agent_instance_id=_INSTANCE_ID,

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass, replace
 from pathlib import Path
 
+from .abandon_work import refuse_pending_abandon, rotate_generation
 from .adapters import AdapterRegistry, resolve_long_lived_python
 from .completion_verifier import (
     rebind_completion_probes,
@@ -17,6 +19,7 @@ from .contracts import (
     target_contract_directory,
     validate_normalized_answers,
 )
+from .create_origin_enrollment import FINISH_RECORDED_CREATE_FLAG, create_is_over, create_resume_command
 from .errors import ProbeDriftError, StateConflictError
 from .flow import (
     SetupPlan,
@@ -27,7 +30,7 @@ from .flow import (
     reconcile_stage_probe_activation,
 )
 from .journal_validation import validate_transaction_state
-from .models import CheckpointStatus, CommandResult, ExitCode, InstanceRecord, JsonValue
+from .models import CheckpointStatus, CommandResult, ExitCode, InstanceRecord, JsonValue, TransactionStatus
 from .operation_executor import approval_stale_preview, run_operations, stage_remediation_preview
 from .operation_reconciliation import (
     load_transaction_for_operation_reconciliation,
@@ -48,6 +51,7 @@ from .resume_rules import (
 from .source_acquisition import SealedSeedBundle, materialize_locked_seed
 from .stage_boundaries import run_stage_boundaries, stage_stop_result
 from .state_io import instance_lock
+from .target_git import run_target_git
 from .transaction import (
     Transaction,
     assert_resume_identity,
@@ -57,6 +61,82 @@ from .transaction import (
 )
 
 PreviewCall = Callable[..., CommandResult]
+
+
+@dataclass(frozen=True, slots=True)
+class RecordedSeedFinish:
+    """A retained create the operator asked to finish on its recorded release, under a Manager serving another one."""
+
+    name: str
+    recorded: SeedLock
+    installed: SeedLock
+
+    def disclose(self, preview: CommandResult) -> CommandResult:
+        """Say which release is being finished, and make the approval fingerprint cover the flag."""
+
+        installed = self.installed.identity_dict()
+        data = {**preview.data, "installed_seed": installed}
+        if "approval_fingerprint" in data:
+            data["approval_fingerprint"] = canonical_sha256({"preview": data["approval_fingerprint"], "finish_recorded_create": installed})
+        message = f"This finishes the create recorded on {_seed_label(self.recorded)}; this Manager serves {_seed_label(self.installed)}. When it is verified, run `solet-manager update {self.name} --dry-run`. {preview.message}"
+        return replace(preview, message=message, data=data)
+
+
+def recorded_seed_finish(*, paths: ManagerPaths, config: CreateConfig, seed_lock_path: Path, requested: bool) -> RecordedSeedFinish | None:
+    """Refuse a retained create on another seed unless the operator asked to finish it (iss_50db7d43).
+
+    ``None`` is the ordinary create: nothing retained, a journal on the installed seed, or a create that is
+    over, which keeps the answer it had and is never offered the flag.  With the flag the
+    source is never acquired again: the target must already be the recorded commit and tree.  Tracked changes
+    are expected there, because Genesis edits tracked files itself.
+    """
+
+    transaction, _mismatch = load_transaction_for_operation_reconciliation(paths.transaction_path(config.name))
+    if transaction is None:
+        if requested:
+            raise StateConflictError(f"{FINISH_RECORDED_CREATE_FLAG} does not apply: {config.name!r} has no recorded create", repair="Run the same command without it.")
+        return None
+    assert_resume_identity(transaction, name=config.name, target=config.target, input_fingerprint=canonical_sha256(config.to_identity_dict()))
+    if transaction.status is TransactionStatus.VERIFIED or (create_is_over(transaction) and not requested):
+        return None
+    installed = load_seed_lock(seed_lock_path)
+    differs = transaction.seed.identity_dict() != installed.identity_dict()
+    if not requested:
+        if differs:
+            raise _seed_mismatch(transaction, installed, config)
+        return None
+    if not differs:
+        raise StateConflictError(f"{FINISH_RECORDED_CREATE_FLAG} does not apply: the installed seed lock is the one this create recorded", repair="Run the same command without it.")
+    _require_recorded_checkout(config, transaction.seed)
+    return RecordedSeedFinish(config.name, transaction.seed, installed)
+
+
+def _require_recorded_checkout(config: CreateConfig, seed: SeedLock) -> None:
+    another = "or create a new solet under another name with `solet create <other-name>`."
+    if not config.target.is_dir():
+        raise StateConflictError(
+            f"{FINISH_RECORDED_CREATE_FLAG} finishes only a create whose source is on disk: no materialized target at {config.target}",
+            repair=f"Restore the checkout at {config.target}, {another}",
+        )
+    completed = run_target_git(("-C", str(config.target), "rev-parse", "HEAD", "HEAD^{tree}"), timeout=30)
+    if completed.returncode != 0 or completed.stdout.decode("utf-8", "replace").split() != [seed.commit, seed.tree_hash]:
+        raise StateConflictError(
+            f"the target {config.target} is not at the recorded commit {seed.commit} and tree {seed.tree_hash}",
+            repair=f"Check out {seed.commit} in {config.target} without discarding your changes, {another}",
+        )
+
+
+def _seed_mismatch(transaction: Transaction, installed: SeedLock, config: CreateConfig) -> StateConflictError:
+    if create_is_over(transaction):
+        repair = f"This solet is already created, and a different installed seed cannot reuse its create record. Update it with `solet-manager update {config.name} --dry-run`."
+    else:
+        command = create_resume_command(config.name, config.target, finish_recorded=True)
+        repair = f"A different installed seed cannot reuse this transaction unasked. To finish this create on the release it recorded, run `{command} --dry-run`, then the same command with `--yes --approval-fingerprint` and the fingerprint it prints."
+    return StateConflictError(f"retained transaction seed does not match the installed seed lock: {_seed_identity_differences(transaction.seed, installed)}", repair=repair)
+
+
+def _seed_label(seed: SeedLock) -> str:
+    return f"{seed.release_tag} ({seed.commit[:12]})"
 
 
 def execute_create(
@@ -73,6 +153,7 @@ def execute_create(
     decision_sources: dict[str, str] | None = None,
     stage_limit: str | None = None,
     sealed_seed_bundle: SealedSeedBundle | None = None,
+    finish: RecordedSeedFinish | None = None,
 ) -> CommandResult:
     """Start or resume only after the current exact preview was approved."""
 
@@ -92,6 +173,7 @@ def execute_create(
     if rejected is not None:
         return rejected
     with instance_lock(paths.lock_path(config.name), create=True):
+        refuse_pending_abandon(paths, config.name)
         if recover_contract_reconciliation(paths, config.name):
             locked_preview = preview_call(
                 config,
@@ -124,6 +206,7 @@ def execute_create(
             sources=sources,
             stage_limit=stage_limit,
             sealed_seed_bundle=sealed_seed_bundle,
+            finish=finish,
         )
 
 
@@ -152,6 +235,7 @@ def _execute_locked_create(
     sources: dict[str, str],
     stage_limit: str | None,
     sealed_seed_bundle: SealedSeedBundle | None,
+    finish: RecordedSeedFinish | None,
 ) -> CommandResult:
     transaction = _load_or_create_transaction(
         paths=paths,
@@ -164,6 +248,7 @@ def _execute_locked_create(
         decision_source=decision_source,
         sources=sources,
         allow_operation_attempt_mismatch=True,
+        finish=finish,
     )
     if not config.target.exists():
         return _materialize_target(paths, config, transaction, sealed_seed_bundle)
@@ -207,7 +292,7 @@ def _execute_locked_create(
     )
 
     def refresh_preview() -> CommandResult:
-        return setup_preview(
+        preview = setup_preview(
             paths=paths,
             registry=registry,
             config=config,
@@ -216,6 +301,7 @@ def _execute_locked_create(
             decision_source="config",
             decision_sources=config.decision_sources,
         )
+        return preview if finish is None else finish.disclose(preview)
 
     transaction, stopped = _advance_to_approved_frontier(
         bundle=bundle,
@@ -271,6 +357,7 @@ def _load_or_create_transaction(
     decision_source: str,
     sources: dict[str, str],
     allow_operation_attempt_mismatch: bool = False,
+    finish: RecordedSeedFinish | None = None,
 ) -> Transaction:
     input_fingerprint = canonical_sha256(config.to_identity_dict())
     if allow_operation_attempt_mismatch:
@@ -284,12 +371,9 @@ def _load_or_create_transaction(
             target=config.target,
             input_fingerprint=input_fingerprint,
         )
-        installed_seed = load_seed_lock(seed_lock_path)
-        if transaction.seed.identity_dict() != installed_seed.identity_dict():
-            raise StateConflictError(
-                f"retained transaction seed does not match the installed seed lock: {_seed_identity_differences(transaction.seed, installed_seed)}",
-                repair=("Resume using the manager seed recorded by this transaction. A different installed seed cannot reuse this transaction."),
-            )
+        expected_seed = load_seed_lock(seed_lock_path) if finish is None else finish.recorded
+        if transaction.seed.identity_dict() != expected_seed.identity_dict():
+            raise _seed_mismatch(transaction, expected_seed, config)
         return transaction
     seed = load_seed_lock(seed_lock_path)
     bundle = ContractBundle.load(
@@ -323,6 +407,7 @@ def _load_or_create_transaction(
     orphaned_record = registry.get(config.name)
     if orphaned_record is not None:
         registry.discard_orphan(orphaned_record)
+    rotate_generation(paths, config.name)
     write_transaction(paths.transaction_path(config.name), created)
     registry.add(_provisional_record(created))
     return created

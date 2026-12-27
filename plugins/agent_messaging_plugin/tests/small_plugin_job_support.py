@@ -11,7 +11,7 @@ from typing import Any, cast
 from unittest.mock import patch
 
 from ananta.core.actions.action_processor import ActionProcessor
-from ananta.core.state.async_job_manager import AsyncJobManager
+from ananta.core.state.async_job_persistence import extract_update_fields
 from ananta.services.job_service.service import JobService
 
 CONTEXT = {"session_id": "fixture-session", "flow_id": "fixture-flow"}
@@ -24,7 +24,6 @@ class Ledger:
         self.rows: dict[str, dict[str, Any]] = {}
         self.requests: dict[str, dict[str, Any]] = {}
         self.lock = threading.RLock()
-        self.payload_manager = AsyncJobManager.__new__(AsyncJobManager)
 
     def create_job(self, **kwargs: Any) -> dict[str, Any]:
         with self.lock:
@@ -44,7 +43,7 @@ class Ledger:
 
     def update_job(self, job_id: str, updates: dict[str, Any]) -> dict[str, Any]:
         with self.lock:
-            ledger_updates, result, error = self.payload_manager._extract_update_fields(updates)
+            ledger_updates, result, error = extract_update_fields(updates)
             self.rows[job_id].update(deepcopy(ledger_updates))
             for kind, payload in (("result", result), ("error", error)):
                 if payload is not None:
@@ -68,14 +67,13 @@ def normalized(value: Any) -> Any:
 def execute(plugin: Any, verb: str, params: dict[str, Any]) -> dict[str, Any]:
     """Use the outer ActionProcessor route, including its ActionResult guard."""
     plugin.get_available_actions()  # Validate the same registered signatures as boot.
-    processor = ActionProcessor.__new__(ActionProcessor)
-    processor.plugin_manager = cast("Any", SimpleNamespace(get_plugin=lambda name: plugin if name == plugin.name else None))
+    processor = ActionProcessor(cast("Any", SimpleNamespace(get_plugin=lambda name: plugin if name == plugin.name else None)))
     action = SimpleNamespace(id="fixture-action", session_id="fixture-session", flow_id="fixture-flow", context_id=None, flow_token_id=None, process_key=f"plugin::{plugin.name}::{verb}")
     with ExitStack() as stack:
-        stack.enter_context(patch.object(processor, "_prepare_arguments", return_value=params))
-        stack.enter_context(patch.object(processor, "_resolve_placeholders", side_effect=lambda arguments, _action: arguments))
-        for name in ("_store_result_in_context", "_setup_plugin_context", "_lift_inference_vertex_identity", "_build_call_context"):
-            stack.enter_context(patch.object(processor, name, return_value=None))
+        stack.enter_context(patch.object(processor.arguments, "prepare_arguments", return_value=params))
+        stack.enter_context(patch.object(processor.results, "resolve_placeholders", side_effect=lambda arguments, _action: arguments))
+        for part, name in ((processor.results, "store_result_in_context"), (processor.plugin_calls, "setup_plugin_context"), (processor.call_context, "lift_inference_vertex_identity"), (processor.call_context, "build_call_context")):
+            stack.enter_context(patch.object(part, name, return_value=None))
         return processor.execute_action(cast("Any", action))
 
 
@@ -121,7 +119,7 @@ def _assert_receipt(receipt: dict[str, Any], ledger: Ledger) -> str:
 def measure_case(module: ModuleType, verb: str, params: dict[str, Any], failed: bool, goldens: dict[str, Any], fixture_factory: Any) -> None:
     with fixture_factory(module, verb, delay=0.3, failed=failed) as (plugin, ledger, touches):
         if plugin.name == "agent_messaging_plugin":
-            plugin._start_choreography_worker()
+            plugin._choreography._start_choreography_worker()
         try:
             caller = threading.get_ident()
             started = time.perf_counter()
@@ -139,19 +137,19 @@ def measure_case(module: ModuleType, verb: str, params: dict[str, Any], failed: 
             print(f"PASS {key}: dispatch={milliseconds:.3f}ms outer_route=true success=true jobs=1 worker_touches={len(touches)} caller_touches=0 base_equal=true payload_filter=production")
         finally:
             if plugin.name == "agent_messaging_plugin":
-                plugin._stop_choreography_worker()
+                plugin._choreography._stop_choreography_worker()
 
 
 def check_wrapper(plugin: Any, ledger: Ledger, verb: str, params: dict[str, Any]) -> None:
     if plugin.name == "agent_messaging_plugin":
-        plugin._start_choreography_worker()
+        plugin._choreography._start_choreography_worker()
     try:
         outcome = execute(plugin, verb, params)
         assert outcome.get("success") is True and outcome.get("data", {}).get("status") == "queued", outcome
         terminal(plugin, ledger, outcome["data"]["job_id"])
     finally:
         if plugin.name == "agent_messaging_plugin":
-            plugin._stop_choreography_worker()
+            plugin._choreography._stop_choreography_worker()
 
 
 def serial_worker(plugin: Any, ledger: Ledger) -> None:

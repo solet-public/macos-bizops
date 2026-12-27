@@ -62,7 +62,7 @@ if TYPE_CHECKING:
 from _real_state_fake import RealShapeState  # noqa: E402
 
 from agent_messaging_plugin import session_hosts  # noqa: E402
-from agent_messaging_plugin import tmux_adapter as tmux_module  # noqa: E402
+from agent_messaging_plugin import tmux_driver_channel as channel_module  # noqa: E402
 from agent_messaging_plugin.schema import LIFECYCLE_LIVE, LIFECYCLE_PARKED  # noqa: E402
 from agent_messaging_plugin.session_lifecycle_store import (  # noqa: E402
     ManagedSessionSpec,
@@ -165,6 +165,7 @@ def _live_session(
             label="drive-effect",
             session_origin="spawned",
             host=host,
+            agent_runtime="claude_code",
         ),
     )
     from agent_messaging_plugin.schema import LIFECYCLE_SPAWNING  # noqa: PLC0415
@@ -189,11 +190,11 @@ def _live_session(
 
 
 def _install(host: str, channel: Any) -> None:
-    session_hosts._REGISTRY[host] = _FakeDriver(channel)  # noqa: SLF001
+    session_hosts._REGISTRY[(session_hosts.AGENT_RUNTIME_CLAUDE_CODE, host)] = _FakeDriver(channel)  # noqa: SLF001
 
 
 def _uninstall(host: str) -> None:
-    session_hosts._REGISTRY.pop(host, None)  # noqa: SLF001
+    session_hosts._REGISTRY.pop((session_hosts.AGENT_RUNTIME_CLAUDE_CODE, host), None)  # noqa: SLF001
 
 
 # ---------------------------------------------------------------------------
@@ -410,7 +411,7 @@ class _FakeClock:
 
 
 def _tmux_channel(runner: _FakeTmuxRunner, **kwargs: Any) -> Any:
-    return tmux_module._TmuxSendKeysDriverChannel(  # noqa: SLF001
+    return channel_module._TmuxSendKeysDriverChannel(  # noqa: SLF001
         tmux_bin="tmux",
         session="s1",
         run_fn=runner,

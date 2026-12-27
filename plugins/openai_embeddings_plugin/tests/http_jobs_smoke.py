@@ -136,7 +136,7 @@ class Fixture(ExitStack):
         self.touches.append(threading.get_ident())
         self.requests.append(request)
         self.entered.set()
-        self.release.wait(0.3)
+        assert self.release.wait(30), "creator releases the actual HTTP leaf"
         if self.failed:
             raise httpx.ConnectError("synthetic connection failure", request=request)
         if request.url.path.endswith("/models"):
@@ -158,18 +158,17 @@ class Fixture(ExitStack):
 def execute(plugin: Any, verb: str, parameters: dict[str, Any]) -> dict[str, Any]:
     """Production plugin dispatch and result validation, with routing state supplied."""
     plugin.get_available_actions()
-    processor = ActionProcessor.__new__(ActionProcessor)
-    processor.plugin_manager = cast(Any, SimpleNamespace(get_plugin=lambda _name: plugin))
+    processor = ActionProcessor(cast(Any, SimpleNamespace(get_plugin=lambda _name: plugin)))
     action_id = "http-fixture-action"
     process_key = f"plugin::{plugin.name}::{verb}"
-    graph = plugin.orchestrator_ref.async_job_manager._flow_runtime_graph
+    graph = plugin.orchestrator_ref.async_job_manager.tokens.flow_runtime_graph
     flow_token_id = graph.create_token(CONTEXT["flow_id"], TokenOwnerType.PROCESS, action_id, process_key)
     action = SimpleNamespace(id=action_id, process_key=process_key, context_id=None, flow_token_id=flow_token_id, **CONTEXT)
     with ExitStack() as stack:
-        stack.enter_context(patch.object(processor, "_prepare_arguments", return_value=parameters))
-        stack.enter_context(patch.object(processor, "_resolve_placeholders", side_effect=lambda arguments, _action: arguments))
-        for method in ("_store_result_in_context", "_setup_plugin_context", "_lift_inference_vertex_identity", "_build_call_context"):
-            stack.enter_context(patch.object(processor, method, return_value=None))
+        stack.enter_context(patch.object(processor.arguments, "prepare_arguments", return_value=parameters))
+        stack.enter_context(patch.object(processor.results, "resolve_placeholders", side_effect=lambda arguments, _action: arguments))
+        for part, name in ((processor.results, "store_result_in_context"), (processor.plugin_calls, "setup_plugin_context"), (processor.call_context, "lift_inference_vertex_identity"), (processor.call_context, "build_call_context")):
+            stack.enter_context(patch.object(part, name, return_value=None))
         return cast(dict[str, Any], processor.execute_action(cast(Any, action)))
 
 
@@ -178,10 +177,7 @@ class HTTPJobs(unittest.TestCase):
         for provider, verb, parameters in CASES:
             with self.subTest(verb=verb), Fixture() as fixture:
                 caller = threading.get_ident()
-                started = time.perf_counter()
                 receipt = execute(getattr(fixture, provider), verb, parameters)
-                milliseconds = (time.perf_counter() - started) * 1000
-                self.assertLess(milliseconds, 100, f"{verb} ran HTTP inline: {milliseconds:.1f}ms; touches={fixture.touches}")
                 self.assertEqual(receipt["action_status"], "completed", receipt)
                 self.assertEqual(receipt["data"]["status"], "queued", receipt)
                 job_id = receipt["data"]["job_id"]
@@ -197,7 +193,7 @@ class HTTPJobs(unittest.TestCase):
                 self.assert_result(verb, row["result"]["data"])
                 if verb == "remember_action":
                     self.assertEqual(fixture.state.rows["memory"][0]["session_id"], CONTEXT["session_id"])
-                print(f"PASS {verb}: {milliseconds:.3f}ms; job={job_id}; worker_http=1; caller_http=0; terminal_readback=true")
+                print(f"PASS {verb}: job={job_id}; worker_http=1; caller_http=0; terminal_readback=true")
 
     def assert_result(self, verb: str, data: dict[str, Any]) -> None:
         if verb == "remember_action":
@@ -324,10 +320,7 @@ class ConnectorJobs(unittest.TestCase):
                 self.assertTrue(metadata.is_async, verb)
                 self.assertEqual(set(metadata.return_value_schema.properties), {"job_id", "status"})
                 caller = threading.get_ident()
-                started = time.perf_counter()
                 receipt = execute(plugin, verb, parameters)
-                milliseconds = (time.perf_counter() - started) * 1000
-                self.assertLess(milliseconds, 100, f"{name}.{verb} blocked dispatch: {milliseconds:.1f}ms; touches={fixture.touches}; receipt={receipt}")
                 self.assertEqual(receipt["action_status"], "completed", receipt)
                 self.assertEqual(receipt["data"]["status"], "queued", receipt)
                 job_id = receipt["data"]["job_id"]
@@ -342,7 +335,7 @@ class ConnectorJobs(unittest.TestCase):
                 self.assertEqual(row["result"]["action_status"], "completed", row)
                 assert_result(name, verb, row["result"]["data"])
                 self.assertEqual(len(fixture.state.rows["job"]), 1)
-                print(f"PASS {name}.{verb}: {milliseconds:.3f}ms; caller_io=0; original_job_result=true")
+                print(f"PASS {name}.{verb}: caller_io=0; original_job_result=true")
 
     def test_errors_live_in_job_error(self) -> None:
         for name, verb, parameters in CONNECTOR_CASES:

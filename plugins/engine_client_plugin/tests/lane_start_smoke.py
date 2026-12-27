@@ -17,11 +17,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import threading
 import unittest
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -89,6 +91,8 @@ class FakeMessaging:
     already_started_value replace one field of an acknowledged reply, to pin the reply's guards.
     """
 
+    on_ensure: Callable[[dict[str, Any]], object] = staticmethod(lambda params: None)
+
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.decisions: dict[tuple[str, str], dict[str, Any]] = {}
@@ -115,18 +119,20 @@ class FakeMessaging:
         raise AssertionError("the start path makes no catalog refresh")
 
     def ensure_session(self, params: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+        self.on_ensure(params)
         with self.lock:
             self.ensure_calls += 1
             self.supplier_workspaces.append(state.get("supplier_workspace"))
             self.workspace = str(params["workspace"])
             if self.ensure_kind == "raise":
                 raise RuntimeError(self._carrier())
-            if self.ensure_kind == "failed":
-                return _failed("session_supply_failed", self._carrier())
-            if self.ensure_kind == "pending":
-                return _ok({"kind": "pending", "reason": "launch_busy", "detail": {}})
-            if self.ensure_kind == "malformed":
-                return _ok({"kind": "acknowledged", "already_started": False})
+            replies = {
+                "failed": _failed("session_supply_failed", self._carrier()),
+                "pending": _ok({"kind": "pending", "reason": "launch_busy", "detail": {}}),
+                "malformed": _ok({"kind": "acknowledged", "already_started": False}),
+            }
+            if self.ensure_kind in replies:
+                return replies[self.ensure_kind]
             key = (str(params["asker"]).strip(), str(params["label"]))
             stored = self.decisions.get(key)
             already = stored is not None
@@ -146,17 +152,15 @@ class FakeMessaging:
                 return _failed("unexpected_fields")
             if self.read_kind == "raise":
                 raise RuntimeError(self._carrier())
-            if self.read_kind == "failed":
-                return _failed("session_supply_failed", self._carrier())
-            if self.read_kind == "conflicting":
-                return _failed("conflicting")
-            if self.read_kind == "pending":
-                return _ok({"state": "pending"})
-            if self.read_kind == "unavailable":
-                return _ok({"state": "unavailable"})
-            if self.read_kind == "malformed_turn":
-                return _ok({"state": "accepted", **{**self.turn, "turn_id": f"{self.workspace}/turn"}})
-            return _ok({"state": "accepted", **self.turn})
+            accepted = _ok({"state": "accepted", **self.turn})
+            replies = {
+                "failed": _failed("session_supply_failed", self._carrier()),
+                "conflicting": _failed("conflicting"),
+                "pending": _ok({"state": "pending"}),
+                "unavailable": _ok({"state": "unavailable"}),
+                "malformed_turn": _ok({"state": "accepted", **self.turn, "turn_id": f"{self.workspace}/turn"}),
+            }
+            return replies.get(self.read_kind, accepted)
 
     def session_ref(self) -> str:
         """The instance the fake admitted for the first key."""
@@ -772,6 +776,104 @@ class StartGuardSmoke(LaneStartCase):
             resolve_messaging(SimpleNamespace(plugin_manager=_AbsentManager()))
         self.assertNotIn("REACH", str(raised.exception))
         self.assertIn("not loaded", str(raised.exception))
+
+
+class StartContractSmoke(LaneStartCase):
+    """The refusals, the grant lock, the reply's guards and the log lines that the contract page names."""
+
+    def _refused(self, params: dict[str, Any], code: str) -> None:
+        data = self._bounded(lane_start.start_lane_effect, params, self.address, MessagingProcesses(self.messaging))["data"]
+        self.assertEqual((data["state"], data["code"], self.messaging.ensure_calls, self._store_files()), ("refused", code, 0, []))
+
+    def test_a_key_beside_the_parameters_wrapper_is_refused_with_zero_effects(self) -> None:
+        self._refused({"parameters": self._params(), "extra": 1}, "unexpected_fields")
+        self.assertEqual(self._start({"parameters": self._params()})["state"], "accepted")
+
+    def test_blanks_around_asker_or_label_are_refused_with_zero_effects(self) -> None:
+        values = (" lane-x", "lane-x ", "\tlane-x", "lane-x\t", "\nlane-x", "lane-x\n")
+        for name, value in product(("asker", "label"), values):
+            with self.subTest(field=name, value=value):
+                self._refused(self._params(**{name: value}), "invalid_field")
+
+    def test_no_lock_entry_stays_after_the_last_call_of_a_grant(self) -> None:
+        params = self._params()
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            replies = list(pool.map(self._start, (self._params(), self._params(), self._params(), params, params, params, params)))
+        self.assertEqual(([reply["state"] for reply in replies], lane_start._grant_locks), (["accepted"] * 7, {}))
+        with patch.object(lane_start._Run, "_claim", side_effect=RuntimeError("fault")):
+            self.assertEqual(self._start(self._params())["code"], "start_unexpected")
+        self.assertEqual(lane_start._grant_locks, {})
+
+    def test_a_call_from_inside_ensure_session_on_the_same_thread_is_refused_with_start_reentered(self) -> None:
+        fields = self._params()
+        inner: list[tuple[str, str]] = []
+
+        def reenter(_: dict[str, Any]) -> None:
+            data = lane_start.start_lane_effect(fields, self.address, MessagingProcesses(self.messaging))["data"]
+            inner.append((data["state"], data["code"]))
+
+        self.messaging.on_ensure = reenter
+        outer = self._start(fields)
+        self.assertEqual((inner, outer["state"], outer["code"]), ([("refused", "start_reentered")], "accepted", None))
+        self.assertEqual((self.messaging.ensure_calls, self._claim_states(fields), lane_start._grant_locks), (1, ["open"], {}))
+
+    def test_a_held_start_of_one_grant_does_not_hold_up_another_grant(self) -> None:
+        entered, release = threading.Event(), threading.Event()
+        self.messaging.on_ensure = lambda params: params["label"] == "lane-held" and (entered.set(), release.wait(timeout=2 * START_BOUND_SECONDS))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            held = pool.submit(self._start, self._params(label="lane-held"))
+            self.addCleanup(release.set)
+            self.assertTrue(entered.wait(timeout=START_BOUND_SECONDS))
+            self.assertEqual((self._start(self._params(label="lane-free"))["state"], held.done()), ("accepted", False))
+            release.set()
+            self.assertEqual(held.result()["state"], "accepted")
+
+    def test_a_refused_payloads_message_and_data_never_reach_the_reply(self) -> None:
+        carrier = f"{self.home} {FIRST_MESSAGE}"
+        self.messaging.ensure_kind = "refused"
+        self.messaging.refusal_payload = json.dumps({"code": "model_off", "message": carrier, "data": {"detail": carrier}})
+        reply = self._start(self._params())
+        self._assert_no_leak(reply)
+        self.assertEqual((reply["state"], reply["code"]), ("refused", "model_off"))
+
+    def test_a_session_ref_that_is_a_part_of_the_workspace_path_is_unknown(self) -> None:
+        for depth, part in enumerate(("folder", "parent")):
+            with self.subTest(part=part):
+                self.messaging = FakeMessaging()
+                self.messaging.on_ensure = lambda params, at=-1 - depth: setattr(self.messaging, "session_override", Path(params["workspace"]).parts[at])
+                params = self._params(label=f"lane-{part}")
+                reply = self._start(params)
+                self.assertEqual((reply["state"], reply["code"], reply["agent_instance_id"]), ("effect_unknown", "launch_unknown", None))
+                self.assertEqual(self._claim_states(params), ["reserved"])
+                self._assert_no_leak(reply)
+
+    def test_an_exception_that_is_no_exception_passes_through_and_leaves_no_lock(self) -> None:
+        error = GeneratorExit("stop")
+        params = self._params()
+        with patch.object(self.messaging, "ensure_session", side_effect=error), self.assertRaises(GeneratorExit) as raised:
+            lane_start.start_lane_effect(params, self.address, MessagingProcesses(self.messaging))
+        self.assertIs(raised.exception, error)
+        self.assertEqual((self._claim_states(params), lane_start._grant_locks), (["reserved"], {}))
+
+    def test_no_log_record_holds_the_text_of_a_fault(self) -> None:
+        carrier = f"marker-of-the-fault {self.home} {FIRST_MESSAGE}"
+        places: tuple[tuple[object, str, type[Exception]], ...] = (
+            (lane_start._Run, "_check_fields", RuntimeError),
+            (FakeMessaging, "ensure_session", OSError),
+            (lane_start._Run, "_decided", ValueError),
+            (FakeMessaging, "read_accepted_user_turn", OSError),
+            (lane_start._Run, "_turn_state", KeyError),
+        )
+        for owner, name, fault in places:
+            with self.subTest(place=name):
+                self.messaging = FakeMessaging()
+                with patch.object(owner, name, side_effect=fault(carrier)), self.assertLogs(lane_start.logger) as logs:
+                    self._start(self._params(label=f"lane{name}"))
+                [record] = logs.records
+                self.assertIn(fault.__name__, record.getMessage())
+                text = f"{record.getMessage()} {record.args!r} {logging.Formatter().format(record)}"
+                for held in ("marker-of-the-fault", str(self.home), *_first_message_forms()):
+                    self.assertNotIn(held, text)
 
 
 if __name__ == "__main__":

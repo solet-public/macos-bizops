@@ -24,7 +24,7 @@ from claude_code_cloud_session_source_plugin.walker import (  # noqa: E402
     WalkerReport,
     load_credentials,
 )
-from macos_vault_plugin import keychain_interaction  # noqa: E402
+from macos_vault_plugin import keychain_interaction, secret_sources  # noqa: E402
 from macos_vault_plugin import plugin as vault_module  # noqa: E402
 
 _SERVICE = "Claude Code-credentials"
@@ -73,7 +73,7 @@ class CredentialSmoke(unittest.TestCase):
 
     def test_walker_reports_unreadable_without_provider_diagnostics(self) -> None:
         with (
-            patch.object(vault_module, "read_generic_password_by_service", side_effect=RuntimeError(_TOKEN)),
+            patch.object(secret_sources, "read_generic_password_by_service", side_effect=RuntimeError(_TOKEN)),
             self.assertRaises(ClaudeCodeCloudWalkerError) as failure,
         ):
             load_credentials(keychain_service=_SERVICE, envelope_path=_ENVELOPE_PATH, read_external_keychain=self.proxy.read_external_keychain)
@@ -90,7 +90,7 @@ class CredentialSmoke(unittest.TestCase):
             unsupported.read_external_keychain(_SERVICE)
 
     def test_vault_rejects_other_callers_and_services_before_reading(self) -> None:
-        with patch.object(vault_module, "read_generic_password_by_service") as lookup:
+        with patch.object(secret_sources, "read_generic_password_by_service") as lookup:
             with self.assertRaises(VaultAccessDeniedError):
                 VaultServiceProxy(self.provider, "unrelated_plugin").read_external_keychain(_SERVICE)
             with self.assertRaises(VaultAccessDeniedError):
@@ -159,7 +159,7 @@ class CredentialSmoke(unittest.TestCase):
         with (
             patch.object(self.cloud, "_build_walker_config", return_value=config),
             patch.object(self.cloud, "_run_backfill", run_backfill),
-            patch.object(vault_module, "read_generic_password_by_service", return_value=_ENVELOPE) as lookup,
+            patch.object(secret_sources, "read_generic_password_by_service", return_value=_ENVELOPE) as lookup,
         ):
             result = self.cloud._execute_backfill({}, lambda: False, lambda _: None)  # pyright: ignore[reportPrivateUsage]
         lookup.assert_called_once_with(_SERVICE)

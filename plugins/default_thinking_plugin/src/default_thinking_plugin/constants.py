@@ -25,7 +25,6 @@ VALID_STATUSES = frozenset({STATUS_ACTIVE, STATUS_PAUSED, STATUS_COMPLETED, STAT
 
 # Knowledge base names
 KB_THINKING_PLANS = "thinking_plans"
-KB_THINKING_PLAYBOOKS = "thinking_playbooks"
 # Dedicated SEMANTICALLY-SEARCHABLE home for authored-by-value joseki cards
 # (Phase 3 Seam A). NOT thinking_plans: that KB sits in the knowledge
 # plugin's SEARCH_EXCLUDED_KB_NAMES (its plan chunks pollute semantic
@@ -90,8 +89,6 @@ class ErrorCode:
     INTERNAL_ERROR = f"{PLUGIN_NAME}.internal_error"
     TASK_NOT_FOUND = f"{PLUGIN_NAME}.task_not_found"
     CONTEXT_SERVICES_MISSING = f"{PLUGIN_NAME}.context_services_missing"
-    PLAYBOOK_NOT_FOUND = f"{PLUGIN_NAME}.playbook_not_found"
-    SECTION_NOT_FOUND = f"{PLUGIN_NAME}.section_not_found"
     WBS_NOT_FOUND = f"{PLUGIN_NAME}.wbs_not_found"
     MANIFEST_NOT_FOUND = f"{PLUGIN_NAME}.manifest_not_found"
     JOSEKI_NOT_FOUND = f"{PLUGIN_NAME}.joseki_not_found"

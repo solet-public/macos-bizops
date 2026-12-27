@@ -21,7 +21,7 @@ from _step6_support import cli_resume  # noqa: E402
 from import_enrollment_rerun_smoke import _inspection  # noqa: E402
 from solet_manager import import_enrollment as enrollment  # noqa: E402
 from solet_manager import manager_cli  # noqa: E402
-from solet_manager.enrolled_target import TARGET_RECOVERY, identity_drift_message, observe_identity_mismatches  # noqa: E402
+from solet_manager.enrolled_target import identity_drift_message, identity_repair, observe_identity_mismatches  # noqa: E402
 from solet_manager.errors import StateError  # noqa: E402
 from solet_manager.existing_install_inspection import (  # noqa: E402
     ExistingInstallInspectionRequest,
@@ -143,7 +143,7 @@ class EnrolledInventoryCollisionTests(unittest.TestCase):
         self.assertEqual(result["error_kind"], "inspection_incomplete")
         self.assertIsNone(result["repair"])
         inventory = next(check for check in result["data"]["checks"] if check["check_id"] == "manager_inventory")
-        self.assertEqual(inventory["observed"]["enrolled_instances"][0]["next_step"], TARGET_RECOVERY)
+        self.assertEqual(inventory["observed"]["enrolled_instances"][0]["next_step"], identity_repair(fixture.record()))
 
     def test_six_commands_have_terminal_recovery_advice(self) -> None:
         fixture, record = self._fixture()
@@ -176,18 +176,18 @@ class EnrolledInventoryCollisionTests(unittest.TestCase):
             self.assertEqual(enrolled["enrolled_path"], str(fixture.target))
             self.assertFalse(enrolled["target_identity_matches"])
             self.assertEqual(enrolled["identity_mismatch_reasons"], ["target_inode"])
-            self.assertEqual(enrolled["next_step"], TARGET_RECOVERY)
-            self.assertNotIn("`", TARGET_RECOVERY, "inspection ends the command cycle with an explicit manual recovery")
+            recovery = identity_repair(record)
+            self.assertEqual(enrolled["next_step"], recovery)
             for name, result in results.items():
                 print("CHAIN", name, result["status"], result.get("error_kind"), result["message"], result.get("repair"))
                 if name == "inspect":
                     continue
                 self.assertIn(record.instance_id, result["message"])
-                self.assertIn(TARGET_RECOVERY, result["repair"])
+                self.assertIn(recovery, result["repair"])
                 advised = re.findall(r"`([^`]+)`", result["repair"])
                 self.assertEqual(len(advised), 1)
                 argv = shlex.split(advised[0])
-                self.assertEqual(argv[:2], ["solet-manager", "inspect"])
+                self.assertEqual(argv[:2], ["solet-manager", "rebind"])
                 code, readback = cli_resume(fixture, argv[1:])
                 self.assertEqual(code, 0, f"{name} advice must be executable: {readback}")
         self.assertEqual(fixture.paths.maintenance_inventory_path.read_bytes(), inventory_before)

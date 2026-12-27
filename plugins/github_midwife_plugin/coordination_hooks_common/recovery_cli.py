@@ -59,7 +59,13 @@ def _parser() -> argparse.ArgumentParser:
 def _listing(recovery: Recovery, arguments: argparse.Namespace) -> list[dict[str, object]]:
     deadline = time.monotonic() + 60.0
     result: list[dict[str, object]] = []
-    for parts, manifest, state in recovery.packets(include_trash=True):
+    for parts in recovery.packet_paths(include_trash=True):
+        state = "trashed" if parts[0] == "trash" else "present"
+        try:
+            manifest = recovery.read_manifest(parts)
+        except (OSError, ValueError, KeyError, TypeError, RecoveryError, store.CustodyStoreError) as exc:
+            result.append({"save_id": parts[-1], "state": state, "error": str(exc)})
+            continue
         if arguments.folder is not None and Path(manifest["binding"]["folder"]) != arguments.folder.resolve():
             continue
         if arguments.undelivered and delivered(recovery, manifest, deadline):

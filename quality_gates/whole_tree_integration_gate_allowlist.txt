@@ -71,8 +71,8 @@ C3.1::ananta/src/ananta/core/orchestration/action_processor.py::plugin::provider
 C3.1::ananta/src/ananta/services/discovery_service/service.py::plugin::provider::function_name  # owner: 2026-09-03-W2-1-sweep reason: pre-existing entry from the 2026-09-03 W2-1 sweep; migrated to mandatory schema, original per-entry justification not recovered, see iss_9b0ad3d5 expires: 2027-03-20
 C3.1::ananta/src/ananta/services/discovery_service/service.py::service_interface::provider::function_name  # owner: 2026-09-03-W2-1-sweep reason: pre-existing entry from the 2026-09-03 W2-1 sweep; migrated to mandatory schema, original per-entry justification not recovered, see iss_9b0ad3d5 expires: 2027-03-20
 
-# action_factory docstring example
-C3.1::ananta/src/ananta/core/actions/action_factory.py::service_interface::state_service::generate_unique_string  # owner: 2026-09-03-W2-1-sweep reason: pre-existing entry from the 2026-09-03 W2-1 sweep; migrated to mandatory schema, original per-entry justification not recovered, see iss_9b0ad3d5 expires: 2027-03-20
+# action_building docstring example
+C3.1::ananta/src/ananta/core/actions/action_building.py::service_interface::state_service::generate_unique_string  # owner: 2026-09-03-W2-1-sweep reason: pre-existing entry from the 2026-09-03 W2-1 sweep; migrated to mandatory schema, original per-entry justification not recovered, see iss_9b0ad3d5 expires: 2027-03-20
 
 # invocation_schema_generator references the deprecated jsonrpc plugin in a
 # constant — pending cleanup
@@ -130,15 +130,18 @@ C3.1::ananta/tests/core/process_registry/embedding_description_summary_smoke.py:
 # refs to a deprecated `asynchronous_jobs` service. Wildcard pending audit.
 C3.1::plugins/default_scheduling_plugin/src/default_scheduling_plugin/plugin.py::*  # owner: 2026-09-03-W2-1-sweep reason: pre-existing entry from the 2026-09-03 W2-1 sweep; migrated to mandatory schema, original per-entry justification not recovered, see iss_9b0ad3d5 expires: 2027-03-20
 
-# default_thinking_plugin: pipeline_resolver + wbs_generation reference
+# default_thinking_plugin: pipeline_resolver + wbs_scheduled_layers reference
 # programmatically-registered FFmpeg filters. Real references; targets are
 # registered at runtime, not statically.
 C3.1::plugins/default_thinking_plugin/src/default_thinking_plugin/pipeline_resolver.py::*  # owner: 2026-09-03-W2-1-sweep reason: pre-existing entry from the 2026-09-03 W2-1 sweep; migrated to mandatory schema, original per-entry justification not recovered, see iss_9b0ad3d5 expires: 2027-03-20
-C3.1::plugins/default_thinking_plugin/src/default_thinking_plugin/wbs_generation.py::*  # owner: 2026-09-03-W2-1-sweep reason: pre-existing entry from the 2026-09-03 W2-1 sweep; migrated to mandatory schema, original per-entry justification not recovered, see iss_9b0ad3d5 expires: 2027-03-20
+C3.1::plugins/default_thinking_plugin/src/default_thinking_plugin/wbs_scheduled_layers.py::*  # owner: 2026-09-03-W2-1-sweep reason: pre-existing entry from the 2026-09-03 W2-1 sweep; migrated to mandatory schema, original per-entry justification not recovered, see iss_9b0ad3d5 expires: 2027-03-20
+C3.1::plugins/default_thinking_plugin/tests/verify_pipeline.py::plugin::audio_processing_plugin::ffmpeg_aphaser  # owner: unt_836d4353 reason: sample program names a filter registered at run time; the formatter joined the split string that hid it expires: 2027-03-20
+C3.1::plugins/default_thinking_plugin/tests/verify_pipeline.py::plugin::audio_processing_plugin::ffmpeg_chorus  # owner: unt_836d4353 reason: sample program names a filter registered at run time; the formatter joined the split string that hid it expires: 2027-03-20
+C3.1::plugins/default_thinking_plugin/tests/verify_pipeline.py::plugin::audio_processing_plugin::ffmpeg_vibrato  # owner: unt_836d4353 reason: sample program names a filter registered at run time; the formatter joined the split string that hid it expires: 2027-03-20
 
 # ===========================================================================
 # C3.2 — call-site to bound-plugin namespace (Task #21 surface)
 # ===========================================================================
-# action_factory's docstring example shows the bound-plugin namespace pattern
+# action_building's docstring example shows the bound-plugin namespace pattern
 # for explanatory purposes; not a real call-site. Allowlist precisely.
-C3.2::ananta/src/ananta/core/actions/action_factory.py::plugin::actr_memory_plugin::remember  # owner: 2026-09-03-W2-1-sweep reason: pre-existing entry from the 2026-09-03 W2-1 sweep; migrated to mandatory schema, original per-entry justification not recovered, see iss_9b0ad3d5 expires: 2027-03-20
+C3.2::ananta/src/ananta/core/actions/action_building.py::plugin::actr_memory_plugin::remember  # owner: 2026-09-03-W2-1-sweep reason: pre-existing entry from the 2026-09-03 W2-1 sweep; migrated to mandatory schema, original per-entry justification not recovered, see iss_9b0ad3d5 expires: 2027-03-20

@@ -48,11 +48,11 @@ sys.path.insert(0, str(REPO_ROOT / "plugins" / "agent_messaging_plugin" / "src")
 import tmux_adapter_smoke as shared  # noqa: E402
 from composer_tmux_fixture import report_tmux_unmeasured, tmux_missing  # noqa: E402
 from generic_spawn_smoke import _CALLER, _FIRST_MESSAGE, _MODEL, _fixture, _install_driver  # noqa: E402
+from tmux_adapter_bypass_smoke import _effective_env_marker  # noqa: E402
 from tmux_adapter_smoke import (  # noqa: E402
     _check,
     _configured_driver,
     _confirm_flow_run_fn,
-    _effective_env_marker,
     _executable_stub,
     _extract_claude_argv_from_pane_command,
     _FakeCompleted,

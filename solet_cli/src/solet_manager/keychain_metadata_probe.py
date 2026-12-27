@@ -19,18 +19,27 @@ and the census catch those and would turn the refusal into a quiet "unknown" che
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 from .errors import StateConflictError
 
-__all__ = ["KEYCHAIN_PROBE_ENV", "KeychainProbeRefused", "read_keychain_metadata", "test_run_reason"]
+__all__ = [
+    "KEYCHAIN_PROBE_ENV",
+    "KeychainProbeRefused",
+    "delete_keychain_item",
+    "keychain_dates",
+    "read_keychain_metadata",
+    "test_run_reason",
+]
 
 KEYCHAIN_PROBE_ENV = "SOLET_MANAGER_KEYCHAIN_PROBE"
 _UNQUERYABLE = "unqueryable"
 _SECURITY = "/usr/bin/security"
 _SECURITY_TIMEOUT_SECONDS = 10
+_ITEM_DATE = re.compile(r'"(cdat|mdat)"<timedate>=[^"\n]*"([^"]*)"')
 
 
 class KeychainProbeRefused(RuntimeError):  # noqa: N818 - the name the plan, the refusal text and the smoke use; it reads as the refusal it is
@@ -54,6 +63,22 @@ def test_run_reason() -> str | None:
 
 def read_keychain_metadata(service: str, account: str) -> subprocess.CompletedProcess[str]:
     """Keychain metadata only -- never ``-w`` -- so no secret value is read; refused in a test run, before any process."""
+    return _run_security("find-generic-password", service, account)
+
+
+def delete_keychain_item(service: str, account: str) -> subprocess.CompletedProcess[str]:
+    """Delete one item by service and account, reading no secret; refused in a test run, before any process."""
+    return _run_security("delete-generic-password", service, account)
+
+
+def keychain_dates(completed: subprocess.CompletedProcess[str]) -> dict[str, str]:
+    """The creation and modification dates ``security`` printed for one item (``cdat``, ``mdat``), where it printed them."""
+    text = f"{completed.stdout}\n{completed.stderr}"
+    found = _ITEM_DATE.findall(text)
+    return {name: value.replace("\\000", "") for name, value in found}
+
+
+def _run_security(verb: str, service: str, account: str) -> subprocess.CompletedProcess[str]:
     reason = test_run_reason()
     if reason is not None:
         raise KeychainProbeRefused(
@@ -67,7 +92,7 @@ def read_keychain_metadata(service: str, account: str) -> subprocess.CompletedPr
     if not service or not account or service.startswith("-") or account.startswith("-"):
         raise StateConflictError("keychain metadata probe requires a plain service and account")
     return subprocess.run(  # noqa: S603 - closed vector; the two arguments are inventory identities
-        (_SECURITY, "find-generic-password", "-s", service, "-a", account),
+        (_SECURITY, verb, "-s", service, "-a", account),
         capture_output=True,
         check=False,
         text=True,

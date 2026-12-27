@@ -18,7 +18,7 @@ identity concepts, the unconditional delivery contract (wake is a transport
 property, resolved from the recipient's live binding, never a sender-declared
 marker), delivery-outcome vocabulary, peer_inbox semantics, and how multiple
 concurrent sessions of the same agent kind are addressed
-unambiguously.
+unambiguously. For session CLI orientation, see `04_use_the_solet_from_a_session.md`.
 
 This article covers two surfaces:
 
@@ -98,6 +98,16 @@ similar) is the local CLI's registered-presence watcher — zero MCP:
 <name> watch --role <Role>   # explicit role
 ```
 
+The watcher registers under the peer kind in `$AGENT_IDENTITY` (`claude_code`,
+`codex`, ...). The current launchers export it: `claude-<name>`, the fleet
+functions and the Claude seat launcher set `claude_code`, and `codex-<name>`
+sets `codex`. `--agent-id <runtime>` names it explicitly; with neither, watch
+refuses with `agent_identity_missing` and registers nothing, so a session is
+never registered as Claude by default. A `claude-<name>` launcher or fleet
+file rendered before the Claude launchers exported it sets nothing: pass
+`--agent-id claude_code`, or re-render the launcher by re-running hydration
+Step 2 (Step 4a for the fleet functions).
+
 Run as a persistent background process per session, it performs the whole
 receive contract in one command:
 
@@ -166,20 +176,56 @@ Environment wins. When a launcher exported any of `AGENT_INSTANCE_ID`,
 `AGENT_SESSION_ID` or `AGENT_SESSION_LABEL`, the record is neither read nor
 written. The hooks also need the clone's coordination receipt at
 `<clone>/profile/data/coordination-hooks/claude/installation.v1.json`, found
-from `CLAUDE_PROJECT_DIR`, so open the desktop session in the solet clone.
+through `AGENT_COORDINATION_RECEIPT_PATH` first, then from `CLAUDE_PROJECT_DIR`.
+The desktop app sets no such variable, so open the desktop session in the solet
+clone.
 
 The SessionStart context names the identity and the claim path in one line.
 A recorded label is display metadata and never claims a role. To claim one
 from the CLI alone, keep this running in the background:
 
 ```bash
-<name> watch --role <Role>
+<name> watch --role <Role> --agent-id claude_code
 ```
 
-Plain `<name> watch` registers presence under the recorded label without a
-claim. No hook reports liveness for these sessions; a session without a fleet
+Such a session has no launcher `AGENT_IDENTITY`, so it names its runtime with
+`--agent-id claude_code`. Plain `<name> watch --agent-id claude_code` registers
+presence under the recorded label without a claim. No hook reports liveness for these sessions; a session without a fleet
 ledger row gets `session_not_found` from `report_alive`.
 Liveness is the peer registration held by the MCP bridge or by `watch`.
+
+## Claude Code in VS Code
+
+Claude Code in VS Code works like the desktop app above, in any folder, once it
+knows its solet. Nothing has to be started in another way. Open the user
+settings of VS Code (command palette, "Preferences: Open User Settings (JSON)")
+and add this entry, with the name of the solet and the full path of its clone:
+
+```json
+{
+  "claudeCode.environmentVariables": [
+    {"name": "SOLET_NAME", "value": "<name>"},
+    {"name": "AGENT_COORDINATION_RECEIPT_PATH", "value": "<clone>/profile/data/coordination-hooks/claude/installation.v1.json"}
+  ]
+}
+```
+
+Keep entries that are there already. Then open a new Claude conversation in VS
+Code. Its first context names the identity in the line that begins "Fleet
+identity", also in a project folder outside the clone, and with or without an
+MCP server. A resumed conversation keeps its identity.
+
+As with the desktop app, a message does not wake an idle conversation in VS
+Code. Run `<name> inbox` to read what came.
+
+The line is missing: look whether the receipt file exists, and whether VS Code
+was started from a terminal of a solet session. Such a VS Code hands on the
+identity of that session; quit it and open it from the Dock. The setting names
+one solet for all windows.
+
+Do not use `claudeCode.claudeProcessWrapper` for this. The identity does not
+need it, and with a wrapper the extension gives Claude no access to the
+terminal and the tabs.
 
 ## Attended session without a Claude session id — `<name> attend`
 
@@ -194,8 +240,11 @@ client.
 Enablement is an operator step. The operator mints a `client_credentials`
 client with `service_interface::vault_service::oauth_client_register`
 (operator principal only; interface in
-`ananta/src/ananta/interfaces/vault_service_interface.py`), keeps the
-returned secret in the keychain, and ends it with `oauth_client_revoke`.
+`ananta/src/ananta/interfaces/vault_service_interface.py`). Registration returns
+the client ID and `client_secret_vault_key`. The operator uses the
+[Keychain and hosted transfer instructions](../../../ananta/knowledge_bases/ananta_platform/13_solet_setup/04_oauth_and_connector_lifecycle.md#adding-a-connector-operator-pre-registration-flow)
+to prepare the input file privately for `attend`. The session handles the
+vault key. Revoke the client and its source credential with `oauth_client_revoke`.
 
 ```bash
 <name> attend --client-id <client id> --client-secret-file <file holding its secret>
@@ -299,7 +348,7 @@ a 404 on the enforcement cutover (bearer required, but no endpoint to
 obtain a bearer). Under enforcement the dynamic surface mints tokens the
 real verifier accepts — same HMAC key, `client_id` + `exp` present; the
 `aud` check is disabled for the origin-following resource (redundant for
-a single-key HMAC server). See `_mount_oauth_routers` in `plugin.py`.
+a single-key HMAC server). See `_mount_oauth_routers` in `streamable_server.py`.
 
 ## Delivery contract — wake is a transport property
 
@@ -365,7 +414,7 @@ session reads `fleet_status` or
 
 The role-addressed durability guarantee is unaffected by any of this: an
 unreachable role holder gets `queued_for_replay`, and the envelope replays
-through the surviving `list_undelivered_for` / `mark_delivered_for_instance`
+through the surviving `RoleDelivery.list_undelivered_for` / `mark_delivered_for_instance`
 path the next time that role's holder attaches — this is the one piece of
 the old insurance apparatus that was deliberately kept, because it backs a
 real guarantee (role backlog is never silently dropped), not a per-message
@@ -478,10 +527,7 @@ covered by the repair drain).
 This is a waker, never a second copy of the message: the durable thread
 entry stays the single source of truth, and the drive never touches
 `report_by` (an inbound nudge must not extend a worker's recorded report
-deadline, which would hide its silence from `fleet_status`). The same helper
-reroutes the platform sweep's own dependency-wake deliveries
-(`session_sweep.py`), so an armed `session_dependency` edge firing on a
-managed waiter gets the same nudge.
+deadline, which would hide its silence from `fleet_status`).
 
 **Scope, stated honestly:** this covers sessions that have a
 `managed_session` row, and a row does not require `spawn_session`. A session
@@ -516,8 +562,7 @@ mcp__<server-name>__peer_inbox(after="<recent ISO time>")                  # def
 
 ### Reading the inbox without MCP
 
-The same read is a registered platform process, so a session with no MCP
-tools — and no live `watch` stream — can still pull its own mail:
+Run `<name> inbox` to read instance and role messages together. The raw registered platform process returns the sections separately:
 
 ```
 <name> call plugin::agent_messaging_plugin::peer_inbox \
@@ -647,7 +692,7 @@ how a backlog gets drained.
 
 Reading a role message here does not by itself mark it consumed for replay
 purposes. The surviving role-replay durability guarantee
-(`list_undelivered_for` / `mark_delivered_for_instance` /
+(`RoleDelivery.list_undelivered_for` / `mark_delivered_for_instance` /
 `mark_role_consumed_on_ack`) is keyed on the watcher's or bridge's own
 delivery acknowledgement, not on a `peer_inbox` read, so a role message
 pulled this way may still be re-served through that path until its holder
@@ -731,15 +776,15 @@ do not.
 - `02_platform_call_surface.md` — agent calling the solet
   (`process_*`, `download`).
 - `05_http_reference.md` — the HTTP routes behind each MCP tool.
-- The local patched-Codex runbook — mechanism and update procedure.
+- `04_use_the_solet_from_a_session.md` — local CLI session orientation.
 - `processes/` — per-process schemas for `post_message`,
   `deliver_result`, `deliver_error`, `start_interface`,
   `stop_interface`.
 ## Managed Claude and Codex eventual pickup
 
 For managed Claude (`claude_code`) and Codex recipients, a stored peer message retains a durable
-`delivery_pickup` record. The `delivery_pickup_event` table keeps append-only
-causal history. Message bodies remain exclusively in the existing direct or
+`delivery_pickup` record. The `delivery_pickup_event` table keeps the causal
+history until `delete_old_records` removes it with its old, read message. Message bodies remain exclusively in the existing direct or
 role inbox. Both schemas are declared through `get_schema_definitions` and
 installed through the state-management service; no separate migration runs.
 
@@ -766,8 +811,10 @@ exact inbox return establishes uptake.
 A Claude recipient hosted in a tmux pane gets its driver notice only through an
 empty composer. Before it pastes anything, the driver channel samples the pane
 for up to 10 seconds (`DEFAULT_SEND_BOUNDARY_TIMEOUT_SECONDS`) until it observes
-the empty composer row. If a human draft or an earlier queued notice still
-occupies the composer for the whole bound, nothing is pasted and no key is sent,
+the empty composer row. Only the composer row (the last prompt row) is read, so
+an earlier submitted notice echoed above it does not block the next one. If a
+human draft or an earlier queued notice still occupies the composer for the whole
+bound, nothing is pasted and no key is sent,
 one WARNING names the pane and the bound, and the channel raises
 `DriverChannelSendError`. The delivery layer reports that as `driver_error`
 (sender receipt `send_status=stored_no_wake`): the message is already stored,
@@ -811,7 +858,11 @@ The existing Claude watch sidecar tees delivery to its spool. The shipped
 Stop hook runs `wake_waiter.py` with `asyncRewake=true`, emits a fixed nudge,
 and the model reads `peer_inbox` on its next turn. This is the normal safe
 consumer path; an absent consumer or a session that never reaches a turn
-boundary has no guaranteed autonomous uptake. Spool/bridge notification is
+boundary has no guaranteed autonomous uptake. The hook omits role mail with a
+read receipt and direct mail whose id is retained from an ordinary `inbox` read
+or a non-observing `call` of `peer_inbox` for the session's own id. At most
+1,000 direct ids are kept next to the direct cursor. Observing reads and reads
+through an MCP tool keep no ids. Spool/bridge notification is
 not terminal pickup evidence. The merged CLI's observer direct census does
 not settle direct mail; supported settlement is the recipient's nonobserver
 role-page read or explicit nonobserver direct API/process read.
@@ -821,8 +872,7 @@ exact returned id from the current recipient's nonobserver inbox read, supplied
 by the existing tracking service. Current role resolution follows a successor
 without rewriting the original route; the old holder, an observer, an empty
 page, or an unrelated id cannot settle successor mail. Unknown telemetry never
-rejects durable mail or a recipient read. The automatic dependency-wake notice
-from the platform sweep retains its durable notification contract; its shared
+rejects durable mail or a recipient read. The shared
 `drive_on_delivery` boundary avoids additional Claude input while addressed
 pickup remains pending. No overdue or rotation notice exists. The fixed first-doorbell
 regressions remain in the unchanged sweep and diagnostic smokes.
@@ -920,7 +970,7 @@ outcome. `stored_no_wake` still means stored: never resend the message.
 A role doorbell asks its holder to run the ordinary `solet-bridge inbox` read,
 so before a role pickup rings, the sweep and the act-time claim ask whether
 that read can return the exact message. The check reuses the read's own rules
-through `AgentMessagingService.role_message_visibility`: the live role message
+through `RoleReading.role_message_visibility`: the live role message
 row, the role's covered mark and the holder's read receipt. When one of them
 hides the row, the pickup is settled terminal without a doorbell, with that
 rule as its phase: `message_absent` (no live row), `below_covered_mark` (at or
@@ -970,7 +1020,10 @@ default on terminals, pipes and redirected files. It prints one terminal job
 row; `job.result` retains the original operation envelope and `job.error`
 retains a failure. Synchronous responses keep their existing envelope.
 `--wait` states that choice explicitly; `--no-wait` returns the queued handle
-and preserves ordinary completion delivery.
+and preserves ordinary completion delivery. `--no-wait --no-completion-message`
+returns the same handle and nobody is told when the job ends: the caller reads
+the job itself with `service_interface::job_service::get_job` and the printed
+job id. Without `--no-wait` the option is a usage error.
 
 Wait intent travels with the initial dispatch and is copied into the root
 job's metadata before work starts. A valid `bridge_wait_attached` binding
@@ -1001,64 +1054,3 @@ run cleanup and may leave the waiter attached. At the cross-runtime timeout or
 SIGKILL/host-loss boundary, at most one root completion wake may be missed as
 an explicit advisory; the durable result remains redeemable through `get_job`.
 This does not authorize effect replay.
-
-## Ledger/tmux metadata reconciliation
-
-`plugin::agent_messaging_plugin::reconcile_ledger_tmux` takes no arguments and
-returns a queued job handle immediately. Its existing single choreography worker
-collects the fresh, read-only report. Poll
-`plugin::agent_messaging_plugin::check_choreography_job_status` with that exact
-`job_id` until terminal; the status response's `result` holds the former complete
-response envelope and its `data` holds the report. Collection failures retain
-the original error under the terminal error payload. Job creation and progress
-write only the existing job ledger; the observed session ledger is unchanged.
-The collector runs on demand. It adds no timer, cache, schema, host adoption
-or session action.
-
-The ledger reads use `StateManagementInterface`, separate `host=tmux` and
-`host=operator` filters, and `(created_at, id)` cursors with pages of at most
-100 rows. Each host has a 250-row budget, for at most 500 ledger rows per
-observation, including terminal rows. `ledger_sources` records read boundaries,
-status, row counts, completeness and a continuation cursor when unfinished.
-The observer asks tmux only about distinct nonempty host references held by
-the solet's own records. Each argv-only `tmux list-panes -t =NAME: -F` probe
-uses `pane_target` for an exact session name and records only session id/name,
-pane id/pid/dead/current-command. Each probe has a five-second timeout and
-retains at most 262,144 output bytes; the combined inventory retains at most
-2,000 pane rows. Excess metadata is reported as incomplete. With no recorded
-references, no tmux probe runs. The observer lists no other host session, so a
-native session no record names is not seen or reported. It reads no pane text,
-command arguments, environment, credentials or coding-agent history.
-
-Joins require an exact `host_ref` match to a native session id or name and an
-unambiguous one-to-one association. Every observed pane stays in the evidence.
-`matched_process_present` requires an observed `pane_dead=0`; it establishes
-only native process presence. All-dead joined sessions report
-`matched_native_pane_dead`. Mixed sessions retain both live and dead pane
-metadata. Invalid or missing dead flags yield `probe_unknown`.
-`terminal_ledger_pane_present`, `duplicate_host_ref` and `host_ref_missing`
-retain the ledger row and exact native evidence rather than repairing identity.
-Operator rows without a trustworthy reference remain unresolved. A reference
-that cannot be an exact session name yields `probe_unknown` without a host
-probe. Ownership is established by the solet's own records, rather than
-inferred from a label, role, PID or instance suffix.
-
-`ledger_tmux_missing` requires definitive absence for that reference and a
-complete ledger read, with complete valid native coverage. A successful empty
-probe, or exit 1 beginning with `can't find session`, `error connecting to` or
-`no server running`, establishes that absence. Other exits, timeouts, malformed
-metadata and read failures yield unknown evidence. Incomplete coverage reports
-`partial_coverage` and preserves source status and cursors.
-The reads are timestamped sequential snapshots, **not an atomic snapshot**;
-a pane may disappear between them. Neither presence, absence, heartbeat nor a
-queued/read/initially acknowledged message proves death, busy/idle state,
-productive work or ongoing recipient uptake. Uptake remains the separate
-Change `chg_ac80c4fa-8c12-453f-808c-776a21546021`; this report cannot close that
-dependency or the whole fleet-reconciliation group.
-
-The report is derived, under existing bridge process authorization, and writes
-no source state. There is no persistent report to update, clear, retire,
-close or reopen, and no optimistic write premise. Historical readback is the
-retained timestamped report/log; a fresh observation corrects the current
-picture without changing earlier observations. The fixture-only smoke is
-`plugins/agent_messaging_plugin/tests/ledger_tmux_reconciliation_smoke.py`.

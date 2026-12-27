@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Smoke test for Forwarder native notification method selection (no pytest).
+"""Smoke test for EventEmitter native notification method selection (no pytest).
 
 Verifies the Phase 1 Codex-native peer wake bridge contract:
 
@@ -25,15 +25,12 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "plugins" / "agent_messaging_plugin" / "src"))
 
-from agent_messaging_plugin.mcp_bridge.forwarder import (  # noqa: E402
-    CLAUDE_CHANNEL_NOTIFICATION_METHOD,
-    SOLET_PEER_MESSAGE_NOTIFICATION_METHOD,
-    Forwarder,
-)
+from agent_messaging_plugin.client_runtimes import CLAUDE_CHANNEL_NOTIFICATION_METHOD, SOLET_PEER_MESSAGE_NOTIFICATION_METHOD  # noqa: E402
+from agent_messaging_plugin.mcp_bridge.forwarder import Forwarder  # noqa: E402
 
 
 class CaptureStream:
-    """Minimal async send-stream stand-in for Forwarder unit coverage."""
+    """Capture notifications emitted by EventEmitter."""
 
     def __init__(self) -> None:
         self.messages: list[Any] = []
@@ -90,11 +87,11 @@ async def _emit(agent_id: str, event: dict[str, Any]) -> Any:
     stream = CaptureStream()
     forwarder.bind_write_stream(stream)  # type: ignore[arg-type]
     try:
-        await forwarder._emit_event(event)  # noqa: SLF001
+        await forwarder._emitter.emit_event(event)  # noqa: SLF001
     finally:
         await forwarder.close()
     if len(stream.messages) != 1:
-        _fail("_emit_event", f"expected 1 notification, got {len(stream.messages)}")
+        _fail("emit_event", f"expected 1 notification, got {len(stream.messages)}")
     return stream.messages[0].message.root
 
 
@@ -106,9 +103,7 @@ async def case_codex_peer_message_uses_solet_method() -> None:
             f"expected {SOLET_PEER_MESSAGE_NOTIFICATION_METHOD}, got {notification.method}",
         )
     params = notification.params
-    if params["content"] != (
-        '[peer:claude_code "Coordinator" instance=agi-sender] Please review'
-    ):
+    if params["content"] != ('[peer:claude_code "Coordinator" instance=agi-sender] Please review'):
         _fail("codex peer_message content", f"unexpected content {params['content']!r}")
     _ok("codex peer_message emits notifications/homunculus/peer_message")
 

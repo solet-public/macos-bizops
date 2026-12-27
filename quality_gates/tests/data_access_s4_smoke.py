@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Smoke for the advisory S4 data-access detector of ``quality_gates/sql_access_gate.py`` (T1 to T14).
+"""Smoke for the advisory S4 data-access detector of ``quality_gates/sql_access_gate.py`` (T1 to T15).
 
 Offline (no pytest, per project rule). Each test writes a small synthetic source tree inside a
 ``tempfile.TemporaryDirectory()`` (removed on exit, pass or fail), copies the gate and the modules it
 imports into that tree's ``quality_gates/``, and runs the copy as a subprocess, so argv parsing,
 REPO_ROOT anchoring, printing and the exit code are all the real ones. T10 builds its two-commit git
-repository inside its own temporary directory. T11 runs the gate over this checkout.
+repository inside its own temporary directory. T11 runs the gate over this checkout, and also checks
+that the ACT-R tag lookup reads in ``memory_store.py`` show S4c only. T15 is design rev 4's S1 to S4
+(chg_20bdc6d2): the ``json_array_contains`` S4e rule and the S4a expression-key mapping.
 
 Run: ``.venv/bin/python3 quality_gates/tests/data_access_s4_smoke.py``
 """
@@ -380,6 +382,28 @@ def t11_whole_tree() -> None:
     check("T11", "the S4 index line and the S4 totals line print", run.totals() is not None and bool(run.lines("S4 index read:")))
     check("T11", "no S4 detector-failed line", not run.advisories("detector-failed"))
     check("T11", f"the exit code ({run.code}) is the S0 to S3 verdict from SUMMARY and --require-clean ({expected})", summary is not None and run.code == expected)
+    _check_tag_lookups(run)
+
+
+def _check_tag_lookups(run: GateRun) -> None:
+    """The gate over this checkout reports the ACT-R tag lookup reads as S4c only (design rev 4 section 7)."""
+    lookups = _tag_lookup_lines()
+    check("T11", f"memory_store.py has its two literal json_array_contains lookup reads (lines {lookups})", len(lookups) == 2)
+    for line in lookups:
+        check("T11", f"memory_store.py:{line} tag lookup: S4c unbounded only (no S4a, no S4e)", run.finding("S4c unbounded", MEMORY_STORE, line) is not None and run.finding("S4a no-index", MEMORY_STORE, line) is None and run.finding("S4e json-marker", MEMORY_STORE, line) is None)
+
+
+MEMORY_STORE = "plugins/actr_memory_plugin/src/actr_memory_plugin/memory_store.py"
+
+
+def _tag_lookup_lines() -> list[int]:
+    """The line of each read envelope (``query={``) whose filters use json_array_contains."""
+    lines = (_REPO_ROOT / MEMORY_STORE).read_text(encoding="utf-8").splitlines()
+    found: list[int] = []
+    for number, text in enumerate(lines, start=1):
+        if '"json_array_contains"' in text:
+            found.append(next(start for start in range(number, 0, -1) if "query={" in lines[start - 1]))
+    return found
 
 
 TWO_NAMESPACES = {
@@ -538,8 +562,69 @@ def t14_one_rule() -> None:
     check("T14", "test files (a tests/ dir, *_smoke.py, test_*) are not scanned", not any(path in run.out for path in tests))
 
 
+JSON_ARRAY_SCHEMA = """\
+def schema():
+    return SchemaDefinition(
+        namespace="ja",
+        tables={
+            "bare": TableSchema(table_name="bare", columns={"tags": ColumnDefinition(type=ColumnType.TEXT), "s": ColumnDefinition(type=ColumnType.TEXT)}),
+            "gin": TableSchema(
+                table_name="gin",
+                columns={"tags": ColumnDefinition(type=ColumnType.TEXT), "s": ColumnDefinition(type=ColumnType.TEXT)},
+                indexes=[
+                    IndexDefinition(name="gin_s", columns=["s"]),
+                    IndexDefinition(
+                        name="gin_tags",
+                        columns=["tags_jsonb"],
+                        using="gin",
+                        expression_columns={"tags_jsonb": "(tags::jsonb)"},
+                        column_operator_classes={"tags_jsonb": "jsonb_path_ops"},
+                    ),
+                ],
+            ),
+            "two": TableSchema(
+                table_name="two",
+                columns={"a": ColumnDefinition(type=ColumnType.TEXT), "b": ColumnDefinition(type=ColumnType.TEXT)},
+                indexes=[IndexDefinition(name="two_ab", columns=["ab"], expression_columns={"ab": "(a || b)"})],  # S3-two
+            ),
+        },
+    )
+"""
+JSON_ARRAY_QUERIES = """\
+def lookups(state, tag):
+    state.read_state("ja", {"table": "bare", "filters": {"tags": {"op": "json_array_contains", "value": tag}}, "limit": 5})  # S1-bare
+    state.read_state("ja", {"table": "gin", "filters": {"tags": {"op": "json_array_contains", "value": tag}}, "limit": 5})  # S2-gin
+    state.read_state("ja", {"table": "gin", "filters": {"tags": {"op": "json_array_contains", "value": tag}, "s": "x"}, "limit": 5})  # S2-gin-status
+    state.read_state("ja", {"table": "gin", "filters": {"s": {"op": "like", "value": "x%"}}, "limit": 5})  # S4-like
+    state.read_state("ja", {"table": "gin", "filters": {"s": {"op": "ilike", "value": "x%"}}, "limit": 5})  # S4-ilike
+    state.read_state("ja", {"table": "gin", "filters": {"s": {"op": "contains", "value": "x"}}, "limit": 5})  # S4-contains
+"""
+JSON_ARRAY_GROWTH = "ja.bare grows 50000 2026-12-01\nja.gin grows 50000 2026-12-01\nja.two grows 50000 2026-12-01\n"
+
+
+def t15_json_array_contains() -> None:
+    print("T15 S4e json_array_contains and the S4a expression-key mapping (design rev 4 S1 to S4):")
+    schema_path, queries_path = "ananta/src/ja/schema.py", "ananta/src/ja/queries.py"
+    run = scan(Tree({schema_path: JSON_ARRAY_SCHEMA, queries_path: JSON_ARRAY_QUERIES}, growth=JSON_ARRAY_GROWTH))
+    bare = run.finding("S4e json-marker", queries_path, line_of(JSON_ARRAY_QUERIES, "# S1-bare"))
+    check("T15", "S1 json_array_contains on a column with no GIN expression index is one S4e json-marker", bare is not None and "json_array_contains on 'tags'" in bare and 'expression_columns={"tags_jsonb": "(tags::jsonb)"}' in bare)
+    for marker in ("S2-gin", "S2-gin-status"):
+        line = line_of(JSON_ARRAY_QUERIES, f"# {marker}")
+        check("T15", f"S2 {marker}: the GIN expression index serves it, so no S4e and no S4a", run.finding("S4e json-marker", queries_path, line) is None and run.finding("S4a no-index", queries_path, line) is None)
+    two = [text for text in run.advisories("index-unresolved") if "(a || b)" in text]
+    check("T15", f"S3 an expression naming two declared columns prints one index-unresolved advisory ({two})", len(two) == 1 and "every expression names exactly one declared column" in two[0] and "table two:" in two[0])
+    _check_pattern_ops_unchanged(run, queries_path)
+
+
+def _check_pattern_ops_unchanged(run: GateRun, queries_path: str) -> None:
+    """S4: the like, ilike and contains findings keep their text."""
+    for marker in ("S4-like", "S4-ilike", "S4-contains"):
+        found = run.finding("S4e json-marker", queries_path, line_of(JSON_ARRAY_QUERIES, f"# {marker}"))
+        check("T15", f"S4 {marker}: the pattern-op finding is unchanged", found is not None and "cannot use a btree index" in found)
+
+
 def main() -> int:
-    tests = (t1_no_index, t2_order_walk, t3_loop_query, t4_unbounded, t5_vector, t6_json_marker, t7_advisory, t8_growth, t9_allowlist, t10_changed_from, t11_whole_tree, t12_keys, t13_constants, t14_one_rule)
+    tests = (t1_no_index, t2_order_walk, t3_loop_query, t4_unbounded, t5_vector, t6_json_marker, t7_advisory, t8_growth, t9_allowlist, t10_changed_from, t11_whole_tree, t12_keys, t13_constants, t14_one_rule, t15_json_array_contains)
     for number, test in enumerate(tests, start=1):
         try:
             test()

@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Slice B smoke: forwarder emits a channel_message after _reconnect succeeds.
+"""Slice B smoke: forwarder emits a channel_message after BridgeConnection.reconnect succeeds.
 
 Verifies the surfacing edit from
 ``workbench/2026-06-01_local_reconnect_ux_design.md`` §5.1 / §6.3:
 
-1. ``_register_identity`` returns the EFFECTIVE ``session_label`` from
+1. ``BridgeIdentity.register_identity`` returns the EFFECTIVE ``session_label`` from
    the peer/register response (Slice A's preserve-on-empty contract
    means this may differ from the subprocess's stale cache).
-2. After ``_reconnect`` succeeds, the forwarder sends a JSON-RPC
+2. After ``BridgeConnection.reconnect`` succeeds, the forwarder sends a JSON-RPC
    notification on ``notifications/claude/channel`` with content
    ``Solet reconnected -- peer_registry restored as <label>``
    when a label was restored, or
@@ -18,7 +18,7 @@ Verifies the surfacing edit from
 4. Send-side exceptions during the announcement do NOT propagate (the
    reconnect already succeeded; UX noise must not retry the network).
 
-Stubs the HTTP layer (``Forwarder._post``) and the MCP write stream so
+Stubs the HTTP layer (``BridgeTransport.post``) and the MCP write stream so
 the smoke runs without a live solet or any MCP transport.
 
 Standalone — not pytest. Run with::
@@ -39,12 +39,9 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 sys.path.insert(0, str(REPO_ROOT / "plugins" / "agent_messaging_plugin" / "src"))
 
-from agent_messaging_plugin.mcp_bridge.forwarder import (  # noqa: E402
-    CLAUDE_CHANNEL_NOTIFICATION_METHOD,
-    BridgeHTTPError,
-    Forwarder,
-    _is_bridge_gone,
-)
+from agent_messaging_plugin.client_runtimes import CLAUDE_CHANNEL_NOTIFICATION_METHOD  # noqa: E402
+from agent_messaging_plugin.mcp_bridge.bridge_transport import BridgeHTTPError, is_bridge_gone  # noqa: E402
+from agent_messaging_plugin.mcp_bridge.forwarder import Forwarder  # noqa: E402
 
 
 class _RecordingWriteStream:
@@ -69,8 +66,8 @@ def _build_forwarder(
 ) -> Forwarder:
     """Construct a Forwarder with its HTTP and stream layers stubbed.
 
-    ``register_response`` controls what ``_post(...peer/register...)``
-    returns or raises; passing ``None`` makes the stub return ``{}``.
+    ``register_response`` controls what ``BridgeTransport.post`` returns or
+    raises for peer registration. Passing ``None`` makes the stub return ``{}``.
     """
     forwarder = Forwarder(
         base_url="http://stub",
@@ -82,7 +79,7 @@ def _build_forwarder(
         parent_pid=12345,
         provides_inference=True,
     )
-    forwarder._bridge_id = "agc-stub"  # noqa: SLF001 — smoke needs to bypass open
+    forwarder._transport.bridge_id = "agc-stub"  # noqa: SLF001 — smoke needs to bypass open
     if write_stream is not None:
         forwarder.bind_write_stream(write_stream)  # type: ignore[arg-type]
 
@@ -94,12 +91,12 @@ def _build_forwarder(
             return register_response or {}
         return {}
 
-    forwarder._post = _stub_post  # type: ignore[method-assign]
+    forwarder._transport.post = _stub_post  # type: ignore[method-assign]
 
     async def _noop_open() -> None:
-        forwarder._bridge_id = "agc-stub"
+        forwarder._transport.bridge_id = "agc-stub"
 
-    forwarder._open_with_retry = _noop_open  # type: ignore[method-assign]
+    forwarder._connection.open_with_retry = _noop_open  # type: ignore[method-assign]
     return forwarder
 
 
@@ -123,28 +120,25 @@ async def test_announce_restored_label() -> None:
         write_stream=stream,
         register_response={"session_label": "Coordinator", "status": "registered"},
     )
-    await forwarder._reconnect()  # noqa: SLF001
+    await forwarder._connection.reconnect()  # noqa: SLF001
     assert len(stream.sent) == 1, f"expected one announcement, got {len(stream.sent)}"
     captured = _channel_payload(stream.sent[0])
-    assert captured["method"] == CLAUDE_CHANNEL_NOTIFICATION_METHOD, (
-        f"announcement uses claude channel method, got {captured['method']!r}"
-    )
+    assert captured["method"] == CLAUDE_CHANNEL_NOTIFICATION_METHOD, f"announcement uses claude channel method, got {captured['method']!r}"
     content = str(captured["params"]["content"])
-    assert content == "Solet reconnected -- peer_registry restored as Coordinator", (
-        f"announcement prose: got {content!r}"
-    )
+    assert content == "Solet reconnected -- peer_registry restored as Coordinator", f"announcement prose: got {content!r}"
     # Wire-meta shape: Claude Code accepts the canonical 5-key envelope
     # (source / event_type / source_event_type / flow_id / cursor) and
     # silently rejects events with an empty flow_id. Verify both
     # constraints — the announcement renderer must actually surface.
     meta = captured["params"]["meta"]
     assert set(meta.keys()) == {
-        "source", "event_type", "source_event_type", "flow_id", "cursor",
+        "source",
+        "event_type",
+        "source_event_type",
+        "flow_id",
+        "cursor",
     }, f"meta keys: {sorted(meta.keys())!r}"
-    assert meta["flow_id"], (
-        f"flow_id must be non-empty (Claude Code drops empty-flow_id events); "
-        f"got {meta['flow_id']!r}"
-    )
+    assert meta["flow_id"], f"flow_id must be non-empty (Claude Code drops empty-flow_id events); got {meta['flow_id']!r}"
     assert meta["source"] == "homunculus"
     assert meta["event_type"] == "post_message"
     print("  restored-label announcement carries 'restored as Coordinator'")
@@ -159,12 +153,10 @@ async def test_announce_no_label_when_server_returned_empty() -> None:
         write_stream=stream,
         register_response={"session_label": "", "status": "registered"},
     )
-    await forwarder._reconnect()  # noqa: SLF001
+    await forwarder._connection.reconnect()  # noqa: SLF001
     assert len(stream.sent) == 1
     content = str(_channel_payload(stream.sent[0])["params"]["content"])
-    assert content == "Solet reconnected -- no prior label found", (
-        f"announcement prose: got {content!r}"
-    )
+    assert content == "Solet reconnected -- no prior label found", f"announcement prose: got {content!r}"
     print("  empty-label announcement carries 'no prior label found'")
 
 
@@ -176,10 +168,8 @@ async def test_register_failure_suppresses_announcement() -> None:
         write_stream=stream,
         register_response=RuntimeError("simulated 503"),
     )
-    await forwarder._reconnect()  # noqa: SLF001
-    assert stream.sent == [], (
-        "failed registration must suppress the announcement"
-    )
+    await forwarder._connection.reconnect()  # noqa: SLF001
+    assert stream.sent == [], "failed registration must suppress the announcement"
     print("  registration failure suppresses announcement (no noise)")
 
 
@@ -193,7 +183,7 @@ async def test_send_failure_does_not_raise() -> None:
     )
     # If this raises, the test fails — the reconnect-UX surface must never
     # let a stream-send error escape the reconnect path.
-    await forwarder._reconnect()  # noqa: SLF001
+    await forwarder._connection.reconnect()  # noqa: SLF001
     print("  send-side exception swallowed (reconnect path stays clean)")
 
 
@@ -204,7 +194,7 @@ async def test_no_write_stream_does_not_raise() -> None:
         write_stream=None,
         register_response={"session_label": "Coordinator", "status": "registered"},
     )
-    await forwarder._reconnect()  # noqa: SLF001
+    await forwarder._connection.reconnect()  # noqa: SLF001
     print("  missing write stream handled gracefully")
 
 
@@ -219,14 +209,14 @@ async def test_register_response_caches_effective_agent_session_id() -> None:
             "status": "registered",
         },
     )
-    await forwarder._register_identity()  # noqa: SLF001
-    assert forwarder._agent_session_id == "ases-preserved", (  # noqa: SLF001
+    await forwarder._identity.register_identity()  # noqa: SLF001
+    assert forwarder._identity.agent_session_id == "ases-preserved", (  # noqa: SLF001
         "forwarder did not cache agent_session_id returned by /peer/register"
     )
 
-    forwarder._agent_session_id = ""  # noqa: SLF001
-    await forwarder._reassert_identity()  # noqa: SLF001
-    assert forwarder._agent_session_id == "ases-preserved", (  # noqa: SLF001
+    forwarder._identity.agent_session_id = ""  # noqa: SLF001
+    await forwarder._identity.reassert_identity()  # noqa: SLF001
+    assert forwarder._identity.agent_session_id == "ases-preserved", (  # noqa: SLF001
         "steady-state reassert did not cache preserved agent_session_id"
     )
     print("  register + steady-state reassert cache preserved agent_session_id")
@@ -251,13 +241,10 @@ async def test_current_identity_adopts_server_agent_session_id() -> None:
             "roles_held": ["Codex-Reviewer"],
         }
 
-    forwarder._get = _stub_get  # type: ignore[method-assign]
-    payload = await forwarder.current_identity()
-    assert payload["agent_session_id"] == "ases-from-server", (
-        "current_identity returned the stale local session id instead of "
-        "the repaired server value"
-    )
-    assert forwarder._agent_session_id == "ases-from-server"  # noqa: SLF001
+    forwarder._transport.get = _stub_get  # type: ignore[method-assign]
+    payload = await forwarder.calls.current_identity()
+    assert payload["agent_session_id"] == "ases-from-server", "current_identity returned the stale local session id instead of the repaired server value"
+    assert forwarder._identity.agent_session_id == "ases-from-server"  # noqa: SLF001
     print("  current_identity adopts repaired server agent_session_id")
 
 
@@ -269,9 +256,7 @@ def test_404_on_bridge_path_classified_as_stale() -> None:
         path="/api/v1/bridge/agc-stale/peer/send",
         response_code="bridge_not_found",
     )
-    assert _is_bridge_gone(exc), (
-        "404 on an agc- bridge-prefixed path must classify as stale"
-    )
+    assert is_bridge_gone(exc), "404 on an agc- bridge-prefixed path must classify as stale"
     print("  404 on /api/v1/bridge/agc-.../... classified as stale")
 
 
@@ -282,9 +267,7 @@ def test_404_on_non_bridge_path_does_not_falsely_classify() -> None:
         status_code=404,
         path="/api/v1/bridge/open",
     )
-    assert not _is_bridge_gone(exc), (
-        "404 on a non-bridge-id-prefixed route must NOT classify as stale"
-    )
+    assert not is_bridge_gone(exc), "404 on a non-bridge-id-prefixed route must NOT classify as stale"
     print("  404 on /api/v1/bridge/open NOT classified as stale (defensive)")
 
 
@@ -295,24 +278,19 @@ def test_500_on_bridge_path_does_not_classify_as_stale() -> None:
         status_code=500,
         path="/api/v1/bridge/agc-live/peer/send",
     )
-    assert not _is_bridge_gone(exc), (
-        "500 on bridge-prefixed path is a server error, not a stale bridge"
-    )
+    assert not is_bridge_gone(exc), "500 on bridge-prefixed path is a server error, not a stale bridge"
     print("  500 on bridge-prefixed path NOT classified as stale")
 
 
 def test_unstructured_404_fails_closed() -> None:
     """Unstructured errors must not reconnect a bridge on ambiguous evidence."""
     exc = BridgeHTTPError("Bridge not found or closed")
-    assert not _is_bridge_gone(exc), (
-        "an error without the affirmative server response code must not "
-        "classify as a stale bridge"
-    )
+    assert not is_bridge_gone(exc), "an error without the affirmative server response code must not classify as a stale bridge"
     print("  unstructured 404 evidence fails closed")
 
 
 def test_async_call_with_reconnect_triggers_on_404_bridge_path() -> None:
-    """End-to-end: a 404 raised by the HTTP layer ⇒ _call_with_reconnect fires reconnect."""
+    """End-to-end: a 404 raised by the HTTP layer ⇒ BridgeConnection.call_with_reconnect fires reconnect."""
 
     async def _drive() -> dict[str, Any]:
         stream = _RecordingWriteStream()
@@ -327,21 +305,18 @@ def test_async_call_with_reconnect_triggers_on_404_bridge_path() -> None:
             call_count["n"] += 1
             if call_count["n"] == 1:
                 raise BridgeHTTPError(
-                    "Solet /api/v1/bridge/agc-stale/peer/send failed (404): "
-                    "bridge_not_found",
+                    "Solet /api/v1/bridge/agc-stale/peer/send failed (404): bridge_not_found",
                     status_code=404,
                     path="/api/v1/bridge/agc-stale/peer/send",
                     response_code="bridge_not_found",
                 )
             return {"ok": True, "attempt": call_count["n"]}
 
-        result = await forwarder._call_with_reconnect("peer_send", _flaky_operation)  # noqa: SLF001
+        result = await forwarder._connection.call_with_reconnect("peer_send", _flaky_operation)  # noqa: SLF001
         return {**result, "calls": call_count["n"]}
 
     result = asyncio.run(_drive())
-    assert result["calls"] == 2, (
-        f"expected one-shot reconnect-and-retry; got {result['calls']} calls"
-    )
+    assert result["calls"] == 2, f"expected one-shot reconnect-and-retry; got {result['calls']} calls"
     assert result["ok"], "second attempt should succeed after reconnect"
     print("  _call_with_reconnect retries once after 404-on-bridge-path stale signal")
 
@@ -349,12 +324,8 @@ def test_async_call_with_reconnect_triggers_on_404_bridge_path() -> None:
 def test_register_payload_declares_inference_capability() -> None:
     """INF-01 client half: every register POST carries ``provides_inference``.
 
-    The server's Trigger-1 vacancy-fill (autonomic_assignment.on_register)
-    and the provider-sidecar populate both key off this field; a payload
-    without it registers the session as non-provider and leaves the
-    ``sys:autonomic`` slot permanently vacant (the 2026-07-10 chronic
-    DEFER-loud boot signature). Pin BOTH register surfaces — the
-    auto-registration on open/reconnect AND the manual ``peer_register``
+    The server uses the field to populate the inference sidecar. Pin both
+    surfaces: auto-registration on open/reconnect AND the manual ``peer_register``
     tool (a relabel must not demote the session to non-provider).
     """
 
@@ -372,21 +343,19 @@ def test_register_payload_declares_inference_capability() -> None:
                 return {"session_label": "Coordinator", "status": "registered"}
             return {}
 
-        forwarder._post = _stub_post  # type: ignore[method-assign]
-        await forwarder._register_identity()  # noqa: SLF001
-        await forwarder.peer_register(agent_id="claude_code")
+        forwarder._transport.post = _stub_post  # type: ignore[method-assign]
+        await forwarder._identity.register_identity()  # noqa: SLF001
+        await forwarder.calls.peer_register(agent_id="claude_code")
         return register_bodies
 
     bodies = asyncio.run(_drive())
     assert len(bodies) == 2, f"expected two register POSTs, got {len(bodies)}"
     for surface, body in zip(
-        ("auto-registration", "peer_register"), bodies, strict=True,
+        ("auto-registration", "peer_register"),
+        bodies,
+        strict=True,
     ):
-        assert body.get("provides_inference") is True, (
-            f"{surface} register payload must declare provides_inference=True "
-            f"(got {body.get('provides_inference')!r}) — without it the "
-            "provider sidecar never populates and sys:autonomic stays vacant"
-        )
+        assert body.get("provides_inference") is True, f"{surface} register payload must declare provides_inference=True (got {body.get('provides_inference')!r}) — without it the provider sidecar never populates"
     print("  both register surfaces declare provides_inference=True")
 
 
@@ -400,7 +369,7 @@ def test_peer_send_retries_with_fresh_bridge_id() -> None:
             write_stream=stream,
             register_response={"session_label": "Coordinator", "status": "registered"},
         )
-        forwarder._bridge_id = "agc-old"  # noqa: SLF001
+        forwarder._transport.bridge_id = "agc-old"  # noqa: SLF001
         seen_paths: list[str] = []
         peer_send_count = {"n": 0}
 
@@ -413,8 +382,7 @@ def test_peer_send_retries_with_fresh_bridge_id() -> None:
                 peer_send_count["n"] += 1
                 if peer_send_count["n"] == 1:
                     raise BridgeHTTPError(
-                        "Solet /api/v1/bridge/agc-old/peer/send failed (404): "
-                        "bridge_not_found",
+                        "Solet /api/v1/bridge/agc-old/peer/send failed (404): bridge_not_found",
                         status_code=404,
                         path=path,
                         response_code="bridge_not_found",
@@ -423,11 +391,11 @@ def test_peer_send_retries_with_fresh_bridge_id() -> None:
             return {}
 
         async def _open_new_bridge() -> None:
-            forwarder._bridge_id = "agc-new"  # noqa: SLF001
+            forwarder._transport.bridge_id = "agc-new"  # noqa: SLF001
 
-        forwarder._post = _stub_post  # type: ignore[method-assign]
-        forwarder._open_with_retry = _open_new_bridge  # type: ignore[method-assign]
-        result = await forwarder.peer_send(
+        forwarder._transport.post = _stub_post  # type: ignore[method-assign]
+        forwarder._connection.open_with_retry = _open_new_bridge  # type: ignore[method-assign]
+        result = await forwarder.calls.peer_send(
             peer_id="codex",
             content=[{"type": "text", "text": "IMPORTANT test"}],
         )
@@ -435,16 +403,9 @@ def test_peer_send_retries_with_fresh_bridge_id() -> None:
 
     result = asyncio.run(_drive())
     seen_paths = result["seen_paths"]
-    assert seen_paths[0] == "/api/v1/bridge/agc-old/peer/send", (
-        f"first call should use stale id, got {seen_paths[0]!r}"
-    )
-    assert "/api/v1/bridge/agc-new/peer/register" in seen_paths, (
-        f"reconnect should re-register on the fresh bridge, got {seen_paths!r}"
-    )
-    assert result["path"] == "/api/v1/bridge/agc-new/peer/send", (
-        "retry must rebuild the path from the fresh bridge id; "
-        f"got {result['path']!r}"
-    )
+    assert seen_paths[0] == "/api/v1/bridge/agc-old/peer/send", f"first call should use stale id, got {seen_paths[0]!r}"
+    assert "/api/v1/bridge/agc-new/peer/register" in seen_paths, f"reconnect should re-register on the fresh bridge, got {seen_paths!r}"
+    assert result["path"] == "/api/v1/bridge/agc-new/peer/send", f"retry must rebuild the path from the fresh bridge id; got {result['path']!r}"
     print("  peer_send retry rebuilds path with the fresh bridge_id")
 
 

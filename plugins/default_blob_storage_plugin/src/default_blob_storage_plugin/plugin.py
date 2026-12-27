@@ -1,8 +1,11 @@
 import logging
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from pathlib import Path
 from typing import Any, cast
 
 from ananta.core.actions.action_metadata import (
+    ContextHandling,
     MergeErrorProcessorCustomizations,
     MergeResultProcessorCustomizations,
     ParameterMetadata,
@@ -10,6 +13,7 @@ from ananta.core.actions.action_metadata import (
     ReturnValueSchema,
     platform_process,
 )
+from ananta.core.config.config_manager import deletion_hold_reason
 from ananta.core.config.config_provider import ConfigProvider
 from ananta.core.domain.enums import ProcessorPolicyCategory
 from ananta.core.plugins.plugin_base import PluginBase
@@ -46,6 +50,7 @@ class DefaultBlobStoragePlugin(PluginBase, BlobStorageServiceInterface, StateAwa
 
     def __init__(self, config: dict[str, Any] | None = None) -> None:
         super().__init__()
+        self._cleanup_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="blob-cleanup")
         self.config = config or get_default_config()
         self.name = "default_blob_storage_plugin"
         self.logger = logging.getLogger(self.name)
@@ -123,7 +128,7 @@ class DefaultBlobStoragePlugin(PluginBase, BlobStorageServiceInterface, StateAwa
                 "cleanup_on_startup": {
                     "type": "boolean",
                     "title": "Cleanup on Startup",
-                    "description": "Remove orphaned blobs without metadata entries on startup",
+                    "description": "Legacy setting. Startup installs a weekly schedule only. Disable it with cleanup_schedules_off containing blob_cleanup.",
                     "default": True,
                     "x-group": "advanced",
                     "x-order": 2,
@@ -157,48 +162,11 @@ class DefaultBlobStoragePlugin(PluginBase, BlobStorageServiceInterface, StateAwa
         # Schema will be created lazily when first metadata operation is performed
         self.logger.debug(f"State service injected into {self.name}")
 
-    async def initialize(self) -> None:  # type: ignore[override]
-        try:
-            self.logger.debug(f"FILE_PLUGIN_INIT_START: {self.name} beginning initialization")
-
-            # Get APP_HOME from orchestrator reference (set by framework)
-            self.logger.debug(f"FILE_PLUGIN_ORCHESTRATOR_CHECK: {self.name} checking orchestrator reference")
-            if not self.orchestrator_ref:
-                raise RuntimeError("Orchestrator reference not available - framework initialization failed")
-
-            self.logger.debug(f"FILE_PLUGIN_ORCHESTRATOR_OK: {self.name} orchestrator reference available")
-            app_home = getattr(self.orchestrator_ref, "APP_HOME", None)
-            if not app_home:
-                self.logger.critical("FATAL: Application directory not configured. Blob storage plugin cannot proceed.")
-                self.logger.critical("This indicates a critical system initialization failure.")
-                raise SystemExit("FATAL: Application directory not configured - system terminating to prevent data corruption")
-            self.logger.debug(f"FILE_PLUGIN_APP_HOME: {self.name} using APP_HOME: {app_home}")
-
-            self.logger.debug(f"FILE_PLUGIN_PROVIDER_CREATE: {self.name} creating FilesystemProvider")
-            self.provider = FilesystemProvider(app_home, self.config, self.name)
-            self.logger.debug(f"FILE_PLUGIN_PROVIDER_CREATED: {self.name} FilesystemProvider created successfully")
-
-            # State service injection handled by framework service injection phase
-            self.logger.debug(f"FILE_PLUGIN_STATE_CHECK: {self.name} checking state service availability")
-            if self.state_service and hasattr(self.provider, "set_state_service"):
-                self.logger.debug(f"FILE_PLUGIN_STATE_INJECT: {self.name} injecting state service into provider")
-                self.provider.set_state_service(self.state_service)
-                self.logger.debug(f"FILE_PLUGIN_STATE_INJECTED: {self.name} state service injected successfully")
-                # Schema is created via StateAwarePlugin.get_schema_definitions() by SchemaManager
-            else:
-                self.logger.error(f"{self.name} state service not available or provider lacks set_state_service method")
-
-            self.logger.debug(f"FILE_PLUGIN_INIT_SUCCESS: {self.name} initialization completed successfully")
-
-        except Exception as e:
-            self.logger.error(f"{self.name} initialization failed: {str(e)}")
-            raise RuntimeError(f"Failed to initialize blob storage plugin: {str(e)}") from e
-
     def take_action(self, params: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
         """Public action-dispatch surface declared by ``BlobStoragePluginProtocol``.
 
         The ``BlobStorageService`` proxy (``ananta/src/ananta/services/blob_storage_service/__init__.py``)
-        calls ``plugin.take_action(params=..., state={})`` for every action
+        passes runtime state to cleanup actions and an empty state to other actions
         it routes through the plugin (store_file, retrieve_file, etc.). The
         §9.H decomposition (commit ``aba7c7dc``) inlined this dispatch into
         ``_execute_action`` and removed the public hook, which broke every
@@ -210,13 +178,16 @@ class DefaultBlobStoragePlugin(PluginBase, BlobStorageServiceInterface, StateAwa
         ``s3_blob_storage_plugin/plugin.py:150-169``. ``_execute_action``
         (the framework hook on ``PluginBase``) now delegates here.
         """
-        _ = state  # action handlers carry their own state; not used at this layer
         if "action" in params and isinstance(params["action"], dict):
             action_name = params["action"].get("name", "unknown")
             parameters = {k: v for k, v in params.items() if k != "action"}
         else:
             action_name = params.get("name", "unknown")
             parameters = params.get("parameters", {})
+        if action_name == "cleanup_orphaned_files":
+            return self.cleanup_orphaned_files(parameters, state)
+        if action_name == "ensure_blob_cleanup_schedule":
+            return self.ensure_blob_cleanup_schedule(parameters, state)
         result = self._run_action(action_name, parameters)
         return cast(dict[str, Any], result)
 
@@ -901,6 +872,154 @@ class DefaultBlobStoragePlugin(PluginBase, BlobStorageServiceInterface, StateAwa
     # EdgeProcessProvider Implementation
     # =========================================================================
 
+    @platform_process(
+        name="cleanup_orphaned_files",
+        is_async=True,
+        context_handling=ContextHandling.NONE,
+        processor_policy_category=ProcessorPolicyCategory.EDGE_SINK,
+        parameters={
+            "apply": ParameterMetadata(
+                type=ParameterType.BOOLEAN,
+                required=False,
+                description="Delete eligible files only when explicitly true.",
+            )
+        },
+        output_type="object",
+        output_description="Queued cleanup job. Read counts and failures from job.result.",
+        return_value_schema=ReturnValueSchema(
+            type=ParameterType.OBJECT,
+            description="Queued cleanup receipt",
+            properties={
+                "job_id": ParameterMetadata(type=ParameterType.STRING, required=True),
+                "status": ParameterMetadata(type=ParameterType.STRING, required=True),
+            },
+        ),
+    )
+    def cleanup_orphaned_files(self, params: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+        """Persist the request before admitting one local scan."""
+        try:
+            apply = params.get("apply", False)
+            if not isinstance(apply, bool):
+                raise ValueError("apply requires a boolean")
+            manager = getattr(self.orchestrator_ref, "async_job_manager", None)
+            if manager is None:
+                raise RuntimeError("Job manager unavailable")
+            receipt = manager.create_job(
+                plugin_name=self.name,
+                action_name="cleanup_orphaned_files",
+                request_data={"notes": "Blob cleanup", "parameters": {"apply": apply}},
+                job_metadata={"session_id": state["session_id"], "flow_id": state["flow_id"]},
+            )
+            job_id = self._cleanup_data(receipt)["job_id"]
+            if not isinstance(job_id, str) or not job_id:
+                raise ValueError("Invalid cleanup job id")
+            try:
+                self._cleanup_pool.submit(copy_context().run, self._run_cleanup, manager, job_id, apply)
+            except Exception as exc:
+                self._cleanup_data(manager.update_job(job_id, {"status": "error", "error": {"message": str(exc)}}))
+                raise
+            return dict(create_success_response({"job_id": job_id, "status": "queued"}))
+        except Exception as exc:
+            return dict(create_error_response_from_exception(exc, "cleanup_orphaned_files"))
+
+    @staticmethod
+    def _cleanup_data(response: dict[str, Any]) -> dict[str, Any]:
+        if response.get("action_status") != "completed" or response.get("error"):
+            raise RuntimeError(f"Cleanup dependency failed: {response.get('error')}")
+        return cast(dict[str, Any], response["data"])
+
+    def _run_cleanup(self, manager: Any, job_id: str, apply: bool) -> None:
+        """Publish progress without materializing the directory or metadata table."""
+
+        def update(fields: dict[str, Any]) -> None:
+            self._cleanup_data(manager.update_job(job_id, fields))
+
+        try:
+            if self._cleanup_data(manager.get_job(job_id))["job"]["status"] != "queued":
+                return
+            update({"status": "processing"})
+            if not isinstance(self.provider, FilesystemProvider):
+                raise RuntimeError("Filesystem provider unavailable")
+            held = deletion_hold_reason() if apply else None
+            report = self.provider.cleanup_orphaned_files(apply=apply and held is None, progress=lambda counts: update({"status_reason": str(counts)}))
+            if held is not None:
+                report["deletion_held"] = held
+            result = dict(create_success_response(report))
+            if report["failed"]:
+                result.update(
+                    action_status="error",
+                    status="error",
+                    error={"message": "Partial blob cleanup failure", "details": report["errors"]},
+                )
+        except Exception as exc:
+            result = dict(create_error_response_from_exception(exc, "cleanup_orphaned_files"))
+        terminal = {"status": result["action_status"], "result": result}
+        if result.get("error"):
+            terminal["error"] = result["error"]
+        update(terminal)
+
+    @staticmethod
+    def _matching_schedule(rows: list[dict[str, Any]], cron: str, action: dict[str, Any]) -> str | None:
+        for row in rows:
+            definitions = row["action_definitions"]
+            if row["status"] in ("scheduled", "running") and row["cron_expression"] == cron and len(definitions) == 1 and all(definitions[0].get(key) == value for key, value in action.items()):
+                return str(row["schedule_id"])
+        return None
+
+    @staticmethod
+    def _schedule_rows(result: dict[str, Any]) -> list[dict[str, Any]]:
+        rows = result["schedules"]
+        if result.get("complete") is not True or not isinstance(rows, list) or result["count"] != len(rows):
+            raise ValueError("Incomplete cleanup schedule registry")
+        return rows
+
+    @platform_process(
+        name="ensure_blob_cleanup_schedule",
+        context_handling=ContextHandling.NONE,
+        processor_policy_category=ProcessorPolicyCategory.EDGE,
+        parameters={},
+        output_type="object",
+        output_description="Weekly cleanup schedule status and identifier.",
+        return_value_schema=ReturnValueSchema(type=ParameterType.OBJECT, description="Schedule installation result"),
+    )
+    def ensure_blob_cleanup_schedule(self, params: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+        """Reconcile only the tagged schedule, preserving an owner's pause."""
+        try:
+            if self.orchestrator_ref is None:
+                raise RuntimeError("Cleanup requires an orchestrator")
+            scheduler: Any = self.orchestrator_ref.get_service("scheduling_service")
+            if scheduler is None:
+                raise RuntimeError("Scheduling service unavailable")
+            tag = "default_blob_storage_plugin.blob_cleanup"
+            cron = "17 3 * * 0"
+            action = {
+                "process_key": "service_interface::blob_storage_service::cleanup_orphaned_files",
+                "arguments": {"apply": True},
+            }
+            result = self._cleanup_data(scheduler.get_schedules_by_tag(tag=tag, state=state))
+            rows = self._schedule_rows(result)
+            paused = next((row for row in rows if row["status"] in ("paused", "disabled")), None)
+            if paused:
+                return dict(create_success_response({"status": "disabled", "schedule_id": paused["schedule_id"]}))
+            keep = self._matching_schedule(rows, cron, action)
+            for row in rows:
+                if row["schedule_id"] != keep:
+                    self._cleanup_data(scheduler.clear_scheduled_action(schedule_id=row["schedule_id"], state=state))
+            if keep:
+                return dict(create_success_response({"status": "present", "schedule_id": keep}))
+            created = self._cleanup_data(
+                scheduler.create_cron_schedule(
+                    cron_expression=cron,
+                    actions=[action],
+                    label="Weekly blob cleanup",
+                    tags=[tag],
+                    state=state,
+                )
+            )
+            return dict(create_success_response({"status": "created", "schedule_id": created["schedule_id"]}))
+        except Exception as exc:
+            return dict(create_error_response_from_exception(exc, "ensure_blob_cleanup_schedule"))
+
     def get_edge_process_definitions(self) -> dict[str, EdgeProcessDefinition]:
         """Return all edge process definitions for blob storage plugin.
 
@@ -908,6 +1027,11 @@ class DefaultBlobStoragePlugin(PluginBase, BlobStorageServiceInterface, StateAwa
             Dictionary mapping process names to their EdgeProcessDefinition.
         """
         return {
+            "ensure_blob_cleanup_schedule": EdgeProcessDefinition(
+                name="ensure_blob_cleanup_schedule",
+                result_processor_template_customizations=MergeResultProcessorCustomizations(),
+                error_processor_template_customizations=MergeErrorProcessorCustomizations(retryable=True),
+            ),
             "store_blob": EdgeProcessDefinition(
                 name="store_blob",
                 result_processor_template_customizations=MergeResultProcessorCustomizations(),

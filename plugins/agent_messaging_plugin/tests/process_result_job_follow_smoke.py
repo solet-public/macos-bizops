@@ -10,8 +10,8 @@ from fastapi import FastAPI
 from agent_messaging_plugin import http_routes
 from agent_messaging_plugin.bridge_sessions import BridgeSessionManager
 from agent_messaging_plugin.mcp_bridge.__main__ import TOOLS
-from agent_messaging_plugin.mcp_bridge.forwarder import Forwarder
-from agent_messaging_plugin.platform_surface import PlatformSurface
+from agent_messaging_plugin.mcp_bridge.bridge_calls import BridgeCalls
+from agent_messaging_plugin.process_results import ProcessResults
 
 RECEIPT = {"data": {"job_id": "job-1", "status": "queued"}}
 NEXT = {"tool": "process_result", "arguments": {"action_id": "ae-1"}}
@@ -20,14 +20,13 @@ JOB_READ = {"process_key": "service_interface::job_service::get_job", "arguments
 
 class FollowSmoke(unittest.IsolatedAsyncioTestCase):
     def read(self, status: str = "completed", *, receipt: dict[str, Any] = RECEIPT, follow: bool | None = None) -> dict[str, Any]:
-        surface = object.__new__(PlatformSurface)
-        surface._state_service = object()
+        reader = None
         if receipt is RECEIPT:
             reader = MagicMock()
             reader.get_job.return_value = {"action_status": "error"} if status == "missing" else {"action_status": "completed", "data": {"job": {"status": status}}}
             reader.get_job_payload.side_effect = lambda _id, kind: {"action_status": "completed", "data": {"payload": {"message": "bad"} if kind == "error" else {"answer": 42}}}
-            surface._async_job_manager = reader
-        with patch.object(PlatformSurface, "_read_action_event", return_value={"status": "completed"}), patch.object(PlatformSurface, "_read_latest_action_result", return_value={"result_data": receipt}):
+        surface = ProcessResults(object(), reader, None, MagicMock())
+        with patch.object(ProcessResults, "read_action_event", return_value={"status": "completed"}), patch.object(ProcessResults, "read_latest_action_result", return_value={"result_data": receipt}):
             if follow is None:
                 return surface.process_result("ae-1")
             return surface.process_result("ae-1", follow_job=follow)
@@ -77,16 +76,17 @@ class FollowSmoke(unittest.IsolatedAsyncioTestCase):
             surface.process_result.assert_called_with(action_id="ae-1", follow_job=True)
 
     async def test_t8_forwarder(self) -> None:
-        forwarder = object.__new__(Forwarder)
-        forwarder._bridge_path = lambda suffix: suffix
-        forwarder._get = AsyncMock(return_value={})
+        transport = MagicMock()
+        transport.bridge_path.side_effect = lambda suffix: suffix
+        transport.get = AsyncMock(return_value={})
 
         async def call(_name: str, function: Any) -> dict[str, Any]:
             return await function()
 
-        forwarder._call_with_reconnect = call
-        await forwarder.process_result(action_id="ae-1")
-        forwarder._get.assert_awaited_once_with("/process/result/ae-1?follow_job=true")
+        connection = MagicMock(call_with_reconnect=call)
+        calls = BridgeCalls(transport, MagicMock(), connection, "")
+        await calls.process_result(action_id="ae-1")
+        transport.get.assert_awaited_once_with("/process/result/ae-1?follow_job=true")
 
     def test_t9_descriptions(self) -> None:
         descriptions = {tool.name: tool.description or "" for tool in TOOLS}

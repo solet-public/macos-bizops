@@ -166,7 +166,7 @@ def _seeded_object_parameters(plugin: str, verb: str, seeded: Mapping[str, str])
     if plugin == "default_address_book_plugin" and verb in seeded:
         return {"name": seeded[verb], "entry_id": seeded[f"{verb}_entry"]}
     if plugin == "fleet_maintenance_plugin" and verb == "maintenance_duty_run":
-        return {"slug": "model-catalog-sync", "wait": False}
+        return {"slug": "database-backup", "wait": False}
     return {}
 
 

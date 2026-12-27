@@ -52,10 +52,12 @@ from typing import Any, LiteralString, cast
 REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 sys.path.insert(
-    0, str(REPO_ROOT / "plugins" / "postgres_state_management_plugin" / "src"),
+    0,
+    str(REPO_ROOT / "plugins" / "postgres_state_management_plugin" / "src"),
 )
 sys.path.insert(
-    0, str(REPO_ROOT / "plugins" / "actr_memory_plugin" / "src"),
+    0,
+    str(REPO_ROOT / "plugins" / "actr_memory_plugin" / "src"),
 )
 
 # Pre-load config_manager (via importlib so the import sorter can't reorder it
@@ -63,7 +65,7 @@ sys.path.insert(
 # ``ananta.utils`` initializes — avoids the utils↔config circular import when the
 # backend / state plugin are imported standalone.
 importlib.import_module("ananta.core.config.config_manager")
-from actr_memory_plugin.backend import ACTRMemoryBackend  # noqa: E402
+from actr_memory_plugin.session_events import SessionEvents  # noqa: E402
 from actr_memory_plugin.session_query import (  # noqa: E402
     query_event_summary,
     query_namespace_breakdown,
@@ -90,10 +92,7 @@ def _check(condition: object, label: str) -> None:
         print(f"  FAIL  {label}")
 
 
-_PROFILE_PG_CONFIG = (
-    REPO_ROOT / "profile" / "config" / "plugins"
-    / "postgres_state_management_plugin.json"
-)
+_PROFILE_PG_CONFIG = REPO_ROOT / "profile" / "config" / "plugins" / "postgres_state_management_plugin.json"
 
 
 def _load_pg_config(schema_name: str) -> PostgresConfig:
@@ -115,23 +114,17 @@ def _state_service(provider: PostgresProvider) -> PostgresStatePlugin:
     return plugin
 
 
-def _backend(provider: PostgresProvider) -> ACTRMemoryBackend:
+def _backend(provider: PostgresProvider) -> SessionEvents:
     """Partial-construct the backend with only the ``state_service`` attribute
     the migrated read sites touch."""
-    backend = object.__new__(ACTRMemoryBackend)
+    backend = object.__new__(SessionEvents)
     backend.state_service = cast("Any", _state_service(provider))
     return backend
 
 
-# Mirrors ananta/src/ananta/config/core_schemas.py get_memory_events_schema
+# Mirrors ananta/src/ananta/config/core_schema_records.py get_memory_events_schema
 # (business columns) + the auto-injected standard fields.
-_DDL = (
-    "id text PRIMARY KEY, session_id text NOT NULL, source_namespace text NOT NULL, "
-    "event_type text NOT NULL, content text NOT NULL, metadata text, "
-    "timestamp timestamp NOT NULL, "
-    "is_deleted integer NOT NULL DEFAULT 0, "
-    "created_at timestamp NOT NULL, updated_at timestamp NOT NULL"
-)
+_DDL = "id text PRIMARY KEY, session_id text NOT NULL, source_namespace text NOT NULL, event_type text NOT NULL, content text NOT NULL, metadata text, timestamp timestamp NOT NULL, is_deleted integer NOT NULL DEFAULT 0, created_at timestamp NOT NULL, updated_at timestamp NOT NULL"
 _TABLE = "core__memory_events"
 _BASE = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC).replace(tzinfo=None)
 
@@ -156,10 +149,7 @@ def _seed_event(
         cur.execute(
             cast(
                 LiteralString,
-                f'INSERT INTO "{schema}"."{_TABLE}" '
-                "(id, session_id, source_namespace, event_type, content, metadata, "
-                "timestamp, is_deleted, created_at, updated_at) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                f'INSERT INTO "{schema}"."{_TABLE}" (id, session_id, source_namespace, event_type, content, metadata, timestamp, is_deleted, created_at, updated_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)',
             ),
             (eid, session_id, source_namespace, "user_input", "hi", metadata, ts, is_deleted, ts, ts),
         )
@@ -174,37 +164,32 @@ def test_recent_memory_ordered_and_filtered(provider: PostgresProvider, schema: 
     """
     now = datetime.now(UTC).replace(tzinfo=None)
     sess = "sess-recent"
-    _seed_event(provider, schema, eid="r1", session_id=sess, source_namespace="ns_a",
-                ts=now - timedelta(hours=3), metadata='{"k": "v"}')
-    _seed_event(provider, schema, eid="r2", session_id=sess, source_namespace="ns_a",
-                ts=now - timedelta(hours=1, minutes=30), metadata='{"n": 2}')
-    _seed_event(provider, schema, eid="r3", session_id=sess, source_namespace="ns_b",
-                ts=now - timedelta(minutes=30), metadata=None)
-    _seed_event(provider, schema, eid="r-other", session_id="sess-other",
-                source_namespace="ns_a", ts=now - timedelta(minutes=10))
+    _seed_event(provider, schema, eid="r1", session_id=sess, source_namespace="ns_a", ts=now - timedelta(hours=3), metadata='{"k": "v"}')
+    _seed_event(provider, schema, eid="r2", session_id=sess, source_namespace="ns_a", ts=now - timedelta(hours=1, minutes=30), metadata='{"n": 2}')
+    _seed_event(provider, schema, eid="r3", session_id=sess, source_namespace="ns_b", ts=now - timedelta(minutes=30), metadata=None)
+    _seed_event(provider, schema, eid="r-other", session_id="sess-other", source_namespace="ns_a", ts=now - timedelta(minutes=10))
 
     recs = _backend(provider).get_recent_memory_structured(session_id=sess, max_events=20)
     ids = [r["id"] for r in recs]
-    _check(ids == ["r1", "r2", "r3"],
-           f"DESC query reversed → chronological ASC, session-scoped (got {ids})")
-    _check(recs[0]["metadata"] == {"k": "v"} and recs[1]["metadata"] == {"n": 2},
-           "metadata JSON PARSED per-row in the dict branch (the equivalence fix)")
+    _check(ids == ["r1", "r2", "r3"], f"DESC query reversed → chronological ASC, session-scoped (got {ids})")
+    _check(recs[0]["metadata"] == {"k": "v"} and recs[1]["metadata"] == {"n": 2}, "metadata JSON PARSED per-row in the dict branch (the equivalence fix)")
 
     lim = _backend(provider).get_recent_memory_structured(session_id=sess, max_events=2)
-    _check([r["id"] for r in lim] == ["r2", "r3"],
-           f"limit=2 keeps the NEWEST two (DESC then reversed); got {[r['id'] for r in lim]}")
+    _check([r["id"] for r in lim] == ["r2", "r3"], f"limit=2 keeps the NEWEST two (DESC then reversed); got {[r['id'] for r in lim]}")
 
     aged = _backend(provider).get_recent_memory_structured(
-        session_id=sess, max_events=20, max_age_hours=1,
+        session_id=sess,
+        max_events=20,
+        max_age_hours=1,
     )
-    _check({r["id"] for r in aged} == {"r3"},
-           f"max_age_hours range op keeps only events newer than cutoff (got {sorted(r['id'] for r in aged)})")
+    _check({r["id"] for r in aged} == {"r3"}, f"max_age_hours range op keeps only events newer than cutoff (got {sorted(r['id'] for r in aged)})")
 
     nsf = _backend(provider).get_recent_memory_structured(
-        session_id=sess, max_events=20, namespace_filter="ns_b",
+        session_id=sess,
+        max_events=20,
+        namespace_filter="ns_b",
     )
-    _check({r["id"] for r in nsf} == {"r3"},
-           f"namespace_filter equality applied (got {sorted(r['id'] for r in nsf)})")
+    _check({r["id"] for r in nsf} == {"r3"}, f"namespace_filter equality applied (got {sorted(r['id'] for r in nsf)})")
 
 
 def test_recent_memory_include_deleted(provider: PostgresProvider, schema: str) -> None:
@@ -212,51 +197,38 @@ def test_recent_memory_include_deleted(provider: PostgresProvider, schema: str) 
     semantics — a soft-deleted event is still returned."""
     sess = "sess-incldel"
     _seed_event(provider, schema, eid="d1", session_id=sess, source_namespace="ns_a", ts=_BASE)
-    _seed_event(provider, schema, eid="d2", session_id=sess, source_namespace="ns_a",
-                ts=_BASE + timedelta(hours=1), is_deleted=1)
+    _seed_event(provider, schema, eid="d2", session_id=sess, source_namespace="ns_a", ts=_BASE + timedelta(hours=1), is_deleted=1)
     recs = _backend(provider).get_recent_memory_structured(session_id=sess, max_events=20)
-    _check({r["id"] for r in recs} == {"d1", "d2"},
-           f"include_deleted=True returns the is_deleted=1 row too (got {sorted(r['id'] for r in recs)})")
+    _check({r["id"] for r in recs} == {"d1", "d2"}, f"include_deleted=True returns the is_deleted=1 row too (got {sorted(r['id'] for r in recs)})")
 
 
 def test_session_event_summary_aggregates(provider: PostgresProvider, schema: str) -> None:
     """SITE 3: txn count / min_value / max_value over a session."""
     sess = "sess-stats"
     _seed_event(provider, schema, eid="s1", session_id=sess, source_namespace="ns_a", ts=_BASE)
-    _seed_event(provider, schema, eid="s2", session_id=sess, source_namespace="ns_b",
-                ts=_BASE + timedelta(hours=5))
-    _seed_event(provider, schema, eid="s3", session_id=sess, source_namespace="ns_a",
-                ts=_BASE + timedelta(hours=2))
-    _seed_event(provider, schema, eid="s-other", session_id="sess-x",
-                source_namespace="ns_a", ts=_BASE + timedelta(hours=9))
+    _seed_event(provider, schema, eid="s2", session_id=sess, source_namespace="ns_b", ts=_BASE + timedelta(hours=5))
+    _seed_event(provider, schema, eid="s3", session_id=sess, source_namespace="ns_a", ts=_BASE + timedelta(hours=2))
+    _seed_event(provider, schema, eid="s-other", session_id="sess-x", source_namespace="ns_a", ts=_BASE + timedelta(hours=9))
 
     summary = query_event_summary(_state_service(provider), sess)
-    _check(summary["total_events"] == 3,
-           f"count scoped to the session (got {summary['total_events']})")
-    _check(summary["oldest_event"] == _BASE,
-           f"min_value(timestamp) = oldest (got {summary['oldest_event']})")
-    _check(summary["newest_event"] == _BASE + timedelta(hours=5),
-           f"max_value(timestamp) = newest (got {summary['newest_event']})")
+    _check(summary["total_events"] == 3, f"count scoped to the session (got {summary['total_events']})")
+    _check(summary["oldest_event"] == _BASE, f"min_value(timestamp) = oldest (got {summary['oldest_event']})")
+    _check(summary["newest_event"] == _BASE + timedelta(hours=5), f"max_value(timestamp) = newest (got {summary['newest_event']})")
 
     empty = query_event_summary(_state_service(provider), "no-such-session")
-    _check(empty == {"total_events": 0, "oldest_event": None, "newest_event": None},
-           f"empty session → count 0, min/max None (got {empty})")
+    _check(empty == {"total_events": 0, "oldest_event": None, "newest_event": None}, f"empty session → count 0, min/max None (got {empty})")
 
 
 def test_namespace_breakdown_group_count(provider: PostgresProvider, schema: str) -> None:
     """SITE 4: query_state + Python per-namespace fold, with real session filtering."""
     sess = "sess-bd"
     _seed_event(provider, schema, eid="b1", session_id=sess, source_namespace="ns_a", ts=_BASE)
-    _seed_event(provider, schema, eid="b2", session_id=sess, source_namespace="ns_a",
-                ts=_BASE + timedelta(minutes=1))
-    _seed_event(provider, schema, eid="b3", session_id=sess, source_namespace="ns_b",
-                ts=_BASE + timedelta(minutes=2))
-    _seed_event(provider, schema, eid="b-other", session_id="sess-y",
-                source_namespace="ns_c", ts=_BASE + timedelta(minutes=3))
+    _seed_event(provider, schema, eid="b2", session_id=sess, source_namespace="ns_a", ts=_BASE + timedelta(minutes=1))
+    _seed_event(provider, schema, eid="b3", session_id=sess, source_namespace="ns_b", ts=_BASE + timedelta(minutes=2))
+    _seed_event(provider, schema, eid="b-other", session_id="sess-y", source_namespace="ns_c", ts=_BASE + timedelta(minutes=3))
 
     breakdown = query_namespace_breakdown(_state_service(provider), sess)
-    _check(breakdown == {"ns_a": {"events": 2}, "ns_b": {"events": 1}},
-           f"per-namespace counts correct AND other session's ns_c excluded (got {breakdown})")
+    _check(breakdown == {"ns_a": {"events": 2}, "ns_b": {"events": 1}}, f"per-namespace counts correct AND other session's ns_c excluded (got {breakdown})")
 
 
 def main() -> int:

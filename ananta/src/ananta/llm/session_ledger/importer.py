@@ -753,6 +753,7 @@ def _run_regular_visit(
     heartbeat: LeaseHeartbeat,
 ) -> tuple[int, int, int]:
     """Cooperative whole-session visit; unproved contracts remain whole polls."""
+    visit_start = datetime.now(UTC).isoformat()
     budget = PollBudget(importer._source_visit_seconds, importer._poll_clock)
     reason = _yield_reason(importer, source_row)
     capability = source_row.source_kind in FILESYSTEM_POLL_KINDS and plugin.supports_whole_session_poll
@@ -765,21 +766,25 @@ def _run_regular_visit(
         scope=CursorScope.DISCOVERY,
     )
     last_session_ref: ExternalSessionRef | None = None
-    iterator = (
-        discovery.discover_sessions_for_poll(
+    event_cursors: dict[str, dict[str, object]] = {}
+    if capability:
+        event_cursors = importer._repository.read_poll_event_cursors(source_id=source_row.id)
+        iterator = discovery.discover_sessions_for_poll(
             source_row.root_uri,
             discovery_cursor,
-            read_event_cursor=lambda key: _read_event_cursor(importer, source_row, key),
+            read_event_cursor=event_cursors.get,
             can_admit_next=budget.can_admit_next,
             progress=progress,
         )
-        if capability
-        else plugin.discover_sessions(source_row.root_uri, discovery_cursor)
-    )
+    else:
+        iterator = plugin.discover_sessions(source_row.root_uri, discovery_cursor)
     try:
         for session_ref in _admitted_sessions(iterator, budget, progress, yielding=reason is None, capability=capability):
             heartbeat.check()
             sessions_seen += 1
+            # This visit may checkpoint the key. A later path with the same
+            # external ID cannot use the pre-visit completion to skip itself.
+            event_cursors.pop(session_ref.external_session_id, None)
             try:
                 with reading_session(failures, session_ref):
                     events_persisted += importer._poll_one_session(
@@ -811,7 +816,7 @@ def _run_regular_visit(
         if callable(close):
             close()
     heartbeat.check()
-    _write_discovery_checkpoint(importer, source_row, plugin, discovery_cursor, progress, last_session_ref, capability)
+    _write_discovery_checkpoint(importer, source_row, plugin, discovery_cursor, progress, last_session_ref, capability, visit_start)
     _finish_session_batch(importer._repository, batch_id, heartbeat, sessions_failed)
     elapsed = budget.elapsed
     logger.info(
@@ -847,19 +852,14 @@ def _run_oversized_visit(
     failures = failure_records(importer._repository, source_row, plugin, heartbeat)
     discovery = discovery_source(plugin, failures)
     if cursor is not None and cursor.get("state") == "caught_up":
+        event_cursors = importer._repository.read_poll_event_cursors(source_id=source_row.id)
         selection = discovery.select_oversized_session(
             source_row.root_uri,
-            read_event_cursor=lambda key: _read_event_cursor(importer, source_row, key),
+            read_event_cursor=event_cursors.get,
             threshold=OVERSIZED_SESSION_BYTES,
         )
         heartbeat.check()
-        if selection.regular_pending:
-            importer._repository.write_cursor(
-                source_id=source_row.id,
-                scope=CursorScope.DISCOVERY,
-                cursor_payload={**cursor, "state": "backfilling"},
-            )
-        elif selection.candidate is not None:
+        if selection.candidate is not None:
             seen = 1
             try:
                 with reading_session(failures, selection.candidate):
@@ -925,14 +925,6 @@ def _checkpoint_session(
         )
 
 
-def _read_event_cursor(importer: SessionLedgerImporter, source: SourceRow, key: str) -> dict[str, object] | None:
-    return importer._repository.read_cursor(
-        source_id=source.id,
-        scope=CursorScope.EVENT_READ,
-        scope_key=key,
-    )
-
-
 def _yield_reason(importer: SessionLedgerImporter, source: SourceRow) -> str | None:
     plugin = importer._registry.get_by_kind(source.source_kind)
     return poll_yield_reason(
@@ -991,6 +983,7 @@ def _write_discovery_checkpoint(
     progress: PollDiscoveryProgress,
     last_session_ref: ExternalSessionRef | None,
     capability: bool,
+    visit_start: str,
 ) -> None:
     """The regular walk alone checkpoints its source progress, including empty EOF."""
     completed_cursor = (
@@ -1005,6 +998,10 @@ def _write_discovery_checkpoint(
         else None
     )
     if completed_cursor is not None:
+        previous = discovery_cursor or {}
+        start = previous.get("walk_started_at") if previous.get("after") is not None else visit_start
+        completed_cursor["walk_started_at"] = start
+        completed_cursor["read_through"] = start if progress.exhausted else previous.get("read_through")
         importer._repository.write_cursor(
             source_id=source_row.id,
             scope=CursorScope.DISCOVERY,

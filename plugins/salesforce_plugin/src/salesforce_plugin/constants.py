@@ -69,12 +69,16 @@ ADDRESS_BOOK_NOT_FOUND_CODE: Final[str] = "address_book.not_found"
 CONFIG_KEY_SF_CLI_PATH: Final[str] = "sf_cli_path"
 DEFAULT_SF_CLI_PATH: Final[str] = "sf"
 SF_CLI_TIMEOUT_SECONDS: Final[float] = 30.0
+# The exit code of `sf` for a command it does not have.
+SF_CLI_EXIT_COMMAND_NOT_FOUND: Final[int] = 127
 # A browser login waits for the operator to sign in (SSO and MFA included).
 SF_CLI_WEB_LOGIN_TIMEOUT_SECONDS: Final[float] = 300.0
 # Org lifecycle calls that finish server-side work before answering: resuming
 # a scratch org authorizes it and deploys its settings; deletes and sandbox
 # requests make several vendor calls. Creates are always submitted --async.
 SF_CLI_LIFECYCLE_TIMEOUT_SECONDS: Final[float] = 300.0
+# A bulk submit uploads the whole CSV before the CLI answers.
+SF_CLI_BULK_SUBMIT_TIMEOUT_SECONDS: Final[float] = 300.0
 # The sf CLI prints access tokens, passwords and SFDX auth URLs unmasked when
 # this is true in its environment; every child process gets it false.
 SF_SHOW_SECRETS_ENV: Final[str] = "SF_TEMP_SHOW_SECRETS"
@@ -134,7 +138,15 @@ CSV_SUFFIX: Final[str] = ".csv"
 # permission for it, so vendor RBAC is the boundary (USER ruling rul_4c99a30d).
 # ---------------------------------------------------------------------------
 BULK_INGEST_HARD_DELETE_OPERATION: Final[str] = "hardDelete"
-BULK_INGEST_OPERATIONS: Final[frozenset[str]] = frozenset({"insert", "update", "upsert", "delete", BULK_INGEST_HARD_DELETE_OPERATION})
+# operation -> the sf command: `sf data <command> bulk`. There is no `sf data insert bulk`.
+BULK_INGEST_CLI_COMMANDS: Final[dict[str, str]] = {
+    "insert": "import",
+    "update": "update",
+    "upsert": "upsert",
+    "delete": "delete",
+    BULK_INGEST_HARD_DELETE_OPERATION: "delete",
+}
+BULK_INGEST_OPERATIONS: Final[frozenset[str]] = frozenset(BULK_INGEST_CLI_COMMANDS)
 BULK_JOB_ABORT_STATE: Final[str] = "Aborted"
 
 # ---------------------------------------------------------------------------

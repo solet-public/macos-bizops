@@ -72,10 +72,10 @@ class SourceReference:
 _SLOT_ORDER: dict[str, int] = {
     "static_frame": 0,
     "settled_history": 1,
-    "working_state": 2,       # Focus blocks (artifacts, plan view) before guidance
-    "working_evidence": 3,    # Guidance articles immediately before driver
+    "working_state": 2,  # Focus blocks (artifacts, plan view) before guidance
+    "working_evidence": 3,  # Guidance articles immediately before driver
     "dialogue_frontier": 4,
-    "synthetic_driver": 4,    # Same position — mutually exclusive with dialogue_frontier
+    "synthetic_driver": 4,  # Same position — mutually exclusive with dialogue_frontier
 }
 
 _LAYER_ORDER: dict[str, int] = {
@@ -116,11 +116,7 @@ class MessageBlock:
     def _check_ephemeral_transition(self) -> None:
         """Invariant 1: ephemeral=true -> transition in {replaced, filtered}."""
         if self.ephemeral and self.transition_behavior not in ("replaced", "filtered"):
-            msg = (
-                f"Invariant 1: ephemeral=true requires transition_behavior "
-                f"in {{replaced, filtered}}, got '{self.transition_behavior}' "
-                f"(block_id={self.block_id})"
-            )
+            msg = f"Invariant 1: ephemeral=true requires transition_behavior in {{replaced, filtered}}, got '{self.transition_behavior}' (block_id={self.block_id})"
             raise ValueError(msg)
 
     def _check_living_context_transition(self) -> None:
@@ -130,29 +126,17 @@ class MessageBlock:
         # Invariant 2: non-persisted -> living_to_ossified
         if self.source_kind != "persisted_event":
             if self.transition_behavior != "living_to_ossified":
-                msg = (
-                    f"Invariant 2: non-ephemeral living_context block from "
-                    f"'{self.source_kind}' must have transition_behavior="
-                    f"living_to_ossified, got '{self.transition_behavior}' "
-                    f"(block_id={self.block_id})"
-                )
+                msg = f"Invariant 2: non-ephemeral living_context block from '{self.source_kind}' must have transition_behavior=living_to_ossified, got '{self.transition_behavior}' (block_id={self.block_id})"
                 raise ValueError(msg)
         # Invariant 3: persisted_event -> promoted
         elif self.transition_behavior != "promoted":
-            msg = (
-                f"Invariant 3: non-ephemeral living_context persisted_event "
-                f"must have transition_behavior=promoted, got "
-                f"'{self.transition_behavior}' (block_id={self.block_id})"
-            )
+            msg = f"Invariant 3: non-ephemeral living_context persisted_event must have transition_behavior=promoted, got '{self.transition_behavior}' (block_id={self.block_id})"
             raise ValueError(msg)
 
     def _check_ossified_not_ephemeral(self) -> None:
         """Invariant 4: ossified_context -> ephemeral=false."""
         if self.context_layer == "ossified_context" and self.ephemeral:
-            msg = (
-                f"Invariant 4: ossified_context blocks must have ephemeral=false "
-                f"(block_id={self.block_id})"
-            )
+            msg = f"Invariant 4: ossified_context blocks must have ephemeral=false (block_id={self.block_id})"
             raise ValueError(msg)
 
     def _check_slot_ephemeral_constraints(self) -> None:
@@ -166,17 +150,11 @@ class MessageBlock:
         }
         if self.reasoning_slot in _MUST_BE_EPHEMERAL and not self.ephemeral:
             inv = _MUST_BE_EPHEMERAL[self.reasoning_slot]
-            msg = (
-                f"Invariant {inv}: {self.reasoning_slot} blocks must have "
-                f"ephemeral=true (block_id={self.block_id})"
-            )
+            msg = f"Invariant {inv}: {self.reasoning_slot} blocks must have ephemeral=true (block_id={self.block_id})"
             raise ValueError(msg)
         if self.reasoning_slot in _MUST_NOT_BE_EPHEMERAL and self.ephemeral:
             inv = _MUST_NOT_BE_EPHEMERAL[self.reasoning_slot]
-            msg = (
-                f"Invariant {inv}: {self.reasoning_slot} blocks must have "
-                f"ephemeral=false (block_id={self.block_id})"
-            )
+            msg = f"Invariant {inv}: {self.reasoning_slot} blocks must have ephemeral=false (block_id={self.block_id})"
             raise ValueError(msg)
 
     def _check_slot_layer_constraints(self) -> None:
@@ -185,15 +163,9 @@ class MessageBlock:
             "static_frame": 8,
             "settled_history": 9,
         }
-        if (
-            self.reasoning_slot in _OSSIFIED_ONLY_SLOTS
-            and self.context_layer != "ossified_context"
-        ):
+        if self.reasoning_slot in _OSSIFIED_ONLY_SLOTS and self.context_layer != "ossified_context":
             inv = _OSSIFIED_ONLY_SLOTS[self.reasoning_slot]
-            msg = (
-                f"Invariant {inv}: {self.reasoning_slot} blocks must be in "
-                f"ossified_context (block_id={self.block_id})"
-            )
+            msg = f"Invariant {inv}: {self.reasoning_slot} blocks must be in ossified_context (block_id={self.block_id})"
             raise ValueError(msg)
 
     def _check_history_kind_consistency(self) -> None:
@@ -205,19 +177,10 @@ class MessageBlock:
             (blocks that will be persisted must declare what kind of event they become)
         """
         if self.ephemeral and self.history_kind != "none":
-            msg = (
-                f"Invariant 10: ephemeral=true requires history_kind='none', "
-                f"got '{self.history_kind}' (block_id={self.block_id})"
-            )
+            msg = f"Invariant 10: ephemeral=true requires history_kind='none', got '{self.history_kind}' (block_id={self.block_id})"
             raise ValueError(msg)
-        if (
-            self.transition_behavior == "living_to_ossified"
-            and self.history_kind == "none"
-        ):
-            msg = (
-                f"Invariant 11: transition_behavior=living_to_ossified requires "
-                f"history_kind != 'none' (block_id={self.block_id})"
-            )
+        if self.transition_behavior == "living_to_ossified" and self.history_kind == "none":
+            msg = f"Invariant 11: transition_behavior=living_to_ossified requires history_kind != 'none' (block_id={self.block_id})"
             raise ValueError(msg)
 
     @property
@@ -309,8 +272,6 @@ class PromptContext:
     has_focused_plan: bool = False  # True if any focused memory contains plan sections
     is_wbs_active_plan: bool = False  # True when plan has ACTIVE_WBS (any step in WBS regime)
     is_wbs_execution_context: bool = False  # True when current step is a projected WBS execution step
-    playbook_section_content: str | None = None  # Hydrated playbook section for current step
-    playbook_section_id: str | None = None  # Section ID of the hydrated playbook section
     attachment_summary: str = ""  # Recent attachments summary (appended to user message)
     generated_files_summary: str = ""  # Generated files summary (appended to user message)
     current_step_process_keys: list[str] = field(default_factory=list)  # Resolved keys for active plan step

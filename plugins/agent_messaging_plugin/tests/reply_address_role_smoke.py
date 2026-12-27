@@ -156,7 +156,11 @@ class _BridgeManager:
         return _OpenBridge()
 
     def append_event(
-        self, bridge_id: str, event: str, prose: str, meta: dict[str, object],
+        self,
+        bridge_id: str,
+        event: str,
+        prose: str,
+        meta: dict[str, object],
     ) -> None:
         self.events.append((bridge_id, event, prose, meta))
 
@@ -181,6 +185,7 @@ class _OpenBridge:
 class _Service:
     def __init__(self) -> None:
         self.persisted: list[dict[str, Any]] = []
+        self.role_delivery = self
 
     def persist_role_message(self, **kwargs: Any) -> RoleMessagePersisted:
         self.persisted.append(kwargs)
@@ -193,9 +198,6 @@ class _Service:
 
     def peer_send(self, request: Any) -> Any:
         return _SendResult()
-
-    def mark_delivered(self, *, external_id: str) -> None:
-        del external_id
 
 
 class _SendResult:
@@ -282,8 +284,7 @@ def test_fixture_can_emit_a_role() -> None:
     was unfalsifiable. Measure the fixture before trusting any green built on it.
     """
     _check(
-        sole_role_for_reply_address(_state_with_roles(_SENDER_ROLE), _SENDER_INSTANCE)
-        == _SENDER_ROLE,
+        sole_role_for_reply_address(_state_with_roles(_SENDER_ROLE), _SENDER_INSTANCE) == _SENDER_ROLE,
         "fixture: a single seeded role binding IS visible to the reply-address lookup",
     )
     _check(
@@ -308,8 +309,7 @@ def test_l1_role_send_carries_role_reply_to() -> None:
     _check(len(adapter.calls) == 1, "L1: the role send reached a native wake")
     _check(
         adapter.calls and adapter.calls[0].get("reply_to_role") == _SENDER_ROLE,
-        "L1: a role-addressed send from a single-role sender carries the SENDER's "
-        "role as the reply address (was hardcoded '' since e02beb860)",
+        "L1: a role-addressed send from a single-role sender carries the SENDER's role as the reply address (was hardcoded '' since e02beb860)",
     )
 
 
@@ -319,8 +319,7 @@ def test_l2_direct_send_carries_role_reply_to() -> None:
     _check(len(adapter.calls) == 1, "L2: the direct send reached a native wake")
     _check(
         adapter.calls and adapter.calls[0].get("reply_to_role") == _SENDER_ROLE,
-        "L2: a direct send from a single-role sender carries the sender's role "
-        "(dispatch_peer_send had no such parameter at all)",
+        "L2: a direct send from a single-role sender carries the sender's role (dispatch_peer_send had no such parameter at all)",
     )
 
 
@@ -341,8 +340,7 @@ def test_l3_roleless_sender_keeps_instance_reply_to() -> None:
     ):
         _check(
             adapter.calls and adapter.calls[0].get("reply_to_role") == "",
-            f"L3 ({label}): a ROLELESS sender still gets the instance reply-to — "
-            f"the fix never invents an address it cannot justify",
+            f"L3 ({label}): a ROLELESS sender still gets the instance reply-to — the fix never invents an address it cannot justify",
         )
 
 
@@ -374,8 +372,7 @@ def test_l10_multi_role_sender_keeps_instance_reply_to() -> None:
     ):
         _check(
             adapter.calls and adapter.calls[0].get("reply_to_role") == "",
-            f"L10 ({label}): a MULTI-ROLE sender keeps the instance reply-to "
-            f"rather than an arbitrary alphabetical pick (DEF-3)",
+            f"L10 ({label}): a MULTI-ROLE sender keeps the instance reply-to rather than an arbitrary alphabetical pick (DEF-3)",
         )
 
 
@@ -388,7 +385,8 @@ def test_lookup_degrades_silently() -> None:
 
     _check(
         sole_role_for_reply_address(
-            cast("StateManagementInterface", _Exploding()), _SENDER_INSTANCE,
+            cast("StateManagementInterface", _Exploding()),
+            _SENDER_INSTANCE,
         )
         == "",
         "degrade: a faulting role lookup yields the instance reply-to, not an exception",

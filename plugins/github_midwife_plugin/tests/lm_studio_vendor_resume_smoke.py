@@ -7,8 +7,9 @@ import os
 import sys
 import tempfile
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -19,8 +20,9 @@ from github_midwife_plugin import lm_studio_provisioning, lm_studio_pull  # noqa
 from github_midwife_plugin.lm_studio_deadline import ServedDeadline  # noqa: E402
 from github_midwife_plugin.lm_studio_models import ModelArtifact, artifact_present, cli_path  # noqa: E402
 from github_midwife_plugin.setup_adapter import dispatch_request  # noqa: E402
+from github_midwife_plugin.setup_adapter_contract import AdapterRequest  # noqa: E402
 from github_midwife_plugin.setup_adapter_runtime import CommandOutcome  # noqa: E402
-from lm_studio_provisioning_smoke import FakeClock, FixtureRuntime, fixture_bytes, outcome, request, write_artifact  # noqa: E402
+from lm_studio_provisioning_smoke import FakeClock, FixtureRuntime, fixture_bytes, outcome, place_cli, request, write_artifact  # noqa: E402
 from solet_manager.adapter_protocol import OperationRequest, OperationResult  # noqa: E402
 from solet_manager.models import CheckpointStatus  # noqa: E402
 from solet_manager.operation_records import normalize_apply_result  # noqa: E402
@@ -151,12 +153,12 @@ def _record_provenance(home: Path, model: ModelArtifact) -> None:
     metadata.write_text(json.dumps(data))
 
 
-def _run_pull(runtime: ResumeRuntime) -> dict[str, object]:
+def _run_pull(runtime: ResumeRuntime) -> dict[str, Any]:
     with runtime.clock.patched():
         return dispatch_request(request(PULL, phase="apply", timeout=900), runtime)
 
 
-def _counted_pull(runtime: ResumeRuntime) -> tuple[dict[str, object], list[bool]]:
+def _counted_pull(runtime: ResumeRuntime) -> tuple[dict[str, Any], list[bool]]:
     """Run a pull and record, per ``artifact_present`` call, whether a final file existed."""
 
     calls: list[bool] = []
@@ -171,8 +173,7 @@ def _counted_pull(runtime: ResumeRuntime) -> tuple[dict[str, object], list[bool]
 
 def _installed_runtime(home: Path) -> ResumeRuntime:
     runtime = ResumeRuntime(home)
-    with patch.object(lm_studio_provisioning, "reviewed_models", return_value=runtime.models):
-        assert dispatch_request(request("setup::lm_studio.install", phase="apply"), runtime)["checkpoint_status"] == "applied"
+    place_cli(runtime.home)
     return runtime
 
 
@@ -180,7 +181,7 @@ def _gets(runtime: ResumeRuntime) -> int:
     return sum(1 for argv in runtime.commands if len(argv) > 1 and argv[1] == "get")
 
 
-def _ids(response: dict[str, object]) -> set[str]:
+def _ids(response: dict[str, Any]) -> set[str]:
     items = response["evidence"]
     assert isinstance(items, list)
     return {str(item["id"]) for item in items if isinstance(item, dict)}
@@ -202,7 +203,7 @@ def check_resume(runtime: ResumeRuntime) -> None:
     assert dispatch_request(request("setup::lm_studio.load_inference", phase="apply"), runtime)["checkpoint_status"] == "applied"
 
 
-def _check_resume_evidence(runtime: ResumeRuntime, response: dict[str, object]) -> None:
+def _check_resume_evidence(runtime: ResumeRuntime, response: dict[str, Any]) -> None:
     model = runtime.models["inference"]
     pulls = [argv for argv in runtime.commands if len(argv) > 1 and argv[1] == "get"]
     assert pulls == [(str(cli_path(runtime.home)), *model.get_argv)] * 2
@@ -312,6 +313,12 @@ def check_failures(runtime: ResumeRuntime) -> None:
     _check_unwatched_partials(runtime, partial)
 
 
+def _hashing_probe() -> AdapterRequest:
+    """The check after an apply hashes the file; a preview only compares its size."""
+
+    return replace(request("setup::lm_studio.inference_artifact_present"), probe_purpose="post_apply")
+
+
 def _check_failure_case(runtime: ResumeRuntime, scenario: str, error_kind: str, calls: int) -> None:
     runtime.scenario, runtime.cli_seconds, runtime.clock.now = scenario, 84.0, 0.0
     before = len(runtime.pull_timeouts)
@@ -319,7 +326,7 @@ def _check_failure_case(runtime: ResumeRuntime, scenario: str, error_kind: str, 
     assert response["checkpoint_status"] == "failed" and response["error_kind"] == error_kind, response
     assert response["timed_out"] is False and len(runtime.pull_timeouts) - before == calls
     assert runtime.clock.now <= 84 * calls + 2 * 90 + 10
-    assert dispatch_request(request("setup::lm_studio.inference_artifact_present"), runtime)["checkpoint_status"] != "verified"
+    assert dispatch_request(_hashing_probe(), runtime)["checkpoint_status"] != "verified"
 
 
 def _check_unwatched_partials(runtime: ResumeRuntime, partial: Path) -> None:
@@ -352,7 +359,7 @@ def check_identity(runtime: ResumeRuntime) -> None:
         stream.seek(5)
         stream.write(b"X")
     assert not artifact_present(model, runtime.home)
-    assert dispatch_request(request("setup::lm_studio.inference_artifact_present"), runtime)["checkpoint_status"] != "verified"
+    assert dispatch_request(_hashing_probe(), runtime)["checkpoint_status"] != "verified"
     partial = model.path(runtime.home).with_name(f"downloading_{model.filename}.part")
     partial.write_bytes(b"preserved partial")
     runtime.scenario = "vendor_timeout"
@@ -364,7 +371,23 @@ def check_manager_failure(runtime: ResumeRuntime) -> None:
     runtime.scenario = "second_vendor"
     raw = _run_pull(runtime)
     adapter_request = request(PULL, phase="apply", timeout=900)
-    manager_request = OperationRequest(adapter_request.request_id, adapter_request.operation_id, adapter_request.operation_ref, "apply", None, 1, adapter_request.name, str(adapter_request.target), "macos.repository_setup", adapter_request.flow_source_revision, adapter_request.answers_fingerprint, adapter_request.approval_fingerprint, False, 900, adapter_request.public_inputs)
+    manager_request = OperationRequest(
+        adapter_request.request_id,
+        adapter_request.operation_id,
+        adapter_request.operation_ref,
+        "apply",
+        None,
+        1,
+        adapter_request.name,
+        str(adapter_request.target),
+        "macos.repository_setup",
+        adapter_request.flow_source_revision,
+        adapter_request.answers_fingerprint,
+        adapter_request.approval_fingerprint,
+        False,
+        900,
+        adapter_request.public_inputs,
+    )
     typed = OperationResult.from_dict(raw, manager_request)
     assert normalize_apply_result(typed).checkpoint_status == CheckpointStatus.FAILED
     assert raw["timed_out"] is False and raw["exit_code"] == 1

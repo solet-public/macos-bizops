@@ -88,14 +88,15 @@ class InMemoryStateService:
 
     def read_state(self, *, namespace: str, query: dict[str, Any]) -> dict[str, Any]:  # noqa: ARG002
         filters = query.get("filters") or {}
-        matches = [
-            r for r in self.rows
-            if all(r.get(k) == v for k, v in filters.items())
-        ]
+        matches = [r for r in self.rows if all(r.get(k) == v for k, v in filters.items())]
         return {"action_status": "completed", "data": {"records": matches}}
 
     def update_state(
-        self, *, namespace: str, query: dict[str, Any], updates: dict[str, Any],  # noqa: ARG002
+        self,
+        *,
+        namespace: str,
+        query: dict[str, Any],
+        updates: dict[str, Any],  # noqa: ARG002
     ) -> dict[str, Any]:
         filters = query.get("filters") or {}
         affected = 0
@@ -108,10 +109,7 @@ class InMemoryStateService:
     def delete_records(self, *, namespace: str, query: dict[str, Any]) -> dict[str, Any]:  # noqa: ARG002
         filters = query.get("filters") or {}
         before = len(self.rows)
-        self.rows = [
-            r for r in self.rows
-            if not all(r.get(k) == v for k, v in filters.items())
-        ]
+        self.rows = [r for r in self.rows if not all(r.get(k) == v for k, v in filters.items())]
         return {"action_status": "completed", "data": {"deleted": before - len(self.rows)}}
 
 
@@ -162,9 +160,9 @@ class WrappedMasterKeyKeychain:
 def make_vault() -> MacosVaultPlugin:
     """Plugin instance with mock state service + FakeKeychain + identity crypto."""
     plugin = MacosVaultPlugin()
-    plugin.state_service = InMemoryStateService()  # type: ignore[assignment]
-    plugin._keychain = FakeKeychain()  # type: ignore[assignment]
-    plugin._crypto = IdentityCrypto()  # type: ignore[assignment]
+    plugin._transfer.state_service = InMemoryStateService()  # type: ignore[assignment]
+    plugin._secrets.keychain = FakeKeychain()  # type: ignore[assignment]
+    plugin._lock._crypto = IdentityCrypto()  # type: ignore[assignment]
     return plugin
 
 
@@ -173,29 +171,34 @@ def scoped_key(credential: str, plugin: str = PLUGIN) -> str:
 
 
 def fake(vault: MacosVaultPlugin) -> FakeKeychain:
-    assert isinstance(vault._keychain, FakeKeychain)
-    return vault._keychain
+    assert isinstance(vault._secrets.keychain, FakeKeychain)
+    return vault._secrets.keychain
 
 
 def state(vault: MacosVaultPlugin) -> InMemoryStateService:
-    assert isinstance(vault.state_service, InMemoryStateService)
-    return vault.state_service
+    assert isinstance(vault._transfer.state_service, InMemoryStateService)
+    return vault._transfer.state_service
 
 
 # ─────────────────────────────────────────────────────────────────────────
 # SC-1: Keychain-first read
 # ─────────────────────────────────────────────────────────────────────────
 
+
 def test_sc1_keychain_first_read() -> None:
     vault = make_vault()
     key = scoped_key("api_key")
     fake(vault).store_credential(PLUGIN, "api_key", b"keychain-value")
-    state(vault).rows.append({
-        "secret_key": key,
-        "encrypted_value": "state-value",
-        "salt": "x", "nonce": "x", "auth_tag": "x",
-    })
-    result = vault._retrieve_impl(key)
+    state(vault).rows.append(
+        {
+            "secret_key": key,
+            "encrypted_value": "state-value",
+            "salt": "x",
+            "nonce": "x",
+            "auth_tag": "x",
+        }
+    )
+    result = vault._secrets.retrieve_impl(key)
     assert result.get("action_status") == "completed", result
     assert result.get("data", {}).get("value") == "keychain-value", result
 
@@ -212,11 +215,11 @@ def test_retrieve_keychain_only() -> None:
     vault = make_vault()
     key = scoped_key("token")
     fake(vault).store_credential(PLUGIN, "token", b"keychain-only-value")
-    result = vault._retrieve_impl(key)
+    result = vault._secrets.retrieve_impl(key)
     assert result.get("action_status") == "completed", result
     assert result.get("data", {}).get("value") == "keychain-only-value", result
 
-    missing = vault._retrieve_impl(scoped_key("absent"))
+    missing = vault._secrets.retrieve_impl(scoped_key("absent"))
     assert missing.get("action_status") == "completed", missing
     assert (missing.get("data") or {}).get("found") is False, missing
 
@@ -231,7 +234,7 @@ def test_store_keychain_only() -> None:
     """Store writes to Keychain only; SQL substrate is untouched."""
     vault = make_vault()
     key = scoped_key("new_secret")
-    result = vault._store_impl(key, "v1", [], {})
+    result = vault._secrets.store_impl(key, "v1", [], {})
     assert result.get("action_status") == "completed", result
     assert fake(vault).retrieve_credential(PLUGIN, "new_secret") == b"v1"
     # SQL substrate must not be written to by the runtime path.
@@ -249,8 +252,8 @@ def test_rotate_keychain_only() -> None:
     """Rotate overwrites the Keychain entry in place; SQL substrate untouched."""
     vault = make_vault()
     key = scoped_key("rotating")
-    vault._store_impl(key, "v1", [], {})
-    result = vault._rotate_impl(key, "v2")
+    vault._secrets.store_impl(key, "v1", [], {})
+    result = vault._secrets.rotate_impl(key, "v2")
     assert result.get("action_status") == "completed", result
     assert fake(vault).retrieve_credential(PLUGIN, "rotating") == b"v2"
     assert all(r["secret_key"] != key for r in state(vault).rows)
@@ -278,9 +281,7 @@ def test_rotate_passphrase_keeps_file_unlock_coherent() -> None:
         with TemporaryDirectory() as app_home:
             os.environ["APP_HOME"] = app_home
             os.environ.pop(env_var, None)
-            passphrase_file = (
-                Path(app_home) / "config" / "plugins" / PLUGIN / "passphrase"
-            )
+            passphrase_file = Path(app_home) / "config" / "plugins" / PLUGIN / "passphrase"
             passphrase_file.parent.mkdir(parents=True)
             passphrase_file.write_text("before")
             manager = VaultKeyManager()
@@ -288,15 +289,15 @@ def test_rotate_passphrase_keeps_file_unlock_coherent() -> None:
             key_manager_module._key_manager = manager
             vault = MacosVaultPlugin()
 
-            result = vault.vault_rotate_passphrase(
-                "before", "after", call_context=CallContext.for_operator(),
-            )
+            incoming = Path(app_home) / "replacement"
+            incoming.write_text("after\n", encoding="utf-8")
+            result = vault.vault_rotate_passphrase(str(incoming), call_context=CallContext.for_operator())
 
             assert result.get("action_status") == "completed", result
             assert stat.S_IMODE(passphrase_file.stat().st_mode) == 0o600
             manager.lock()
-            assert vault._get_passphrase() == "after"
-            manager.unlock(vault._get_passphrase())
+            assert vault._lock.get_passphrase() == "after"
+            manager.unlock(vault._lock.get_passphrase())
             assert manager.is_unlocked()
     finally:
         key_manager_module.get_keychain = original_get_keychain  # type: ignore[assignment]
@@ -319,10 +320,11 @@ def test_rotate_passphrase_refuses_nonpersistent_env() -> None:
     try:
         os.environ[env_var] = "before"
         result = MacosVaultPlugin().vault_rotate_passphrase(
-            "before", "after", call_context=CallContext.for_operator(),
+            "/unused",
+            call_context=CallContext.for_operator(),
         )
         assert result.get("action_status") == "error", result
-        assert result.get("error", {}).get("code") == "vault.passphrase_mismatch", result
+        assert (result.get("error") or {}).get("code") == "vault.passphrase_mismatch", result
     finally:
         if original_env_passphrase is None:
             os.environ.pop(env_var, None)
@@ -334,11 +336,12 @@ def test_rotate_passphrase_refuses_nonpersistent_env() -> None:
 # SC-5 (delete) — preserved, now asserts Keychain-only delete (SQL untouched).
 # ─────────────────────────────────────────────────────────────────────────
 
+
 def test_sc5_dual_write_delete() -> None:
     vault = make_vault()
     key = scoped_key("doomed")
-    vault._store_impl(key, "v1", [], {})
-    result = vault._delete_impl(key)
+    vault._secrets.store_impl(key, "v1", [], {})
+    result = vault._secrets.delete_impl(key)
     assert result.get("action_status") == "completed", result
     assert not fake(vault).exists_credential(PLUGIN, "doomed")
     assert all(r["secret_key"] != key for r in state(vault).rows)
@@ -348,21 +351,22 @@ def test_sc5_dual_write_delete() -> None:
 # SC-6: Stale-fallback prevention
 # ─────────────────────────────────────────────────────────────────────────
 
+
 def test_sc6_stale_fallback_prevention() -> None:
     """After rotate + public delete, retrieve returns not_found — no stale state-side row served as a fallback.
 
-    Note: per ``_not_found`` (plugin.py:580-596), the not-found envelope is
+    Note: per ``secret_encoding.not_found``, the not-found envelope is
     a "completed" business result with ``data.found=False`` (not an error
     code). This matches the platform convention that "key absent" is a
     valid query outcome, not a failure.
     """
     vault = make_vault()
     key = scoped_key("stale_test")
-    vault._store_impl(key, "v1", [], {})
-    vault._rotate_impl(key, "v2")
-    delete_result = vault._delete_impl(key)
+    vault._secrets.store_impl(key, "v1", [], {})
+    vault._secrets.rotate_impl(key, "v2")
+    delete_result = vault._secrets.delete_impl(key)
     assert delete_result.get("action_status") == "completed", delete_result
-    retrieve_result = vault._retrieve_impl(key)
+    retrieve_result = vault._secrets.retrieve_impl(key)
     assert retrieve_result.get("action_status") == "completed", retrieve_result
     data = retrieve_result.get("data") or {}
     assert data.get("found") is False, retrieve_result
@@ -391,10 +395,10 @@ def test_keychain_store_failure_propagates() -> None:
     import contextlib
 
     vault = make_vault()
-    vault._keychain = FailingKeychain()  # type: ignore[assignment]
+    vault._secrets.keychain = FailingKeychain()  # type: ignore[assignment]
     key = scoped_key("phantom")
     with contextlib.suppress(RuntimeError):
-        vault._store_impl(key, "v1", [], {})
+        vault._secrets.store_impl(key, "v1", [], {})
     assert all(r["secret_key"] != key for r in state(vault).rows)
 
 
@@ -402,9 +406,10 @@ def test_keychain_store_failure_propagates() -> None:
 # SC-8: Non-existent credential
 # ─────────────────────────────────────────────────────────────────────────
 
+
 def test_sc8_not_found_when_both_absent() -> None:
     vault = make_vault()
-    result = vault._retrieve_impl(scoped_key("never_stored"))
+    result = vault._secrets.retrieve_impl(scoped_key("never_stored"))
     assert result.get("action_status") == "completed", result
     data = result.get("data") or {}
     assert data.get("found") is False, result
@@ -414,6 +419,7 @@ def test_sc8_not_found_when_both_absent() -> None:
 # SC-14: Cross-plugin namespace denial fires BEFORE substrate lookup
 # ─────────────────────────────────────────────────────────────────────────
 
+
 class TrackingKeychain(FakeKeychain):  # pyright: ignore[reportUntypedBaseClass]
     """Records every retrieve_credential call to assert it never fires on a denied key."""
 
@@ -422,7 +428,9 @@ class TrackingKeychain(FakeKeychain):  # pyright: ignore[reportUntypedBaseClass]
         self.retrieve_calls: list[tuple[str, str]] = []
 
     def retrieve_credential(
-        self, plugin_name: str, credential: str,
+        self,
+        plugin_name: str,
+        credential: str,
     ) -> bytes | None:
         self.retrieve_calls.append((plugin_name, credential))
         return super().retrieve_credential(plugin_name, credential)
@@ -433,9 +441,10 @@ def test_sc14_cross_plugin_denial_fires_before_substrate_lookup() -> None:
         CallContext,
         VaultAccessDeniedError,
     )
+
     vault = make_vault()
     tracker = TrackingKeychain()
-    vault._keychain = tracker  # type: ignore[assignment]
+    vault._secrets.keychain = tracker  # type: ignore[assignment]
     other_key = scoped_key("token", plugin=OTHER_PLUGIN)
     state_rows_before = list(state(vault).rows)
     ctx = CallContext.for_plugin(PLUGIN)
@@ -445,9 +454,7 @@ def test_sc14_cross_plugin_denial_fires_before_substrate_lookup() -> None:
     except VaultAccessDeniedError:
         raised = True
     assert raised, "enforce_namespace did NOT raise on cross-plugin access"
-    assert tracker.retrieve_calls == [], (
-        f"Keychain was queried before namespace enforcement: {tracker.retrieve_calls}"
-    )
+    assert tracker.retrieve_calls == [], f"Keychain was queried before namespace enforcement: {tracker.retrieve_calls}"
     assert state(vault).rows == state_rows_before
 
 
@@ -455,11 +462,15 @@ def test_sc14_cross_plugin_denial_fires_before_substrate_lookup() -> None:
 # SC-12: Startup keypair migration preserves public key (renames legacy → scoped)
 # ─────────────────────────────────────────────────────────────────────────
 
+
 def _make_keypair_row(secret_key: str, encrypted_value: str) -> dict[str, Any]:
     return {
         "secret_key": secret_key,
         "encrypted_value": encrypted_value,
-        "salt": "x", "nonce": "x", "auth_tag": "x", "version": 1,
+        "salt": "x",
+        "nonce": "x",
+        "auth_tag": "x",
+        "version": 1,
     }
 
 
@@ -475,12 +486,15 @@ def test_sc12_keypair_migration_preserves_keys() -> None:
         ENCRYPTION_KEYPAIR_PRIVATE_KEY,
         ENCRYPTION_KEYPAIR_PUBLIC_KEY,
     )
+
     vault = make_vault()
-    state(vault).rows.extend([
-        _make_keypair_row(_LEGACY_ENCRYPTION_KEYPAIR_PRIVATE_KEY, "legacy-priv-ciphertext"),
-        _make_keypair_row(_LEGACY_ENCRYPTION_KEYPAIR_PUBLIC_KEY, "legacy-pub-ciphertext"),
-    ])
-    vault._migrate_legacy_keypair_if_present()
+    state(vault).rows.extend(
+        [
+            _make_keypair_row(_LEGACY_ENCRYPTION_KEYPAIR_PRIVATE_KEY, "legacy-priv-ciphertext"),
+            _make_keypair_row(_LEGACY_ENCRYPTION_KEYPAIR_PUBLIC_KEY, "legacy-pub-ciphertext"),
+        ]
+    )
+    vault._transfer.migrate_legacy_keypair_if_present()
     new_priv = _rows_with_key(vault, ENCRYPTION_KEYPAIR_PRIVATE_KEY)
     new_pub = _rows_with_key(vault, ENCRYPTION_KEYPAIR_PUBLIC_KEY)
     assert len(new_priv) == 1 and new_priv[0]["encrypted_value"] == "legacy-priv-ciphertext"
@@ -493,11 +507,16 @@ def test_sc12_keypair_migration_preserves_keys() -> None:
 # SC-13: Startup keypair migration failure refuses fresh mint
 # ─────────────────────────────────────────────────────────────────────────
 
+
 class FailingUpdateStateService(InMemoryStateService):
     """State-service mock that fails ``update_state`` to simulate atomic-rename failure."""
 
     def update_state(
-        self, *, namespace: str, query: dict[str, Any], updates: dict[str, Any],  # noqa: ARG002
+        self,
+        *,
+        namespace: str,
+        query: dict[str, Any],
+        updates: dict[str, Any],  # noqa: ARG002
     ) -> dict[str, Any]:
         return {"action_status": "error", "data": {}, "error": "simulated"}
 
@@ -509,16 +528,22 @@ def test_sc13_keypair_migration_failure_refuses_fresh_mint() -> None:
         ENCRYPTION_KEYPAIR_PRIVATE_KEY,
     )
     from macos_vault_plugin.errors import VaultKeypairMigrationError
+
     vault = make_vault()
-    vault.state_service = FailingUpdateStateService()  # type: ignore[assignment]
-    state(vault).rows.append({
-        "secret_key": _LEGACY_ENCRYPTION_KEYPAIR_PRIVATE_KEY,
-        "encrypted_value": "legacy-priv-ciphertext",
-        "salt": "x", "nonce": "x", "auth_tag": "x", "version": 1,
-    })
+    vault._transfer.state_service = FailingUpdateStateService()  # type: ignore[assignment]
+    state(vault).rows.append(
+        {
+            "secret_key": _LEGACY_ENCRYPTION_KEYPAIR_PRIVATE_KEY,
+            "encrypted_value": "legacy-priv-ciphertext",
+            "salt": "x",
+            "nonce": "x",
+            "auth_tag": "x",
+            "version": 1,
+        }
+    )
     raised = False
     try:
-        vault._migrate_legacy_keypair_if_present()
+        vault._transfer.migrate_legacy_keypair_if_present()
     except VaultKeypairMigrationError:
         raised = True
     assert raised, "Expected VaultKeypairMigrationError on rename failure"
@@ -541,6 +566,7 @@ def test_sc13_keypair_migration_failure_refuses_fresh_mint() -> None:
 # ─────────────────────────────────────────────────────────────────────────
 # SC-15: store_from_keychain operator-ingest namespace stays distinct
 # ─────────────────────────────────────────────────────────────────────────
+
 
 def test_sc15_operator_keychain_namespace_disjoint() -> None:
     """The per-credential service name ``<solet>.<plugin>`` MUST NOT collide with operator-managed entries."""
@@ -570,27 +596,31 @@ def test_sc15_operator_keychain_namespace_disjoint() -> None:
 # SC-16: Final source sweep — surviving ``default_vault_plugin`` refs are intentional
 # ─────────────────────────────────────────────────────────────────────────
 
-_SC16_EXPECTED_REFS = frozenset({
-    "ananta/src/ananta/vault_core/audit.py",
-    "plugins/secrets_manager_vault_plugin/src/secrets_manager_vault_plugin/smv_schema.py",
-    "plugins/macos_vault_plugin/src/macos_vault_plugin/schema.py",
-    "plugins/macos_vault_plugin/src/macos_vault_plugin/constants.py",
-    "plugins/macos_vault_plugin/src/macos_vault_plugin/plugin.py",
-    "plugins/macos_vault_plugin/migrations/migrate_default_to_secrets_manager.py",
-    "plugins/macos_vault_plugin/knowledge_base/articles/secret_transfer_protocol.md",
-    "plugins/macos_vault_plugin/knowledge_base/manifest.yaml",
-    "initialization/2025-12-11_homunculi_design.md",
-    "profile/config/manifest.yaml",
-    "profile/config/service_bindings.json",
-    # Sanctioned retained-namespace refs in test files (Class (a) per KB
-    # 11_vault_and_address_book: the SQL/physical namespace `default_vault_plugin`
-    # is deliberately kept across the plugin rename for the audit + OAuth tables).
-    # secret_transfer_protocol_live_smoke names the `default_vault_plugin__secret_transfer_audit`
-    # table constant; cross_host_blue_green_smoke's docstring names the Postgres-backed
-    # `default_vault_plugin` OAuth-registry table. Neither is a stale plugin-name ref.
-    "plugins/macos_vault_plugin/tests/secret_transfer_protocol_live_smoke.py",
-    "plugins/aws_self_deployment_plugin/tests/cross_host_blue_green_smoke.py",
-})
+_SC16_EXPECTED_REFS = frozenset(
+    {
+        "ananta/src/ananta/vault_core/audit.py",
+        "plugins/secrets_manager_vault_plugin/src/secrets_manager_vault_plugin/smv_schema.py",
+        "plugins/macos_vault_plugin/src/macos_vault_plugin/schema.py",
+        "plugins/macos_vault_plugin/src/macos_vault_plugin/constants.py",
+        "plugins/macos_vault_plugin/src/macos_vault_plugin/plugin.py",
+        "plugins/macos_vault_plugin/src/macos_vault_plugin/secret_transfer.py",
+        "plugins/macos_vault_plugin/src/macos_vault_plugin/vault_lock.py",
+        "plugins/macos_vault_plugin/migrations/migrate_default_to_secrets_manager.py",
+        "plugins/macos_vault_plugin/knowledge_base/articles/secret_transfer_protocol.md",
+        "plugins/macos_vault_plugin/knowledge_base/manifest.yaml",
+        "initialization/2025-12-11_homunculi_design.md",
+        "profile/config/manifest.yaml",
+        "profile/config/service_bindings.json",
+        # Sanctioned retained-namespace refs in test files (Class (a) per KB
+        # 11_vault_and_address_book: the SQL/physical namespace `default_vault_plugin`
+        # is deliberately kept across the plugin rename for the audit + OAuth tables).
+        # secret_transfer_protocol_live_smoke names the `default_vault_plugin__secret_transfer_audit`
+        # table constant; cross_host_blue_green_smoke's docstring names the Postgres-backed
+        # `default_vault_plugin` OAuth-registry table. Neither is a stale plugin-name ref.
+        "plugins/macos_vault_plugin/tests/secret_transfer_protocol_live_smoke.py",
+        "plugins/aws_self_deployment_plugin/tests/cross_host_blue_green_smoke.py",
+    }
+)
 _SC16_EXCLUDED_DIRS = frozenset({"__pycache__", ".ruff_cache", ".mypy_cache", ".pytest_cache"})
 _SC16_EXCLUDED_SUFFIXES = (".pyc", ".pyo")
 _SC16_SCANNED_PREFIXES = ("ananta/src", "plugins/", "initialization", "profile/config")
@@ -634,26 +664,26 @@ def test_sc16_surviving_default_vault_plugin_refs_are_intentional() -> None:
     smoke_self = os.path.relpath(os.path.abspath(__file__), repo_root)
     found = _sc16_scan_for_refs(repo_root, smoke_self)
     unexpected = found - _SC16_EXPECTED_REFS
-    assert not unexpected, (
-        f"Unexpected surviving 'default_vault_plugin' references: {sorted(unexpected)}. "
-        "Either add them to the intentional set with rationale or remove them."
-    )
+    assert not unexpected, f"Unexpected surviving 'default_vault_plugin' references: {sorted(unexpected)}. Either add them to the intentional set with rationale or remove them."
 
 
 # ─────────────────────────────────────────────────────────────────────────
 # SC-17: vault qualification probes are bounded and leave no canary behind.
 # ─────────────────────────────────────────────────────────────────────────
 
+
 def test_sc17_vault_qualification_probes_are_bounded() -> None:
     vault = make_vault()
 
-    keychain = vault.qualify_keychain()
+    keychain = vault._secrets.qualify_keychain()
     assert keychain.get("action_status") == "completed", keychain
     assert set(keychain.get("data", {})) == {
-        "backend", "available", "current_user_accessible",
+        "backend",
+        "available",
+        "current_user_accessible",
     }, keychain
 
-    round_trip = vault.qualify_round_trip()
+    round_trip = vault._secrets.qualify_round_trip()
     assert round_trip.get("action_status") == "completed", round_trip
     assert round_trip.get("data") == {
         "stored": True,

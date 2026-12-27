@@ -52,6 +52,7 @@ in quality_gates/code_quality_scope.py. Exit codes are unchanged.
 
 from __future__ import annotations
 
+import json
 import shlex
 import subprocess
 import sys
@@ -59,7 +60,9 @@ import tempfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
+from fnmatch import filter as filter_names
 from functools import partial
+from itertools import filterfalse
 from pathlib import Path, PurePosixPath
 from typing import TypeVar
 
@@ -108,8 +111,6 @@ _SCHEMA_INIT_CHECK = _QUALITY_GATES_DIR / "schema_init_gate.py"
 _SCHEMA_INIT_ALLOWLIST = _QUALITY_GATES_DIR / "schema_init_allowlist.txt"
 _SMOKE_CONTRACT_LINT_CHECK = _QUALITY_GATES_DIR / "smoke_contract_lint_gate.py"
 _SMOKE_CONTRACT_LINT_ALLOWLIST = _QUALITY_GATES_DIR / "smoke_contract_lint_gate_allowlist.txt"
-_TEMP_DIRECTORY_CHECK = _QUALITY_GATES_DIR / "temp_directory_census.py"
-_TEMP_DIRECTORY_ALLOWLIST = _QUALITY_GATES_DIR / "temp_directory_dispositions.json"
 _HOMUNCULUS_TERM_CHECK = _QUALITY_GATES_DIR / "homunculus_term_census.py"
 _HOMUNCULUS_TERM_ALLOWLIST = _QUALITY_GATES_DIR / "homunculus_term_dispositions.json"
 
@@ -706,7 +707,6 @@ _SMOKE_CONTRACT_LINT_GATE = _GateSpec(
 )
 
 
-_TEMP_DIRECTORY_GATE = _GateSpec(name="temp_directory_census", description="temporary-directory lifecycle census", script=_TEMP_DIRECTORY_CHECK, allowlist=_TEMP_DIRECTORY_ALLOWLIST)
 _HOMUNCULUS_TERM_GATE = _GateSpec(name="homunculus_term_census", description="homunculus term census", script=_HOMUNCULUS_TERM_CHECK, allowlist=_HOMUNCULUS_TERM_ALLOWLIST)
 
 
@@ -1456,7 +1456,6 @@ _BLOCKING_GATE_CHECKS: tuple[tuple[str, Callable[..., bool]], ...] = (
     ("bundle_license", _check_bundle_license_gate),
     ("schema_init", partial(_check_reasoned_source_gate, gate=_SCHEMA_INIT_GATE, timeout_seconds=300)),
     ("smoke_contract_lint", partial(_check_reasoned_source_gate, gate=_SMOKE_CONTRACT_LINT_GATE, timeout_seconds=120)),
-    ("temp_directory_census", partial(_check_reasoned_source_gate, gate=_TEMP_DIRECTORY_GATE, timeout_seconds=None)),
     ("homunculus_term_census", partial(_check_reasoned_source_gate, gate=_HOMUNCULUS_TERM_GATE, timeout_seconds=300)),
 )
 
@@ -1597,31 +1596,84 @@ def _check_ruff(project_root: Path, venv_python: Path) -> bool:
     return True
 
 
+def _skip_syntax_directory(name: str) -> bool:
+    return name in {".git", "venv"} or name.startswith(BUNDLED_VENV_PREFIX)
+
+
+def _syntax_paths(project_root: Path, only: tuple[Path, ...] | None) -> list[Path]:
+    if only is not None:
+        return [path for path in only if not any(map(_skip_syntax_directory, path.relative_to(project_root).parts[:-1]))]
+
+    paths: list[Path] = []
+    for directory, subdirectories, filenames in project_root.walk():
+        subdirectories[:] = filterfalse(_skip_syntax_directory, subdirectories)
+        paths.extend(map(directory.joinpath, filter_names(filenames, "*.py")))
+    return paths
+
+
+_COMPILE_SYNTAX = """
+import json
+import sys
+from pathlib import Path
+from py_compile import PyCompileError
+
+for path in json.load(sys.stdin):
+    try:
+        compile(Path(path).read_bytes(), path, 'exec', dont_inherit=True)
+    except (SyntaxError, ValueError) as exc:
+        # Share the previous py_compile CLI's diagnostic formatting.
+        print(json.dumps([path, str(PyCompileError(type(exc), exc, path))]))
+    except OSError as exc:
+        print(json.dumps([path, str(exc)]))
+"""
+
+
+def _run_syntax_compiler(project_root: Path, venv_python: Path, paths: list[Path]) -> list[str]:
+    """Run the compiler once and read its per-file failure records.
+
+    JSON on stdin carries paths with whitespace without growing the argument
+    list. Each stdout line describes one source failure. If the process or
+    its output fails, the batch has no verdict, even if earlier output parsed.
+    The child disables bytecode writes for the modules it imports as well.
+    """
+    syntax_errors: list[str] = []
+    try:
+        result = subprocess.run(
+            [str(venv_python), "-B", "-c", _COMPILE_SYNTAX],
+            input=json.dumps(list(map(str, paths))),
+            capture_output=True,
+            encoding="utf-8",
+            check=True,
+        )
+        for line in result.stdout.splitlines():
+            match json.loads(line):
+                case [str() as path, str() as message]:
+                    syntax_errors.append(f"{path}: {message}")
+                case _:
+                    raise ValueError("expected a record with a path and message")
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        raise GateCrashError(project_root, f"syntax compiler produced no verdict: {exc}") from exc
+    return syntax_errors
+
+
 def _check_syntax(project_root: Path, venv_python: Path, only: tuple[Path, ...] | None = None) -> list[str]:
-    """Validate Python syntax across the tree; return list of error strings.
+    """Validate Python syntax and return errors as `<path>: <message>`.
 
-    `only` is the scoped file list from code_quality_scope; None walks the
-    whole tree as before.
+    `only` is the scoped file list supplied by code_quality_scope.
+    With None, walk the whole tree and prune Git and virtual environments.
+    The same exclusions apply to a scoped list. An empty batch needs no child.
 
-    Compiles under `venv_python` -- the same already-resolved validated
-    interpreter every other checker in this module uses -- never a bare
-    `python3` resolved through the caller's ambient PATH, which would make
-    this verdict a property of the caller's shell rather than of the code.
-    GTE-A4.
+    Compile source bytes in memory in one child under `venv_python`, the
+    same resolved interpreter used by the other checks. GTE-A4 keeps the
+    syntax verdict independent of the caller's PATH and matches the Python
+    environment in which the gate runs.
+
+    Raise GateCrashError when the compiler exits unsuccessfully or fails to
+    return a readable report. A source error retains its py_compile diagnostic.
     """
     print("\n📊 Python Syntax Validation...")
-    syntax_errors: list[str] = []
-    py_files = project_root.glob("**/*.py") if only is None else iter(only)
-    for py_file in py_files:
-        if ".venv" in str(py_file) or "venv" in str(py_file):
-            continue
-        result = subprocess.run(
-            [str(venv_python), "-m", "py_compile", str(py_file)],
-            capture_output=True,
-            text=True,
-        )
-        if result.returncode != 0:
-            syntax_errors.append(f"{py_file}: {result.stderr}")
+    paths = _syntax_paths(project_root, only)
+    syntax_errors = _run_syntax_compiler(project_root, venv_python, paths) if paths else []
 
     if not syntax_errors:
         print("✅ Python syntax valid")
@@ -1737,7 +1789,13 @@ def main() -> int:
     results.failed_blocking_gates.extend(_check_coherence_gates(project_root, venv_python, results))
     _run_blocking_gates(project_root, venv_python, results)
 
-    if _run_class(results, "syntax", _check_syntax, project_root, venv_python, results.plan["syntax"].paths):
+    try:
+        syntax_errors = _run_class(results, "syntax", _check_syntax, project_root, venv_python, results.plan["syntax"].paths)
+    except GateCrashError as exc:
+        print(f"\n🛑 GATE CRASH: syntax — {exc}")
+        results.crashed_gates.append(("syntax", str(exc)))
+        return _print_summary(results)
+    if syntax_errors:
         _print_class_report(results)
         return 4
 

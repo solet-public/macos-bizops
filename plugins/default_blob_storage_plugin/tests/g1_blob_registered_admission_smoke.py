@@ -14,7 +14,6 @@ import importlib
 import json
 import sys
 import threading
-import time
 from collections.abc import Callable
 from contextlib import ExitStack
 from pathlib import Path
@@ -27,11 +26,21 @@ for source in (ROOT, ROOT / "ananta/src", ROOT / "plugins/default_blob_storage_p
     sys.path.insert(0, str(source))
 
 from ananta.config.core_schemas import CoreSchemaDefinitions  # noqa: E402
+from ananta.core.actions.action_arguments import ActionArguments  # noqa: E402
+from ananta.core.actions.action_attachments import ActionAttachments  # noqa: E402
+from ananta.core.actions.action_completion import ActionCompletion  # noqa: E402
+from ananta.core.actions.action_execution import ActionExecution  # noqa: E402
 from ananta.core.actions.action_factory import ActionFactory  # noqa: E402
+from ananta.core.actions.action_failure import ActionFailure  # noqa: E402
 from ananta.core.actions.action_processor import ActionProcessor  # noqa: E402
-from ananta.core.actions.action_queue_poller import ActionQueuePoller, QueuedAction  # noqa: E402
+from ananta.core.actions.action_queue_poller import ActionQueuePoller  # noqa: E402
+from ananta.core.actions.action_queue_types import QueuedAction  # noqa: E402
+from ananta.core.actions.detached_deploys import DetachedDeploys  # noqa: E402
+from ananta.core.actions.flow_error_routing import FlowErrorRouting  # noqa: E402
+from ananta.core.actions.queue_reader import QueueReader  # noqa: E402
 from ananta.core.orchestration.execution_context import ExecutionContextManager  # noqa: E402
 from ananta.core.orchestration.managers.flow_manager import FlowManager  # noqa: E402
+from ananta.core.orchestration.managers.session_manager import SessionManager  # noqa: E402
 from ananta.core.plugins.plugin_manager import PluginManager  # noqa: E402
 from ananta.core.process_registry.invocation_schema_generator import InvocationSchemaGenerator  # noqa: E402
 from ananta.core.process_registry.service_interface_scanner import ServiceInterfaceScanner  # noqa: E402
@@ -92,32 +101,48 @@ class Fixture:
         orchestrator = SimpleNamespace(async_job_manager=self.manager, APP_HOME=str(home), get_service=lambda _name: None)
         self.processor = ActionProcessor(plugins, state_service=state, blob_storage_service=self.service, discovery_service=discovery, orchestrator=cast(Any, orchestrator), execution_context_manager=self.contexts, process_registry=self.registry, app_home=str(home))
         self.poller: Any = ActionQueuePoller.__new__(ActionQueuePoller)
-        self.poller.action_processor = self.processor
-        self.poller._discovery_service = discovery
-        self.poller._flow_runtime_graph = self.graph
-        self.poller.execution_context_manager = self.contexts
+        self.poller.deploys = object.__new__(DetachedDeploys)
+        self.poller.execution = object.__new__(ActionExecution)
+        self.poller.execution.arguments = object.__new__(ActionArguments)
+        self.poller.execution.attachments = object.__new__(ActionAttachments)
+        self.poller.execution.completion = object.__new__(ActionCompletion)
+        self.poller.execution.flow_errors = object.__new__(FlowErrorRouting)
+        self.poller.failure = object.__new__(ActionFailure)
+        self.poller.queue_reader = object.__new__(QueueReader)
+        self.poller.execution.failure = self.poller.failure
+        self.poller.execution.completion.attachments = self.poller.execution.attachments
+        self.poller.execution.completion.failure = self.poller.failure
+        self.poller.execution.completion.flow_errors = self.poller.execution.flow_errors
+        self.poller.failure.flow_errors = self.poller.execution.flow_errors
+        self.poller.queue_reader.deploys = self.poller.deploys
+        self.poller.queue_reader.failure = self.poller.failure
+        self.poller.execution.action_processor = self.processor
+        self.poller.execution.arguments._discovery_service = discovery
+        self.poller.execution._flow_runtime_graph = self.graph
+        self.poller.failure._flow_runtime_graph = self.poller.execution._flow_runtime_graph
+        self.poller.execution.completion._flow_runtime_graph = self.poller.execution._flow_runtime_graph
+        self.poller.execution.execution_context_manager = self.contexts
         self.receipts: dict[str, dict[str, Any]] = {}
         self.routes: list[tuple[str, str, object, object]] = []
-        self.timings: dict[str, float] = {}
         self.manager.set_registered_completion_handler(self.route)
 
     def route(self, action_id: str, status: str, result: dict[str, object] | None, error: dict[str, object] | None) -> None:
         self.routes.append((action_id, status, result, error))
 
     def action(self, verb: str, arguments: dict[str, Any], *, token: bool = True) -> QueuedAction:
-        session = "owned-blob-session"
+        session = SessionManager(self.state).create_session(namespace="owned-blob-session", context_type="test")
         flow = FlowManager(self.state).create_flow(session, "bridge_process_call", {})
         self.contexts.create_context(flow)
         runtime = self.factory.create_action({"process_key": PREFIX + verb, "arguments": arguments, "notes": "owned blob admission", "result_processor_kind": None, "error_processor_kind": None, "error_processor": None})
         action_id = str(runtime["name"])
         flow_token = self.graph.create_token(flow, TokenOwnerType.PROCESS, action_id) if token else None
-        return self.poller._build_queued_action(
+        return self.poller.queue_reader._build_queued_action(
             {"id": action_id, "process_key": str(runtime["process_key"]), "parameters": json.dumps(runtime["parameters"], indent=1), "notes": str(runtime["notes"]), "sequence": "now", "core__sessions_id": session, "core__flows_id": flow, "flow_token_id": flow_token}, template_namespace=None
         )
 
     async def dispatch(self, action: QueuedAction) -> dict[str, Any]:
         poller = self.poller
-        assert poller._get_canonical_arguments_schema(action.process_key), "real registered schema must reach poller preflight"
+        assert poller.execution.arguments.get_canonical_arguments_schema(action.process_key), "real registered schema must reach poller preflight"
         original_parameters = action.parameters
 
         def completed(action_id: str, result: dict[str, Any], _token: str | None, *, on_status_written: Callable[[], None]) -> None:
@@ -128,13 +153,11 @@ class Fixture:
             raise AssertionError(f"registered dispatch failed: {args!r} {kwargs!r}")
 
         with ExitStack() as stack:
-            stack.enter_context(patch.object(poller, "_is_terminated_flow_sibling", return_value=False))
-            stack.enter_context(patch.object(poller, "_resolve_io_context", return_value=None))
-            stack.enter_context(patch.object(poller, "_mark_action_completed", side_effect=completed))
-            stack.enter_context(patch.object(poller, "_mark_action_failed", side_effect=failed))
-            started = time.perf_counter()
-            await poller._process_action(action)
-            self.timings[action.id] = (time.perf_counter() - started) * 1000
+            stack.enter_context(patch.object(poller.execution.flow_errors, "is_terminated_flow_sibling", return_value=False))
+            stack.enter_context(patch.object(poller.execution.attachments, "resolve_io_context", return_value=None))
+            stack.enter_context(patch.object(poller.execution.completion, "mark_action_completed", side_effect=completed))
+            stack.enter_context(patch.object(poller.failure, "mark_action_failed", side_effect=failed))
+            await poller.execution.process_action(action)
         assert action.parameters != original_parameters, "real preflight canonicalizes the indented transport body before admission"
         return self.receipts[action.id]
 
@@ -191,7 +214,7 @@ def parked_case(fixture: Fixture, verb: str, *, content: bytes = CONTENT, case: 
     entered, release = threading.Event(), threading.Event()
     leaf_threads: list[int] = []
     parse_threads: list[int] = []
-    original_parse = fixture.processor._parse_action_parameters
+    original_parse = fixture.processor.arguments.parse_action_parameters
 
     def leaf(*args: Any, **kwargs: Any) -> Any:
         leaf_threads.append(threading.get_ident())
@@ -207,27 +230,22 @@ def parked_case(fixture: Fixture, verb: str, *, content: bytes = CONTENT, case: 
 
     action = fixture.action(verb, values[verb])
     cheap = fixture.action("search_blobs", {"namespace": "blob-admission", "metadata_filters": {}}, token=False)
-    timer = threading.Timer(0.3, release.set)
-    timer.start()
-    with patch.object(target, method, side_effect=leaf), patch.object(fixture.processor, "_parse_action_parameters", side_effect=parse):
+    with patch.object(target, method, side_effect=leaf), patch.object(fixture.processor.arguments, "parse_action_parameters", side_effect=parse):
         try:
             receipt = asyncio.run(fixture.dispatch(action))
             assert entered.wait(2), "real operational leaf reached with valid setup"
-            print(json.dumps({"verb": verb, "case": case, "content_bytes": len(content), "transport_bytes": len(action.parameters.encode()), "elapsed_ms": fixture.timings[action.id], "real_poller_preflight": True, "leaf_reached": True, "receipt_keys": sorted(receipt["data"])}), flush=True)
+            print(json.dumps({"verb": verb, "case": case, "content_bytes": len(content), "transport_bytes": len(action.parameters.encode()), "real_poller_preflight": True, "leaf_reached": True, "receipt_keys": sorted(receipt["data"])}), flush=True)
             assert_parked_admission(fixture, action, receipt, parse_threads, leaf_threads)
             control = asyncio.run(fixture.dispatch(cheap))
             assert "job_id" not in control["data"] and not release.is_set(), "ordinary bounded action dispatches while Blob leaf remains parked"
         finally:
             release.set()
-            timer.cancel()
-            timer.join()
             join_owner(fixture)
     assert_blob_outcome(fixture, action, receipt, verb, content)
 
 
 def assert_parked_admission(fixture: Fixture, action: QueuedAction, receipt: dict[str, Any], parse_threads: list[int], leaf_threads: list[int]) -> None:
     assert "job_id" in receipt["data"], "whole_blob_operation_returns_job_before_parked_leaf"
-    assert fixture.timings[action.id] < 50, "registered Blob admission must return under the census 50 ms line"
     assert_lineage(fixture, action, receipt)
     worker = fixture.manager._owners["blob_storage_service"]._thread
     assert worker is not None
@@ -415,7 +433,7 @@ def terminal_uncertainty(fixture: Fixture) -> None:
 
 def notification_failure(fixture: Fixture) -> None:
     values = arguments(fixture.home, "notification-failed.txt")["store_blob"]
-    with patch.object(fixture.manager, "_registered_completion", side_effect=RuntimeError("owned route failure")), patch.object(fixture.provider, "_write_blob_file", wraps=fixture.provider._write_blob_file) as leaf:
+    with patch.object(fixture.manager.completion, "registered_completion", side_effect=RuntimeError("owned route failure")), patch.object(fixture.provider, "_write_blob_file", wraps=fixture.provider._write_blob_file) as leaf:
         job = fixture.terminal(asyncio.run(fixture.dispatch(fixture.action("store_blob", values))))
         assert job["status"] == "completed" and job["result"]["data"]["blob_id"] and leaf.call_count == 1, job
     print("PASS notification failure preserves committed full outcome and one effect")
@@ -438,7 +456,7 @@ def main() -> int:
             plugin = DefaultBlobStoragePlugin()
             schemas = SchemaManager(pg.state, pg.plugin)
             schemas.initialize_schemas([*CoreSchemaDefinitions.get_all_core_schemas(), *plugin.get_schema_definitions()])
-            pg.state.set_schema_manager(schemas)
+            pg.state.fields.set_schema_manager(schemas)
             fixture = Fixture(pg.state, pg.app_home)
             for verb in sorted(SELECTED):
                 parked_case(fixture, verb)

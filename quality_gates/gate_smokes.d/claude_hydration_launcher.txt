@@ -1,0 +1,2 @@
+# prb_a16d7c4b: the Claude launcher starts the watcher, and an update renews an unedited launcher. Offline.
+plugins/github_midwife_plugin/tests/claude_hydration_launcher_smoke.py

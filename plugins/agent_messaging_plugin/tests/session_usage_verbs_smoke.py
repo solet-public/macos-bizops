@@ -217,10 +217,12 @@ def _process_factory(method: Any, key: str) -> ActionFactory:
         state_service=cast(
             Any,
             SimpleNamespace(
-                generate_unique_string=lambda **_kwargs: {
-                    "action_status": "completed",
-                    "data": {"random_string": "usage-smoke"},
-                },
+                fields=SimpleNamespace(
+                    generate_unique_string=lambda **_kwargs: {
+                        "action_status": "completed",
+                        "data": {"random_string": "usage-smoke"},
+                    },
+                ),
             ),
         ),
         action_event_recorder=cast(Any, SimpleNamespace(store_action_event=lambda _action: "ae-usage-smoke")),

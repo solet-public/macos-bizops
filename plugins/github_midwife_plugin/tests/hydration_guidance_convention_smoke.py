@@ -88,9 +88,7 @@ def _iter_seed_facing_kb_files() -> list[tuple[Path, str]]:
         if root.name == "plugins":
             kb_roots = sorted(root.glob("*/knowledge_base"))
             for kb_root in kb_roots:
-                files.extend(
-                    (p, "plugin") for p in kb_root.rglob("*") if p.is_file() and p.suffix in _TEXT_SUFFIXES
-                )
+                files.extend((p, "plugin") for p in kb_root.rglob("*") if p.is_file() and p.suffix in _TEXT_SUFFIXES)
         else:
             files.extend((p, "platform") for p in root.rglob("*") if p.is_file() and p.suffix in _TEXT_SUFFIXES)
     return sorted(files)
@@ -140,7 +138,8 @@ def _check_headers(path: Path, content: str) -> None:
     )
     _check(f"{name}: has Article Tags header", "Article Tags:" in content, "missing Article Tags:")
     _check(
-        f"{name}: has Embedding Description header", "Embedding Description:" in content,
+        f"{name}: has Embedding Description header",
+        "Embedding Description:" in content,
         "missing Embedding Description:",
     )
     for marker in _PLACEHOLDER_MARKERS:
@@ -193,11 +192,6 @@ def _check_session_ledger_guidance(path: Path, content: str) -> None:
         "missing literal no-MCP register_source command",
     )
     _check(
-        f"{name}: uses no-MCP trigger_poll command",
-        "<name> call service_interface::session_ledger_service::trigger_poll '{}'" in content,
-        "missing literal no-MCP trigger_poll command",
-    )
-    _check(
         f"{name}: explicitly avoids MCP translation",
         "do not translate these steps into `mcp__<name>__process_call`" in content,
         "missing no-MCP-first instruction",
@@ -219,10 +213,7 @@ def _check_embedding_descriptions_distinct(found: list[Path]) -> None:
     seen: dict[str, Path] = {}
     for path, desc in descriptions:
         if desc in seen:
-            raise SmokeFailureError(
-                f"embedding descriptions pairwise distinct: {_plugin_name(path)} and "
-                f"{_plugin_name(seen[desc])} share the identical Embedding Description"
-            )
+            raise SmokeFailureError(f"embedding descriptions pairwise distinct: {_plugin_name(path)} and {_plugin_name(seen[desc])} share the identical Embedding Description")
         seen[desc] = path
     _CHECKS_RUN.append("embedding descriptions pairwise distinct")
 
@@ -254,22 +245,17 @@ def _check_hydration_runbook_seed_neutral_and_no_mcp_primary() -> None:
     )
     _check(
         "hydration runbook: existing CLAUDE.md gets managed block merge guidance",
-        "insert or update only that managed block" in content
-        and "<!-- BEGIN SOLET HYDRATION -->" in content
-        and "<!-- END SOLET HYDRATION -->" in content,
+        "insert or update only that managed block" in content and "<!-- BEGIN SOLET HYDRATION -->" in content and "<!-- END SOLET HYDRATION -->" in content,
         "missing managed-block guidance for existing CLAUDE.md",
     )
     _check(
         "hydration runbook: managed block carries implementation KB-first and router guidance",
-        "implementation/debugging requirement to search the solet's own knowledge base first" in content
-        and "router-vs-bridge distinction" in content,
+        "implementation/debugging requirement to search the solet's own knowledge base first" in content and "router-vs-bridge distinction" in content,
         "missing implementation/debugging or router-vs-bridge managed-block guidance",
     )
     _check(
         "hydration runbook: coordination-hooks install uses the explicit CLI commands, not a hand JSON merge",
-        "claude plugin marketplace add <clone>" in content
-        and "claude plugin install coordination-hooks@<marketplace-name>" in content
-        and "never a\nhand-merged declaration alone" in content,
+        "claude plugin marketplace add <clone>" in content and "claude plugin install coordination-hooks@<marketplace-name>" in content and "never a\nhand-merged declaration alone" in content,
         "missing explicit-CLI-install guidance for coordination-hooks",
     )
     _check(

@@ -154,7 +154,7 @@ The blue-green cutover refuses any release that drops a column or a table, and i
 
 WHEN: a deploy by rule ended `deferred_schema_route`, a deploy answered `schema_preflight_refused`, or the Manager refused an update with `supervisor_launch_needs_hand_route`.
 
-WHO: a solet whose LaunchAgent runs `macos_self_deployment_plugin.supervisor`. Read the agent's plist: when its ProgramArguments run that module, this route applies. A solet made by `solet create` launches `ananta.cli` directly and updates through the Manager, so it does not need this route.
+WHO: a solet whose LaunchAgent runs `macos_self_deployment_plugin.supervisor`. Read the agent's plist: when its ProgramArguments run that module, this route applies. A solet made by `solet create` launches `ananta.cli` directly and updates through the Manager, so it does not need this route. After a swap its start job stands by and takes over from the installed release.
 
 DECISION: the decision to take this route belongs to whoever operates the solet. The operator chooses the window. The controller seat for that solet carries the route out and records the output of each step. A session that only reads this section does not take the route.
 

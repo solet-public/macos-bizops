@@ -53,7 +53,7 @@ def submit(method: Any, key: str, arguments: dict[str, Any]) -> None:
     factory = ActionFactory(
         process_registry={"processes": {key: {"parameters": {name: parameter.to_dict() for name, parameter in metadata.parameters.items()}}}},
         template_engine=SimpleNamespace(resolve_templates=lambda action_def, context: action_def),  # pyright: ignore[reportArgumentType]
-        state_service=SimpleNamespace(generate_unique_string=lambda **kw: {"action_status": "completed", "data": {"random_string": "fixture"}}),  # pyright: ignore[reportArgumentType]
+        state_service=SimpleNamespace(fields=SimpleNamespace(generate_unique_string=lambda **kw: {"action_status": "completed", "data": {"random_string": "fixture"}})),  # pyright: ignore[reportArgumentType]
         action_event_recorder=SimpleNamespace(store_action_event=lambda action: "ae-fixture"),  # pyright: ignore[reportArgumentType]
     )
     factory.submit_action_definition({"process_key": key, "arguments": arguments, "flow_id": "flow-usage", "result_processor_kind": None, "error_processor_kind": None})
@@ -78,7 +78,7 @@ class Fixture:
         self.state = fixture.state
         # Dependents extend this registry (allowance_pool_reading_history_smoke installs the lifecycle schema through it).
         self.schemas = {NAMESPACE: get_session_ledger_schema()}
-        self.state.set_schema_manager(SimpleNamespace(get_schema=lambda namespace: self.schemas[namespace]))  # pyright: ignore[reportArgumentType]
+        self.state.fields.set_schema_manager(SimpleNamespace(get_schema=lambda namespace: self.schemas[namespace]))  # pyright: ignore[reportArgumentType]
         self.repo = SessionLedgerRepository(state_service=self.state, clock=lambda: NOW)  # pyright: ignore[reportArgumentType]
         from ananta.llm.session_ledger.read import SessionUsageReader
 

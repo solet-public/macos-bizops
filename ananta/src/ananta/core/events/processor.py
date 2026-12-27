@@ -25,9 +25,7 @@ class ActionRecorderProtocol(Protocol):
 class ActionFactoryProtocol(Protocol):
     """Protocol for action factory service (creation operations)."""
 
-    def submit_action_definition(
-        self, action_definition: dict[str, object], context: dict[str, object] | None = None
-    ) -> str:
+    def submit_action_definition(self, action_definition: dict[str, object], context: dict[str, object] | None = None) -> str:
         """Submit action definition through ActionFactory.
 
         Returns:
@@ -96,20 +94,16 @@ class EventHandlerRegistry:
 class EventProcessor:
     def __init__(
         self,
-        action_manager: object,
         event_handler_registry: EventHandlerRegistry,
         state_service: object,
-        action_preparation_service: object | None = None,
         state_manager: object | None = None,
         action_recorder: ActionRecorderProtocol | None = None,
         action_factory: ActionFactoryProtocol | None = None,
         session_manager: object | None = None,
         flow_manager: object | None = None,
     ):
-        self.action_manager = action_manager
         self.event_handler_registry = event_handler_registry
         self.state_service = state_service
-        self.action_preparation_service = action_preparation_service
         self.state_manager = state_manager
         # action_recorder is for update operations only (completion, error)
         self.action_recorder: ActionRecorderProtocol | None = action_recorder
@@ -136,15 +130,11 @@ class EventProcessor:
             return
 
         logger.debug(f"SQL-TRACE-001: execute_sql action detected: {event.action_name}")
-        logger.debug(
-            f"SQL-TRACE-002: Action parameters keys: {list(event.parameters.keys()) if event.parameters else 'None'}"
-        )
+        logger.debug(f"SQL-TRACE-002: Action parameters keys: {list(event.parameters.keys()) if event.parameters else 'None'}")
         if hasattr(event, "parameters") and event.parameters and "sql_query" in event.parameters:
             logger.debug(f"SQL-TRACE-003: SQL query: {event.parameters['sql_query']}")
         if event.action_definition and "result_processor" in event.action_definition:
-            logger.debug(
-                f"SQL-TRACE-004: Has result_processor: {event.action_definition['result_processor']}"
-            )
+            logger.debug(f"SQL-TRACE-004: Has result_processor: {event.action_definition['result_processor']}")
 
     def _trace_sql_execution_result(self, event: ActionEvent, result: dict[str, object]) -> None:
         """Trace SQL execution result with detailed logging."""
@@ -160,17 +150,13 @@ class EventProcessor:
             data_value = result["data"]
             if isinstance(data_value, dict) and "results" in data_value:
                 results_value = data_value["results"]
-                logger.debug(
-                    f"SQL-TRACE-009: SQL results count: {len(results_value) if results_value is not None else 0}"
-                )
+                logger.debug(f"SQL-TRACE-009: SQL results count: {len(results_value) if results_value is not None else 0}")
         if "actions" in result:
             actions_value = result["actions"]
             actions_count = len(actions_value) if isinstance(actions_value, list) else 0
             logger.debug(f"SQL-TRACE-010: SQL returned {actions_count} follow-up actions")
 
-    def _record_action_start(
-        self, event: ActionEvent, action_name: str, process_key: str | None
-    ) -> str:
+    def _record_action_start(self, event: ActionEvent, action_name: str, process_key: str | None) -> str:
         """Record action start by routing through ActionFactory.
 
         ActionFactory handles validation, flow_id enforcement, and persistence.
@@ -185,15 +171,11 @@ class EventProcessor:
         """
         # Fail fast: action_factory is required
         if not self.action_factory:
-            raise ValueError(
-                f"EVENTPROCESSOR: action_factory not available - cannot create action '{action_name}'"
-            )
+            raise ValueError(f"EVENTPROCESSOR: action_factory not available - cannot create action '{action_name}'")
 
         # Fail fast: flow_id is required for all actions
         if not event.flow_id:
-            raise ValueError(
-                f"EVENTPROCESSOR: flow_id required for action '{action_name}'"
-            )
+            raise ValueError(f"EVENTPROCESSOR: flow_id required for action '{action_name}'")
 
         # Build action definition from event
         # Use event.action_definition if available, otherwise construct from event fields
@@ -212,9 +194,7 @@ class EventProcessor:
         # ActionFactory raises on failure, returns action_id on success
         return self.action_factory.submit_action_definition(action_definition)
 
-    def _record_action_completion(
-        self, action_record_id: str, result: dict[str, object]
-    ) -> None:
+    def _record_action_completion(self, action_record_id: str, result: dict[str, object]) -> None:
         """Record action completion in correlation database."""
         if not self.action_recorder:
             return
@@ -224,9 +204,7 @@ class EventProcessor:
         except Exception as e:
             logger.warning(f"EVENTPROCESSOR: Failed to record action completion: {e}")
 
-    def _validate_and_extract_action_definition(
-        self, event: ActionEvent
-    ) -> tuple[dict[str, object], str, str | None]:
+    def _validate_and_extract_action_definition(self, event: ActionEvent) -> tuple[dict[str, object], str, str | None]:
         """Validate event has action_definition and extract action details."""
         # DEBUG-002: Trace action_definition preservation
 
@@ -245,9 +223,7 @@ class EventProcessor:
 
         return action_def, action_name, process_key
 
-    def _execute_database_first_processing(
-        self, action_name: str, _process_key: str | None
-    ) -> dict[str, object]:  # Reserved for interface compatibility
+    def _execute_database_first_processing(self, action_name: str, _process_key: str | None) -> dict[str, object]:  # Reserved for interface compatibility
         """Execute database-first processing, returning queued status."""
 
         # ARCHITECTURAL BREAKTHROUGH: Replace immediate execution with database-first trigger processing
@@ -267,9 +243,7 @@ class EventProcessor:
 
         return result
 
-    def _create_resulting_events(
-        self, event: ActionEvent, result: dict[str, object]
-    ) -> list[Event]:
+    def _create_resulting_events(self, event: ActionEvent, result: dict[str, object]) -> list[Event]:
         """Create resulting events from action processing."""
         resulting_events: list[Event] = []
 
@@ -330,9 +304,7 @@ class EventProcessor:
 
         return resulting_events
 
-    def _handle_action_error(
-        self, event: ActionEvent, error: Exception, action_record_id: str
-    ) -> EventResult:
+    def _handle_action_error(self, event: ActionEvent, error: Exception, action_record_id: str) -> EventResult:
         """Handle action processing errors and record them."""
         # Record action error in correlation database
         if self.action_recorder:
@@ -405,9 +377,7 @@ class EventProcessor:
 
         for _i, handler in enumerate(handlers):
             try:
-                handler_result = (
-                    handler.handle(event) if hasattr(handler, "handle") else handler(event)
-                )
+                handler_result = handler.handle(event) if hasattr(handler, "handle") else handler(event)
 
                 if handler_result and hasattr(handler_result, "resulting_events"):
                     resulting_events.extend(handler_result.resulting_events)

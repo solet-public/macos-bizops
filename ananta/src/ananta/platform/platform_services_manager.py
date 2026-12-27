@@ -226,8 +226,6 @@ class PlatformServicesManager:
             "feature_flags": {
                 "use_metadata_registry": OrchestrationFeatureFlags.use_metadata_registry(),
                 "use_new_template_engine": OrchestrationFeatureFlags.use_new_template_engine(),
-                "use_system_platform_manager": OrchestrationFeatureFlags.use_system_platform_manager(),
-                "use_service_coordinator": OrchestrationFeatureFlags.use_service_coordinator(),
             },
         }
 

@@ -3,7 +3,7 @@
 Single parser that replaces the three partial parsers in:
 - default_thinking_plugin (step markers, content parsing)
 - default_inference_plugin (process key extraction, step narrowing)
-- context.py (playbook hydration)
+- context.py
 
 All plan consumers must use this module.
 """
@@ -40,9 +40,7 @@ _PROCESS_KEY_RE = re.compile(
 # Models sometimes drop the surrounding parens when authoring plan text.
 _BARE_PSEUDO_KEY_RE = re.compile(r"(?<!\()(<[A-Z_]+>)(?!\))")
 
-# Playbook metadata on indented sub-lines
-_PLAYBOOK_RE = re.compile(r"^\s+PLAYBOOK:\s*(\S+)", re.MULTILINE)
-_PLAYBOOK_SECTION_RE = re.compile(r"^\s+PLAYBOOK_SECTION:\s*(\w+)", re.MULTILINE)
+# Metadata on indented sub-lines
 _GUIDANCE_ARTICLE_RE = re.compile(r"^\s+GUIDANCE_ARTICLE:\s*(\S+)", re.MULTILINE)
 _GUIDANCE_SECTION_RE = re.compile(r"^\s+GUIDANCE_SECTION:\s*(\S+)", re.MULTILINE)
 _SUPPORT_ARTICLES_RE = re.compile(r"^\s+SUPPORT_ARTICLES:\s*(.+)", re.MULTILINE)
@@ -53,7 +51,8 @@ _MIN_ACTIONS_RE = re.compile(r"^\s+MIN_ACTIONS:\s*(\d+)", re.MULTILINE)
 # accepts missing-annotation today and enforcement turns on once the KB and
 # authoring prompts are updated.
 _RESULT_PROCESSOR_KIND_RE = re.compile(
-    r"^\s+RESULT_PROCESSOR_KIND:\s*(\S+)", re.MULTILINE,
+    r"^\s+RESULT_PROCESSOR_KIND:\s*(\S+)",
+    re.MULTILINE,
 )
 # Step-level pull-mode auto-submission opt-in (Phase 4 / Q15):
 # ``AUTO_SAFE: true``.  The flag is an EXPLICIT author marker; the pull
@@ -73,7 +72,8 @@ _LAYER_LIST_RE = re.compile(r"knowledge_layers\s*=\s*\[([^\]]*)\]")
 _MIN_LAYER_RE = re.compile(r"min_knowledge_layer\s*=\s*(\d+)")
 _MAX_LAYER_RE = re.compile(r"max_knowledge_layer\s*=\s*(\d+)")
 _INCLUDE_UNLAYERED_RE = re.compile(
-    r"include_unlayered\s*=\s*(true|false)", re.IGNORECASE,
+    r"include_unlayered\s*=\s*(true|false)",
+    re.IGNORECASE,
 )
 _PLAN_GUIDANCE_ARTICLE_RE = re.compile(r"^PLAN_GUIDANCE_ARTICLE:\s*(\S+)", re.MULTILINE)
 _PLAN_GUIDANCE_SECTION_RE = re.compile(r"^PLAN_GUIDANCE_SECTION:\s*(\S+)", re.MULTILINE)
@@ -114,7 +114,7 @@ _INLINE_STEP_HEADER_RE = re.compile(
     r"(?<!\n)[ \t]+(?=\[[xX> \-]\]\s+\d+\.)",
 )
 _INLINE_METADATA_RE = re.compile(
-    r"(?<!\n)[ \t]+(?=(?:GUIDANCE_ARTICLE|GUIDANCE_SECTION|SUPPORT_ARTICLES|PLAYBOOK|PLAYBOOK_SECTION|PLAN_GUIDANCE_ARTICLE|PLAN_GUIDANCE_SECTION|MIN_ACTIONS|LAYER_POLICY|RESULT_PROCESSOR_KIND|AUTO_SAFE|JOSEKI):)",
+    r"(?<!\n)[ \t]+(?=(?:GUIDANCE_ARTICLE|GUIDANCE_SECTION|SUPPORT_ARTICLES|PLAN_GUIDANCE_ARTICLE|PLAN_GUIDANCE_SECTION|MIN_ACTIONS|LAYER_POLICY|RESULT_PROCESSOR_KIND|AUTO_SAFE|JOSEKI):)",
 )
 _INLINE_SUBSTEP_RE = re.compile(
     r"(?<!\n)[ \t]+(?=[a-z]\)\s+[A-Z<])",
@@ -185,12 +185,7 @@ def normalize_content(content: str) -> str:
         plan_text = _BARE_STEP_RE.sub(r"[ ] \1.", plan_text)
         return plan_text.strip()
 
-    msg = (
-        "content must be plan steps in plain text. Example: "
-        "[>] 1. First step\n"
-        "    a) Sub-step (service_interface::knowledge_service::search)\n"
-        "[ ] 2. Next step"
-    )
+    msg = "content must be plan steps in plain text. Example: [>] 1. First step\n    a) Sub-step (service_interface::knowledge_service::search)\n[ ] 2. Next step"
     raise ValueError(msg)
 
 
@@ -274,11 +269,13 @@ def _group_step_blocks(step_lines: list[str]) -> list[tuple[str, int, list[str]]
         match = STEP_HEADER_RE.match(line)
         if match:
             if current_block:
-                blocks.append((
-                    current_marker,
-                    current_num,
-                    _strip_trailing_blank_lines(current_block),
-                ))
+                blocks.append(
+                    (
+                        current_marker,
+                        current_num,
+                        _strip_trailing_blank_lines(current_block),
+                    )
+                )
             current_marker = match.group(1)
             current_num = int(match.group(2))
             current_block = [line]
@@ -286,11 +283,13 @@ def _group_step_blocks(step_lines: list[str]) -> list[tuple[str, int, list[str]]
             current_block.append(line)
 
     if current_block:
-        blocks.append((
-            current_marker,
-            current_num,
-            _strip_trailing_blank_lines(current_block),
-        ))
+        blocks.append(
+            (
+                current_marker,
+                current_num,
+                _strip_trailing_blank_lines(current_block),
+            )
+        )
     return blocks
 
 
@@ -300,8 +299,6 @@ _METADATA_PREFIXES = (
     "GUIDANCE_SECTION:",
     "SUPPORT_ARTICLES:",
     "MIN_ACTIONS:",
-    "PLAYBOOK:",
-    "PLAYBOOK_SECTION:",
     "RESULT_PROCESSOR_KIND:",
     "AUTO_SAFE:",
 )
@@ -371,31 +368,24 @@ def _extract_composed_references(
         # Try the supported grammar
         match = _COMPOSED_RE.match(block_lines[i])
         if not match:
-            msg = (
-                "COMPOSED_MALFORMED: line does not match supported grammar "
-                "(expected: Composed: target = source from step N + \"suffix\"): "
-                f"{block_lines[i].strip()}"
-            )
+            msg = f'COMPOSED_MALFORMED: line does not match supported grammar (expected: Composed: target = source from step N + "suffix"): {block_lines[i].strip()}'
             raise ValueError(msg)
         target_arg = match.group(1)
         source_arg = match.group(2)
         steps_str = match.group(3)
         suffix = match.group(4) or ""
-        source_steps = tuple(
-            int(s.strip()) for s in steps_str.split(",") if s.strip()
-        )
+        source_steps = tuple(int(s.strip()) for s in steps_str.split(",") if s.strip())
         if not source_steps:
-            msg = (
-                "COMPOSED_MALFORMED: no valid step numbers: "
-                f"{block_lines[i].strip()}"
-            )
+            msg = f"COMPOSED_MALFORMED: no valid step numbers: {block_lines[i].strip()}"
             raise ValueError(msg)
-        refs.append(ComposedReference(
-            target_arg=target_arg,
-            source_arg=source_arg,
-            source_steps=source_steps,
-            suffix=suffix,
-        ))
+        refs.append(
+            ComposedReference(
+                target_arg=target_arg,
+                source_arg=source_arg,
+                source_steps=source_steps,
+                suffix=suffix,
+            )
+        )
         i += 1
     return tuple(refs), i
 
@@ -430,14 +420,12 @@ def _parse_arguments_block(
     if json_match:
         try:
             raw_args = json.loads(json_match.group(1))
-            arguments = (
-                {k: _coerce_json_value(v) for k, v in raw_args.items()}
-                if isinstance(raw_args, dict) else raw_args
-            )
+            arguments = {k: _coerce_json_value(v) for k, v in raw_args.items()} if isinstance(raw_args, dict) else raw_args
         except json.JSONDecodeError:
             logger.warning(
                 "Malformed Arguments JSON at sub-step %s: %s",
-                label, block_lines[i].strip(),
+                label,
+                block_lines[i].strip(),
             )
     return arguments, i
 
@@ -480,12 +468,14 @@ def _extract_bound_sub_steps(
             composed, end = _extract_composed_references(block_lines, i + 1)
             if composed:
                 i = end - 1
-        results.append(BoundSubStep(
-            label=label,
-            process_key=process_key,
-            arguments=arguments,
-            composed_references=composed,
-        ))
+        results.append(
+            BoundSubStep(
+                label=label,
+                process_key=process_key,
+                arguments=arguments,
+                composed_references=composed,
+            )
+        )
         i += 1
     return tuple(results)
 
@@ -494,8 +484,6 @@ def _build_step(raw_marker: str, number: int, block_lines: list[str]) -> ParsedP
     """Build a ParsedPlanStep from a raw block."""
     block_lines = _canonicalize_step_block(block_lines)
     block_text = "\n".join(block_lines)
-    playbook_match = _PLAYBOOK_RE.search(block_text)
-    section_match = _PLAYBOOK_SECTION_RE.search(block_text)
     guidance_article_match = _GUIDANCE_ARTICLE_RE.search(block_text)
     guidance_section_match = _GUIDANCE_SECTION_RE.search(block_text)
     support_articles_match = _SUPPORT_ARTICLES_RE.search(block_text)
@@ -504,9 +492,7 @@ def _build_step(raw_marker: str, number: int, block_lines: list[str]) -> ParsedP
     support_articles: tuple[str, ...] = ()
     if support_articles_match:
         raw = support_articles_match.group(1)
-        support_articles = tuple(
-            a.strip() for a in raw.split(",") if a.strip()
-        )
+        support_articles = tuple(a.strip() for a in raw.split(",") if a.strip())
 
     layer_policy = _parse_layer_policy(block_text)
     result_processor_kind = _parse_result_processor_kind(block_text, number)
@@ -517,19 +503,11 @@ def _build_step(raw_marker: str, number: int, block_lines: list[str]) -> ParsedP
         number=number,
         lines=tuple(block_lines),
         process_keys=_extract_process_keys(block_lines),
-        playbook_id=playbook_match.group(1) if playbook_match else None,
-        playbook_section_id=section_match.group(1) if section_match else None,
-        guidance_article=(
-            guidance_article_match.group(1) if guidance_article_match else None
-        ),
-        guidance_section_id=(
-            guidance_section_match.group(1) if guidance_section_match else None
-        ),
+        guidance_article=(guidance_article_match.group(1) if guidance_article_match else None),
+        guidance_section_id=(guidance_section_match.group(1) if guidance_section_match else None),
         support_articles=support_articles,
         bound_sub_steps=_extract_bound_sub_steps(block_lines),
-        min_actions=(
-            int(min_actions_match.group(1)) if min_actions_match else None
-        ),
+        min_actions=(int(min_actions_match.group(1)) if min_actions_match else None),
         layer_policy=layer_policy,
         result_processor_kind=result_processor_kind,
         auto_safe=auto_safe,
@@ -549,25 +527,20 @@ def _parse_auto_safe(block_text: str, step_number: int) -> bool:
     if not matches:
         return False
     if len(matches) > 1:
-        msg = (
-            f"AUTO_SAFE_DUPLICATE: step {step_number} declares "
-            f"AUTO_SAFE more than once: {matches!r}"
-        )
+        msg = f"AUTO_SAFE_DUPLICATE: step {step_number} declares AUTO_SAFE more than once: {matches!r}"
         raise ValueError(msg)
     raw = str(matches[0]).strip().lower()
     if raw == "true":
         return True
     if raw == "false":
         return False
-    msg = (
-        f"AUTO_SAFE_INVALID: step {step_number} declares "
-        f"AUTO_SAFE={matches[0]!r}; allowed values: ['true', 'false']"
-    )
+    msg = f"AUTO_SAFE_INVALID: step {step_number} declares AUTO_SAFE={matches[0]!r}; allowed values: ['true', 'false']"
     raise ValueError(msg)
 
 
 def _parse_result_processor_kind(
-    block_text: str, step_number: int,
+    block_text: str,
+    step_number: int,
 ) -> ResultProcessorKind | None:
     """Extract the step-level ``RESULT_PROCESSOR_KIND:`` annotation.
 
@@ -583,32 +556,17 @@ def _parse_result_processor_kind(
     if not matches:
         return None
     if len(matches) > 1:
-        msg = (
-            f"RESULT_PROCESSOR_KIND_DUPLICATE: step {step_number} declares "
-            f"RESULT_PROCESSOR_KIND more than once: {matches!r}"
-        )
+        msg = f"RESULT_PROCESSOR_KIND_DUPLICATE: step {step_number} declares RESULT_PROCESSOR_KIND more than once: {matches!r}"
         raise ValueError(msg)
     raw = matches[0].strip()
     try:
         kind = ResultProcessorKind(raw)
     except ValueError as exc:
-        allowed = sorted(
-            k.value for k in ResultProcessorKind
-            if k is not ResultProcessorKind.BRIDGE_DELIVERY
-        )
-        msg = (
-            f"RESULT_PROCESSOR_KIND_INVALID: step {step_number} declares "
-            f"RESULT_PROCESSOR_KIND={raw!r}; allowed values: {allowed}"
-        )
+        allowed = sorted(k.value for k in ResultProcessorKind if k is not ResultProcessorKind.BRIDGE_DELIVERY)
+        msg = f"RESULT_PROCESSOR_KIND_INVALID: step {step_number} declares RESULT_PROCESSOR_KIND={raw!r}; allowed values: {allowed}"
         raise ValueError(msg) from exc
     if kind is ResultProcessorKind.BRIDGE_DELIVERY:
-        msg = (
-            f"RESULT_PROCESSOR_KIND_FORBIDDEN: step {step_number} "
-            f"declares RESULT_PROCESSOR_KIND='bridge_delivery'; bridge "
-            "delivery is platform-set on direct MCP process_call "
-            "invocations only and must never appear in plan or WBS "
-            "step text."
-        )
+        msg = f"RESULT_PROCESSOR_KIND_FORBIDDEN: step {step_number} declares RESULT_PROCESSOR_KIND='bridge_delivery'; bridge delivery is platform-set on direct MCP process_call invocations only and must never appear in plan or WBS step text."
         raise ValueError(msg)
     return kind
 
@@ -640,9 +598,7 @@ def _parse_layer_list_field(body: str) -> tuple[int, ...] | None:
         return None
     raw_layers = list_match.group(1)
     try:
-        parsed_layers = tuple(
-            int(s.strip()) for s in raw_layers.split(",") if s.strip()
-        )
+        parsed_layers = tuple(int(s.strip()) for s in raw_layers.split(",") if s.strip())
     except ValueError:
         return None
     if parsed_layers and all(layer >= 1 for layer in parsed_layers):
@@ -675,7 +631,7 @@ def parse(plan_text: str) -> ParsedPlan:
 
     1. splits header lines from step lines;
     2. groups step lines into ``ParsedPlanStep`` blocks;
-    3. extracts process keys and playbook metadata per step;
+    3. extracts process keys and metadata per step;
     4. validates structural invariants.
     """
     header_lines, step_lines = _split_header_and_steps(plan_text.splitlines())
@@ -687,14 +643,8 @@ def parse(plan_text: str) -> ParsedPlan:
         return ParsedPlan(
             header_lines=header_lines,
             steps=(),
-            plan_guidance_article=(
-                plan_guidance_article_match.group(1)
-                if plan_guidance_article_match else None
-            ),
-            plan_guidance_section_id=(
-                plan_guidance_section_match.group(1)
-                if plan_guidance_section_match else None
-            ),
+            plan_guidance_article=(plan_guidance_article_match.group(1) if plan_guidance_article_match else None),
+            plan_guidance_section_id=(plan_guidance_section_match.group(1) if plan_guidance_section_match else None),
         )
 
     steps = [_build_step(m, n, bl) for m, n, bl in _group_step_blocks(step_lines)]
@@ -704,14 +654,8 @@ def parse(plan_text: str) -> ParsedPlan:
     return ParsedPlan(
         header_lines=header_lines,
         steps=tuple(steps),
-        plan_guidance_article=(
-            plan_guidance_article_match.group(1)
-            if plan_guidance_article_match else None
-        ),
-        plan_guidance_section_id=(
-            plan_guidance_section_match.group(1)
-            if plan_guidance_section_match else None
-        ),
+        plan_guidance_article=(plan_guidance_article_match.group(1) if plan_guidance_article_match else None),
+        plan_guidance_section_id=(plan_guidance_section_match.group(1) if plan_guidance_section_match else None),
     )
 
 
@@ -735,14 +679,14 @@ def _check_single_active(steps: list[ParsedPlanStep]) -> None:
         if step.is_active:
             if first_seen:
                 from dataclasses import replace
+
                 steps[i] = replace(step, marker=" ")
                 demoted.append(step.number)
             else:
                 first_seen = True
     if demoted:
         logging.getLogger(__name__).warning(
-            "PLAN_PARSE: Demoted extra [>] markers on steps %s to [ ] "
-            "— model emitted multiple active markers",
+            "PLAN_PARSE: Demoted extra [>] markers on steps %s to [ ] — model emitted multiple active markers",
             demoted,
         )
 
@@ -757,9 +701,7 @@ def _renumber_if_needed(steps: list[ParsedPlanStep]) -> None:
     """
     from dataclasses import replace
 
-    needs_renumber = any(
-        steps[i].number <= steps[i - 1].number for i in range(1, len(steps))
-    )
+    needs_renumber = any(steps[i].number <= steps[i - 1].number for i in range(1, len(steps)))
     if not needs_renumber:
         return
 
@@ -774,8 +716,10 @@ def _renumber_if_needed(steps: list[ParsedPlanStep]) -> None:
             new_lines = list(step.lines)
             if new_lines:
                 old_num = step.number
+
                 def _renumber(m: re.Match[str], _old: int = old_num, _new: int = new_num) -> str:
                     return m.group(0).replace(f"{_old}.", f"{_new}.")
+
                 new_lines[0] = STEP_HEADER_RE.sub(
                     _renumber,
                     new_lines[0],
@@ -783,8 +727,7 @@ def _renumber_if_needed(steps: list[ParsedPlanStep]) -> None:
                 )
             steps[i] = replace(step, number=new_num, lines=tuple(new_lines))
     logger.warning(
-        "PLAN_PARSE: Renumbered %d steps — original sequence %s "
-        "had non-increasing numbers; now 1..%d",
+        "PLAN_PARSE: Renumbered %d steps — original sequence %s had non-increasing numbers; now 1..%d",
         len(steps),
         old_numbers,
         len(steps),
@@ -841,19 +784,9 @@ def assert_executable_joseki_wbs_steps_declare_kind(
     Steps with no process keys (`[-] N. Await USER message`,
     `[X] N. Phase execution segment grafted`) are exempt.
     """
-    missing: list[int] = [
-        s.number
-        for s in steps
-        if s.process_keys and s.result_processor_kind is None
-    ]
+    missing: list[int] = [s.number for s in steps if s.process_keys and s.result_processor_kind is None]
     if missing:
-        msg = (
-            f"RESULT_PROCESSOR_KIND_MISSING: executable Joseki/WBS step(s) "
-            f"{missing} omit the RESULT_PROCESSOR_KIND annotation. Every "
-            f"step with a process key in a Joseki/WBS execution document "
-            f"must declare exactly one RESULT_PROCESSOR_KIND: "
-            f"'inference' or 'deterministic_continuation'."
-        )
+        msg = f"RESULT_PROCESSOR_KIND_MISSING: executable Joseki/WBS step(s) {missing} omit the RESULT_PROCESSOR_KIND annotation. Every step with a process key in a Joseki/WBS execution document must declare exactly one RESULT_PROCESSOR_KIND: 'inference' or 'deterministic_continuation'."
         raise ValueError(msg)
 
 
@@ -872,7 +805,7 @@ def _replace_marker(line: str, new_marker: str) -> str:
     marker_end = match.end(1) - match.start(0)
     prefix = full[:marker_start]
     suffix = full[marker_end:]
-    rest = line[match.end():]
+    rest = line[match.end() :]
     return f"{prefix}{new_marker}{suffix}{rest}"
 
 
@@ -929,6 +862,7 @@ def normalize_for_completed_step(
         - all later non-skipped steps → ``[ ]``
         - skipped steps are always preserved as ``[-]``
     """
+
     def _is_skipped(step: ParsedPlanStep) -> bool:
         if skip_steps is not None:
             if step.number in skip_steps:
@@ -966,8 +900,8 @@ def normalize_for_completed_step(
 def normalize_for_new_plan_install(plan: ParsedPlan) -> str:
     """Set first executable step to ``[>]``, all others to ``[ ]``.
 
-    Used by planning-originated plan installation (e.g. playbook-driven
-    plan generation, WBS-projected plan replacement).  Does NOT
+    Used by planning-originated plan installation (e.g. WBS-projected
+    plan replacement).  Does NOT
     auto-complete step 1.
 
     Rules:
@@ -1064,7 +998,8 @@ def advance_plan_markers(plan_text: str) -> str | None:
 
 
 def preserve_existing_markers(
-    existing: ParsedPlan, submitted: ParsedPlan,
+    existing: ParsedPlan,
+    submitted: ParsedPlan,
 ) -> str:
     """Render submitted plan content with markers from the existing plan.
 
@@ -1072,9 +1007,7 @@ def preserve_existing_markers(
     existing plan) default to ``[ ]``.  This ensures the platform controls
     marker state while the model controls step content.
     """
-    existing_markers: dict[int, str] = {
-        s.number: s.marker for s in existing.steps
-    }
+    existing_markers: dict[int, str] = {s.number: s.marker for s in existing.steps}
     marker_map: dict[int, str] = {}
     for step in submitted.steps:
         if step.number in existing_markers:
@@ -1094,13 +1027,8 @@ def render_plan_steps(plan: ParsedPlan) -> str:
     """
     # Keep structural headers (WORK_MANIFEST, ACTIVE_WBS) but strip
     # window headers (timestamp, ACTIVE_PLAN:, Full plan:).
-    structural_headers = tuple(
-        line for line in plan.header_lines
-        if line.strip().startswith(("WORK_MANIFEST:", "ACTIVE_WBS:"))
-    )
-    marker_map: dict[int, str] = {
-        s.number: s.marker for s in plan.steps
-    }
+    structural_headers = tuple(line for line in plan.header_lines if line.strip().startswith(("WORK_MANIFEST:", "ACTIVE_WBS:")))
+    marker_map: dict[int, str] = {s.number: s.marker for s in plan.steps}
     return _render_steps(structural_headers, plan.steps, marker_map)
 
 
@@ -1128,20 +1056,11 @@ def _check_prefix_preserved(
     for existing_step in prefix_steps:
         submitted_step = submitted_by_number.get(existing_step.number)
         if submitted_step is None:
-            return (
-                f"Step {existing_step.number} is missing from the "
-                f"submitted plan. Steps 1-{boundary - 1} "
-                f"must be preserved."
-            )
+            return f"Step {existing_step.number} is missing from the submitted plan. Steps 1-{boundary - 1} must be preserved."
         existing_title = _extract_step_title(existing_step)
         submitted_title = _extract_step_title(submitted_step)
         if existing_title != submitted_title:
-            return (
-                f"Step {existing_step.number} title changed. "
-                f"Expected: {existing_title!r}  "
-                f"Got: {submitted_title!r}  "
-                f"Steps 1-{boundary - 1} must be preserved."
-            )
+            return f"Step {existing_step.number} title changed. Expected: {existing_title!r}  Got: {submitted_title!r}  Steps 1-{boundary - 1} must be preserved."
     return None
 
 
@@ -1153,11 +1072,7 @@ def _check_no_prefix_insertions(
     """Check no extra steps were inserted before the boundary."""
     for step in submitted.steps:
         if step.number < boundary and step.number not in existing_prefix_numbers:
-            return (
-                f"Step {step.number} was inserted before the "
-                f"rewrite boundary. "
-                f"Steps 1-{boundary - 1} must be preserved."
-            )
+            return f"Step {step.number} was inserted before the rewrite boundary. Steps 1-{boundary - 1} must be preserved."
     return None
 
 
@@ -1175,13 +1090,13 @@ def validate_planning_extension_rewrite(
     Returns:
         ``None`` if valid, or an error message describing the violation.
     """
-    prefix_steps = [
-        s for s in existing.steps if s.number < rewrite_boundary
-    ]
+    prefix_steps = [s for s in existing.steps if s.number < rewrite_boundary]
     submitted_by_number = {s.number: s for s in submitted.steps}
 
     error = _check_prefix_preserved(
-        prefix_steps, submitted_by_number, rewrite_boundary,
+        prefix_steps,
+        submitted_by_number,
+        rewrite_boundary,
     )
     if error:
         return error
@@ -1194,14 +1109,8 @@ def validate_planning_extension_rewrite(
     if error:
         return error
 
-    has_tail = any(
-        s.number >= rewrite_boundary for s in submitted.steps
-    )
+    has_tail = any(s.number >= rewrite_boundary for s in submitted.steps)
     if not has_tail:
-        return (
-            f"No authored tail found starting at Step "
-            f"{rewrite_boundary}. The planning-extension must "
-            f"author the future tail."
-        )
+        return f"No authored tail found starting at Step {rewrite_boundary}. The planning-extension must author the future tail."
 
     return None

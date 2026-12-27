@@ -34,7 +34,7 @@ The four verbs are independent. Editing both a `.md` and a process JSON requires
 
 ### Verb 1: knowledge_service::update
 
-Re-embed a single knowledge base after one or more `.md` files in it changed. The platform walks the knowledge base's `content.patterns.include` glob, re-reads any file whose mtime changed since the last index, and re-embeds the affected chunks in pgvector.
+Re-embed a single knowledge base after one or more `.md` files in it changed. The platform walks the knowledge base's `content.patterns.include` glob, finds changed, new and deleted files by content, and re-embeds or deletes the affected chunks in pgvector.
 
 Call shape:
 

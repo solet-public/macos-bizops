@@ -5,12 +5,12 @@ The recording cursor validates generated SQL before applying the exact gauge
 prune predicate to an in-memory fixture. This is builder/adapter proof, not
 live PostgreSQL behavioral coverage.
 """
+
 from __future__ import annotations
 
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -19,18 +19,16 @@ for package in ("ananta", "plugins/postgres_state_management_plugin"):
     sys.path.insert(0, str(ROOT / package / "src"))
 
 import postgres_state_management_plugin.postgres_backend.provider as provider_module  # noqa: E402
+from postgres_state_management_plugin.postgres_backend.config import PostgresConfig  # noqa: E402
 from postgres_state_management_plugin.postgres_backend.provider import PostgresProvider as PgProvider  # noqa: E402
 
 
 def provider_fixture(cls: Any) -> Any:
-    provider = cls.__new__(cls)
-    provider.config = SimpleNamespace(schema_name="fixture")
-    return provider
+    return cls(PostgresConfig(database="fixture", schema="fixture"))
 
 
 def prove_older_rows_lt(provider: Any, label: str) -> None:
-    rows = [("old", "agi-main", 1), ("tie", "agi-main", 2),
-            ("new", "agi-main", 3), ("other", "agi-other", 1)]
+    rows = [("old", "agi-main", 1), ("tie", "agi-main", 2), ("new", "agi-main", 3), ("other", "agi-other", 1)]
     cursor = MagicMock()
     connection = MagicMock()
     connection.cursor.return_value.__enter__.return_value = cursor
@@ -68,7 +66,7 @@ def prove_shared_grammar(provider: Any, label: str) -> None:
     for value, expected, values in cases:
         filters = {"field": value}
         for soft in (False, True):
-            statement, params = provider.build_delete_sql("gauge", "history", filters, soft_delete=soft)
+            statement, params = provider.statements.build_delete_sql("gauge", "history", filters, soft_delete=soft)
             assert statement.as_string(None).split(" WHERE ")[1] == expected, f"{label}: shared_grammar_{value}"
             assert params == ([1] if soft else []) + values
     print(f"PASS {label}: shared delete builder scalar/array/null/range grammar")
@@ -94,9 +92,14 @@ def prove_autocommit_bindings(provider: Any, label: str) -> None:
     cursor, connection = MagicMock(), MagicMock()
     connection.cursor.return_value.__enter__.return_value = cursor
     cursor.rowcount = 1
-    with patch.object(provider, "get_connection") as acquire, patch.object(
-        provider, "build_delete_sql", wraps=provider.build_delete_sql,
-    ) as builder:
+    with (
+        patch.object(provider, "get_connection") as acquire,
+        patch.object(
+            provider.statements,
+            "build_delete_sql",
+            wraps=provider.statements.build_delete_sql,
+        ) as builder,
+    ):
         acquire.return_value.__enter__.return_value = connection
         provider.delete("gauge", "history", {"recorded_at": {"op": "lt", "value": aware}}, soft_delete=False)
         builder.assert_called_once()

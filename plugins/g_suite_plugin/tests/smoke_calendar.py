@@ -408,7 +408,7 @@ class Wiring(unittest.TestCase):
         # then execute the recorded action through the real ActionProcessor.
         registry: dict[str, object] = {"processes": {f"plugin::g_suite_plugin::{action.name}": action.to_dict() for action in discover_actions(plugin)}}
         state_service = Mock()
-        state_service.generate_unique_string.return_value = {"action_status": "completed", "data": {"random_string": "calendar-test"}}
+        state_service.fields.generate_unique_string.return_value = {"action_status": "completed", "data": {"random_string": "calendar-test"}}
         recorder = Mock()
         recorder.store_action_event.return_value = "act-calendar-test"
         template_engine = Mock()

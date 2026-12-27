@@ -15,7 +15,7 @@ Asserts:
   (1) ``prepare_for_readiness`` turns the restriction on (read from its source:
       the method waits on a live router socket, so it is not booted here);
   (2) the real heartbeat activation check (``_notify_post_registration_if_active``
-      with the plugin's own ``_start_post_registration_work`` as callback) keeps
+      with the plugin's own ``platform_links.start_post_registration_work`` as callback) keeps
       the restriction while the router names ANOTHER instance active, and
       releases it once the router names this instance;
   (3) the release is idempotent across healthy heartbeats and logs once.
@@ -43,6 +43,7 @@ for _p in (str(_PLUGIN_SRC), str(_REPO_ROOT / "ananta" / "src")):
 
 from macos_self_deployment_plugin import heartbeat_lifecycle  # noqa: E402
 from macos_self_deployment_plugin import plugin as plugin_module  # noqa: E402
+from macos_self_deployment_plugin.platform_links import PlatformLinks, set_claims_own_rows_only  # noqa: E402
 
 SELF = "solet-green-7edf1bfc"
 LIVE = "solet-blue-0fea479c"
@@ -78,10 +79,10 @@ class _Router:
 
 
 def _is_restrict_call(node: ast.AST) -> bool:
-    """``_set_claims_own_rows_only(<orchestrator>, True, ...)``."""
+    """``set_claims_own_rows_only(<orchestrator>, True, ...)``."""
     if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)):
         return False
-    if node.func.id != "_set_claims_own_rows_only" or len(node.args) < 2:
+    if node.func.id != "set_claims_own_rows_only" or len(node.args) < 2:
         return False
     flag = node.args[1]
     return isinstance(flag, ast.Constant) and flag.value is True
@@ -90,27 +91,20 @@ def _is_restrict_call(node: ast.AST) -> bool:
 def _readiness_restrict_calls() -> int:
     """How many restrict calls ``prepare_for_readiness`` makes, read from the source."""
     source = Path(plugin_module.__file__).read_text(encoding="utf-8")
-    readiness = next(
-        node for node in ast.walk(ast.parse(source))
-        if isinstance(node, ast.FunctionDef) and node.name == "prepare_for_readiness"
-    )
+    readiness = next(node for node in ast.walk(ast.parse(source)) if isinstance(node, ast.FunctionDef) and node.name == "prepare_for_readiness")
     return sum(1 for node in ast.walk(readiness) if _is_restrict_call(node))
 
 
-def _plugin(orchestrator: Any, logger: logging.Logger) -> Any:
-    deploy_plugin: Any = plugin_module.MacosSelfDeploymentPlugin.__new__(
-        plugin_module.MacosSelfDeploymentPlugin,
-    )
-    deploy_plugin.orchestrator_ref = orchestrator
-    deploy_plugin.logger = logger
-    return deploy_plugin
+def _links(orchestrator: Any, logger: logging.Logger) -> PlatformLinks:
+    plugin: Any = SimpleNamespace(orchestrator_ref=orchestrator)
+    return PlatformLinks(plugin, logger)
 
 
 def test_readiness_restricts() -> None:
     print("\n[1] prepare_for_readiness restricts the instance to its own rows")
     _check(_readiness_restrict_calls() == 1, "prepare_for_readiness makes one restrict call")
     orch: Any = SimpleNamespace(claims_own_rows_only=False)
-    plugin_module._set_claims_own_rows_only(orch, True, logging.getLogger("restrict"))
+    set_claims_own_rows_only(orch, True, logging.getLogger("restrict"))
     _check(orch.claims_own_rows_only is True, "the restrict call sets the orchestrator flag")
 
 
@@ -123,7 +117,7 @@ def test_router_activation_releases() -> None:
     # ``_post_registration_work_started`` keeps the core startup thread from
     # spawning; this smoke is about the restriction only.
     orch: Any = SimpleNamespace(claims_own_rows_only=True, _post_registration_work_started=True)
-    deploy_plugin = _plugin(orch, logger)
+    links = _links(orch, logger)
     router = _Router(active=LIVE)
 
     def tick() -> None:
@@ -131,7 +125,7 @@ def test_router_activation_releases() -> None:
             client=router,  # type: ignore[arg-type]
             self_instance_id=SELF,
             logger=logger,
-            callback=deploy_plugin._start_post_registration_work,
+            callback=links.start_post_registration_work,
         )
 
     tick()

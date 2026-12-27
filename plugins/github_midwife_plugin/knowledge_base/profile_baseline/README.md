@@ -69,12 +69,28 @@ never from this directory.
 ## `coreai_embeddings_plugin` asset configuration
 
 Every supported fresh macOS 27 profile selects the Core AI embedding plugin.
-Its runtime requires an absolute `asset_root` that names a separately verified
-installed asset. This directory depends on the clone/install location and
-cannot be expressed in a static baseline or the current `${SOLET_NAME}`
-override substitution. The matching asset-root materialization and seed-lock
-recipe are separate scoped work; until they are implemented, these profiles
-are source candidates and cannot prove a runnable fresh install.
+It needs an absolute `asset_root` naming the folder with the installed, verified
+model files. The folder depends on where the solet is installed, so this
+directory has no static config file for the plugin. The value gets there in
+one of two ways:
+
+- **A new solet.** The profile template sets `asset_root` to
+  `${SOLET_APP_HOME}/data/model-assets`. The `models` stage of `solet create`
+  acquires and verifies the pinned model files and writes the absolute path
+  into the plugin's config.
+- **An eligible older solet.** `solet-manager update` acquires and verifies
+  the files and moves embeddings from LM Studio through the transition
+  `embedding_service.openai_to_coreai.v1`. A pre-Manager plain clone is first
+  inspected and imported with `solet-manager inspect` and `solet-manager import`.
+
+Copying a config file or adding the plugin to the roster by hand does not bring
+the model files. The embedding capability is unavailable until the asset and
+configuration are ready.
+
+The commands and limits for older clones are in the update guide,
+`plugins/github_midwife_plugin/knowledge_base/05_seed_update_runbook.md`, under
+"A pre-Manager plain clone" and "Plugin transitions: LM Studio solets move to
+the Apple-native stack".
 
 ## Allowlisted plugins with NO file here — and why
 
@@ -94,8 +110,8 @@ defaults, or its `get_default_config()`, fill the gap).
   already defaults to `true` in `plugin.yaml`; shipping `{"enable_scheduled_operations": true}`
   here would be redundant.
 - `default_thinking_plugin` — owns no model path (DEP-01 Phase-2b):
-  internal reasoning routes through `inference_service` via the
-  autonomic lane, and the only config field (`system_prompt_path`)
+  internal reasoning uses the bound `inference_service` provider. The
+  only config field (`system_prompt_path`)
   already defaults to `config/prompts/thinking_system_prompt.md`.
   The reference live config carries `base_url`/`model`/`inference_backend`/
   `max_tokens`/`temperature` fields that are NOT read anywhere in the

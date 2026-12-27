@@ -15,7 +15,7 @@ RED-FIRST: before the D3 main-slice removal, every case below did the
 OPPOSITE of what it asserts — the HTTP routes existed (200/202, not 404),
 the streamable dispatch table had these five keys (a successful tool call,
 not ``JsonRpcError``), and the stdio dispatch table had them too (a
-``Forwarder`` call, not ``ValueError``). Re-adding any one of the five
+``BridgeCalls`` call, not ``ValueError``). Re-adding any one of the five
 tool names to any one of the three dispatch surfaces (or its HTTP route)
 is the failing mutation this smoke exists to catch.
 
@@ -154,8 +154,7 @@ def test_streamable_stale_call_is_clean_method_not_found() -> None:
         if raised is not None:
             _check(
                 raised.code == _METHOD_NOT_FOUND,
-                f"streamable {name!r} error code is METHOD_NOT_FOUND "
-                f"(-32601), got {raised.code}",
+                f"streamable {name!r} error code is METHOD_NOT_FOUND (-32601), got {raised.code}",
             )
             _check(
                 name in raised.message,
@@ -167,12 +166,12 @@ def test_stdio_stale_call_is_clean_value_error() -> None:
     """A stale stdio client's call_tool for a retired name raises a typed
     ValueError inside the MCP SDK's call_tool handler (which the SDK turns
     into a clean tool-error result) — never a KeyError/AttributeError from
-    trying to actually reach a Forwarder method that no longer exists."""
+    trying to actually reach a BridgeCalls method that no longer exists."""
 
     async def _call(name: str) -> Exception | None:
         try:
             # forwarder is never touched for an unknown name (the dispatch
-            # table lookup fails before any Forwarder attribute access), so
+            # table lookup fails before any BridgeCalls attribute access), so
             # None stands in safely here.
             await _dispatch_tool(cast("Any", None), name, {})
         except Exception as exc:  # noqa: BLE001 — capturing the exact type IS the assertion
@@ -183,8 +182,7 @@ def test_stdio_stale_call_is_clean_value_error() -> None:
         exc = asyncio.run(_call(name))
         _check(
             isinstance(exc, ValueError),
-            f"stdio call_tool({name!r}) raises ValueError, not a crash "
-            f"or a Forwarder network attempt (got {type(exc).__name__ if exc else None})",
+            f"stdio call_tool({name!r}) raises ValueError, not a crash or a Forwarder network attempt (got {type(exc).__name__ if exc else None})",
         )
         if exc is not None:
             _check(
@@ -218,8 +216,7 @@ def test_http_stale_routes_are_clean_404_not_500() -> None:
             response = client.request(method, url)
             _check(
                 response.status_code == 404,
-                f"{method} {path} returns 404 (not 500), got "
-                f"{response.status_code}",
+                f"{method} {path} returns 404 (not 500), got {response.status_code}",
             )
             _check(
                 response.status_code < 500,

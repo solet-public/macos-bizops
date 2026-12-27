@@ -176,6 +176,19 @@ class _CapturingHandler(logging.Handler):
 # ---------------------------------------------------------------------------
 
 
+def _follow_the_refusal(rec: support.SmokeRecorder, tag: str, mgr: object, releases: Path) -> None:
+    """``apply_manifest`` with ``allow_dirty=true`` hands the yes to this build."""
+    candidate = _build_or_fail(rec, tag, mgr, allow_dirty=True)
+    if candidate is None:
+        return
+    payload = _read_version(releases, candidate.release_id)  # type: ignore[attr-defined]
+    listed = payload.get("dirty_paths")
+    rec.check(
+        payload.get("tree_state") == TREE_STATE_DIRTY and isinstance(listed, list) and any("foo_plugin" in str(p) for p in listed),
+        f"[{tag}] following the refusal builds a release whose VERSION says dirty and lists the file (got {payload.get('tree_state')!r}, {listed!r})",
+    )
+
+
 def _case_ships_dirty_refuses(rec: support.SmokeRecorder, root: Path) -> None:
     tag = "ships-dirty"
     source = _make_repo_source(root)
@@ -199,6 +212,10 @@ def _case_ships_dirty_refuses(rec: support.SmokeRecorder, root: Path) -> None:
         f"[{tag}] the refusal names the offending path, not just 'dirty'",
     )
     rec.check(
+        "call apply_manifest with allow_dirty=true" in str(exc),
+        f"[{tag}] the refusal names the way a caller can really take (got {str(exc)!r})",
+    )
+    rec.check(
         _staging_dirs(releases) == [],
         f"[{tag}] no staging dir left behind: {[p.name for p in _staging_dirs(releases)]}",
     )
@@ -206,6 +223,8 @@ def _case_ships_dirty_refuses(rec: support.SmokeRecorder, root: Path) -> None:
         not any(p.name.startswith("rel-") and not p.name.endswith(STAGING_SUFFIX) for p in (releases.iterdir() if releases.is_dir() else [])),
         f"[{tag}] no finalized release materialized either",
     )
+
+    _follow_the_refusal(rec, tag, mgr, releases)
 
 
 # ---------------------------------------------------------------------------

@@ -29,7 +29,6 @@ macos-bizops	DEAD	ananta/knowledge_bases/ananta_platform/24_operator_communicati
 macos-bizops	DEAD	ananta/knowledge_bases/ananta_platform/24_operator_communication/08_business_record_classification_convention.md::24_operator_communication/07_business_data_retention_and_deletion.md	1
 macos-bizops	DEAD	ananta/knowledge_bases/ananta_platform/24_operator_communication/09_maintenance_verbs_joseki_cards.md::workbench/2026-08-09_context_gauge_seat_wiring_design_note_mverbs-impl.md	1
 macos-bizops	DEAD	ananta/knowledge_bases/ananta_platform/24_operator_communication/09_maintenance_verbs_joseki_cards.md::workbench/2026-08-09_maintenance_verbs_m0_design_mverbs-impl.md	1
-macos-bizops	DEAD	ananta/src/ananta/core/actions/action_queue_poller.py::workbench/2026-06-13_coding_agent_inference_interface_design_v3.md	1
 macos-bizops	DEAD	ananta/src/ananta/core/config/config_manager.py::workbench/2026-05-30_plugin_config_defaults_unification.md	1
 macos-bizops	DEAD	ananta/src/ananta/core/config/plugin_yaml_loader.py::workbench/2026-05-30_plugin_config_defaults_unification.md	1
 macos-bizops	DEAD	ananta/src/ananta/core/process_registry/builder.py::workbench/2026-05-25_plugin_god_class_remediation.md	1
@@ -101,11 +100,7 @@ macos-bizops	DEAD	plugins/agent_messaging_plugin/knowledge_base/03_inter_agent_m
 macos-bizops	DEAD	plugins/agent_messaging_plugin/knowledge_base/05_http_reference.md::processes/post_message.json	1
 macos-bizops	DEAD	plugins/agent_messaging_plugin/knowledge_base/05_http_reference.md::workbench/2026-07-13_d11_bridge_port_discovery_routerless_ruling.md	1
 macos-bizops	DEAD	plugins/agent_messaging_plugin/knowledge_base/05_http_reference.md::workbench/2026-07-15_result_error_processing_architecture_deep_dive.md	1
-macos-bizops	DEAD	plugins/agent_messaging_plugin/knowledge_base/06_codex_homunculus_wake_runbook.md::mcp_bridge/forwarder.py	1
 macos-bizops	DEAD	plugins/agent_messaging_plugin/knowledge_base/09_role_model_act_time_recheck.md::workbench/2026-07-02_first_class_role_model_design.md	1
-macos-bizops	DEAD	plugins/agent_messaging_plugin/knowledge_base/10_system_slots_and_claim_gate.md::mcp_bridge/__main__.py	1
-macos-bizops	DEAD	plugins/agent_messaging_plugin/knowledge_base/10_system_slots_and_claim_gate.md::workbench/2026-07-02_inf01_autonomic_inference_spec.md	1
-macos-bizops	DEAD	plugins/agent_messaging_plugin/knowledge_base/10_system_slots_and_claim_gate.md::workbench/2026-07-03_inf01_slicec_seam_boundary.md	1
 macos-bizops	DEAD	plugins/agent_messaging_plugin/knowledge_base/11_tmux_host_driver_presentation_iterm2_cc.md::tmux_support/emit_role_tag.sh	1
 macos-bizops	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/bridge_sessions.py::workbench/2026-05-16_codex_mcp_channel_and_inter_agent_outstanding_work.md	1
 macos-bizops	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/choreography_verbs.py::workbench/2026-08-09_sync_verb_d03_deferred_completion_doctrine_syncverb-doctrine.md	1
@@ -114,14 +109,12 @@ macos-bizops	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/http
 macos-bizops	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/local_cli/__init__.py::workbench/2026-07-18_mcp_free_local_invocation_cli_design.md	1
 macos-bizops	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/local_cli/__init__.py::workbench/2026-07-21_homunculus_cli_no_mcp_first_interaction_design.md	1
 macos-bizops	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/mcp_streamable/auth.py::workbench/2026-05-24_hmac_bearer_tokens_design.md	1
-macos-bizops	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/memory_curation_verbs.py::workbench/2026-08-10_m2_memory_curation_design_questions_mverbs-impl.md	1
 macos-bizops	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/models.py::workbench/2026-05-16_codex_mcp_channel_and_inter_agent_outstanding_work.md	1
 macos-bizops	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/peer_dispatch.py::workbench/2026-08-04_marker_retirement_architect_memo_architect.md	1
 macos-bizops	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/peer_registry.py::workbench/2026-05-16_codex_mcp_channel_and_inter_agent_outstanding_work.md	1
 macos-bizops	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/peer_registry.py::workbench/2026-05-19_unified_store_abstraction.md	1
 macos-bizops	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/peer_registry.py::workbench/2026-06-01_local_reconnect_ux_design.md	1
 macos-bizops	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/peer_role_management.py::workbench/2026-05-29_address_book_driven_peer_addressing.md	1
-macos-bizops	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/platform_surface.py::workbench/2026-05-16_codex_mcp_channel_and_inter_agent_outstanding_work.md	1
 macos-bizops	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/process_exposure.py::workbench/2026-05-16_codex_mcp_channel_and_inter_agent_outstanding_work.md	1
 macos-bizops	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/role_claim.py::workbench/2026-07-29_role_claim_route_classification_architect_ruling.md	1
 macos-bizops	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/role_claim.py::workbench/2026-08-07_rotation_systematization_findings_rotation-impl.md	1
@@ -129,7 +122,6 @@ macos-bizops	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/rota
 macos-bizops	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/schema.py::workbench/2026-06-01_local_reconnect_ux_design.md	1
 macos-bizops	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/session_inference_provider.py::workbench/2026-06-13_coding_agent_inference_interface_design_v4.md	1
 macos-bizops	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/solet_cli.py::workbench/2026-08-13_registration_loss_rca_lane_r_report.md	1
-macos-bizops	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/system_slots.py::workbench/2026-07-03_inf01_slicec_seam_boundary.md	1
 macos-bizops	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/tmux_adapter.py::workbench/2026-08-03_r1_tmux_single_substrate_spike/FINDINGS.md	1
 macos-bizops	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/tmux_adapter.py::workbench/2026-08-09_choreography_live_verify_mverbs-impl.md	1
 macos-bizops	DEAD	plugins/agent_messaging_plugin/tests/bridge_health_readiness_probe_smoke.py::workbench/2026-06-12_aws_swap_smoke_run_report.md	1
@@ -227,7 +219,7 @@ macos-bizops	DEAD	plugins/macos_self_deployment_plugin/src/macos_self_deployment
 macos-bizops	DEAD	plugins/macos_vault_plugin/knowledge_base/articles/secret_transfer_protocol.md::plugins/macos_vault_plugin/tests/secret_transfer_protocol_smoke.py	1
 macos-bizops	DEAD	plugins/macos_vault_plugin/knowledge_base/articles/secret_transfer_protocol.md::workbench/2026-05-17_homunculus_aws_deployment_plan.md	1
 macos-bizops	DEAD	plugins/macos_vault_plugin/knowledge_base/articles/secret_transfer_protocol.md::workbench/2026-05-17_homunculus_aws_deployment_plan.md	2
-macos-bizops	DEAD	plugins/macos_vault_plugin/src/macos_vault_plugin/plugin.py::workbench/2026-06-09_p0a_overnight_progress.md	1
+macos-bizops	DEAD	plugins/macos_vault_plugin/src/macos_vault_plugin/keychain_secrets.py::workbench/2026-06-09_p0a_overnight_progress.md	1
 macos-bizops	DEAD	plugins/marketo_plugin/knowledge_base/01_marketo_overview.md::knowledge_base/hydration_guidance.md	1
 macos-bizops	DEAD	plugins/marketo_plugin/knowledge_base/01_marketo_overview.md::knowledge_base/hydration_guidance.md	2
 macos-bizops	DEAD	plugins/marketo_plugin/knowledge_base/01_marketo_overview.md::src/marketo_plugin/app_config.py	1
@@ -244,7 +236,6 @@ macos-bizops	DEAD	plugins/salesforce_plugin/knowledge_base/01_salesforce_overvie
 macos-bizops	DEAD	plugins/salesforce_plugin/knowledge_base/01_salesforce_overview.md::src/salesforce_plugin/plugin.py	1
 macos-bizops	DEAD	plugins/salesforce_plugin/knowledge_base/01_salesforce_overview.md::src/salesforce_plugin/record_actions.py	1
 macos-bizops	DEAD	plugins/salesforce_plugin/knowledge_base/01_salesforce_overview.md::src/salesforce_plugin/soql_actions.py	1
-macos-bizops	DEAD	plugins/session_bridge_plugin/src/session_bridge_plugin/plugin.py::workbench/2026-05-27_w4_hook_bridge_design.md	1
 macos-bizops	DEAD	plugins/snowflake_plugin/knowledge_base/01_snowflake_overview.md::src/snowflake_plugin/app_config.py	1
 macos-bizops	DEAD	plugins/snowflake_plugin/knowledge_base/01_snowflake_overview.md::src/snowflake_plugin/async_jobs.py	1
 macos-bizops	DEAD	plugins/snowflake_plugin/knowledge_base/01_snowflake_overview.md::src/snowflake_plugin/completion_templates.py	1
@@ -286,7 +277,6 @@ macos_free_minimal	DEAD	ananta/knowledge_bases/ananta_platform/24_operator_commu
 macos_free_minimal	DEAD	ananta/knowledge_bases/ananta_platform/24_operator_communication/08_business_record_classification_convention.md::24_operator_communication/07_business_data_retention_and_deletion.md	1
 macos_free_minimal	DEAD	ananta/knowledge_bases/ananta_platform/24_operator_communication/09_maintenance_verbs_joseki_cards.md::workbench/2026-08-09_context_gauge_seat_wiring_design_note_mverbs-impl.md	1
 macos_free_minimal	DEAD	ananta/knowledge_bases/ananta_platform/24_operator_communication/09_maintenance_verbs_joseki_cards.md::workbench/2026-08-09_maintenance_verbs_m0_design_mverbs-impl.md	1
-macos_free_minimal	DEAD	ananta/src/ananta/core/actions/action_queue_poller.py::workbench/2026-06-13_coding_agent_inference_interface_design_v3.md	1
 macos_free_minimal	DEAD	ananta/src/ananta/core/config/config_manager.py::workbench/2026-05-30_plugin_config_defaults_unification.md	1
 macos_free_minimal	DEAD	ananta/src/ananta/core/config/plugin_yaml_loader.py::workbench/2026-05-30_plugin_config_defaults_unification.md	1
 macos_free_minimal	DEAD	ananta/src/ananta/core/process_registry/builder.py::workbench/2026-05-25_plugin_god_class_remediation.md	1
@@ -358,11 +348,7 @@ macos_free_minimal	DEAD	plugins/agent_messaging_plugin/knowledge_base/03_inter_a
 macos_free_minimal	DEAD	plugins/agent_messaging_plugin/knowledge_base/05_http_reference.md::processes/post_message.json	1
 macos_free_minimal	DEAD	plugins/agent_messaging_plugin/knowledge_base/05_http_reference.md::workbench/2026-07-13_d11_bridge_port_discovery_routerless_ruling.md	1
 macos_free_minimal	DEAD	plugins/agent_messaging_plugin/knowledge_base/05_http_reference.md::workbench/2026-07-15_result_error_processing_architecture_deep_dive.md	1
-macos_free_minimal	DEAD	plugins/agent_messaging_plugin/knowledge_base/06_codex_homunculus_wake_runbook.md::mcp_bridge/forwarder.py	1
 macos_free_minimal	DEAD	plugins/agent_messaging_plugin/knowledge_base/09_role_model_act_time_recheck.md::workbench/2026-07-02_first_class_role_model_design.md	1
-macos_free_minimal	DEAD	plugins/agent_messaging_plugin/knowledge_base/10_system_slots_and_claim_gate.md::mcp_bridge/__main__.py	1
-macos_free_minimal	DEAD	plugins/agent_messaging_plugin/knowledge_base/10_system_slots_and_claim_gate.md::workbench/2026-07-02_inf01_autonomic_inference_spec.md	1
-macos_free_minimal	DEAD	plugins/agent_messaging_plugin/knowledge_base/10_system_slots_and_claim_gate.md::workbench/2026-07-03_inf01_slicec_seam_boundary.md	1
 macos_free_minimal	DEAD	plugins/agent_messaging_plugin/knowledge_base/11_tmux_host_driver_presentation_iterm2_cc.md::tmux_support/emit_role_tag.sh	1
 macos_free_minimal	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/bridge_sessions.py::workbench/2026-05-16_codex_mcp_channel_and_inter_agent_outstanding_work.md	1
 macos_free_minimal	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/choreography_verbs.py::workbench/2026-08-09_sync_verb_d03_deferred_completion_doctrine_syncverb-doctrine.md	1
@@ -371,14 +357,12 @@ macos_free_minimal	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugi
 macos_free_minimal	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/local_cli/__init__.py::workbench/2026-07-18_mcp_free_local_invocation_cli_design.md	1
 macos_free_minimal	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/local_cli/__init__.py::workbench/2026-07-21_homunculus_cli_no_mcp_first_interaction_design.md	1
 macos_free_minimal	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/mcp_streamable/auth.py::workbench/2026-05-24_hmac_bearer_tokens_design.md	1
-macos_free_minimal	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/memory_curation_verbs.py::workbench/2026-08-10_m2_memory_curation_design_questions_mverbs-impl.md	1
 macos_free_minimal	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/models.py::workbench/2026-05-16_codex_mcp_channel_and_inter_agent_outstanding_work.md	1
 macos_free_minimal	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/peer_dispatch.py::workbench/2026-08-04_marker_retirement_architect_memo_architect.md	1
 macos_free_minimal	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/peer_registry.py::workbench/2026-05-16_codex_mcp_channel_and_inter_agent_outstanding_work.md	1
 macos_free_minimal	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/peer_registry.py::workbench/2026-05-19_unified_store_abstraction.md	1
 macos_free_minimal	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/peer_registry.py::workbench/2026-06-01_local_reconnect_ux_design.md	1
 macos_free_minimal	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/peer_role_management.py::workbench/2026-05-29_address_book_driven_peer_addressing.md	1
-macos_free_minimal	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/platform_surface.py::workbench/2026-05-16_codex_mcp_channel_and_inter_agent_outstanding_work.md	1
 macos_free_minimal	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/process_exposure.py::workbench/2026-05-16_codex_mcp_channel_and_inter_agent_outstanding_work.md	1
 macos_free_minimal	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/role_claim.py::workbench/2026-07-29_role_claim_route_classification_architect_ruling.md	1
 macos_free_minimal	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/role_claim.py::workbench/2026-08-07_rotation_systematization_findings_rotation-impl.md	1
@@ -386,7 +370,6 @@ macos_free_minimal	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugi
 macos_free_minimal	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/schema.py::workbench/2026-06-01_local_reconnect_ux_design.md	1
 macos_free_minimal	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/session_inference_provider.py::workbench/2026-06-13_coding_agent_inference_interface_design_v4.md	1
 macos_free_minimal	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/solet_cli.py::workbench/2026-08-13_registration_loss_rca_lane_r_report.md	1
-macos_free_minimal	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/system_slots.py::workbench/2026-07-03_inf01_slicec_seam_boundary.md	1
 macos_free_minimal	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/tmux_adapter.py::workbench/2026-08-03_r1_tmux_single_substrate_spike/FINDINGS.md	1
 macos_free_minimal	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/tmux_adapter.py::workbench/2026-08-09_choreography_live_verify_mverbs-impl.md	1
 macos_free_minimal	DEAD	plugins/agent_messaging_plugin/tests/bridge_health_readiness_probe_smoke.py::workbench/2026-06-12_aws_swap_smoke_run_report.md	1
@@ -453,7 +436,7 @@ macos_free_minimal	DEAD	plugins/github_midwife_plugin/src/github_midwife_plugin/
 macos_free_minimal	DEAD	plugins/macos_vault_plugin/knowledge_base/articles/secret_transfer_protocol.md::plugins/macos_vault_plugin/tests/secret_transfer_protocol_smoke.py	1
 macos_free_minimal	DEAD	plugins/macos_vault_plugin/knowledge_base/articles/secret_transfer_protocol.md::workbench/2026-05-17_homunculus_aws_deployment_plan.md	1
 macos_free_minimal	DEAD	plugins/macos_vault_plugin/knowledge_base/articles/secret_transfer_protocol.md::workbench/2026-05-17_homunculus_aws_deployment_plan.md	2
-macos_free_minimal	DEAD	plugins/macos_vault_plugin/src/macos_vault_plugin/plugin.py::workbench/2026-06-09_p0a_overnight_progress.md	1
+macos_free_minimal	DEAD	plugins/macos_vault_plugin/src/macos_vault_plugin/keychain_secrets.py::workbench/2026-06-09_p0a_overnight_progress.md	1
 macos_samantha	DEAD	RELEASE_NOTES.md::.claude-plugin/marketplace.json	1
 macos_samantha	DEAD	ananta/knowledge_base/coordinator_dispatch_discipline.md::knowledge_bases/agent_messaging_plugin/03_inter_agent_messaging.md	1
 macos_samantha	DEAD	ananta/knowledge_base/in_session_reload_ergonomics.md::plugins/audio_processing_plugin/knowledge_base/audio_analysis_overview.md	1
@@ -475,7 +458,6 @@ macos_samantha	DEAD	ananta/knowledge_bases/ananta_platform/24_operator_communica
 macos_samantha	DEAD	ananta/knowledge_bases/ananta_platform/24_operator_communication/08_business_record_classification_convention.md::24_operator_communication/07_business_data_retention_and_deletion.md	1
 macos_samantha	DEAD	ananta/knowledge_bases/ananta_platform/24_operator_communication/09_maintenance_verbs_joseki_cards.md::workbench/2026-08-09_context_gauge_seat_wiring_design_note_mverbs-impl.md	1
 macos_samantha	DEAD	ananta/knowledge_bases/ananta_platform/24_operator_communication/09_maintenance_verbs_joseki_cards.md::workbench/2026-08-09_maintenance_verbs_m0_design_mverbs-impl.md	1
-macos_samantha	DEAD	ananta/src/ananta/core/actions/action_queue_poller.py::workbench/2026-06-13_coding_agent_inference_interface_design_v3.md	1
 macos_samantha	DEAD	ananta/src/ananta/core/config/config_manager.py::workbench/2026-05-30_plugin_config_defaults_unification.md	1
 macos_samantha	DEAD	ananta/src/ananta/core/config/plugin_yaml_loader.py::workbench/2026-05-30_plugin_config_defaults_unification.md	1
 macos_samantha	DEAD	ananta/src/ananta/core/process_registry/builder.py::workbench/2026-05-25_plugin_god_class_remediation.md	1
@@ -547,11 +529,7 @@ macos_samantha	DEAD	plugins/agent_messaging_plugin/knowledge_base/03_inter_agent
 macos_samantha	DEAD	plugins/agent_messaging_plugin/knowledge_base/05_http_reference.md::processes/post_message.json	1
 macos_samantha	DEAD	plugins/agent_messaging_plugin/knowledge_base/05_http_reference.md::workbench/2026-07-13_d11_bridge_port_discovery_routerless_ruling.md	1
 macos_samantha	DEAD	plugins/agent_messaging_plugin/knowledge_base/05_http_reference.md::workbench/2026-07-15_result_error_processing_architecture_deep_dive.md	1
-macos_samantha	DEAD	plugins/agent_messaging_plugin/knowledge_base/06_codex_homunculus_wake_runbook.md::mcp_bridge/forwarder.py	1
 macos_samantha	DEAD	plugins/agent_messaging_plugin/knowledge_base/09_role_model_act_time_recheck.md::workbench/2026-07-02_first_class_role_model_design.md	1
-macos_samantha	DEAD	plugins/agent_messaging_plugin/knowledge_base/10_system_slots_and_claim_gate.md::mcp_bridge/__main__.py	1
-macos_samantha	DEAD	plugins/agent_messaging_plugin/knowledge_base/10_system_slots_and_claim_gate.md::workbench/2026-07-02_inf01_autonomic_inference_spec.md	1
-macos_samantha	DEAD	plugins/agent_messaging_plugin/knowledge_base/10_system_slots_and_claim_gate.md::workbench/2026-07-03_inf01_slicec_seam_boundary.md	1
 macos_samantha	DEAD	plugins/agent_messaging_plugin/knowledge_base/11_tmux_host_driver_presentation_iterm2_cc.md::tmux_support/emit_role_tag.sh	1
 macos_samantha	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/bridge_sessions.py::workbench/2026-05-16_codex_mcp_channel_and_inter_agent_outstanding_work.md	1
 macos_samantha	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/choreography_verbs.py::workbench/2026-08-09_sync_verb_d03_deferred_completion_doctrine_syncverb-doctrine.md	1
@@ -560,14 +538,12 @@ macos_samantha	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/ht
 macos_samantha	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/local_cli/__init__.py::workbench/2026-07-18_mcp_free_local_invocation_cli_design.md	1
 macos_samantha	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/local_cli/__init__.py::workbench/2026-07-21_homunculus_cli_no_mcp_first_interaction_design.md	1
 macos_samantha	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/mcp_streamable/auth.py::workbench/2026-05-24_hmac_bearer_tokens_design.md	1
-macos_samantha	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/memory_curation_verbs.py::workbench/2026-08-10_m2_memory_curation_design_questions_mverbs-impl.md	1
 macos_samantha	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/models.py::workbench/2026-05-16_codex_mcp_channel_and_inter_agent_outstanding_work.md	1
 macos_samantha	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/peer_dispatch.py::workbench/2026-08-04_marker_retirement_architect_memo_architect.md	1
 macos_samantha	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/peer_registry.py::workbench/2026-05-16_codex_mcp_channel_and_inter_agent_outstanding_work.md	1
 macos_samantha	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/peer_registry.py::workbench/2026-05-19_unified_store_abstraction.md	1
 macos_samantha	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/peer_registry.py::workbench/2026-06-01_local_reconnect_ux_design.md	1
 macos_samantha	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/peer_role_management.py::workbench/2026-05-29_address_book_driven_peer_addressing.md	1
-macos_samantha	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/platform_surface.py::workbench/2026-05-16_codex_mcp_channel_and_inter_agent_outstanding_work.md	1
 macos_samantha	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/process_exposure.py::workbench/2026-05-16_codex_mcp_channel_and_inter_agent_outstanding_work.md	1
 macos_samantha	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/role_claim.py::workbench/2026-07-29_role_claim_route_classification_architect_ruling.md	1
 macos_samantha	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/role_claim.py::workbench/2026-08-07_rotation_systematization_findings_rotation-impl.md	1
@@ -575,7 +551,6 @@ macos_samantha	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/ro
 macos_samantha	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/schema.py::workbench/2026-06-01_local_reconnect_ux_design.md	1
 macos_samantha	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/session_inference_provider.py::workbench/2026-06-13_coding_agent_inference_interface_design_v4.md	1
 macos_samantha	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/solet_cli.py::workbench/2026-08-13_registration_loss_rca_lane_r_report.md	1
-macos_samantha	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/system_slots.py::workbench/2026-07-03_inf01_slicec_seam_boundary.md	1
 macos_samantha	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/tmux_adapter.py::workbench/2026-08-03_r1_tmux_single_substrate_spike/FINDINGS.md	1
 macos_samantha	DEAD	plugins/agent_messaging_plugin/src/agent_messaging_plugin/tmux_adapter.py::workbench/2026-08-09_choreography_live_verify_mverbs-impl.md	1
 macos_samantha	DEAD	plugins/agent_messaging_plugin/tests/bridge_health_readiness_probe_smoke.py::workbench/2026-06-12_aws_swap_smoke_run_report.md	1
@@ -673,5 +648,4 @@ macos_samantha	DEAD	plugins/macos_self_deployment_plugin/src/macos_self_deployme
 macos_samantha	DEAD	plugins/macos_vault_plugin/knowledge_base/articles/secret_transfer_protocol.md::plugins/macos_vault_plugin/tests/secret_transfer_protocol_smoke.py	1
 macos_samantha	DEAD	plugins/macos_vault_plugin/knowledge_base/articles/secret_transfer_protocol.md::workbench/2026-05-17_homunculus_aws_deployment_plan.md	1
 macos_samantha	DEAD	plugins/macos_vault_plugin/knowledge_base/articles/secret_transfer_protocol.md::workbench/2026-05-17_homunculus_aws_deployment_plan.md	2
-macos_samantha	DEAD	plugins/macos_vault_plugin/src/macos_vault_plugin/plugin.py::workbench/2026-06-09_p0a_overnight_progress.md	1
-macos_samantha	DEAD	plugins/session_bridge_plugin/src/session_bridge_plugin/plugin.py::workbench/2026-05-27_w4_hook_bridge_design.md	1
+macos_samantha	DEAD	plugins/macos_vault_plugin/src/macos_vault_plugin/keychain_secrets.py::workbench/2026-06-09_p0a_overnight_progress.md	1

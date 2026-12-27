@@ -69,15 +69,6 @@ class OrchestratorProtocol(Protocol):
         parent_action_id: str | None = None,
     ) -> None: ...
 
-    async def _update_action_status_in_state(
-        self,
-        state: dict[str, object],
-        action_name: str,
-        status: str,
-        error: dict[str, object] | None = None,
-        result: dict[str, object] | None = None,
-    ) -> None: ...
-
     async def process_actions(self) -> dict[str, object] | None: ...
 
 
@@ -93,19 +84,15 @@ class EventHandlerManager:
         """Initialize EventHandlerManager with orchestrator reference for operations."""
         self.orchestrator = orchestrator_ref
 
-    async def _store_result_in_state(
-        self, state: dict[str, object], action_name: str, result: dict[str, object]
-    ) -> None:
+    async def _store_result_in_state(self, state: dict[str, object], action_name: str, result: dict[str, object]) -> None:
         """Store action result data in state if available."""
         if "data" in result:
             result_data = result["data"]
             if isinstance(result_data, dict):
                 state[action_name] = result_data
 
-    async def _process_action_completion(
-        self, state: dict[str, object], action_name: str, result: dict[str, object]
-    ) -> None:
-        """Process action completion including status update and result processing."""
+    async def _process_action_completion(self, state: dict[str, object], result: dict[str, object]) -> None:
+        """Process action completion including result processing."""
         current_action_id_obj = state.get("current_action_id")
 
         # Type narrow: current_action_id should be str or None
@@ -115,19 +102,7 @@ class EventHandlerManager:
 
         await self.orchestrator._process_actions_from_result(state, result, current_action_id)
 
-        # Type narrow: result.get("data") should be dict or use empty dict
-        result_data_obj = result.get("data", {})
-        result_data: dict[str, object] = {}
-        if isinstance(result_data_obj, dict):
-            result_data = result_data_obj
-
-        await self.orchestrator._update_action_status_in_state(
-            state, action_name, ActionStatus.COMPLETED.value, _result=result_data
-        )
-
-    def _create_orchestrator_trigger_event(
-        self, pending_count: int, correlation_id: str
-    ) -> SystemEvent:
+    def _create_orchestrator_trigger_event(self, pending_count: int, correlation_id: str) -> SystemEvent:
         """Create orchestrator trigger event for pending actions."""
         return SystemEvent(
             system_event_type="orchestrator_triggered",
@@ -147,10 +122,7 @@ class EventHandlerManager:
 
         pending: list[dict[str, object]] = []
         for action in actions_obj:
-            if (
-                isinstance(action, dict)
-                and action.get("action_status") == ActionStatus.QUEUED.value
-            ):
+            if isinstance(action, dict) and action.get("action_status") == ActionStatus.QUEUED.value:
                 pending.append(action)
         return pending
 
@@ -182,7 +154,7 @@ class EventHandlerManager:
                 state = await self.orchestrator.state_manager.load()
 
                 await self._store_result_in_state(state, action_name, result)
-                await self._process_action_completion(state, action_name, result)
+                await self._process_action_completion(state, result)
 
                 await self.orchestrator.state_manager.save(state)
 
@@ -192,11 +164,7 @@ class EventHandlerManager:
                 # Check for pending actions and trigger processing if needed
                 pending_actions = self._get_pending_actions(state)
                 if pending_actions:
-                    resulting_events.append(
-                        self._create_orchestrator_trigger_event(
-                            len(pending_actions), correlation_id
-                        )
-                    )
+                    resulting_events.append(self._create_orchestrator_trigger_event(len(pending_actions), correlation_id))
 
                 return EventResult(success=True, resulting_events=resulting_events)
 
@@ -219,10 +187,6 @@ class EventHandlerManager:
 
             try:
                 state = await self.orchestrator.state_manager.load()
-
-                await self.orchestrator._update_action_status_in_state(
-                    state, action_name, ActionStatus.ERROR.value, _error=error
-                )
 
                 await self.orchestrator.state_manager.save(state)
 
@@ -250,14 +214,8 @@ class EventHandlerManager:
             if not isinstance(action_name_obj, str):
                 return EventResult(success=False, resulting_events=[])
 
-            action_name: str = action_name_obj
-
             try:
                 state = await self.orchestrator.state_manager.load()
-
-                await self.orchestrator._update_action_status_in_state(
-                    state, action_name, ActionStatus.COMPLETED.value, _result={}
-                )
 
                 await self.orchestrator.state_manager.save(state)
 
@@ -284,25 +242,13 @@ class EventHandlerManager:
                 return EventResult(success=False, error=e, resulting_events=[])
 
         # Register async handlers
-        self.orchestrator.event_handler_registry.register(
-            "action_success", AsyncEventHandlerWrapper(handle_action_success)
-        )
-        self.orchestrator.event_handler_registry.register(
-            "action_error", AsyncEventHandlerWrapper(handle_action_error)
-        )
-        self.orchestrator.event_handler_registry.register(
-            "action_empty_result", AsyncEventHandlerWrapper(handle_action_empty_result)
-        )
-        self.orchestrator.event_handler_registry.register(
-            "error_state_save", AsyncEventHandlerWrapper(handle_error_state_save)
-        )
-        self.orchestrator.event_handler_registry.register(
-            "orchestrator_triggered", AsyncEventHandlerWrapper(handle_orchestrator_trigger)
-        )
+        self.orchestrator.event_handler_registry.register("action_success", AsyncEventHandlerWrapper(handle_action_success))
+        self.orchestrator.event_handler_registry.register("action_error", AsyncEventHandlerWrapper(handle_action_error))
+        self.orchestrator.event_handler_registry.register("action_empty_result", AsyncEventHandlerWrapper(handle_action_empty_result))
+        self.orchestrator.event_handler_registry.register("error_state_save", AsyncEventHandlerWrapper(handle_error_state_save))
+        self.orchestrator.event_handler_registry.register("orchestrator_triggered", AsyncEventHandlerWrapper(handle_orchestrator_trigger))
 
-        logger.debug(
-            "EventHandlerManager: Core event handlers registered (5 handlers)"
-        )
+        logger.debug("EventHandlerManager: Core event handlers registered (5 handlers)")
 
     def get_manager_summary(self) -> dict[str, object]:
         """Get summary of EventHandlerManager for debugging."""

@@ -42,6 +42,7 @@ the standalone bridge subprocess must both be able to import it bare.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
@@ -459,17 +460,46 @@ def expose_worker_cli(env: dict[str, str], solet_bin: str) -> None:
 def _managed_executable_directory(binary: str, purpose: str) -> str:
     path = Path(binary)
     if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
-        raise ValueError(f"managed worker {purpose} requires an absolute executable file: {binary!r}")
+        raise ValueError(f"managed worker {purpose} requires an absolute executable file")
     directory = str(path.parent)
     if os.pathsep in directory:
-        raise ValueError(f"managed worker {purpose} directory contains PATH separator {os.pathsep!r}: {binary!r}")
+        raise ValueError(f"managed worker {purpose} directory contains PATH separator {os.pathsep!r}")
     return directory
+
+
+def _solet_postgres_port() -> str:
+    """The port of this solet's server, from the record setup left; 5432 without a usable one."""
+    path = Path.home() / ".ananta" / "runtime" / f"{os.environ.get('SOLET_NAME', '')}.postgres_server.json"
+    try:
+        port = json.loads(path.read_text(encoding="utf-8")).get("port")
+    except (OSError, ValueError, AttributeError):
+        return "5432"
+    return str(port) if type(port) is int else "5432"
+
+
+def postgres_bin_directories() -> tuple[str, ...]:
+    """Order local clients by port ownership, then by major."""
+    port = _solet_postgres_port()
+    postgres_bins: list[tuple[bool, int, str]] = []
+    for root in (Path("/opt/homebrew/opt"), Path("/usr/local/opt"), Path("/usr/lib/postgresql")):
+        for keg in root.glob("*" if root.name == "postgresql" else "postgresql@*"):
+            version = keg.name.split("@")[-1]
+            if not version.isdecimal() or int(version) < 17 or not (keg / "bin").is_dir():
+                continue
+            pid_file = root.parent / "var" / keg.name / "postmaster.pid"
+            try:
+                fields = pid_file.read_text().splitlines()
+                serving = len(fields) >= 4 and fields[3] == port
+            except OSError:
+                serving = False
+            postgres_bins.append((serving, int(version), str(keg / "bin")))
+    return tuple(directory for _, _, directory in sorted(postgres_bins, reverse=True))
 
 
 def managed_worker_path(bridge_bin: str, runtime_bin: str, *, platform_tools: Sequence[str] = ()) -> str:
     """Compose PATH from resolved launch paths, retaining stable symlink spellings."""
     if Path(bridge_bin).name != CLI_COMMAND_NAME:
-        raise ValueError(f"managed worker bridge must name {CLI_COMMAND_NAME}: {bridge_bin!r}")
+        raise ValueError(f"managed worker bridge must name {CLI_COMMAND_NAME}")
     directories = (
         _managed_executable_directory(bridge_bin, "bridge"),
         _managed_executable_directory(runtime_bin, "runtime"),
@@ -479,9 +509,7 @@ def managed_worker_path(bridge_bin: str, runtime_bin: str, *, platform_tools: Se
         "/opt/homebrew/bin",
         "/usr/local/bin",
         "/usr/sbin",
-        "/opt/homebrew/opt/postgresql@17/bin",
-        "/usr/local/opt/postgresql@17/bin",
-        "/usr/lib/postgresql/17/bin",
+        *postgres_bin_directories(),
     )
     return os.pathsep.join(dict.fromkeys(directories))
 

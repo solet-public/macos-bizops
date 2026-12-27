@@ -14,6 +14,10 @@
   </array>
   <key>WorkingDirectory</key>
   <string>{{RUNTIME_DIR}}</string>
+  <key>StandardOutPath</key>
+  <string>{{LOG_DIR}}/{{SOLET_NAME}}_autostart.log</string>
+  <key>StandardErrorPath</key>
+  <string>{{LOG_DIR}}/{{SOLET_NAME}}_autostart.log</string>
   <key>EnvironmentVariables</key>
   <dict>
     <key>SOLET_NAME</key>

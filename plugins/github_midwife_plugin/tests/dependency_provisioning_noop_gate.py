@@ -32,9 +32,15 @@ from github_midwife_plugin.setup_adapter_runtime import (
 )
 from solet_manager.adapters import _homebrew_environment, _homebrew_install_plan_allowed
 
-from bootstrap_adapter.homebrew import _inspect_homebrew_plan, homebrew_guard_environment, run_homebrew_install_required
+from bootstrap_adapter.homebrew import (
+    HomebrewInstallError,
+    _inspect_homebrew_plan,
+    homebrew_guard_environment,
+    run_homebrew_install_required,
+)
 from bootstrap_adapter.models import AdapterRuntime, PostgresObservation
 from bootstrap_adapter.postgres import postgres_install_actions
+from bootstrap_adapter.routes import _homebrew_failure_result
 
 
 def _check(condition: object, message: str) -> None:
@@ -123,7 +129,14 @@ class ThreeReadersTests(unittest.TestCase):
     """All three readers judge package names and announced actions, not line layout."""
 
     def readers(self, name: str, plan: str, dependencies: tuple[str, ...] = ()) -> dict[str, bool]:
-        allowed = {"bootstrap": _inspect_homebrew_plan(f"{plan}\n{_STDERR_WARNING}", kind="formula", package=name, reviewed_dependencies=frozenset(dependencies)).exact}
+        allowed = {
+            "bootstrap": _inspect_homebrew_plan(
+                f"{plan}\n{_STDERR_WARNING}",
+                kind="formula",
+                package=name,
+                reviewed_dependencies=frozenset(dependencies),
+            ).exact
+        }
         # The other two read no dependency block: no acquisition they are given declares one.
         if re.search(r"Would install \d+ dependenc", plan) is None:
             outcome = CommandOutcome(0, False, 1, plan, _STDERR_WARNING)
@@ -141,7 +154,10 @@ class ThreeReadersTests(unittest.TestCase):
     def test_every_protection_still_refuses(self) -> None:
         upgrade = "==> Would upgrade 1 dependency for pgvector:\nxz    5.8.4   -> 5.8.5\n"
         plan = _REAL_PGVECTOR + upgrade
-        self.assertEqual(self.readers("pgvector", plan, ("xz",)), {"bootstrap": True, "setup": True, "manager": True})
+        self.assertEqual(
+            self.readers("pgvector", plan, ("xz",)),
+            {"bootstrap": True, "setup": True, "manager": True},
+        )
         refused = {
             "unapproved_package": plan.replace("pgvector 1.0.0", "unrelated 1.0.0"),
             "unapproved_extra_item": plan.replace("(178.4KB)\n", "(178.4KB)\nunrelated 1.0 (1MB)\n"),
@@ -168,18 +184,198 @@ class ThreeReadersTests(unittest.TestCase):
         for unapproved in ("krb5", "xz"):
             with self.subTest(unapproved=unapproved):
                 reviewed = tuple(item for item in dependencies if item != unapproved)
-                self.assertFalse(_inspect_homebrew_plan(plan, kind="formula", package=name, reviewed_dependencies=frozenset(reviewed)).exact)
+                self.assertFalse(
+                    _inspect_homebrew_plan(
+                        plan,
+                        kind="formula",
+                        package=name,
+                        reviewed_dependencies=frozenset(reviewed),
+                    ).exact
+                )
+
+    def test_pgvector_owner_guidance(self) -> None:
+        upgrade = "==> Would upgrade 1 formula:\npgvector 0.8.6 -> 1.0.0 (178.4KB)\n"
+        linked = "Error: pgvector 0.8.6 is already installed\nTo upgrade to 1.0.0, run:\n  brew upgrade pgvector\n"
+        downloads = "==> Downloading https://ghcr.io/v2/homebrew/core/pgvector/manifests/sha256:6d2884bc\nAlready downloaded: /Users/admin/Library/Caches/Homebrew/downloads/1fd4db78--pgvector-1.0.0.bottle_manifest.json\n"
+        for stdout, stderr, specific in (
+            (upgrade + downloads, "", True),
+            (upgrade + downloads, _STDERR_WARNING.replace("!", "."), True),
+            (downloads + upgrade, "", True),
+            (upgrade.replace("\npgvector", "\n" + downloads + "pgvector"), "", True),
+            (downloads, linked, True),
+            (upgrade + downloads + "unexpected\n", "", False),
+            (upgrade, downloads + "unexpected\n", False),
+            (upgrade, "", True),
+            (upgrade.replace("0.8.6 -> 1.0.0", "0.8.6_1 -> 1.0.0_2"), "", True),
+            ("", linked.replace("0.8.6", "0.8.6_1").replace("1.0.0", "1.0.0_2"), True),
+            ("", linked, True),
+            (upgrade.replace("pgvector", "xz"), "", False),
+            (upgrade + "xz\n", "", False),
+            (upgrade, "Would remove xz", False),
+            (upgrade.splitlines()[0], "", False),
+        ):
+            calls: list[list[str]] = []
+
+            def run(
+                command: list[str],
+                *,
+                calls: list[list[str]] = calls,
+                stdout: str = stdout,
+                stderr: str = stderr,
+                **_kwargs: object,
+            ) -> subprocess.CompletedProcess[str]:
+                calls.append(command)
+                if "--dry-run" in command:
+                    return subprocess.CompletedProcess(command, 0, stdout, stderr)
+                return subprocess.CompletedProcess(command, 0, "pgvector 0.8.6", "")
+
+            runtime = AdapterRuntime(
+                run=run,
+                which=lambda _name: "/fixture/brew",
+                now=lambda: datetime(2026, 11, 7, tzinfo=UTC),
+                name="fixture",
+                target=Path("/fixture"),
+            )
+            with (
+                self.subTest(stdout=stdout, stderr=stderr),
+                self.assertRaises(HomebrewInstallError) as caught,
+            ):
+                run_homebrew_install_required(runtime, "/fixture/brew", "pgvector", "pgvector")
+            self.assertEqual([cmd[1] for cmd in calls], ["install", "list"])
+            self.assertEqual(caught.exception.stderr, stderr)
+            failed = _homebrew_failure_result(
+                {
+                    "operation_id": "install_postgresql",
+                    "phase": "apply",
+                    "probe_purpose": None,
+                    "request_id": "00000000-0000-0000-0000-000000000000",
+                    "name": "fixture",
+                },
+                error_kind="postgres_install_failed",
+                evidence_items=[],
+                repair="Inspect state",
+                error=caught.exception,
+            )
+            repair = str(failed["repair"])
+            self.assertEqual("brew upgrade pgvector" in repair, specific)
+            self.assertIn("resume" if specific else "review", repair.lower())
+
+    def test_failed_install_guidance(self) -> None:
+        def failed_run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            if command[1] == "list":
+                return subprocess.CompletedProcess(command, 0, "", "")
+            if "--dry-run" in command:
+                return subprocess.CompletedProcess(command, 0, _REAL_PGVECTOR, "")
+            self.assertEqual(command[1:], ["install", "pgvector"])
+            return subprocess.CompletedProcess(command, 1, "", "install failed")
+
+        with self.assertRaises(HomebrewInstallError) as install_failure:
+            run_homebrew_install_required(
+                AdapterRuntime(
+                    run=failed_run,
+                    which=lambda _name: "/fixture/brew",
+                    now=lambda: datetime(2026, 12, 22, tzinfo=UTC),
+                    name="fixture",
+                    target=Path("/fixture"),
+                ),
+                "/fixture/brew",
+                "pgvector",
+                "pgvector",
+            )
+        failed = _homebrew_failure_result(
+            {
+                "operation_id": "install_postgresql",
+                "phase": "apply",
+                "probe_purpose": None,
+                "request_id": "00000000-0000-0000-0000-000000000000",
+                "name": "fixture",
+            },
+            error_kind="postgres_install_failed",
+            evidence_items=[],
+            repair="Inspect state",
+            error=install_failure.exception,
+        )
+        self.assertNotIn("Review the Homebrew dry run", str(failed["repair"]))
+
+    def test_split_homebrew_receipts(self) -> None:
+        for name, item, dependencies in (
+            ("postgresql@17", "17.11 (20.1MB)", "krb5 1.22.2"),
+            ("postgresql@18", "18.6 (20.8MB)", "krb5 1.22.2"),
+            ("pgvector", "0.8.6 (153.7KB)", ""),
+            ("llama.cpp", "0.4.1 (7.7MB)", "libomp  23.1.1\nggml    0.24.0"),
+        ):
+            plan = f"==> Would install 1 formula:\n{name} {item}\n"
+            if dependencies:
+                header = "1 dependency" if dependencies.startswith("krb5") else "2 dependencies"
+                plan += f"==> Would install {header} for {name}:\n{dependencies}\n"
+            for warning in (
+                _STDERR_WARNING,
+                _STDERR_WARNING.replace("!", "."),
+                "",
+                "another informational sentence",
+            ):
+                calls: list[list[str]] = []
+
+                def run(
+                    command: list[str],
+                    *,
+                    calls: list[list[str]] = calls,
+                    name: str = name,
+                    dependencies: str = dependencies,
+                    plan: str = plan,
+                    warning: str = warning,
+                    **kwargs: object,
+                ) -> subprocess.CompletedProcess[str]:
+                    calls.append(command)
+                    if "--dry-run" in command:
+                        return subprocess.CompletedProcess(command, 0, plan, warning)
+                    if command[1] == "deps":
+                        return subprocess.CompletedProcess(
+                            command,
+                            0,
+                            "\n".join(row.split()[0] for row in dependencies.splitlines()),
+                            "",
+                        )
+                    self.assertEqual(command[1:], ["install", name])
+                    return subprocess.CompletedProcess(command, 0, "installed", "")
+
+                runtime = AdapterRuntime(
+                    run=run,
+                    which=lambda _name: "/fixture/brew",
+                    now=lambda: datetime(2026, 12, 22, tzinfo=UTC),
+                    name="fixture",
+                    target=Path("/fixture"),
+                )
+                with self.subTest(name=name, warning=warning):
+                    outcome = run_homebrew_install_required(runtime, "/fixture/brew", name, name)
+                    self.assertEqual(outcome.advisory_lines, tuple(warning.splitlines()))
+                    self.assertEqual(calls.count(["/fixture/brew", "install", name]), 1)
+                    self.assertEqual(homebrew_guard_environment()["HOMEBREW_NO_ENV_HINTS"], "1")
 
     def test_unknown_lines_are_returned_as_advisories(self) -> None:
         def run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
-            return subprocess.CompletedProcess(command, 0, _REAL_PGVECTOR + "Upgrading readline\nOther pending operation\n" if "--dry-run" in command else "installed", "")
+            return subprocess.CompletedProcess(
+                command,
+                0,
+                _REAL_PGVECTOR + "Upgrading readline\nOther pending operation\n" if "--dry-run" in command else "installed",
+                "",
+            )
 
-        runtime = AdapterRuntime(run=run, which=lambda _name: "/fixture/brew", now=lambda: datetime(2026, 12, 22, tzinfo=UTC), name="fixture", target=Path("/fixture"))
+        runtime = AdapterRuntime(
+            run=run,
+            which=lambda _name: "/fixture/brew",
+            now=lambda: datetime(2026, 12, 22, tzinfo=UTC),
+            name="fixture",
+            target=Path("/fixture"),
+        )
         outcome = run_homebrew_install_required(runtime, "/fixture/brew", "pgvector", "pgvector")
         self.assertEqual(outcome.advisory_lines, ("Upgrading readline", "Other pending operation"))
 
     def test_the_other_two_readers_suppress_implicit_cleanup(self) -> None:
-        self.assertEqual(SystemRuntime(home=Path("/fixture"))._environment(None)["HOMEBREW_NO_INSTALL_CLEANUP"], "1")  # noqa: SLF001
+        self.assertEqual(
+            SystemRuntime(home=Path("/fixture"))._environment(None)["HOMEBREW_NO_INSTALL_CLEANUP"],
+            "1",
+        )  # noqa: SLF001
         self.assertEqual(_homebrew_environment()["HOMEBREW_NO_INSTALL_CLEANUP"], "1")
 
 
@@ -210,6 +406,7 @@ def main() -> int:
             "HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK": "1",
             "HOMEBREW_NO_INSTALL_UPGRADE": "1",
             "HOMEBREW_NO_INSTALL_CLEANUP": "1",
+            "HOMEBREW_NO_ENV_HINTS": "1",
             "HOME": "/target/account",
         },
         "bootstrap Brew guard pins target HOME and no-color policy without ambient PATH or color",
@@ -218,23 +415,71 @@ def main() -> int:
     with patch.dict(os.environ, {"HOMEBREW_CUSTOM_POLICY": "retained"}, clear=False):
         environment = SystemRuntime(home=Path("/fixture/home"))._environment(None)  # noqa: SLF001
     _check(environment["HOMEBREW_CUSTOM_POLICY"] == "retained", "ambient Homebrew policy survives")
-    _check(all(environment[key] == value for key, value in HOMEBREW_GUARD_ENV.items()), "all Brew guards are exact")
+    _check(
+        all(environment[key] == value for key, value in HOMEBREW_GUARD_ENV.items()),
+        "all Brew guards are exact",
+    )
 
     allowed = CommandOutcome(0, False, 1, "Would install 1 formula:\ntmux\n", "")
-    hidden_upgrade = CommandOutcome(0, False, 1, "Would install 1 formula:\ntmux\nWould upgrade 1 dependency:\npython@3.13\n", "")
+    hidden_upgrade = CommandOutcome(
+        0,
+        False,
+        1,
+        "Would install 1 formula:\ntmux\nWould upgrade 1 dependency:\npython@3.13\n",
+        "",
+    )
     _check(homebrew_install_plan_error(allowed, "tmux") is None, "exact dry-run is allowed")
-    _check(homebrew_install_plan_error(hidden_upgrade, "tmux") is not None, "named hidden upgrade fails closed")
+    _check(
+        homebrew_install_plan_error(hidden_upgrade, "tmux") is not None,
+        "named hidden upgrade fails closed",
+    )
     _check(_homebrew_install_plan_allowed(allowed.stdout, "tmux"), "manager accepts exact dry-run")
-    _check(not _homebrew_install_plan_allowed(hidden_upgrade.stdout, "tmux"), "manager rejects hidden upgrade")
+    _check(
+        not _homebrew_install_plan_allowed(hidden_upgrade.stdout, "tmux"),
+        "manager rejects hidden upgrade",
+    )
 
-    counted_upgrade = CommandOutcome(0, False, 1, "Would install 1 formula:\ntmux\nWould upgrade 2 dependencies for tmux:\nreadline\nxz\n", "")
-    mismatched_upgrade = CommandOutcome(0, False, 1, "Would install 1 formula:\ntmux\nWould upgrade 2 dependencies for tmux:\nreadline\n", "")
-    foreign_upgrade = CommandOutcome(0, False, 1, "Would install 1 formula:\ntmux\nWould upgrade 1 dependency for python@3.13:\nreadline\n", "")
-    _check(homebrew_install_plan_error(counted_upgrade, "tmux") is None, "counted dependency upgrade is allowed")
-    _check(_homebrew_install_plan_allowed(counted_upgrade.stdout, "tmux"), "manager accepts counted dependency upgrade")
-    for label, refused in (("count-mismatched", mismatched_upgrade), ("foreign-parent", foreign_upgrade)):
-        _check(homebrew_install_plan_error(refused, "tmux") is not None, f"{label} upgrade fails closed")
-        _check(not _homebrew_install_plan_allowed(refused.stdout, "tmux"), f"manager rejects {label} upgrade")
+    counted_upgrade = CommandOutcome(
+        0,
+        False,
+        1,
+        "Would install 1 formula:\ntmux\nWould upgrade 2 dependencies for tmux:\nreadline\nxz\n",
+        "",
+    )
+    mismatched_upgrade = CommandOutcome(
+        0,
+        False,
+        1,
+        "Would install 1 formula:\ntmux\nWould upgrade 2 dependencies for tmux:\nreadline\n",
+        "",
+    )
+    foreign_upgrade = CommandOutcome(
+        0,
+        False,
+        1,
+        "Would install 1 formula:\ntmux\nWould upgrade 1 dependency for python@3.13:\nreadline\n",
+        "",
+    )
+    _check(
+        homebrew_install_plan_error(counted_upgrade, "tmux") is None,
+        "counted dependency upgrade is allowed",
+    )
+    _check(
+        _homebrew_install_plan_allowed(counted_upgrade.stdout, "tmux"),
+        "manager accepts counted dependency upgrade",
+    )
+    for label, refused in (
+        ("count-mismatched", mismatched_upgrade),
+        ("foreign-parent", foreign_upgrade),
+    ):
+        _check(
+            homebrew_install_plan_error(refused, "tmux") is not None,
+            f"{label} upgrade fails closed",
+        )
+        _check(
+            not _homebrew_install_plan_allowed(refused.stdout, "tmux"),
+            f"manager rejects {label} upgrade",
+        )
 
     sf_acquisition = HomebrewAcquisition("formula", "sf", ("node",))
     sf_closure = CommandOutcome(0, False, 1, "Would install 2 formulae:\nnode\nsf\n", "")

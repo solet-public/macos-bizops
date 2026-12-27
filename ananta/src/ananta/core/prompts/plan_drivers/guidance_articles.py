@@ -21,7 +21,7 @@ _MARKDOWN_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*$")
 
 _PLAN_STEP_LINE_RE = re.compile(
     r"^\[([xX> \-])\]\s+\d+\."
-    r"|^\s+(?:GUIDANCE_ARTICLE|GUIDANCE_SECTION|PLAYBOOK|PLAYBOOK_SECTION):"
+    r"|^\s+(?:GUIDANCE_ARTICLE|GUIDANCE_SECTION):"
     r"|^\s+[a-z]\) ",
 )
 
@@ -83,9 +83,7 @@ def resolve_step_guidance_text(
         section_text = extract_guidance_section(guidance_text, section_id)
         if section_text:
             preamble = extract_article_preamble(guidance_text)
-            guidance_text = (
-                f"{preamble}\n\n{section_text}" if preamble else section_text
-            )
+            guidance_text = f"{preamble}\n\n{section_text}" if preamble else section_text
         else:
             # Fail-fast: a missing GUIDANCE_SECTION means the plan
             # references a non-existent section anchor. Silently
@@ -94,9 +92,7 @@ def resolve_step_guidance_text(
             # return None so the step proceeds without guidance
             # rather than with an oversized full-article injection.
             logger.error(
-                "STEP_GUIDANCE: Section '%s' not found in %s — "
-                "skipping guidance (fix the section anchor in the plan "
-                "or the heading in the article)",
+                "STEP_GUIDANCE: Section '%s' not found in %s — skipping guidance (fix the section anchor in the plan or the heading in the article)",
                 section_id,
                 article_name,
             )
@@ -202,8 +198,7 @@ def extract_driver_reinforcement(
 
     if len(reinforcement) > _MAX_DRIVER_REINFORCEMENT_CHARS:
         logger.warning(
-            "DRIVER_REINFORCEMENT: %d chars exceeds %d char threshold -- "
-            "consider trimming the ### Driver Reinforcement subsection",
+            "DRIVER_REINFORCEMENT: %d chars exceeds %d char threshold -- consider trimming the ### Driver Reinforcement subsection",
             len(reinforcement),
             _MAX_DRIVER_REINFORCEMENT_CHARS,
         )
@@ -255,11 +250,7 @@ def _gather_plan_step_block(lines: list[str], start: int) -> tuple[list[str], in
     i = start + 1
     while i < len(lines):
         line = lines[i]
-        if (
-            _PLAN_STEP_LINE_RE.match(line)
-            or line == ""
-            or line.startswith((" ", "\t"))
-        ):
+        if _PLAN_STEP_LINE_RE.match(line) or line == "" or line.startswith((" ", "\t")):
             block.append(line)
             i += 1
         else:

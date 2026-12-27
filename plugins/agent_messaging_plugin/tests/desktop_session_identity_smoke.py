@@ -21,8 +21,8 @@ malformed record, the Codex-kind guard, read-only overlay, ownership
 eligibility through the overlay, and launcher sessions left exactly as before.
 
 Hermetic: XDG_RUNTIME_DIR and HOME point into a temporary directory, the
-bridge is an ``httpx.MockTransport`` or a patched ``_post``, the clone root is
-a temporary directory carrying a real-shaped receipt, and hook subprocesses
+bridge uses ``httpx.MockTransport`` or a patched ``BridgeTransport.post``. The
+clone root is a temporary directory carrying a real-shaped receipt, and hook subprocesses
 get a PATH with no ``solet-bridge`` on it (or a recording fake). Nothing reads
 or writes the user's ``~/.claude``, ``~/.ananta`` or a live solet.
 
@@ -180,16 +180,16 @@ def _bridge_register_body(identity: bridge_mod.BridgeIdentity) -> dict[str, Any]
         provides_inference=True,
         session_role=identity.session_role,
     )
-    forwarder._bridge_id = "agc-desk"  # noqa: SLF001 -- bridge open is not under test
+    forwarder._transport.bridge_id = "agc-desk"  # noqa: SLF001 -- bridge open is not under test
     bodies: list[dict[str, Any]] = []
 
     async def post(_path: str, body: dict[str, Any]) -> dict[str, Any]:
         bodies.append(body)
         return {"session_label": body["session_label"]}
 
-    with patch.object(forwarder, "_post", post):
-        asyncio.run(forwarder._register_identity())  # noqa: SLF001
-    asyncio.run(forwarder._client.aclose())  # noqa: SLF001
+    with patch.object(forwarder._transport, "post", post):
+        asyncio.run(forwarder._identity.register_identity())  # noqa: SLF001
+    asyncio.run(forwarder._transport.client.aclose())  # noqa: SLF001
     return bodies[0]
 
 
@@ -371,7 +371,7 @@ def test_session_start_line_names_identity_and_claim_path_in_both_copies() -> No
         with _sandbox() as box:
             line = _session_start_line(box, copy)
             assert line.startswith("Fleet identity (env-less session"), line
-            assert "solet-bridge watch --role <Name>" in line, line
+            assert "solet-bridge watch --role <Name> --agent-id claude_code" in line, line
             assert _identity_in_line(line) == _minted(), line
             assert not box.records.exists(), "hooks only read; the bridge or the CLI writes the record"
 
@@ -502,6 +502,61 @@ def test_codex_kind_never_adopts_a_claude_session_record() -> None:
         codex = _bridge_identity(box.env(), agent_id="codex")
         assert codex.agent_session_id == ""
         assert not box.records.exists()
+
+
+# --- VS Code: the setting of the guide names the solet from any folder --------------
+
+
+@contextmanager
+def _vscode_sandbox() -> Generator[tuple[Sandbox, dict[str, str], dict[str, str]]]:
+    """A project folder outside the clone, without and with the guide's setting."""
+    article = (_ROOT / "plugins/agent_messaging_plugin/knowledge_base/03_inter_agent_messaging.md").read_text(encoding="utf-8")
+    block = article.split("## Claude Code in VS Code", 1)[1].split("```json", 1)[1].split("```", 1)[0]
+    with _sandbox() as box:
+        setting = json.loads(block.replace("<name>", SOLET).replace("<clone>", str(box.root)))
+        variables = {item["name"]: item["value"] for item in setting["claudeCode.environmentVariables"]}
+        project = box.home / "a project"
+        project.mkdir()
+        plain = box.env(CLAUDE_PROJECT_DIR=str(project))
+        yield box, plain, {**plain, **variables}
+
+
+def test_vscode_setting_gives_the_hooks_one_identity_in_a_project_folder() -> None:
+    with _vscode_sandbox() as (box, _plain, configured):
+        payload = {"session_id": SID, "source": "startup", "hook_event_name": "SessionStart"}
+        for copy in _HOOK_COPIES:
+            done = _run_hook(copy / "session_start_context.py", configured, payload)
+            context = json.loads(done.stdout)["hookSpecificOutput"]["additionalContext"]
+            line = context.splitlines()[0]
+            assert line.startswith("Fleet identity (env-less session"), line
+            assert _identity_in_line(line) == _minted(), line
+        overlaid = dict(configured)
+        assert hook_identity.apply(str(_PLUGIN_HOOKS / "rotation_due_watch.py"), environ=overlaid) is not None
+        assert overlaid["ANANTA_SESSION_MAPPING_SPOOL_DIR"] == str(box.root / "profile/data/session_claude_mapping_spool")
+        woken = _run_hook(_PLUGIN_HOOKS / "wake_waiter.py", configured, {"session_id": SID, "hook_event_name": "Stop"})
+        assert woken.returncode == 0 and woken.stdout == "", (woken.returncode, woken.stdout, woken.stderr)
+        assert not box.records.exists(), "the hooks write no record"
+
+
+def test_vscode_setting_makes_the_owner_check_pass_and_nothing_else_does() -> None:
+    with _vscode_sandbox() as (box, plain, configured):
+        watch_hook = str(_PLUGIN_HOOKS / "rotation_due_watch.py")
+        assert hook_identity.apply(watch_hook, environ=dict(plain)) is None, "without the setting a project folder names no solet"
+        gone = {**configured, "AGENT_COORDINATION_RECEIPT_PATH": str(box.home / "gone.json")}
+        assert hook_identity.apply(watch_hook, environ=gone) is None, "a receipt that does not exist gives no identity"
+        overlaid = dict(configured)
+        assert hook_identity.apply(watch_hook, environ=overlaid) is not None
+        assert coordination_owner.verify("context_watch", watch_hook, environ=overlaid).eligible
+
+
+def test_vscode_setting_is_the_same_identity_with_and_without_mcp() -> None:
+    with _vscode_sandbox() as (box, _plain, configured):
+        with _cli_context(configured, {}):
+            assert cli_mod._caller_agent_session_id() == _minted()[1]  # noqa: SLF001
+        assert _identity_of(_read_record(box)) == _minted()
+        box.record().unlink()
+        bridge = _bridge_identity(configured)
+        assert (bridge.agent_instance_id, bridge.agent_session_id, bridge.session_label) == _minted()
 
 
 # --- launcher sessions are unchanged ------------------------------------------------

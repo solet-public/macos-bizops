@@ -8,7 +8,7 @@ Article Role: operations_runbook
 
 Article Tags: planning-stage:solet-lifecycle, evidence-category:operations-runbook, domain:local-solet, domain:client-deployment, consumer_profile:both
 
-Embedding Description: Agent-facing runbook for applying a newer seed release to an ALREADY-LIVE seed-born solet without losing its state, now led by the Solet Manager path — install the Manager from its Homebrew tap, classify the clone with `solet-manager inspect`, enroll it once with `solet-manager import`, then for every release run `solet-manager update --dry-run` to read the preview (which lists the genesis-written files and untracked genesis paths it will preserve, the exact fast-forward, the dependency, migration, hydration and lifecycle operations it will perform) and `--yes --approval-fingerprint` to apply it through the final doctor and promotion, with `solet-manager doctor` as the read-only oracle and `solet-manager reconcile` as the one answer to a terminal update — including the exact refusal vocabulary (`history_diverged`, `tracked_overlap_present`, `staged_changes_present`, `tracked_shape_changed`, `executed_code_modified`, `git_metadata_present`, `host_requirement_missing`, `claude_cli_missing`, `source_identity_unproven`, and, after `source_advanced`, `source_transition_incomplete` with its per-path sub-cases and its named identity facts) and what each exit code means, the six steps that stay manual and why (the target `AGENTS.md`/`CLAUDE.md` hydration block and launchers, saved export folders and the Documents home, quitting Claude Code before the rename migration can rewrite `~/.claude.json`, relaunching open clients and re-arming watchers, adding a release-added plugin to the profile manifest, connector three-read and feedback-item checks), how an adopter learns a new re-mint exists (the formula upgrade plus the GitHub release subscription, re-pointed when the seed moves homes), and the legacy manual procedure retained verbatim as recovery for clones the Manager classifies as not importable (diverged history, development checkout) or for an instance the operator chooses to repair by hand.
+Embedding Description: Agent-facing runbook for applying a newer seed release to an ALREADY-LIVE seed-born solet without losing its state, now led by the Solet Manager path — install the Manager from its Homebrew tap, classify the clone with `solet-manager inspect`, enroll it once with `solet-manager import`, then for every release run `solet-manager update --dry-run` to read the preview (which lists the genesis-written files and untracked genesis paths it will preserve, the exact fast-forward, the dependency, migration, hydration and lifecycle operations it will perform) and `--yes --approval-fingerprint` to apply it through the final doctor and promotion, with `solet-manager doctor` as the read-only oracle and `solet-manager reconcile` as the one answer to a terminal update — including the exact refusal vocabulary (`history_diverged`, `tracked_overlap_present`, `staged_changes_present`, `tracked_shape_changed`, `executed_code_modified`, `git_metadata_present`, `host_requirement_missing`, `claude_cli_missing`, `source_identity_unproven`, and, after `source_advanced`, `source_transition_incomplete` with its per-path sub-cases and its named identity facts) and what each exit code means, the six steps that stay manual and why (the target `AGENTS.md`/`CLAUDE.md` hydration block and edited launchers, saved export folders and the Documents home, quitting Claude Code before the rename migration can rewrite `~/.claude.json`, relaunching open clients and re-arming watchers, adding a release-added plugin to the profile manifest, connector three-read and feedback-item checks), how an adopter learns a new re-mint exists (the formula upgrade plus the GitHub release subscription, re-pointed when the seed moves homes), and the legacy manual procedure retained as recovery, with a hand-merge step for a clone with its own commits, for clones the Manager classifies as not importable (diverged history, development checkout) or for an instance the operator chooses to repair by hand.
 
 > **Status (2026-09-19, existing-solet import/update Step 7):** the Manager
 > path (Part A) is the update procedure. The manual procedure this document
@@ -103,8 +103,14 @@ passed) is eligible; the dry-run's `enrollment` block names those checks
 under `create_transaction`, and the update's final doctor runs its own
 checks against the new release. A create still in flight (an install stage
 not final, a completion check never run) refuses `operation_in_progress`
-with the repair `Resume with: solet create <name>`, and `import` refuses it
-the same way at `--dry-run` and at `--yes`. A current `solet create` enrolls the
+with a repair naming the command that finishes it, `solet create <name>
+--target <path>`, run with `--dry-run` and then with `--yes
+--approval-fingerprint`; `import` refuses it the same way at `--dry-run` and
+at `--yes`. When the Manager now serves another release than the one the
+create recorded, the command also carries `--finish-recorded-create`, which
+finishes on the release already on disk, fetches nothing, and leaves the
+update to follow; without that flag the create refuses, so a leftover create
+record is never resumed unasked. A current `solet create` enrolls the
 instance itself (`maintenance_enrollment` in its result). One created by an
 earlier Manager (r46–r48) has no v2 row yet, so `update <name> --dry-run`
 renders the update from the would-be row plus an `enrollment` block
@@ -154,7 +160,8 @@ the `solet-manager` command. `solet inspect` is a different, active probe.
 **A pre-Manager plain clone (a `git clone` of the seed, not `solet create`), r64.**
 The Manager proves a plain clone only at a seed commit it lists: the
 channel's own release, or a stable seed in its reviewed anchor table (every
-`supported_predecessors` row, r43 `8207c151` through r75 `b2e33679`).
+`supported_predecessors` row, r43 `8207c151` through r76 `135848cb`, including
+r75 `b2e33679`).
 `git -C <clone> rev-parse HEAD` tells you which case you have:
 
 1. HEAD is a listed seed commit: run the six commands below unchanged.
@@ -268,7 +275,7 @@ added inside or outside the block, or a mode change, is still
 
 | Reason (`data.topology.reasons`, exit 3) | Meaning | Repair |
 |---|---|---|
-| `history_diverged` | the clone's HEAD is not an ancestor of the candidate | re-birth, or Part C if the operator wants to hand-merge |
+| `history_diverged` | the clone's HEAD is not an ancestor of the candidate | re-birth, or a hand merge if the operator wants to keep the clone's own commits: Part C, Step 2b |
 | `tracked_overlap_present` | the candidate changes a file this installation modified locally | keep your lines by hand: `git diff <baseline>..<candidate> -- <path>`, then preview again; the Manager never overwrites, stashes or resets a local change. Exact installer pins are carried across ordinary manifest content changes automatically. A pinned manifest named here instead has a structural transition (deletion, retyping or path overlap) the carry cannot perform; preserve it and inspect the release layout |
 | `hydration_block_uncarriable` | the candidate changes `AGENTS.md`/`CLAUDE.md` so the file's hydration block has no place to go (the file is deleted, or its text carries a stray `SOLET HYDRATION` marker) | follow the repair: save the block (`git diff -- <path>`), `git checkout -- <path>`, update, then copy the block back to the end of the file; the Manager never drops the block |
 | `staged_changes_present` | something is in the index | `git restore --staged <paths>` is the operator's call; the Manager never runs it |
@@ -279,7 +286,7 @@ added inside or outside the block, or a mode change, is still
 | `source_identity_unproven` | `origin` names a URL the descriptor does not declare as an allowed migration (the SSH `git@github.com:` spelling of the canonical repository is canonical, r64) | Part C, Step 2a (manual re-point) |
 | `host_requirement_missing` / `host_requirement_unknown` | the host lacks Python 3.13, or a host probe could not run (`data.host` names the row) | `brew install python@3.13`, then preview again |
 | `claude_cli_missing` | the Claude Code CLI is not on the Manager's `PATH` or in `/opt/homebrew/bin`, `/usr/local/bin` or `$HOME/.local/bin` (Claude Code's native install directory; `data.host` row `claude_cli_present`), and the refusal names each directory searched. The runtime stage's plugin-cache refresh needs it, and the update never installs it | `brew install --cask claude-code` (a native install in `$HOME/.local/bin` already counts), check that `command -v claude` prints a path in the shell you run `solet-manager` from, then preview again |
-| `instance_imported` | `solet status`, `start`, `doctor`, `attest` or a `reconcile-*` verb was given the name of an imported solet; those verbs read only `solet create` records (r65, `iss_33637918`). Nothing is written | `solet-manager doctor <name>` (`solet-manager update <name> --dry-run` for updates). The Manager has no start verb: start an imported solet through launchd, `launchctl kickstart -k gui/$(id -u)/local.solet.<name>`, then `<name> health` |
+| `instance_imported` | `solet attest` or a `reconcile-*` verb was given the name of an imported solet; those verbs read only `solet create` records (r65, `iss_33637918`). Nothing is written | `solet-manager doctor <name>` (`solet-manager update <name> --dry-run` for updates). `solet list`, `status`, `start` and `doctor` do serve an imported solet |
 | `source_transition_incomplete` (changed local state; an `error_kind` with exit 3 on a re-entry after `source_advanced`, not a row of `data.topology.reasons`) | a file you put back or changed after approving the source stage no longer matches the local state the Manager fingerprinted then. The message lists every such path with its sub-case and the repair gives one line per path | per path, then preview again: an *untracked local-only file* leaves the checkout again (`mv <path> <scratch>`); a path *now tracked at the new HEAD* is restored from HEAD (move your copy aside, then `git -C <clone> restore -- <path>`); a *preserved local edit that changed again* gets the recorded bytes put back (never `git restore`, which discards the edit); a path *now missing* is put back where it was; a path *changed since approval* is put back as approved. The check is strict on purpose: a file restored to its pre-approval state is still refused. If a line names a path you did not touch, stop and report it |
 | `source_transition_incomplete` (target not at the exact candidate release identity; the same `error_kind` and exit 3, after `source_advanced` or on a re-entry) | HEAD, the sealed identity, the branch or the `origin` remote no longer matches the approved candidate. The message begins `target is not at the exact candidate release identity:` and then names each failed fact with its measured and expected value: `head_commit`, `head_tree`, `identity_status`, `anchor_kind`, `detached`, `branch` or `origins`. A value that could hold a credential or secret-shaped text is printed redacted | one repair sentence per failed fact, after `Do not reset`: `head_commit` / `head_tree` inspect HEAD with `git -C <clone> log -1` and resume once it matches the approved candidate; `identity_status` / `anchor_kind` read which check failed with `solet-manager doctor <name>`; `detached` / `branch` switch to the branch the update started on once HEAD is at the approved commit (a detached HEAD gets that one sentence, not a second for the branch; when the recorded branch name cannot be printed, or the update recorded none, no switch command is printed and the repair says to inspect HEAD with `git -C <clone> status`); `origins` read `git -C <clone> remote -v` and leave exactly one origin naming the canonical repository. Never reset the clone |
 
@@ -338,7 +345,9 @@ Three cases need this. A plugin installed by hand with
 `claude plugin marketplace add` and `claude plugin install` is never pinned. A
 release that changes a shipped hook file makes every solet's receipt stale. A
 receipt publish can fail on an earlier run. The three checks above confirm the
-result, and a second update plans nothing. The update never rewrites a
+result, and a second update plans nothing. A receipt is published only when one
+registered copy of the plugin has an existing folder; see
+`claude_plugin_registry_ambiguous` below. The update never rewrites a
 `hooks.json` that binds another interpreter; it refuses it as
 `hook_interpreter_foreign` (table below). Afterwards, `solet doctor` on a
 created solet verifies its seed tree and lists the pinned `hooks.json` under
@@ -374,6 +383,7 @@ these cases:
 | `marketplace_path_outside_clone` | the clone's `.claude-plugin` directory or its marketplace file is a symlink | replace the symlink with a real directory, then preview again |
 | `marketplace_registry_unreadable` | `~/.claude/plugins/known_marketplaces.json` is not a readable UTF-8 JSON object | inspect `claude plugin marketplace list`, repair the file, then preview again |
 | `claude_plugin_list_failed` | `claude plugin list --json` exited non-zero, timed out, or printed no JSON list (the repair quotes its exit code and stderr) | run it yourself, fix what it reports, then preview again |
+| `claude_plugin_registry_ambiguous` | two or more entries of `coordination-hooks@<name>` have an existing folder, or a planned install or reinstall meets an entry that is not a `user` entry (for one folder, `local` or `project`) | the repair names each entry and, for each one to remove, `claude plugin uninstall <selector> --scope <scope>` and the folder to run it in; the update removes none itself. Then preview again |
 | `hook_manifest_invalid` | the tracked coordination-hook manifest is not readable hook JSON | inspect `git diff -- <manifest>`, then preview again |
 | `hook_interpreter_foreign` | the tracked coordination-hook manifest has no bare `python3` hook, but its Python hooks run an interpreter other than `<clone>/.venv/bin/python3` | inspect `grep -n '"command"' <manifest>` and `git diff -- <manifest>`, then preview again |
 
@@ -468,12 +478,14 @@ the healthy state, not an error.
 - Plugin transitions (r52, iss_6d26db73) → `migration_plugin_transition`
   applies the release's declared plugin replacements
   (`plugins/github_midwife_plugin/knowledge_base/plugin_transitions.json`) to a solet whose profile still
-  carries the predecessor plugin. See "Plugin transitions: LM Studio solets
+  carries the predecessor plugin, and connects a missing service binding of a
+  listed plugin. See "Plugin transitions: LM Studio solets
   move to the Apple-native stack" below.
-- Step 5 hydration re-run → `hydration_reconcile` for the six declared
+- Step 5 hydration re-run → `hydration_reconcile` for the seven declared
   managed artifacts: the instance LaunchAgent plist, the `~/.zshrc` block,
   the `~/.claude/CLAUDE.md` section, the `/feedback` skill
-  (`~/.claude/skills/feedback/SKILL.md`), the block that makes the clone
+  (`~/.claude/skills/feedback/SKILL.md`), the `/rename` skill
+  (`~/.claude/skills/rename/SKILL.md`), the block that makes the clone
   ignore `client/` (`<clone>/.git/info/exclude`), and the fleet launcher
   (`<clone>/client/<name>-fleet.zsh`) (the rest: Part B). The skill is
   **refresh-only**: the update replaces it only when it is byte-identical to a
@@ -485,6 +497,16 @@ the healthy state, not an error.
   final doctor reports `managed_artifact:feedback_skill` as verified-and-left
   as it is, and the manual step in Part C Step 5 is how to bring the fix into
   it. A missing skill is not created.
+  The `/rename` skill takes the same refresh-only route. Every rename
+  template a release shipped since r43 is a declared previous render, so a
+  skill installed at any of those releases is refreshed to the one whose `watch` lines pass
+  `--agent-id claude_code`; without that flag, a session started by a
+  launcher rendered before the launchers exported `AGENT_IDENTITY` has its
+  role reclaim refused (`agent_identity_missing`). `~/.claude/skills/rename`
+  is one path per user, so on a host that runs several solets a copy
+  rendered for another solet's name matches no render of this one: it is
+  reported (`unknown_origin` or `locally_modified`, `action: none`) and left
+  byte-for-byte, as is a copy you edited.
   The fleet launcher is refreshed **above the line `# One function per role
   the operator chose in Step 4a.` only** (r58). Your role functions and
   everything from that marker down stay byte-for-byte. Released launcher
@@ -493,7 +515,8 @@ the healthy state, not an error.
   assignment lines from each installed Claude, Codex and fleet launcher and
   from `client/<name>.zsh`. The Manager backs up the original before each
   write; every other byte and the file mode stay unchanged. No controller
-  value is carried forward and a repeated removal writes nothing. Doctor
+  value is carried forward and a repeated removal writes nothing. An unedited
+  Claude or Codex launcher is rendered again instead (Part C Step 5). Doctor
   verifies that the retired assignment is absent; it does not claim the
   preserved file is a current template render. A clone with no fleet file is
   left without one. For a persisted create journal still pinned to the old
@@ -565,6 +588,18 @@ writes (the new plugin config, the roster line in the profile's
 manifest.yaml, the binding in the profile's service_bindings.json).
 Each written file is backed up
 before the apply, like every `backup_required` migration.
+
+The update also connects the service that finishes a deploy. A solet whose
+plugin list names `macos_self_deployment_plugin` and whose
+profile's `service_bindings.json` has no `local_self_deployment_service`
+entry gets that entry before the new version starts, whatever its profile. The
+preview lists it as
+`plugin_transition.local_self_deployment_service.connect.v1.binding`. An entry
+that is there, to whatever plugin, is not changed, and a solet that does not
+list the plugin gets nothing. To connect it without waiting, add this line to
+the object in the profile's `service_bindings.json` (with the comma JSON needs)
+and restart the solet:
+`"local_self_deployment_service": "macos_self_deployment_plugin"`.
 
 What the transition guarantees:
 
@@ -694,20 +729,31 @@ The final doctor reports the transitions as the advisory
 `plugin_transitions` row in the plugin-roster section. A pending transition
 never fails the doctor; the prior plugin stays active and runnable.
 
+### Remove a plugin in a seed release
+
+Delete the plugin directory from the release tree and ship the updated Manager
+with that release. For a solet on r76, upgrade the Homebrew `solet` formula
+before running `solet-manager update <name>` so the installed Manager can plan it.
+Approve the runtime preview after it names the roster entry that will be removed.
+A release first moves the service with a declared replacement and keeps the
+old folder, and a later release deletes that folder. The update backs up the roster
+and doctor verifies it against the new tree. The comparison uses the last verified
+and candidate Git commits, so it also handles skipped releases and cached files.
+
 ## Part B — manual steps that remain
 
 Each of these stays manual because no Manager surface owns it; the reason
 is given with the step so the next release can close it deliberately.
 
-1. **Target-root `AGENTS.md`/`CLAUDE.md` hydration block, `client/bin/*`
-   launchers, `~/.claude/settings.json` hooks, the rename skill.** Not
-   declared managed artifacts in the shipped bundle; `hydration_reconcile`
-   owns only the six it declares (the `/feedback` skill and the fleet
-   launcher are two of them; see Part A). Re-run Part C Step 5 for these, by
+1. **Target-root `AGENTS.md`/`CLAUDE.md` hydration block, edited `client/bin/*`
+   launchers, `~/.claude/settings.json` hooks.** The update does not write
+   these (it renews only an unedited launcher); `hydration_reconcile`
+   owns only the seven it declares (the `/feedback` and `/rename` skills and
+   the fleet launcher are three of them; see Part A). Re-run Part C Step 5 for these, by
    hand (seed-side artifact declarations are follow-up D7). The rest of
    `client/` stays manual for a stated reason: it sits inside the clone, and
-   no artifact declares it. The update ignores `client/` in the clone only so
-   it can refresh the fleet launcher. Part C Step 5 also gives the exact
+   no artifact declares it. The update ignores `client/` in the clone so
+   it can refresh the launchers. Part C Step 5 also gives the exact
    steps for a hand-edited feedback skill and for a fleet launcher the
    update left alone.
 2. **Choosing another saved folder, if wanted** (Part C Step 4a). The update
@@ -738,6 +784,7 @@ is given with the step so the next release can close it deliberately.
 > or to a `needs_attention` instance the operator chooses to repair by hand.
 > For every other clone, Part A performs each step below with a journaled
 > postcondition; the step-by-owner list in Part A says which operation.
+> Step 2b (hand merge) was added to this procedure afterwards.
 
 ## Step 1 — probe before touching anything
 
@@ -756,14 +803,12 @@ OLD=$(git -C <clone> rev-parse HEAD)   # keep this: Step 3 diffs against it
 git -C <clone> pull --ff-only
 ```
 
-If this refuses ("not possible to fast-forward"), STOP. The clone's history
-and the seed repo have diverged — that is not a normal update state. Present
-the facts to the operator; the usual resolution is re-birth from the current
-seed. Never force and never rebase, and never merge on your own to get past
-the refusal — a factory re-mint always fast-forwards, so the refusal means the
-clone carries history of its own. A hand merge of a newer seed is the
-operator's decision, not yours; the Manager path already handles a clone whose
-HEAD sits on top of a listed seed (Part A).
+If this refuses ("not possible to fast-forward"), STOP and change nothing. The
+clone carries commits of its own that the seed does not have. Show the operator
+the facts (`git -C <clone> log --oneline origin/HEAD..HEAD` lists those
+commits) and the two ways on: re-birth from the current seed, which gives up
+those commits, or the hand merge of Step 2b, which keeps them. The operator
+chooses. Never force and never rebase. When this pull went through, skip Step 2b.
 
 ## Step 2a — re-point `origin` to the seed's new home (ONE TIME, this update only)
 
@@ -804,6 +849,105 @@ tracking a branch on it.
 learn a new release exists" above) — an existing GitHub Watch subscription
 does not follow a `remote set-url`; it stays pointed at the old repository
 and goes silent from here on unless you re-subscribe at the new one.
+
+## Step 2b — hand merge, only when Step 2 refused and the operator chose it
+
+The merge is made and checked in a second folder beside the clone. The running
+solet reads its code from the clone, so nothing it uses changes before the
+merged copy has passed its checks. Run the blocks in one shell; `<release-tag>`
+is the release you update to (`git -C <clone> ls-remote --tags origin` lists
+them). If you stop before block 4, the clone's files and HEAD are as they were;
+the second folder and the branch `seed-merge` stay until the operator says to
+remove them.
+
+**1. List the conflicts first.** This changes no file:
+
+```bash
+CLONE=<clone>; MERGE="$CLONE-merge"
+OLD=$(git -C "$CLONE" rev-parse HEAD)          # Step 3 diffs against it
+git -C "$CLONE" fetch origin "refs/tags/<release-tag>"
+NEW=$(git -C "$CLONE" rev-parse 'FETCH_HEAD^{commit}')
+git -C "$CLONE" log --oneline "$NEW..HEAD"     # your own commits
+git -C "$CLONE" merge-tree --write-tree --name-only HEAD "$NEW"
+```
+
+The last command prints an id on its first line. The lines after it, up to the
+first empty line, name each file with a conflict; git's messages about them
+follow. Only the id means no conflict. `fatal: refusing to
+merge unrelated histories` means the clone does not come from this seed: stop,
+the way on is re-birth. Show the operator the list before you go on. When it is
+long, or names files nobody can explain, re-birth is the better choice.
+
+**2. Merge in the second folder.**
+
+```bash
+git -C "$CLONE" worktree add -b seed-merge "$MERGE" HEAD
+git -C "$MERGE" merge --no-ff --no-commit "$NEW"
+git -C "$MERGE" diff --name-only --diff-filter=U   # the files still to settle
+```
+
+Settle each file by hand. Read what the release changed
+(`git -C "$MERGE" diff "HEAD...$NEW" -- <path>`) and what you changed
+(`git -C "$MERGE" diff "$NEW...HEAD" -- <path>`), and write the text that keeps
+the purpose of both. Do not take one side for all files (`-X theirs`,
+`-X ours`, `-s ours`): that drops the other side's work without a word. When
+the release now contains your own fix, take the release's version of that part.
+A file that one side deleted has no conflict markers: keep it with `git add` or
+remove it with `git rm`, as the operator decides. Then run these. When nothing
+was to settle, skip the `add` line and still commit:
+
+```bash
+git -C "$MERGE" diff --check                       # names every conflict marker left
+git -C "$MERGE" add -- <each settled file>
+git -C "$MERGE" commit -m "Merge <release-tag>"
+```
+
+**3. Check the merged copy before anything restarts.** A merge without a
+conflict can still be wrong: one side may call what the other side renamed.
+
+```bash
+cd "$MERGE" && ln -s "$CLONE/.venv" .venv
+BASE=$(git merge-base HEAD^1 HEAD^2)
+.venv/bin/python3 -m compileall -q -f ananta plugins
+git diff --name-only "$BASE" HEAD^1                # what your side had changed
+.venv/bin/python3 quality_gates/run_smokes.py --list | grep -o 'plugins/<plugin>/[^ ]*' > "$MERGE.smokes.txt"
+.venv/bin/python3 quality_gates/run_smokes.py --register "$MERGE.smokes.txt"
+```
+
+Give the last two commands once for each plugin your side had changed; for a
+change under `ananta/`, use `ananta/` in place of `plugins/<plugin>/`. The last
+lines end with `smokes: N/N passed, ...`. `0/0` means that nothing was tested:
+tell the operator that this part of your changes is unchecked, and go on only
+when the operator says so. A test that fails here stops the update: give the
+same two commands in the clone (`cd "$CLONE"`), which still has the old state,
+then `cd "$MERGE"` again. If it fails there too, the merge did not cause it;
+tell the operator, and go on only when the operator says so. If it passes there,
+repair the merged copy, commit, and check again. A test that fails because the release
+needs a package the clone does not have yet is Step 3's work: say so to the
+operator, and run that test again after Step 3.
+
+**4. Take the checked merge into the clone.**
+
+```bash
+rm "$MERGE/.venv" "$MERGE.smokes.txt"
+cd "$CLONE" && git merge --ff-only seed-merge && git worktree remove "$MERGE" && git branch -d seed-merge
+```
+
+If the fast-forward refuses because a file has uncommitted local changes, save
+your lines outside the clone (`git diff -- <path> > <saved-file>`), then
+`git restore -- <path>`, run the line again, and put the saved lines into the
+new version of the file as the operator decides. An untracked file that the
+release adds is refused the same way: move it out of the clone first.
+`git reset --keep "$OLD"` in the clone takes the merge back. It keeps
+uncommitted changes, and refuses when one of them is in a file that the merge
+changed: save that one as above first. Then go on with Step 2a if it applies,
+and Step 3, which uses the `OLD` set above. The restart is Step 4, not earlier.
+
+As long as the clone carries commits of its own that change code, each later
+release needs this step again: the Manager does not run a target whose code was
+changed (`executed_code_modified`). When you no longer need those commits,
+case 2 of Part A ("HEAD is your own commit on top of a listed seed") leads back
+to the Manager path.
 
 ## Step 3 — virtual environment: usually nothing
 
@@ -932,6 +1076,8 @@ stop and repair before continuing, do not rename it ad hoc.
    autostart install verb: `_classify_install_prior` re-renders a
    `present_but_stale` plist wholesale, which a field patch never will. Prefer
    that over trusting the migration script's patch to have caught everything.
+   From this release on, the start file of `create` has both entries, and the
+   update puts them into an existing one.
 
 2. **`~/.claude.json`'s MCP server env keys need Claude Code closed.** The
    migration script renames `HOMUNCULUS_*` → `SOLET_*` inside every
@@ -1057,9 +1203,9 @@ still kept, and the solet keeps working while you grant access.
 To choose a place for a project, say "save reports for Acme in
 ~/Clients/Acme/Reports". For large exports, say "save exports in `<folder>`".
 To check, ask "where will you save this?". Start sessions from your project
-folder to have files saved there. Refresh older regular Claude/Codex launchers
-using hydration Step 2; the update currently refreshes the known fleet
-launcher section, while regular launchers remain a manual Step 5 refresh.
+folder to have files saved there. The update renews unedited Claude and Codex
+launchers and the known fleet launcher section; refresh an edited launcher using
+hydration Step 2.
 
 **Verification and recovery for the agent driving the update.** The existing
 `migration_export_root_containment` operation runs before runtime starts. It
@@ -1084,50 +1230,17 @@ before retrying: the migration preserves it rather than overwriting it.
 Updates that only change platform code end here. Updates that change the
 OPERATOR-SIDE artifacts — the generated `AGENTS.md` / `CLAUDE.md` blocks, the
 user-scope `~/.claude/settings.json` hooks, the rename skill, the fleet
-functions, **and the session launchers themselves (`client/bin/claude-<name>`,
-`client/bin/codex-<name>`)** — need the matching hydration steps re-run once.
+functions, and session launchers the update did not renew
+(`client/bin/claude-<name>`, `client/bin/codex-<name>`) — need the matching
+hydration steps re-run once.
 
-⚠ **The launchers were added to that list 2026-08-20, and the omission had
-teeth.** A launcher is rendered ONCE at genesis from
-`claude_launcher.template`; a `git pull` updates the TEMPLATE in the clone and
-touches the rendered launcher never. So a release whose entire operator-visible
-value is a launcher change — this release's permission-mode default flip is
-exactly that — lands, deploys, seals, publishes, gets pulled, and still leaves
-the operator running the byte-identical launcher they had before, with nothing
-anywhere reporting a gap. If you are updating across a release that changed a
-launcher template, **re-running hydration Step 2 is the delivery, not a
-formality.** The hydration runbook's steps are
-idempotent by design: probes first, marker-based structural merges, never
-clobber. Re-run its Step 2 (and Step 4a if the operator uses fleet roles);
-the markers replace the old solet-owned pieces in place and leave
-everything else alone.
-
-**Evaluated, not built: can the update flow detect a stale rendered launcher
-itself, rather than relying on this paragraph being read?** (seed feedback
-#30/§48.3, 2026-08-24). The shape that would work: stamp each rendered
-launcher with a comment naming a content hash of the template it was
-rendered from (`# rendered-from: claude_launcher.template@<sha256>`), then a
-Step 7 check re-hashes the CURRENT template and compares against the
-deployed launcher's stamped value — a mismatch means the template moved and
-the launcher didn't follow. **Deliberately not implemented this pass**,
-for three reasons that together move this past "small": (1) it requires
-changing `_rendered_files`/`_render` in
-`plugins/github_midwife_plugin/src/github_midwife_plugin/setup_shell_operations.py`
-— genesis-path code shared
-by every render this runbook's Step 5 also depends on, not a leaf function;
-(2) every EXISTING install predates the stamp and would need a defined
-"unknown, assume stale, recommend re-hydration" reading rather than a false
-"not stale" default — the failure-mode cost of getting that fallback wrong
-is an operator trusting a launcher that silently is not the one they think;
-(3) the comment must land somewhere `_merge_block`/marker-based re-render
-won't treat as an operator edit to preserve across the NEXT hydration run,
-which is exactly the kind of interaction this doc's own marker-merge
-machinery has previously gotten subtly wrong. **Recommendation:** worth
-building once another release needs the same genesis-render touch point
-(amortizing the shared-function risk across two reasons to touch it), not
-as a standalone change justified by this one gap alone. Until then, this
-paragraph — read at update time, not detected at runtime — is the
-mechanism.
+**The session launchers are renewed by the Manager update while you have not
+edited them.** A file in `client/bin/` that is still an unedited render of an
+earlier release's template is rendered again from the current one, with a
+backup, also when an earlier update took the retired controller line out of it.
+A file without a `rendered-from` line is recognised only against the earlier
+templates the release lists. Re-run Step 2 for a launcher you edited, for one
+the update did not recognise, and on the manual path, where nothing renews it.
 
 **Exact re-render of the fleet file and of a hand-edited feedback skill (r57).**
 Since r58 the Manager path in Part A refreshes the fleet launcher itself; these
@@ -1468,8 +1581,8 @@ the active binding. On releases carrying the steady-state re-assert fix
 On earlier releases, bounce `local.solet.<name>.plist` once more (the
 second boot sees no active binding and self-activates); leave the router
 LaunchAgent alone either way.
-- A labeled session's rename skill arms `<name> watch`; its first line is
-  `"watch": "armed"`. Ground truth for the role claim:
+- A labeled session has `<name> watch` running (started by the launcher, or
+  armed by the rename skill); its first line is `"watch": "armed"`. Ground truth for the role claim:
   `<name> call plugin::agent_messaging_plugin::peer_holds_role` with the role
   name AND the `agent_instance_id` from the armed line — never a raw
   peer-list entry.
@@ -1537,10 +1650,23 @@ already proved this route for this plugin's other hooks).
 
 **Case C with a re-hosted copy.** If managed policy excludes the solet
 marketplace and Claude loads one copy of `coordination-hooks` from an allowed
-marketplace, update can record that copy in the ownership receipt. The loaded
+marketplace, update can record that copy in the ownership receipt. Claude lists
+the excluded solet copy as enabled and adds its load error; update and doctor
+read that error. When no other copy can own the receipt, the update goes on and
+`solet-manager doctor <name>` names the error in an advisory finding.
+If the solet copy is disabled or absent and the only re-hosted copy failed
+to load with matching hooks and interpreter, update leaves the receipt as
+it was, even when missing. Receipt-only repair can confirm an existing
+default for that copy but cannot assign it a new one. The loaded
 cache must match the shipped hooks and their documented instance Python pin.
 The receipt keeps the solet selector and records the loaded hook root so wake
 and context watch can verify ownership.
+
+Claude runs the plugin of a folder marketplace, such as the clone's own, from
+that folder and not from the plugin cache. The receipt records both copies. When
+the start of a session names no copy, the recorded copy that runs is accepted
+(`coordination-hooks` 0.10.12). A copy the receipt does not record is refused, and
+the refusal names the copy that runs and the recorded ones.
 
 On an enrolled instance, `solet-manager doctor <name>` names the loaded
 marketplace. The finding blocks while the selected cache lacks a current
@@ -1598,6 +1724,11 @@ the affected host after the refresh lands, per the hydration runbook's Step
 CACHE holds the new registration; it does not confirm a spawned worker on
 your specific managed-policy host actually benefits — those are different
 questions, and only the spawn-time probe answers the second one.
+
+Since the update that brings this sentence, a worker started under that policy
+runs these hooks from the plugin: the start enables it in the worker's own
+settings and needs no `degraded_hooks_acknowledged`. Without a loaded copy the
+start is refused and names the plugin to install.
 
 Full detail: this release's `RELEASE_NOTES.md` at the repo root; closed
 issues #40 (§51.1) and #28 (§48.1, the `degraded_hooks_acknowledged`
@@ -1887,7 +2018,6 @@ a substitute for reading them:
 | Restart a dead/hung worker (kill + fresh process) | `session_status` → `terminate_session` → `spawn_session` | A hand relaunch that bypasses `spawn_session` (e.g. raw pane injection into a terminal) does NOT get the automatic first-turn drive for free and needs one explicitly. |
 | Park a worker (clear and leave idle, deliberately) | `clear_session` with `park=True` | Its role binding and any armed watcher survive a park — a parked worker is not a terminated one. |
 | Check a session's context-window occupancy | `session_context_status` | A `resolved: false` result is the expected shape for an operator-hosted seat (a disclosed gap, not a bug) — never estimate a number in its place. |
-| Curate the ambient `MEMORY.md` head at a rotation boundary | `generate_curation_report` → (seat-ratified) `reinforce_by_slug` | Every demotion is a seat judgment call — there is no auto-trim, by design. |
 
 Verify any of the above actually took effect the way the joseki card's own
 "Verify — do not skip" step says to — a queued delivery receipt confirms a
@@ -2048,7 +2178,7 @@ Your solet keeps its own files in a folder in your Documents folder named after 
 
 **Where your solet saves files.** After this update your solet has a home folder in your Documents folder, named after it, and saves exports into `Exports.nosync` inside it. Every export folder you set up before is kept as a saved location, so your existing exports stay where they are and keep working, and nothing is moved or deleted. If an old export folder was inside the solet's own installation folder, your solet now tells you and suggests the new home folder instead. On a Mac, if you see a note about Files and Folders access, allow it in System Settings → Privacy & Security; your solet keeps working in the meantime. Start sessions from your project folder to have files saved there.
 
-Refresh an old launcher through hydration step 2 to capture the project folder. Existing saved folders remain readable; nothing is moved or deleted. An old export folder inside the installation is retained for reference and the solet suggests its home instead. If Documents overlaps the installation, the home uses the application-support folder and names it in an advisory.
+The Manager update renews an unedited old launcher; refresh an edited one through hydration step 2 to capture the project folder. Existing saved folders remain readable; nothing is moved or deleted. An old export folder inside the installation is retained for reference and the solet suggests its home instead. If Documents overlaps the installation, the home uses the application-support folder and names it in an advisory.
 
 On macOS, a denied protected-folder write reports Files and Folders access in System Settings → Privacy & Security, naming the launching binary. Missing access is an advisory; the next usable location is tried. Record a `grant_status` entry on the `solet_home` address as `granted`, `missing` or `unknown`, with the UTC date and checking process in its description. The public `address_book_service` verbs `resolve`, `add_entry`, `update_entry` and `delete_entry` read, set, correct and clear it; do not append duplicate status entries. A Terminal or validation-interpreter check does not establish a LaunchAgent grant. Record `unknown` until the process that writes the file has been checked.
 

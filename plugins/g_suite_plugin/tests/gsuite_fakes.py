@@ -10,11 +10,16 @@ the in-memory job ledger the plugin's dispatch and worker use, and
 
 from __future__ import annotations
 
+import os
 import sys
+import tempfile
 import threading
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "plugins" / "g_suite_plugin" / "src"))
@@ -111,6 +116,10 @@ class FakeJobs:
     def get_job_payload(self, job_id: str, payload_type: str = "request") -> dict[str, Any]:
         return _ok({"payload": self.requests[job_id]})
 
+    def get_job(self, job_id: str) -> dict[str, Any]:
+        with self._changed:
+            return _ok({"job": dict(self.rows[job_id])})
+
     def update_job(self, job_id: str, updates: dict[str, Any]) -> dict[str, Any]:
         with self._changed:
             self.rows[job_id].update(updates)
@@ -142,3 +151,25 @@ def run_queued(plugin: Any, verb: str, params: dict[str, Any]) -> dict[str, Any]
         return response
     plugin._process_job({"id": job_id})  # noqa: SLF001
     return job_envelope(jobs.rows[job_id])
+
+
+def blob_saver(params: dict[str, Any], download: Any, store_blob: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    """A saver for the tests of one action's own work: everything goes to blob storage."""
+    return {**store_blob(), "saved_by": "blob"}
+
+
+@contextmanager
+def download_world(*kinds: str) -> Generator[SimpleNamespace]:
+    """Real folders for downloads: one saved per kind, a launch folder, a solet home and one outside."""
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(os.path.realpath(temporary))
+        for name in ("repo/profile", "user", "launch", "home", "outside", *kinds):
+            (root / name).mkdir(parents=True)
+        entries = [*((kind, kind, f"file_kind:{kind}") for kind in kinds), ("solet_home", "home", "home")]
+        addresses = [{"name": name, "entries": [{"field_type": "path", "value": str(root / folder)}], "tags": [tag], "updated_at": "2026-12-01T00:00:00+00:00"} for name, folder, tag in entries]
+        book = SimpleNamespace(list_path_addresses=lambda: _ok({"addresses": addresses}))
+        surface = SimpleNamespace(launch_directory_for_session=lambda session: {"path": str(root / "launch")} if session == STATE["session_id"] else None)
+        manager = SimpleNamespace(get_plugin=lambda _name: SimpleNamespace(_platform_surface=surface))
+        orchestrator = SimpleNamespace(APP_HOME=str(root / "repo/profile"), get_service=lambda _name: book, plugin_manager=manager)
+        with patch.dict(os.environ, {"HOME": str(root / "user"), "SOLET_NAME": "fixture"}):
+            yield SimpleNamespace(root=root, orchestrator=orchestrator)

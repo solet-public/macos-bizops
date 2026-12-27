@@ -354,7 +354,13 @@ def _rehosted_owner_checks(root: Path, owner: Any, check: Check) -> None:
     hooks = cache / "hooks"
     for capability, filename in (("wake", "wake_waiter.py"), ("context_watch", "rotation_due_watch.py")):
         check(owner.verify(capability, str(hooks / filename), env).eligible, f"T2 {capability} is eligible at the re-hosted cache")
-        check(not owner.verify(capability, str(HOOKS / filename), env).eligible, f"T2 {capability} refuses from an unrecorded root")
+        shipped = target / "plugins/github_midwife_plugin/claude_plugin/coordination-hooks/hooks"
+        check(owner.verify(capability, str(shipped / filename), env).eligible, f"T2 {capability} is eligible in the clone, where Claude runs a plugin of a folder marketplace")
+        designated = {**env, "AGENT_CONTEXT_GAUGE_REPORTER_PATH": str(hooks / "rotation_due_watch.py")}
+        check(not owner.verify(capability, str(shipped / filename), designated).eligible, f"T2 {capability} refuses beside the copy the start names")
+        refused = owner.verify(capability, str(HOOKS / filename), env)
+        check(not refused.eligible, f"T2 {capability} refuses from an unrecorded root")
+        check(all(str(place) in (refused.diagnostic or "") for place in (HOOKS, hooks, shipped)), f"T2 {capability} refusal names the running and the recorded copies: {refused.diagnostic}")
     check(not owner.verify("heartbeat", str(hooks / "wake_waiter.py"), env).eligible, "T2 heartbeat is no longer owned by the plugin")
 
 

@@ -4,6 +4,8 @@ description: >
   OAuth 2.0 (3LO). Legacy issue/JQL/comment/transition/attachment verbs and
   complete typed projects, boards, sprints, backlog/ranking, versions and
   worklogs families include writes and deletes under vendor permissions.
+  Partial typed issue_properties, user_search and issues families add entity
+  properties, finding a user and formatted descriptions.
   Every verb accepts an optional bound site selector and names its site.
   Credentials remain vaulted; the original jira_site address-book binding is
   retained as legacy. New sites are explicitly bound, never arbitrary per-call

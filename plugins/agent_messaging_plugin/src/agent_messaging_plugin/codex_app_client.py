@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 
 from .codex_common import _DEFAULT_RPC_TIMEOUT_SECONDS
 from .headless_adapter import _sigterm_then_kill
+from .tmux_launch_fault import fault_text
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -137,7 +138,7 @@ class _CodexAppServerClient:
                 self._send_turn(text)
         except (OSError, _RpcError, queue.Empty, ValueError) as exc:
             raise DriverChannelSendError(
-                f"Codex app-server driver channel rejected the dispatch: {exc}",
+                f"Codex app-server driver channel rejected the dispatch: {fault_text(exc)}",
             ) from exc
 
     def close(self, grace_seconds: float) -> None:

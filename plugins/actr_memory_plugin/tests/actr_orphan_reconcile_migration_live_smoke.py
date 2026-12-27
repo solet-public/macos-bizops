@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Live-Postgres behavioral smoke for the actr orphan-reconcile migration (sub-slice A).
 
-Pins the migrated ``ACTRMemoryBackend._find_orphaned_memories`` against a REAL
+Pins the migrated ``VectorUpkeep._find_orphaned_memories`` against a REAL
 ``PostgresProvider`` end-to-end. The raw ``memory ⋈ pgvector__embeddings``
 LEFT-JOIN anti-join is now the owning-service path (D1/GAP-5):
 
@@ -54,9 +54,9 @@ sys.path.insert(
 )
 sys.path.insert(0, str(REPO_ROOT / "plugins" / "pgvector_service_plugin" / "src"))
 sys.path.insert(0, str(REPO_ROOT / "plugins" / "actr_memory_plugin" / "src"))
-
 importlib.import_module("ananta.core.config.config_manager")
-from actr_memory_plugin.backend import ACTRMemoryBackend  # noqa: E402
+from actr_memory_plugin.embedder import MemoryEmbedder  # noqa: E402
+from actr_memory_plugin.vector_upkeep import VectorUpkeep  # noqa: E402
 from pgvector_service_plugin.plugin import PGVectorServicePlugin  # noqa: E402
 from pgvector_service_plugin.postgres_backend.vector.provider import (  # noqa: E402
     PGVectorProvider,
@@ -172,7 +172,7 @@ def _seed_vector(provider: PostgresProvider, schema: str, *, vid: str, external_
         )
 
 
-def _backend(provider: PostgresProvider) -> ACTRMemoryBackend:
+def _backend(provider: PostgresProvider) -> VectorUpkeep:
     """Partial-construct the backend with the two attrs _find_orphaned_memories
     touches: state_service (memory read) + vector_service (the REAL pgvector
     plugin → find_missing over the embeddings table)."""
@@ -181,10 +181,7 @@ def _backend(provider: PostgresProvider) -> ACTRMemoryBackend:
     vector_provider._state_service = cast("Any", adapter)
     vector_plugin = object.__new__(PGVectorServicePlugin)
     vector_plugin._provider = vector_provider
-    backend = object.__new__(ACTRMemoryBackend)
-    backend.state_service = cast("Any", adapter)
-    backend.vector_service = cast("Any", vector_plugin)
-    return backend
+    return VectorUpkeep(adapter, vector_plugin, True, MemoryEmbedder(None))
 
 
 def test_find_orphaned_memories(provider: PostgresProvider, schema: str) -> None:

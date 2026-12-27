@@ -1,13 +1,12 @@
 """Drive verb implementations — pure functions over a built Drive service.
 
 Same shape as gmail_actions: take an already-built ``drive`` service client and
-a ``params`` dict, return plain result dicts. Blob I/O is injected —
-``download_file`` receives a ``blob_writer`` callable so the plugin owns the
-blob-storage coupling while this module owns Drive + media transfer.
+a ``params`` dict, return plain result dicts. Saving is injected —
+``download_file`` receives a ``blob_writer`` and a ``save`` callable so the plugin
+owns the storage coupling while this module owns Drive + media transfer.
 
-This module is the worked example of the blob-export pattern the remaining
-export/download verbs (sheets_export, docs_export, slides_export) replicate:
-the verb returns a ``*_blob_key``; the verb must be declared in
+The export verbs (sheets_export, docs_export, slides_export) share
+``save_export``; each verb must be declared in
 ``get_edge_process_definitions`` (decorated<->declared parity — a FATAL
 ``edge_process_mismatch`` otherwise; field_sensitivities declarations were
 retired in the 2026-07-15 frontier-first relax).
@@ -21,6 +20,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
+from ananta.file_locations.downloads import Download, Saver
 from googleapiclient.http import MediaInMemoryUpload
 
 from .constants import (
@@ -104,8 +104,8 @@ def _resolve_effective_limit(params: dict[str, Any], *, verb: str) -> int:
     return row_limit
 
 
-def download_file(drive: Any, params: dict[str, Any], blob_writer: BlobWriter) -> dict[str, Any]:
-    """Download a binary Drive file into blob storage; return its file_blob_key.
+def download_file(drive: Any, params: dict[str, Any], blob_writer: BlobWriter, save: Saver) -> dict[str, Any]:
+    """Download a binary Drive file; return where ``save`` put it.
 
     Google-native docs (Docs/Sheets/Slides) cannot be downloaded with get_media
     — they must be exported. Those are rejected with a pointer to the matching
@@ -120,8 +120,9 @@ def download_file(drive: Any, params: dict[str, Any], blob_writer: BlobWriter) -
     content = drive.files().get_media(fileId=file_id).execute()
     if not isinstance(content, (bytes, bytearray)):
         raise ValueError(f"Drive returned non-bytes content for '{name}'")
-    blob_key = blob_writer(bytes(content), name, mime)
-    return {"file_blob_key": blob_key, "namespace": BLOB_NAMESPACE, "name": name, "mime": mime}
+    data = bytes(content)
+    saved = save(params, Download(data, name, "drive_file"), lambda: {"file_blob_key": blob_writer(data, name, mime), "namespace": BLOB_NAMESPACE})
+    return {"name": name, "mime": mime, **saved}
 
 
 def upload_file(
@@ -185,24 +186,30 @@ def share_file(drive: Any, params: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "permission_id": _as_str(permission.get("id"))}
 
 
-def export_media_to_blob(
+def save_export(
     drive: Any,
-    file_id: str,
-    mime_type: str,
-    filename: str,
+    params: dict[str, Any],
+    target: tuple[str, str, str],
+    file_kind: str,
+    blob_field: str,
     blob_writer: BlobWriter,
-) -> str:
-    """Export a Google-native doc (Docs/Sheets/Slides) via Drive's export_media.
+    save: Saver,
+) -> dict[str, Any]:
+    """Export a Google-native doc (Docs/Sheets/Slides) via Drive's export_media and save it.
 
     Shared by sheets_actions.export_spreadsheet, docs_actions.export_document,
     and slides_actions.export_presentation — Google-native files cannot use
     get_media (see download_file above), only export_media on the Drive
     service, regardless of which product API created the file.
+    ``target`` is ``export_target``'s result; ``blob_field`` names the verb's blob key.
     """
+    file_id, mime_type, filename = target
     content = drive.files().export_media(fileId=file_id, mimeType=mime_type).execute()
     if not isinstance(content, (bytes, bytearray)):
         raise ValueError(f"Drive export returned non-bytes content for '{file_id}'")
-    return blob_writer(bytes(content), filename, mime_type)
+    data = bytes(content)
+    saved = save(params, Download(data, filename, file_kind), lambda: {blob_field: blob_writer(data, filename, mime_type), "namespace": BLOB_NAMESPACE})
+    return {"filename": filename, **saved}
 
 
 def resolve_export_mime(fmt: str, mime_by_format: dict[str, str]) -> str:

@@ -1,0 +1,7 @@
+# prb_685f00dd (chg_20bdc6d2, upl_1385a310a05244d0950a6f3ca5374055): the ACT-R tag lookup reads one filtered
+# statement served by the GIN expression index idx_memory_tags_jsonb. The two adoption smokes prove the per-key
+# opclass and expression-text match in both postgres twins; the live smoke proves the lookup equals today's
+# whole-table read. All three exit 77 (UNMEASURED) without PRIVATE_TEST_PG_MANIFEST; under a provisioned private
+# PostgreSQL the live smoke runs its bounded matrix (N = 1,000; --matrix full is the design's acceptance matrix).
+plugins/postgres_state_management_plugin/tests/adoption_index_shape_smoke.py
+# not shipped: plugins/actr_memory_plugin/tests/actr_memory_tag_index_live_smoke.py requires plugins/default_knowledge_plugin/tools and ananta/knowledge_bases/ananta_platform/scripts for its raw-tool write cases (fixture_build_tooling)

@@ -1,0 +1,18 @@
+{
+  "process_key": "plugin::platform_health_plugin::ensure_log_compaction_schedule",
+  "display_name": "Ensure log compaction schedule",
+  "description": "Takes no parameters. Submits a job and returns data {job_id, status: queued}; read the outcome with service_interface::job_service::get_job. Creates the cron (every six hours at :30, tag log_compaction; each day's log is closed once) that fires compact_logs, unless a schedule with that tag exists. Every start asks for it after startup has created scheduling_service: as the ensure_log_compaction_schedule entry of config/starting_action_definitions.json, or besides the file when the file has no such entry, unless cleanup_schedules_off in config/plugins/ananta.json names log_compaction. Not discoverable via search: a deploy-time wiring call.",
+  "embedding_description": "Make sure the recurring schedule that compacts log files exists: every six hours it closes a running main log begun before today, compresses finished dated main logs into the archive folder and deletes logs older than the retention setting. Runs at every start and changes nothing when the schedule is already there.",
+  "result_processor_customizations": {
+    "action_label": "Ensure log compaction schedule",
+    "result_type": "log_compaction_schedule_ensure_result",
+    "result_description": "job_id and status=queued. job.result.data holds status (created or already_present) and tag, plus cron_expression and schedule_id when just created.",
+    "presentation_guidance": "already_present is the normal outcome on every boot after the first."
+  },
+  "error_processor_customizations": {
+    "action_context": "The scheduling_service call failed, which is distinct from a completed call reporting already_present.",
+    "error_interpretation": "Most likely the verb ran before startup created scheduling_service, or the scheduler is unresponsive.",
+    "recovery_guidance": "Confirm the scheduling_service binding is healthy, then call again."
+  },
+  "is_async": true
+}

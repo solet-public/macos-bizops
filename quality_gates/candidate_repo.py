@@ -680,7 +680,7 @@ def prepare_wave_integration_candidate(
 ) -> tuple[CandidateTree, SharedRepoProof]:
     """Prepare a composed wave candidate without rereading any source lane.
 
-    The caller supplies final bytes already frozen by ``landing_wave``.  This
+    The caller supplies already frozen final bytes.  This
     preserves the candidate repository's private-venv/origin proof while
     keeping source overlay acquisition out of an integration path.
     """

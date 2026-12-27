@@ -14,7 +14,8 @@ returned. There is no wire handler here; the keyed start wire is the next releas
 this process unchanged.
 
 The per-grant lock is in-process: one lock per grant_id serializes the presentations of this
-process, and the map holds one entry for each grant this process has seen. Two processes that share
+process. The map holds an entry only while a call holds or waits for that grant's lock, and a call
+whose own thread holds the lock is refused with start_reentered. Two processes that share
 one journal store are not serialized by it. The receipt is read again after each reserve, so of two
 such processes racing for one grant, the later claim, or both when their reserves interleave, is refused
 with claim_conflict and left reserved. A reserved claim blocks the grant for every other identity until
@@ -28,8 +29,12 @@ refused grant_settled. No reconciler exists in this release.
 
 No exception text reaches a reply. Every value a reply carries is either a fixed string, a value
 the journal's receipt validated, or a value that matches its shape below; anything else becomes
-effect_unknown, turn_unknown or start_unexpected with a fixed code. The detail is logged on this
-host with logger.exception.
+effect_unknown, turn_unknown or start_unexpected with a fixed code. A log line names its place and
+the fault's class, and the line of an unexpected failure also the file name and line that raised it;
+no log line holds a fault's text or traceback.
+
+A BaseException that is no Exception is not answered as a reply: it passes with whatever text it has,
+the claim stays as it was and the grant's lock is freed.
 """
 
 from __future__ import annotations
@@ -40,6 +45,7 @@ import logging
 import re
 import secrets
 import threading
+import traceback
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -68,7 +74,18 @@ _EMPTY: Final[dict[str, Any]] = {
     "turn": None,
     "already_started": False,
 }
-_grant_locks: dict[str, threading.Lock] = {}
+
+
+class _Entry:
+    """One grant's lock, the number of calls that hold or wait for it, and the thread that holds it."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.calls = 0
+        self.holder: int | None = None
+
+
+_grant_locks: dict[str, _Entry] = {}
 _grant_locks_guard = threading.Lock()
 
 
@@ -95,7 +112,9 @@ def start_lane_effect(params: object, address: Mapping[str, object], messaging: 
     refused as unexpected_fields. Any fault this path did not expect answers effect_unknown with
     start_unexpected.
     """
-    raw = params.get("parameters", params) if isinstance(params, Mapping) else None
+    raw = params
+    if isinstance(params, Mapping) and "parameters" in params:
+        raw = params["parameters"] if len(params) == 1 else None
     if not isinstance(raw, Mapping):
         return _envelope({"state": "refused", "code": "unexpected_fields", **_EMPTY})
     run = _Run(raw, address, messaging, registered_grant=registered_grant)
@@ -103,8 +122,9 @@ def start_lane_effect(params: object, address: Mapping[str, object], messaging: 
         state, code = run.start()
     except _StartError as stop:
         state, code = stop.state, stop.code
-    except Exception:
-        logger.exception("engine client lane start: unexpected failure")
+    except Exception as exc:
+        raised = traceback.extract_tb(exc.__traceback__)[-1]
+        logger.error("engine client lane start: unexpected failure: %s at %s:%s", type(exc).__name__, Path(raised.filename).name, raised.lineno)
         state, code = "effect_unknown", "start_unexpected"
     return _envelope(run.reply(state, code))
 
@@ -155,12 +175,12 @@ class _Run:
         }
 
     def _check_fields(self) -> None:
-        """The field set, the field types, the nonblank asker and label, and the digest of the first message's bytes."""
+        """The field set, the field types, an asker and a label that are nonblank with no blank at either end, and the digest of the first message's bytes."""
         if frozenset(self.raw) != _FIELDS:
             raise _StartError("refused", "unexpected_fields")
         if not all(isinstance(self.raw[name], str) for name in _FIELDS):
             raise _StartError("refused", "invalid_field")
-        if not self.raw["asker"].strip() or not self.raw["label"].strip():
+        if any(not self.raw[name] or self.raw[name] != self.raw[name].strip() for name in ("asker", "label")):
             raise _StartError("refused", "invalid_field")
         try:
             digest = hashlib.sha256(self.raw["first_message"].encode("utf-8")).hexdigest()
@@ -235,13 +255,13 @@ class _Run:
             if self.registered_grant:
                 context["supplier_workspace"] = Path(self.workspace_path).resolve()
             envelope = self.messaging.ensure_session(self._launch_params(), context)
-        except Exception:
-            logger.exception("engine client lane start: ensure_session raised")
+        except Exception as exc:
+            logger.error("engine client lane start: ensure_session raised: %s", type(exc).__name__)
             return "unknown", "launch_unknown"
         try:
             return self._decided(envelope)
-        except (KeyError, TypeError, ValueError):
-            logger.exception("engine client lane start: ensure_session replied outside its contract")
+        except (KeyError, TypeError, ValueError) as exc:
+            logger.error("engine client lane start: ensure_session replied outside its contract: %s", type(exc).__name__)
             return "unknown", "launch_unknown"
 
     def _decided(self, envelope: Mapping[str, Any]) -> tuple[str, str | None]:
@@ -254,6 +274,8 @@ class _Run:
         kind = data["kind"]
         if kind == "acknowledged":
             session = _token(data["committed"]["session_ref"])
+            if session in Path(self.workspace_path).parts:
+                raise ValueError("a session reference is a part of the workspace path")
             already = data["already_started"]
             if not isinstance(already, bool):
                 raise ValueError("already_started is not a boolean")
@@ -273,15 +295,15 @@ class _Run:
         params = {"asker": self.raw["asker"], "label": self.raw["label"], "invocation_digest": self.raw["invocation_digest"], "agent_instance_id": self.agent_instance_id}
         try:
             envelope = self.messaging.read_accepted_user_turn(params, _context())
-        except Exception:
-            logger.exception("engine client lane start: read_accepted_user_turn raised")
+        except Exception as exc:
+            logger.error("engine client lane start: read_accepted_user_turn raised: %s", type(exc).__name__)
             return "pending", "turn_read_failed"
         try:
             if envelope["action_status"] != "completed":
                 return ("refused", "conflicting") if _error_code(envelope) == "conflicting" else ("pending", "turn_read_failed")
             return self._turn_state(envelope["data"])
-        except (KeyError, TypeError, ValueError):
-            logger.exception("engine client lane start: read_accepted_user_turn replied outside its contract")
+        except (KeyError, TypeError, ValueError) as exc:
+            logger.error("engine client lane start: read_accepted_user_turn replied outside its contract: %s", type(exc).__name__)
             return "effect_unknown", "turn_unknown"
 
     def _turn_state(self, data: Mapping[str, Any]) -> tuple[str, str | None]:
@@ -339,17 +361,63 @@ class _Run:
         self.commit = receipt["commit"]
 
 
-def _grant_lock(grant_id: str) -> threading.Lock:
-    """The lock of one grant in this process; the map's guard is held only while the lock is found or made.
+def _grant_lock(grant_id: str) -> _GrantLock:
+    return _GrantLock(grant_id)
 
-    The map is never shrunk, and a same-thread re-entry for one grant from inside ensure_session would
-    deadlock; messaging does not call back today (iss_93b6f8d0).
+
+class _GrantLock:
+    """One call's hold on the lock of one grant in this process.
+
+    A call whose own thread holds the grant's lock is refused with start_reentered and does not wait.
     """
+
+    def __init__(self, grant_id: str) -> None:
+        self.grant_id = grant_id
+
+    def acquire(self, blocking: bool = True) -> bool:
+        entry = _enter_grant(self.grant_id)
+        taken = False
+        try:
+            taken = entry.lock.acquire(blocking)
+        finally:
+            if not taken:
+                _leave_grant(self.grant_id)
+        if taken:
+            entry.holder = threading.get_ident()
+        return taken
+
+    def release(self) -> None:
+        entry = _grant_locks[self.grant_id]
+        entry.holder = None
+        entry.lock.release()
+        _leave_grant(self.grant_id)
+
+    def __enter__(self) -> None:
+        self.acquire()
+
+    def __exit__(self, *exc: object) -> None:
+        self.release()
+
+
+def _enter_grant(grant_id: str) -> _Entry:
+    """Count this call into the grant's entry, made when it is the first; the guard is never held while a call waits."""
     with _grant_locks_guard:
-        lock = _grant_locks.get(grant_id)
-        if lock is None:
-            lock = _grant_locks[grant_id] = threading.Lock()
-        return lock
+        entry = _grant_locks.get(grant_id)
+        if entry is None:
+            entry = _grant_locks[grant_id] = _Entry()
+        elif entry.holder == threading.get_ident():
+            raise _StartError("refused", "start_reentered")
+        entry.calls += 1
+        return entry
+
+
+def _leave_grant(grant_id: str) -> None:
+    """Count this call out of the grant's entry and remove the entry when it was the last."""
+    with _grant_locks_guard:
+        entry = _grant_locks[grant_id]
+        entry.calls -= 1
+        if entry.calls == 0:
+            del _grant_locks[grant_id]
 
 
 def _claim_id(raw: Mapping[str, Any]) -> str:

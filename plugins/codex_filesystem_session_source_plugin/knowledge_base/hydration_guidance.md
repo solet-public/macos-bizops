@@ -19,7 +19,8 @@ Enabling this means the solet reads your local Codex CLI rollout files (`~/.code
 On an explicit yes:
 
 Codex stays optional. In a seed installed through setup, selecting the
-`codex_local` session source performs steps 2 to 4 for you. The plugin declares
+`codex_local` session source performs steps 2 to 4 for you: it switches the source on,
+and the periodic poll imports in the background afterwards. The plugin declares
 `~/.codex/sessions` as its default root, but boot registers it only once that
 root is in `ledger_allowed_roots`, so an install that declines Codex, or a
 machine without Codex, indexes nothing. A missing `~/.codex/sessions` is not an
@@ -33,7 +34,7 @@ MCP.
 1. **Do not edit `service_bindings.json` for `session_ledger_service`.** The session ledger is constructed by platform startup, not bound through the installed solet's `service_bindings.json`; adding `session_ledger_service` there is invalid config because it is not a `ServiceName`. Verify the ledger with `<name> call service_interface::session_ledger_service::list_sources '{}'` and check whether `codex_local` already has a registered row.
 2. **Set `ledger_allowed_roots`** in `<clone>/profile/config/plugins/session_ledger_service.json` to include the operator-approved Codex history path. The usual root is `~/.codex/sessions`; the walker also checks the archived-sessions sibling when it walks that root, so ask before enabling it on a machine where archived Codex history should remain out of scope. If you change this file, restart the solet before registering sources; the session-ledger service reads `ledger_allowed_roots` at construction time, and `reload_plugin_config` is not enough.
 3. **Register the source row** via `<name> call service_interface::session_ledger_service::register_source '{"source_kind": "codex_local", "root_uri": "~/.codex/sessions"}'` (or the operator-approved replacement path). Registration is idempotent; an existing row should be treated as already wired, not an error.
-4. **Run an initial backfill** with `<name> call service_interface::session_ledger_service::trigger_poll '{}'` so existing history is ingested immediately, then verify with `<name> call service_interface::session_ledger_service::list_sources '{}'`, `<name> call service_interface::session_ledger_service::list_sessions '{"vendor": "codex", "limit": 5}'`, or `<name> call service_interface::session_ledger_service::search_sessions '{"query": "<known recent topic>", "limit": 5}'` that rows actually landed.
+4. **Leave the import to the periodic poll.** Existing history is imported in the background; there is nothing to start or wait for. Check with `<name> call service_interface::session_ledger_service::list_sources '{}'` that each row you registered is enabled. To see later that sessions have arrived, use `<name> call service_interface::session_ledger_service::list_sessions '{"vendor": "codex", "limit": 5}'` or `<name> call service_interface::session_ledger_service::search_sessions '{"query": "<known recent topic>", "limit": 5}'`; finding nothing yet is not a failed setup.
 
 If the operator also uses Claude Code, see `plugins/claude_code_filesystem_session_source_plugin/knowledge_base/hydration_guidance.md` for the equivalent source rows. The shared setup is `ledger_allowed_roots`, not a session-ledger service binding.
 
@@ -64,16 +65,16 @@ rollout offsets replay with an advisory. Deleted unseen content is unavailable.
 Codex's population remains recursive live rollout files plus the **flat**
 archived-sessions sibling; nested archive files are not added by this change.
 
-Sessions whose aggregate input exceeds **50,000,000 bytes** are named and
-counted as deferred; equality stays regular. After a normal heartbeat completes,
-a separate single-slot worker attempts at most one whole oversized session.
-Under the source lease it first rechecks fresh regular work. If any appears,
-only regular state becomes `backfilling`, preserving its version/boundary, and
-no large read starts. Contention writes nothing; a successful large pass leaves
-the regular cursor unchanged. Later heartbeats retry, with eligibility rebuilt
-from durable event cursors. Other source polls can complete while this worker
-blocks, but recent same-source work waits for its lease. No new cron, queue
-table, or process is introduced.
+Sessions with more than **50,000,000 unread bytes** are named and counted as
+deferred. Equality stays regular. A valid continuation counts file growth
+since the last finished read. Other files count at their full size. After
+a normal heartbeat completes, a separate single-slot worker can visit one
+deferred session for a caught-up source under the source lease. The visit
+leaves the discovery cursor unchanged, and waiting regular files are eligible
+on the next regular poll. Lease contention writes nothing. Later heartbeats
+retry with eligibility rebuilt from durable event cursors. Other source polls
+can complete during the deferred visit. Same-source work waits for its lease.
+No new cron, queue table, or process is introduced.
 
 The certified seat design census counted 9,110 files/21,149,451,035 bytes
 (9,108 live and 2 flat archives), SHA256

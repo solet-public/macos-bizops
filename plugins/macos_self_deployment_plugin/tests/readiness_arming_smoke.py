@@ -91,7 +91,7 @@ def _scenario_plugin_arming_is_explicit() -> None:
     print("Scenario 2: self-deployment plugin exposes explicit late arming")
     plugin = MacosSelfDeploymentPlugin()
     calls: list[str] = []
-    plugin._spawn_heartbeat_thread = lambda: calls.append("spawned")  # type: ignore[method-assign]
+    plugin.registration.spawn_heartbeat_thread = lambda: calls.append("spawned")  # type: ignore[method-assign]
 
     plugin.arm_registration_deadline()
 

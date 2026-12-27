@@ -21,50 +21,6 @@ from quality_gates.smoke_read_hooks import HookState, _file_call
 from quality_gates.smoke_reads import READ_SCHEMA, ReadTrace, TraceRecorder, validate_certificate
 
 _PROFILE = "a" * 64
-_FOLDER_BRIDGE = """#!/usr/bin/env python3
-import hashlib, json, os, shutil, sys
-from pathlib import Path
-
-verb, args = sys.argv[2].rsplit('::', 1)[1], json.loads(sys.argv[3])
-records = Path(__file__).parent / 'work-folder-records'
-records.mkdir(exist_ok=True)
-if verb == 'read_work_folders' and args['mode'] == 'list':
-    data = {'folders': [], 'next': None}
-else:
-    if verb == 'open_work_folder':
-        path = Path(args['path'])
-        info = path.lstat()
-        identity = 'wkf_' + hashlib.sha256(os.fsencode(path)).hexdigest()
-        row = dict(folder_id=identity, path=str(path), state='open', version=1,
-                   dev=str(info.st_dev), ino=str(info.st_ino),
-                   harvest_kind=args['harvest'])
-        data = row
-    else:
-        identity = args['folder_id']
-        row = json.loads((records / (identity + '.json')).read_text())
-        if verb == 'read_work_folders':
-            data = {'folders': [row]}
-        elif verb == 'transition_work_folder':
-            assert args['expected_version'] == row['version']
-            row['version'] += 1
-            if args['action'] == 'close':
-                row['state'] = 'due'
-            if args['action'] == 'correct':
-                row['harvest_kind'] = args['harvest_kind']
-            data = row
-        elif verb == 'sweep_work_folders':
-            path = Path(row['path'])
-            info = path.lstat()
-            assert row['state'] == 'due'
-            assert (str(info.st_dev), str(info.st_ino)) == (row['dev'], row['ino'])
-            shutil.rmtree(path)
-            row['state'] = 'deleted'
-            data = {'advisories': []}
-        else:
-            raise AssertionError(verb)
-    (records / (identity + '.json')).write_text(json.dumps(row))
-print(json.dumps({'status': 'completed', 'result': {'success': True, 'data': data}}))
-"""
 
 
 def _entries(root: Path) -> dict[str, dict[str, str]]:
@@ -90,9 +46,6 @@ class _ReadFixture(unittest.TestCase):
         self.root = Path(self.area.name).resolve() / "repo"
         self.root.mkdir()
         self.output = Path(self.area.name) / "trace.json"
-        self.bridge = Path(self.area.name) / "work-folder-bridge"
-        self.bridge.write_text(_FOLDER_BRIDGE)
-        self.bridge.chmod(0o700)
         self.worker_temp = Path(self.area.name) / "worker-temp"
         self.worker_temp.mkdir(mode=0o700)
 
@@ -101,7 +54,7 @@ class _ReadFixture(unittest.TestCase):
         smoke.write_text(source, encoding="utf-8")
         self.output.unlink(missing_ok=True)
         python_path = os.pathsep.join(filter(None, (str(_ROOT), os.environ.get("PYTHONPATH", ""))))
-        environment = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=python_path, SOLET_BRIDGE=str(self.bridge), TMPDIR=str(self.worker_temp), TEMP=str(self.worker_temp), TMP=str(self.worker_temp))
+        environment = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=python_path, TMPDIR=str(self.worker_temp), TEMP=str(self.worker_temp), TMP=str(self.worker_temp))
         proc = subprocess.run([sys.executable, "-m", "quality_gates.smoke_read_worker", "--root", str(self.root), "--trace-out", str(self.output), "--profile-sha256", _PROFILE, "--", "check.py" if relative else str(smoke), *args], cwd=self.root, env=environment, capture_output=True, text=True, check=False)
         trace = json.loads(self.output.read_text()) if self.output.exists() else {}
         return proc, trace
@@ -300,14 +253,13 @@ class RecordedReadsTests(_ReadFixture):
         self.assertEqual(proc.stderr, "ERR\n")
         self.assertEqual(trace["schema"], READ_SCHEMA)
 
-    def test_worker_scratch_closes_registered_folders(self) -> None:
+    def test_worker_leaves_no_scratch_folder(self) -> None:
         proc, trace = self.run_worker("print('PASS synthetic')\n")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual((proc.stdout, proc.stderr), ("PASS synthetic\n", ""))
         self.assertTrue(trace["complete"], trace["incomplete_reasons"])
-        rows = [json.loads(path.read_text()) for path in (self.bridge.parent / "work-folder-records").glob("*.json")]
-        self.assertEqual(len(rows), 4, rows)
-        self.assertTrue(all(row["state"] == "deleted" and not Path(row["path"]).exists() for row in rows), rows)
+        self.assertEqual(list(self.worker_temp.iterdir()), [])
+        self.assertEqual(sorted(path.name for path in self.output.parent.glob(".smoke-*")), [])
 
 
 class RootBindingTests(_ReadFixture):

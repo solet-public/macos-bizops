@@ -76,12 +76,28 @@ GET    /api/v1/bridge/{bridge_id}/peer/inbox_for_session  (direct read, no actio
 
 # Health
 GET    /api/v1/bridge/health
+GET    /api/v1/bridge/health/session-history  (database read, apart from health)
 ```
 
 All `bridge_id`-scoped routes enforce strict bridge ownership: a
 request whose URL `bridge_id` does not match the resource's
 recorded owner returns an analogous 403/404 code for peer and
 platform-call paths.
+
+## Session history beside health
+
+`solet-bridge health` adds `session_history` to the health answer, read from
+`GET /api/v1/bridge/health/session-history`: `{healthy, problems, index_stalled,
+last_index_progress_at, failed_sessions, failed_import_batches}`. `healthy` is
+`false` when the search index has not finished a page for a day while messages
+have waited for it for a day, or when a session file could not be read. Each
+problem is a sentence, and the command prints it to stderr too.
+`index_stalled` is `null` in a profile without an embedder or a vector store.
+Failed import batches are counted and not judged. The top-level `status` does
+not change with it: setup and update wait for that word, and an old unreadable
+session must not hold them. A read that fails or takes longer than half a second
+gives `{healthy: null, error}`. `event_embedding_coverage` carries the same block
+as `history_health`.
 
 ## Loop lag on health
 
@@ -215,7 +231,7 @@ GET  /api/v1/bridge/{bridge_id}/events?after={cursor}
   ACKS: events at or below `after` are drained server-side, the caller's
   peer binding is touched (liveness), and — for a role-addressed delivery
   to a no-MCP watcher (`agi-watch-*`) — the ack advances the role-replay
-  consumption mark (`mark_role_consumed_on_ack`), so the pull recipient
+  consumption mark (`RoleDelivery.mark_role_consumed_on_ack`), so the pull recipient
   having provably streamed it retires that role message from replay.
 
 POST /api/v1/bridge/{bridge_id}/close
@@ -263,8 +279,7 @@ plugin-owned daemon thread runs `BridgeSessionManager.sweep_idle` every
 `bridge_sweep_interval_seconds` (default 300), expiring bridges idle past
 `bridge_idle_timeout_seconds` (default 3600). Every expired bridge gets
 the SAME full cleanup as an explicit close — inference-provider sidecar
-clear plus tombstone, the sys:autonomic Trigger-2 succession hook, and
-the peer-registry unregister — so an idle-swept session is
+clear plus tombstone, followed by peer-registry unregister — so an idle-swept session is
 indistinguishable from a cleanly-closed one. At startup the plugin also
 purges every persisted peer_binding row (pre-restart zombies; live
 sessions re-register on reconnect).
@@ -323,6 +338,9 @@ caller-role message is suppressed, and internal continuations continue normally.
 They have no independent marker; the single root release restores their later
 notifications as well.
 Absent/false intent preserves existing routing, including `--no-wait` calls.
+`--no-wait --no-completion-message` sends the attached intent without waiting:
+no release follows when the CLI ends, so no notification is sent, and the
+outcome is read through `job_service.get_job`.
 
 Waiter release requires the originating open bridge and session. It changes
 only waiter metadata, retains attachment/release history, and is idempotent;

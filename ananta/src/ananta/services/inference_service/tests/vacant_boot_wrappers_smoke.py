@@ -8,8 +8,7 @@ ContextService) raised the typed vacancy error and killed startup anyway.
 This smoke runs the REAL `_create_service_wrappers` startup step against a
 fake orchestrator whose `inference_service` binding is ABSENT, and asserts
 the whole step completes — the regression class the isolation smoke misses
-by construction (the same boot-only-check class as the set_autonomic_slot
-EDGE-declaration incident).
+by construction.
 
 Offline: fake orchestrator/bindings/plugin-manager; no live solet, no DB.
 
@@ -113,10 +112,7 @@ def main() -> int:
         try:
             _create_service_wrappers(orch)
         except Exception as exc:  # noqa: BLE001
-            print(
-                "FAIL: _create_service_wrappers raised under a vacant "
-                f"inference binding — B1 regressed: {type(exc).__name__}: {exc}"
-            )
+            print(f"FAIL: _create_service_wrappers raised under a vacant inference binding — B1 regressed: {type(exc).__name__}: {exc}")
             return 1
         _check(True, "boot step _create_service_wrappers completes under vacancy")
         _check(
@@ -127,7 +123,7 @@ def main() -> int:
             getattr(orch, "discovery_service", None) is not None,
             "DiscoveryService constructed from the vacant-state config",
         )
-        threshold = orch.discovery_service._min_similarity_threshold  # noqa: SLF001
+        threshold = orch.discovery_service.search._min_similarity_threshold  # noqa: SLF001
         _check(
             threshold == VACANT_PROVIDER_CONTEXT_CONFIG.discovery_min_similarity_threshold,
             "DiscoveryService threshold sourced from VACANT_PROVIDER_CONTEXT_CONFIG",
@@ -137,9 +133,7 @@ def main() -> int:
             "ContextService constructed with the vacant-state config",
         )
         _check(
-            getattr(orch, "memory_service", None) is not None
-            and orch.knowledge_service is None
-            and orch.thinking_service is None,
+            getattr(orch, "memory_service", None) is not None and orch.knowledge_service is None and orch.thinking_service is None,
             "remaining wrappers follow their own bound/optional postures",
         )
         _check(

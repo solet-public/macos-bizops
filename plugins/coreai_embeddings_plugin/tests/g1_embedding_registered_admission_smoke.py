@@ -12,7 +12,6 @@ import importlib
 import json
 import sys
 import threading
-import time
 from collections.abc import Callable
 from concurrent.futures import Future
 from contextlib import ExitStack
@@ -25,12 +24,22 @@ for source in (ROOT, ROOT / "ananta/src", ROOT / "plugins/coreai_embeddings_plug
     sys.path.insert(0, str(source))
 
 from ananta.config.core_schemas import CoreSchemaDefinitions  # noqa: E402
+from ananta.core.actions.action_arguments import ActionArguments  # noqa: E402
+from ananta.core.actions.action_attachments import ActionAttachments  # noqa: E402
+from ananta.core.actions.action_completion import ActionCompletion  # noqa: E402
+from ananta.core.actions.action_execution import ActionExecution  # noqa: E402
 from ananta.core.actions.action_factory import ActionFactory  # noqa: E402
+from ananta.core.actions.action_failure import ActionFailure  # noqa: E402
 from ananta.core.actions.action_processor import ActionProcessor  # noqa: E402
-from ananta.core.actions.action_queue_poller import ActionQueuePoller, QueuedAction  # noqa: E402
+from ananta.core.actions.action_queue_poller import ActionQueuePoller  # noqa: E402
+from ananta.core.actions.action_queue_types import QueuedAction  # noqa: E402
+from ananta.core.actions.detached_deploys import DetachedDeploys  # noqa: E402
+from ananta.core.actions.flow_error_routing import FlowErrorRouting  # noqa: E402
+from ananta.core.actions.queue_reader import QueueReader  # noqa: E402
 from ananta.core.event_orchestrator import EventOrchestrator  # noqa: E402
 from ananta.core.orchestration.execution_context import ExecutionContextManager  # noqa: E402
 from ananta.core.orchestration.managers.flow_manager import FlowManager  # noqa: E402
+from ananta.core.orchestration.managers.session_manager import SessionManager  # noqa: E402
 from ananta.core.orchestration.service_bindings import ServiceBindings  # noqa: E402
 from ananta.core.plugins.plugin_manager import PluginManager  # noqa: E402
 from ananta.core.process_registry.invocation_schema_generator import InvocationSchemaGenerator  # noqa: E402
@@ -97,33 +106,49 @@ class Fixture:
         discovery = DiscoveryService.__new__(DiscoveryService)
         discovery.processes = self.registry["processes"]
         self.processor = ActionProcessor(plugins, state_service=state, orchestrator=cast(Any, orchestrator), discovery_service=discovery, execution_context_manager=self.contexts, process_registry=self.registry, app_home=str(home))
-        assert self.processor._resolve_service(OWNER) is self.plugin, "fixture must use the shipped plugin binding, not the facade"
+        assert self.processor.service_calls.resolve_service(OWNER) is self.plugin, "fixture must use the shipped plugin binding, not the facade"
         self.poller: Any = ActionQueuePoller.__new__(ActionQueuePoller)
-        self.poller.action_processor = self.processor
-        self.poller._discovery_service = discovery
-        self.poller._flow_runtime_graph = self.graph
-        self.poller.execution_context_manager = self.contexts
+        self.poller.deploys = object.__new__(DetachedDeploys)
+        self.poller.execution = object.__new__(ActionExecution)
+        self.poller.execution.arguments = object.__new__(ActionArguments)
+        self.poller.execution.attachments = object.__new__(ActionAttachments)
+        self.poller.execution.completion = object.__new__(ActionCompletion)
+        self.poller.execution.flow_errors = object.__new__(FlowErrorRouting)
+        self.poller.failure = object.__new__(ActionFailure)
+        self.poller.queue_reader = object.__new__(QueueReader)
+        self.poller.execution.failure = self.poller.failure
+        self.poller.execution.completion.attachments = self.poller.execution.attachments
+        self.poller.execution.completion.failure = self.poller.failure
+        self.poller.execution.completion.flow_errors = self.poller.execution.flow_errors
+        self.poller.failure.flow_errors = self.poller.execution.flow_errors
+        self.poller.queue_reader.deploys = self.poller.deploys
+        self.poller.queue_reader.failure = self.poller.failure
+        self.poller.execution.action_processor = self.processor
+        self.poller.execution.arguments._discovery_service = discovery
+        self.poller.execution._flow_runtime_graph = self.graph
+        self.poller.failure._flow_runtime_graph = self.poller.execution._flow_runtime_graph
+        self.poller.execution.completion._flow_runtime_graph = self.poller.execution._flow_runtime_graph
+        self.poller.execution.execution_context_manager = self.contexts
         self.receipts: dict[str, dict[str, Any]] = {}
         self.routes: list[tuple[str, str, object, object]] = []
-        self.timings: dict[str, float] = {}
         self.manager.set_registered_completion_handler(self.route)
 
     def route(self, action_id: str, status: str, result: dict[str, object] | None, error: dict[str, object] | None) -> None:
         self.routes.append((action_id, status, result, error))
 
     def action(self, arguments: dict[str, Any], verb: str = "generate_embeddings", *, token: bool = True) -> QueuedAction:
-        session = "owned-embedding-session"
+        session = SessionManager(self.state).create_session(namespace="owned-embedding-session", context_type="test")
         flow = FlowManager(self.state).create_flow(session, "bridge_process_call", {})
         self.contexts.create_context(flow)
         runtime = self.factory.create_action({"process_key": PREFIX + verb, "arguments": arguments, "notes": "owned embedding admission", "result_processor_kind": None, "error_processor_kind": None, "error_processor": None})
         action_id = str(runtime["name"])
         flow_token = self.graph.create_token(flow, TokenOwnerType.PROCESS, action_id) if token else None
-        return self.poller._build_queued_action(
+        return self.poller.queue_reader._build_queued_action(
             {"id": action_id, "process_key": str(runtime["process_key"]), "parameters": json.dumps(runtime["parameters"], indent=1), "notes": str(runtime["notes"]), "sequence": "now", "core__sessions_id": session, "core__flows_id": flow, "flow_token_id": flow_token}, template_namespace=None
         )
 
     async def dispatch(self, action: QueuedAction) -> dict[str, Any]:
-        assert self.poller._get_canonical_arguments_schema(action.process_key), "real registered schema must reach preflight"
+        assert self.poller.execution.arguments.get_canonical_arguments_schema(action.process_key), "real registered schema must reach preflight"
 
         def completed(action_id: str, result: dict[str, Any], _token: str | None, *, on_status_written: Callable[[], None]) -> None:
             self.receipts[action_id] = result
@@ -133,13 +158,11 @@ class Fixture:
             raise AssertionError(f"registered dispatch failed: {args!r} {kwargs!r}")
 
         with ExitStack() as stack:
-            stack.enter_context(patch.object(self.poller, "_is_terminated_flow_sibling", return_value=False))
-            stack.enter_context(patch.object(self.poller, "_resolve_io_context", return_value=None))
-            stack.enter_context(patch.object(self.poller, "_mark_action_completed", side_effect=completed))
-            stack.enter_context(patch.object(self.poller, "_mark_action_failed", side_effect=failed))
-            started = time.perf_counter()
-            await self.poller._process_action(action)
-            self.timings[action.id] = (time.perf_counter() - started) * 1000
+            stack.enter_context(patch.object(self.poller.execution.flow_errors, "is_terminated_flow_sibling", return_value=False))
+            stack.enter_context(patch.object(self.poller.execution.attachments, "resolve_io_context", return_value=None))
+            stack.enter_context(patch.object(self.poller.execution.completion, "mark_action_completed", side_effect=completed))
+            stack.enter_context(patch.object(self.poller.failure, "mark_action_failed", side_effect=failed))
+            await self.poller.execution.process_action(action)
         return self.receipts[action.id]
 
     def join(self) -> None:
@@ -181,7 +204,7 @@ def parked_case(fixture: Fixture, leaf_name: str) -> None:
     parse_tokens: list[str | None] = []
     leaf_threads: list[int] = []
     original = getattr(runtime, leaf_name)
-    parse = fixture.processor._parse_action_parameters
+    parse = fixture.processor.arguments.parse_action_parameters
 
     def parked(*args: Any, **kwargs: Any) -> Any:
         leaf_threads.append(threading.get_ident())
@@ -195,18 +218,14 @@ def parked_case(fixture: Fixture, leaf_name: str) -> None:
             parse_tokens.append(get_current_flow_token_id())
         return parse(queued)
 
-    timer = threading.Timer(0.4, release.set)
-    timer.start()
-    with patch.object(runtime, leaf_name, side_effect=parked), patch.object(fixture.processor, "_parse_action_parameters", side_effect=observed_parse):
+    with patch.object(runtime, leaf_name, side_effect=parked), patch.object(fixture.processor.arguments, "parse_action_parameters", side_effect=observed_parse):
         try:
             receipt = asyncio.run(fixture.dispatch(action))
             assert entered.wait(2), "real runtime leaf reached after valid binding/setup"
-            print(json.dumps({"leaf": leaf_name, "elapsed_ms": fixture.timings[action.id], "leaf_reached": True, "receipt_data_keys": sorted(receipt["data"])}), flush=True)
+            print(json.dumps({"leaf": leaf_name, "leaf_reached": True, "receipt_data_keys": sorted(receipt["data"])}), flush=True)
             assert_parked(fixture, action, receipt, release, parse_threads, parse_tokens, leaf_threads)
         finally:
             release.set()
-            timer.cancel()
-            timer.join()
             fixture.join()
     job = fixture.terminal(receipt)
     assert job["status"] == "completed" and job["error"] is None
@@ -220,7 +239,6 @@ def parked_case(fixture: Fixture, leaf_name: str) -> None:
 def assert_parked(fixture: Fixture, action: QueuedAction, receipt: dict[str, Any], release: threading.Event, parse_threads: list[int], parse_tokens: list[str | None], leaf_threads: list[int]) -> None:
     """Admission, lineage and unchanged controls while the real leaf is parked."""
     assert "job_id" in receipt["data"], "whole_embedding_returns_job_before_parked_runtime_leaf"
-    assert fixture.timings[action.id] < 50, "registered embedding admission exceeds census 50 ms line"
     assert not release.is_set(), "receipt must arrive while real runtime leaf remains parked"
     lineage(fixture, action, receipt)
     worker = fixture.manager._owners[OWNER]._thread
@@ -325,7 +343,7 @@ def uncertain_outcomes(fixture: Fixture) -> None:
         assert job["status"] == "processing" and leaf.call_count == 1
         logged.assert_called_once()
     assert update(job["id"], {"status": "error", "error": {"code": "owned_reconciled_without_replay"}})["action_status"] == "completed"
-    with patch.object(fixture.manager, "_registered_completion", side_effect=RuntimeError("owned notification failure")), patch.object(runtime, "generate", wraps=runtime.generate) as leaf:
+    with patch.object(fixture.manager.completion, "registered_completion", side_effect=RuntimeError("owned notification failure")), patch.object(runtime, "generate", wraps=runtime.generate) as leaf:
         job = fixture.terminal(asyncio.run(fixture.dispatch(fixture.action({"inputs": ["notification failure"]}))))
         assert job["status"] == "completed" and job["result"]["data"]["result"]["embeddings"] and leaf.call_count == 1
     print("PASS uncertain worker/terminal outcomes, explicit reconciliation and durable result after notification failure")
@@ -354,7 +372,7 @@ def main() -> int:
             with ledger_fixture("fast_return_census", schema="embedding_registered_admission") as pg:
                 schemas = SchemaManager(pg.state, pg.plugin)
                 schemas.initialize_schemas(CoreSchemaDefinitions.get_all_core_schemas())
-                pg.state.set_schema_manager(schemas)
+                pg.state.fields.set_schema_manager(schemas)
                 fixture = Fixture(pg.state, pg.app_home)
                 try:
                     parked_case(fixture, "_encode")

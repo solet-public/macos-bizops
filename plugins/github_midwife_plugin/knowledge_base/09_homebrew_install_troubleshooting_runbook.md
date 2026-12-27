@@ -8,7 +8,7 @@ Article Role: operations_runbook
 
 Article Tags: planning-stage:solet-lifecycle, evidence-category:operations-runbook, domain:local-solet, domain:client-deployment, consumer_profile:both
 
-Embedding Description: Agent-facing runbook for installing a solet on a Mac through the Homebrew path (HOMEBREW_NO_INSTALL_UPGRADE=1 brew install python@3.13 solet-public/tap/solet, then solet create), explaining the preview-then-approve loop and its exit codes, the nine setup stages in order, how to read the manager's JSON when a stage stops (message, repair, error_kind, decision_errors, unresolved_actions, probe statuses), the automated LM Studio provisioning operations in system_dependencies (pinned installer, JIT disabled, exact artifacts, explicit CPU loading and shared login job), how a fresh macos-bizops create on macOS 26 (Tahoe) runs Homebrew llama.cpp instead of the Apple-native stack (host-profile gate, two loopback llama-server login services, pinned GGUF models with SHA-256 readback, a missing model as a warning, the 2048-token embedding budget, measured speed and memory, swapping the summaries model), and recovery for older releases with manual provisioning, what it means when an LM Studio model download sits stuck at 0% forever with no error while the server and daemon both report healthy (an unpinned installer build that cannot transfer bytes, not a network problem, fixed by pinning the installer version), where the instance, transaction journal, install-state projection, logs and LaunchAgent live, stage-by-stage recovery for PostgreSQL, pgvector, cask installs, stale Keychain names and crash-looping services, the 24 GB memory minimum, and the rule never to mix the manager path with the bootstrap.py path mid-run.
+Embedding Description: Agent-facing runbook for installing a solet on a Mac through the Homebrew path (HOMEBREW_NO_INSTALL_UPGRADE=1 brew install python@3.13 solet-public/tap/solet, then solet create), explaining the preview-then-approve loop and its exit codes, the nine setup stages in order, how to read the manager's JSON when a stage stops (message, repair, error_kind, decision_errors, unresolved_actions, probe statuses), for an already installed LM Studio the provisioning operations in system_dependencies (JIT disabled, exact artifacts, explicit CPU loading and shared login job), which models a new solet runs on macOS 27 with or without Apple Intelligence and on macOS 26 (Tahoe), and how Homebrew llama.cpp replaces the Apple-native stack (host-profile gate, two loopback llama-server login services, pinned GGUF models with SHA-256 readback, a missing model as a warning, the 2048-token embedding budget, measured speed and memory, swapping the summaries model), and recovery for older releases with manual provisioning, what it means when an LM Studio model download sits stuck at 0% forever with no error while the server and daemon both report healthy (an unpinned installer build that cannot transfer bytes, not a network problem, fixed by pinning the installer version), where the instance, transaction journal, install-state projection, logs and LaunchAgent live, stage-by-stage recovery for PostgreSQL, pgvector, cask installs, abandoning an unfinished installation with solet abandon, stale Keychain names and crash-looping services, the 24 GB memory minimum, and the rule never to mix the manager path with the bootstrap.py path mid-run.
 
 ## When to use this runbook
 
@@ -34,8 +34,8 @@ runbook).
   `sysctl -n hw.memsize` (bytes) before starting and say so plainly if the
   machine is under the floor.
 - About 15 GB of free disk for the two local models and the instance.
-- An account that can install Homebrew casks (LM Studio and Claude Code; Codex
-  only when selected).
+- An account that can install Homebrew casks (Claude Code; Codex only when
+  selected).
 
 ## Before `solet create`: the Homebrew trust check
 
@@ -206,17 +206,23 @@ portable newline fallback.
 - `solet status <name> --json`, `solet doctor <name> --json`,
   `solet list --json`: what the manager believes and verifies.
 
-## Automated LM Studio provisioning
+## LM Studio you already have
 
-When either existing implementation choice selects local LM Studio, setup
-runs seven operations at the end of `system_dependencies`, after `install_tmux`:
-install the CLI, start the server with JIT disabled, pull and explicitly load
-the embedding model, pull and explicitly load the inference model, then
-register the shared login job. Each model pair runs only for its selected
-implementation. The later `models` stage discovers identifiers and configures
-the selected services after this bootstrap has finished.
+Setup does not install LM Studio. When an executable `~/.lmstudio/bin/lms` is
+already there, the `lm_studio` option is offered; it is never recommended. A
+solet that already recorded it keeps it. When it is selected, setup runs these
+steps at the end of `system_dependencies`, after `install_tmux`: check that
+`lms` is there, start the server with JIT disabled, pull and explicitly load the
+embedding model, pull and explicitly load the inference model, then register the
+shared login job. Each model pair runs only for its selected implementation. The
+later `models` stage discovers identifiers and configures the selected services
+after this bootstrap has finished.
 
-The installer pins `llmster 0.0.23-1`. The required artifacts are the
+The model pulls are steps of their own, and you approve them in the preview
+before they run. The embedding model is about 274 MB and the inference model
+about 9 GB.
+
+The required artifacts are the
 274,290,560-byte Nomic f16 file (served as
 `text-embedding-nomic-embed-text-v1.5-embedding`) and the
 9,001,753,376-byte Qwen3 14B Q4_K_M file (served as `qwen3-14b`). Both load
@@ -246,17 +252,28 @@ starting the daemon or loading a model. It is an active probe that may run
 binaries inside the target, not a passive read; for a read-only classification
 of an existing solet use `solet-manager inspect`.
 
-## macOS 26 (Tahoe): llama.cpp for a fresh macos-bizops create
+## Which models a new solet runs
 
-The Apple-native choices need macOS 27 on Apple silicon: Core AI embeddings
-and Apple Foundation Models summaries. Setup measures the Mac with `sw_vers`
-and `uname -m` against the same host profiles the update flow uses. On a Mac
-below them it withholds both Apple choices and offers llama.cpp. On macOS 26
-the embeddings choice defaults to llama.cpp, and summaries offer llama.cpp in
-place of Apple Foundation Models. An explicit Apple selection is refused with
-the Mac's version in the message. If the Mac cannot be measured, setup stops
-the choice instead of guessing. A choice already recorded is never re-judged,
-so a solet keeps what it was created with after the Mac is upgraded.
+A new macos-bizops solet takes the route of its Mac:
+
+- macOS 27 with Apple Intelligence: Apple Foundation Models for summaries,
+  Core AI for embeddings.
+- macOS 27 without Apple Intelligence (for instance a Mac managed by a
+  company): llama.cpp for summaries, Core AI for embeddings. The choices are
+  `--decision inference_implementation=llama_cpp` and
+  `--decision embeddings_implementation=coreai`.
+- macOS 26 (Tahoe): llama.cpp for both.
+
+On any of these, if LM Studio is already installed you may choose it instead
+with `--decision <decision>=lm_studio`. It is never recommended.
+
+Setup measures the Mac with `sw_vers` and `uname -m` against the same host
+profiles the update flow uses, and asks the system whether the Apple model is
+available. It withholds each choice the Mac cannot run, and an explicit
+selection of one is refused with the reason. If the model's availability cannot
+be read, both summaries routes are offered and you choose. If the Mac cannot be
+measured, setup stops the choice instead of guessing. A choice already recorded
+is never re-judged, so a solet keeps what it was created with.
 
 Why embeddings use llama.cpp on macOS 26 in this release: Core AI has never
 run on macOS 26, so the Core AI embeddings floor is macOS 27 (rul_5cc2910c,
@@ -279,11 +296,11 @@ What setup does when llama.cpp is selected (macos-bizops only):
   those servers. The embeddings entry declares a 2048-token input budget, and
   the plugin counts every input with the server's own `/tokenize`, so long
   text is split to fit and never truncated.
-- Genesis installs those two plugins in place of the Apple ones, so no
-  macOS 27-only package is installed.
-- The solet does not start at genesis. Its autostart is deferred
-  (`deferred_llama_cpp_config_pending`) until `models` writes the
-  `openai_embeddings` address-book entry. `install_launchagent` then starts
+- Genesis installs those plugins in place of the Apple ones they replace, so
+  on macOS 26 no macOS 27-only package is installed.
+- When llama.cpp or LM Studio serves embeddings, the solet does not start at
+  genesis. Its autostart is deferred (`deferred_embeddings_entry_pending`) until
+  `models` writes the `openai_embeddings` address-book entry. `install_launchagent` then starts
   it, the same way a Core AI solet waits for its pinned asset.
 
 Models: `plugins/github_midwife_plugin/knowledge_base/profile_templates/llama_cpp_models.yaml`
@@ -334,7 +351,7 @@ desktop as the setup account and preview again. Homebrew publishes
 `llama.cpp` bottles for Apple silicon; an Intel Mac would build it from
 source and is not covered by this path.
 
-## Older releases: manual LM Studio recovery
+## Existing LM Studio solets only: manual recovery on older releases
 
 On a fresh Mac using a release without the seven operations, the preview stops at `models` with `error_kind:
 decisions_required`, both `embedding_model` and `inference_model` reporting
@@ -465,16 +482,33 @@ when Codex is selected) and re-preview.
 
 **`genesis`.** Genesis refuses a fresh instance paired with leftover Keychain
 entries from an earlier attempt under the same name, so the newborn does not
-crash-loop under launchd. Retrying a name means deleting the Keychain items
-for service `<name>-vault` (account `master-key`) and any `<name>.<plugin>`
-services first, with the operator's approval, or picking a new name. A
-service that starts and exits shows a growing run count and a non-zero last
-exit in `launchctl print`; read the newest log under `profile/data/logs/`.
+crash-loop under launchd. To free the name, abandon the unfinished installation
+(below). A service that starts and exits shows a growing run count and a
+non-zero last exit in `launchctl print`; read the newest log under
+`profile/data/logs/`.
 
-**`models`.** The LM Studio section above. `model_discovery_failed` means nothing
-answered on `http://localhost:1234`; zero candidates with a running server
+**A wrong choice, or an installation that is stuck.** `solet abandon <name>`
+removes an unfinished installation so that the same name can be installed again
+with other choices. `solet abandon <name> --dry-run` shows the list and its
+fingerprint without changing anything; `--yes --approval-fingerprint <it>` does
+it, and without either it asks in a terminal. It refuses a finished solet, one
+in the maintenance list, a running one, and one whose state it cannot read.
+It removes the launchd jobs and start files, the listed Keychain items, the
+`<name>` command link, the solet's block in `~/.zshrc` (after a copy of the
+file) and the row in `solet list`. It keeps the folder, renamed to
+`<folder>.abandoned-<time>-<id>` with the solet's runtime and release folders
+moved into it. It never writes to PostgreSQL: a role or database of this name
+stays, and the list shows the commands to drop them once you have confirmed
+they are disposable. A role without its database, or the reverse, blocks a new
+installation under this name; with both, the new installation can read the old
+contents. The coding-agent add-on and the Codex table also stay, with how to
+remove each. Deleting the keys loses the encrypted sign-ins. An interrupted run
+is finished by the same command with the same fingerprint.
+
+**`models`.** With LM Studio selected, see the LM Studio sections above:
+`model_discovery_failed` means nothing answered on `http://localhost:1234`; zero candidates with a running server
 means the models are absent or not the expected builds. On llama.cpp, see
-the macOS 26 section: a model warning clears on its own once the download
+the section on a new solet's models: a model warning clears on its own once the download
 verifies, and a service stop names its `launchctl` step in `repair`.
 
 **`coding_agents`, `session_sources`, `completion`.** These run the solet's

@@ -7,13 +7,7 @@ continuation path this one deliberately replaces) and to
 `job_service_retrieval_smoke.py` (which pins the pull path this one supersedes
 for addressable callers).
 
-Why replace rather than duplicate (measured 2026-08-14, the ruling's basis): a
-bridge-origin flow has no inference-vertex binding, so its continuation resolves
-DEFAULT, forwards to the `sys:autonomic` frontier holder, and — when that slot is
-vacant, as it was on the live deployment when this was written — DEFERS into the
-shared durable no-loss queue. Duplicating would hand every routed completion to a
-future `sys:autonomic` claimant's first drain as well, re-driving work whose owner
-had already been told.
+The role delivery gives addressable callers one completion notification.
 
 Cases, each naming the mutation that reds it:
 
@@ -31,7 +25,7 @@ Cases, each naming the mutation that reds it:
      `resolve_route`'s status set to {"completed"} -> FAIL.)
   4. RULED REQUIREMENT (1): a routed completion still resolves its FRG token —
      routing changes who hears about a job, never whether its flow closes.
-     (Mutation: move `_resolve_job_token` inside the `if not ...` block so the
+     (Mutation: move `JobTokenSettlement.resolve_job_token` inside the `if not ...` block so the
      routed path skips it -> FAIL.)
   5. A delivery whose submission RAISES falls back to the continuation, and the
      pre-stamped unreached marker still stands — the push and the marker can
@@ -41,7 +35,7 @@ Cases, each naming the mutation that reds it:
      check no single mutation can red is decoration: "processing" is blocked
      independently by THREE guards — `update_job`'s outer terminal tuple,
      `resolve_route`'s own status set, and
-     `_handle_completion_actions`'s early return — so widening any ONE leaves
+     `JobCompletionDispatch.handle_completion_actions`'s early return — so widening any ONE leaves
      this case GREEN. It was verified non-vacuous with a COMPOUND mutation
      (outer tuple AND inner set both widened to include "processing" -> FAIL).
      Treat it as defence-in-depth, not as a single-point regression guard.

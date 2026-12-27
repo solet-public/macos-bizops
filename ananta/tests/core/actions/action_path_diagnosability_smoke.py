@@ -38,14 +38,17 @@ REPO_ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 
 from ananta.core.actions import action_queue_poller as poller_module  # noqa: E402
+from ananta.core.actions.action_execution import ActionExecution  # noqa: E402
+from ananta.core.actions.action_failure import ActionFailure  # noqa: E402
 from ananta.core.actions.action_path_liveness import (  # noqa: E402
     ACTION_PATH_LIVENESS,
     SLOW_ACTION_THRESHOLD_SECONDS,
 )
-from ananta.core.actions.action_queue_poller import (  # noqa: E402
-    ActionQueuePoller,
-    QueuedAction,
-)
+from ananta.core.actions.action_queue_poller import ActionQueuePoller  # noqa: E402
+from ananta.core.actions.action_queue_types import QueuedAction  # noqa: E402
+from ananta.core.actions.action_status_writes import ActionStatusWrites  # noqa: E402
+from ananta.core.actions.detached_deploys import DetachedDeploys  # noqa: E402
+from ananta.core.actions.queue_reader import QueueReader  # noqa: E402
 from ananta.core.runtime.stack_dump import (  # noqa: E402
     STACK_DUMP_FILENAME,
     install_stack_dump_handler,
@@ -108,41 +111,50 @@ def test_stack_dump_handler() -> None:
 
 def test_cli_installs_handler() -> None:
     cli_tree = ast.parse((REPO_ROOT / "ananta/src/ananta/cli.py").read_text(encoding="utf-8"))
-    sync_main = next(
-        node for node in ast.walk(cli_tree)
-        if isinstance(node, ast.FunctionDef) and node.name == "sync_main"
-    )
-    called = {
-        node.func.id for node in ast.walk(sync_main)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-    }
+    sync_main = next(node for node in ast.walk(cli_tree) if isinstance(node, ast.FunctionDef) and node.name == "sync_main")
+    called = {node.func.id for node in ast.walk(sync_main) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
     _check("install_stack_dump_handler" in called, "ananta.cli.sync_main installs the handler")
 
 
 def _action(action_id: str, process_key: str) -> QueuedAction:
     return QueuedAction(
-        id=action_id, process_key=process_key, parameters="{}", notes="", created_at="",
+        id=action_id,
+        process_key=process_key,
+        parameters="{}",
+        notes="",
+        created_at="",
     )
 
 
 def _poller(handler: Any) -> ActionQueuePoller:
     """A real ``ActionQueuePoller`` with only its I/O seams replaced."""
     poller = ActionQueuePoller.__new__(ActionQueuePoller)
-    queue = [_action("ae-audit", "service_interface::knowledge_service::audit_retrieval_corpus"),
-             _action("ae-boom", "plugin::default_scheduling_plugin::fail_action_event")]
+    poller.deploys = object.__new__(DetachedDeploys)
+    poller.execution = object.__new__(ActionExecution)
+    poller.failure = object.__new__(ActionFailure)
+    poller.queue_reader = object.__new__(QueueReader)
+    poller.status_writes = object.__new__(ActionStatusWrites)
+    poller.execution.failure = poller.failure
+    poller.failure.status_writes = poller.status_writes
+    poller.queue_reader.deploys = poller.deploys
+    poller.queue_reader.failure = poller.failure
+    queue = [
+        _action("ae-audit", "service_interface::knowledge_service::audit_retrieval_corpus"),
+        _action("ae-boom", "plugin::default_scheduling_plugin::fail_action_event"),
+    ]
 
     async def get_queued() -> list[QueuedAction]:
         return list(queue)
 
     failed: list[str] = []
-    poller._get_queued_actions = get_queued  # type: ignore[method-assign]
-    poller._mark_action_processing = lambda _action_id: True  # type: ignore[method-assign]
-    poller._process_action = handler  # type: ignore[method-assign]
-    poller._mark_action_failed = (  # type: ignore[method-assign]
+    poller.queue_reader.get_queued_actions = get_queued  # type: ignore[method-assign]
+    poller.status_writes.mark_action_processing = lambda _action_id: True  # type: ignore[method-assign]
+    poller.execution.process_action = handler  # type: ignore[method-assign]
+    poller.failure.mark_action_failed = (  # type: ignore[method-assign]
         lambda action_id, _msg, error_detail=None: failed.append(action_id)
     )
     poller.total_actions_processed = 0
-    poller._last_observed_queue_depth = 2
+    poller.queue_reader.last_observed_queue_depth = 2
     return poller
 
 
@@ -159,8 +171,7 @@ def test_in_flight_fields() -> None:
     during = seen.get("ae-audit", {})
     _check(during.get("in_flight_action_id") == "ae-audit", f"in_flight_action_id set ({during})")
     _check(
-        during.get("in_flight_process_key")
-        == "service_interface::knowledge_service::audit_retrieval_corpus",
+        during.get("in_flight_process_key") == "service_interface::knowledge_service::audit_retrieval_corpus",
         "in_flight_process_key set",
     )
     _check(isinstance(during.get("in_flight_started_at"), str), "in_flight_started_at set")
@@ -171,10 +182,7 @@ def test_in_flight_fields() -> None:
     )
     after = ACTION_PATH_LIVENESS.snapshot()
     _check(
-        after["in_flight_action_id"] is None
-        and after["in_flight_process_key"] is None
-        and after["in_flight_started_at"] is None
-        and after["in_flight_age_seconds"] is None,
+        after["in_flight_action_id"] is None and after["in_flight_process_key"] is None and after["in_flight_started_at"] is None and after["in_flight_age_seconds"] is None,
         f"cleared after the drain, even after a raising handler ({after})",
     )
 

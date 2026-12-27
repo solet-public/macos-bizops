@@ -15,13 +15,13 @@ import httpx
 from .dispatch_tier_selection import EFFORT_ORDER
 from .model_capability_harness import (
     NON_REASONING_EFFORT,
-    RUNTIME_ADAPTERS,
     STATUS_DEGRADED,
     STATUS_OK,
     HarnessContext,
     HarnessList,
     HarnessModel,
     RuntimeAdapter,
+    installed_runtime_adapters,
     join_models,
 )
 from .model_capability_sources import (
@@ -321,13 +321,13 @@ def _gather_readings(
 
 
 def _unmapped_creators(rows: Sequence[LeaderboardRow]) -> tuple[tuple[str, int], ...]:
-    mapped = {label for adapter in RUNTIME_ADAPTERS.values() for label in adapter.creator_labels}
+    mapped = {label for adapter in installed_runtime_adapters().values() for label in adapter.creator_labels}
     return tuple(Counter(row.creator for row in rows if row.creator not in mapped).most_common(_UNMAPPED_CREATORS_REPORTED))
 
 
 def _unmatched_labels(rows: Sequence[LeaderboardRow]) -> tuple[str, ...]:
     """Runtimes whose creator label matched no row of a page that otherwise parsed (design 2.3)."""
-    return tuple(runtime for runtime, adapter in RUNTIME_ADAPTERS.items() if rows and not any(row.creator in adapter.creator_labels for row in rows))
+    return tuple(runtime for runtime, adapter in installed_runtime_adapters().items() if rows and not any(row.creator in adapter.creator_labels for row in rows))
 
 
 def _merged_outside_vocabulary(tallies: Mapping[str, _RuntimeTally]) -> dict[str, tuple[str, ...]]:
@@ -345,7 +345,7 @@ def _source_advisories(failures: Sequence[tuple[str, str]]) -> tuple[str, ...]:
 
 
 def _read_harnesses(context: HarnessContext) -> dict[str, HarnessList]:
-    return {runtime: adapter.read_harness(context) for runtime, adapter in RUNTIME_ADAPTERS.items()}
+    return {runtime: adapter.read_harness(context) for runtime, adapter in installed_runtime_adapters().items()}
 
 
 def _runtime_tallies(
@@ -353,7 +353,7 @@ def _runtime_tallies(
     rows: Sequence[LeaderboardRow],
     catalog_models: Mapping[str, Sequence[str]],
 ) -> dict[str, _RuntimeTally]:
-    return {runtime: _runtime_cells(adapter, harness_lists[runtime], rows, catalog_models.get(runtime, ())) for runtime, adapter in RUNTIME_ADAPTERS.items()}
+    return {runtime: _runtime_cells(adapter, harness_lists[runtime], rows, catalog_models.get(runtime, ())) for runtime, adapter in installed_runtime_adapters().items()}
 
 
 def _listed_ids(harness_lists: Mapping[str, HarnessList]) -> dict[str, tuple[str, ...]]:

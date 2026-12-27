@@ -94,8 +94,10 @@ esac
 # it; keep the session launchers in lockstep.
 # Shell: the Bash tool snapshots the shell named by SHELL, and lanes started
 # with --setting-sources project ignore a user-settings SHELL, so the launcher
-# exports it for the claude process. An existing clone receives this line only
-# after hydration Step 2 is re-run.
+# exports it for the claude process.
+# Peer kind: `{{SOLET_NAME}} watch` and the MCP bridge refuse a session with no
+# AGENT_IDENTITY (agent_identity_missing) instead of reading it as Claude, so
+# the launcher names the runtime it starts, as the Codex launcher exports codex.
 unset GIT_CONTROLLER_NAME
 # A defaulted label stays display metadata: the bridge treats a label alone as
 # a role claim unless AGENT_ROLE_AUTOBIND=0, and refuses that setting beside an
@@ -104,10 +106,54 @@ if (( label_defaulted )); then
   unset AGENT_ROLE
   export AGENT_ROLE_AUTOBIND=0
 fi
-SOLET_NAME="{{SOLET_NAME}}" \
-AGENT_SESSION_LABEL="$label" \
-AGENT_SESSION_ID="ases-$(date +%s)-$$-${RANDOM}" \
-AGENT_WAKE_CLI="{{SOLET_NAME}}" \
-AGENT_COORDINATION_RECEIPT_PATH="{{CLONE_DIR}}/profile/data/coordination-hooks/claude/installation.v1.json" \
-SHELL=/bin/bash \
+export SOLET_NAME="{{SOLET_NAME}}"
+export AGENT_IDENTITY="claude_code"
+export AGENT_SESSION_LABEL="$label"
+export AGENT_SESSION_ID="ases-$(date +%s)-$$-${RANDOM}"
+# Instance id: minted here for every launch and never inherited. The
+# coordination hooks refuse a session that has a session id and no instance id.
+export AGENT_INSTANCE_ID="agi-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+export AGENT_WAKE_CLI="{{SOLET_NAME}}"
+export AGENT_COORDINATION_RECEIPT_PATH="{{CLONE_DIR}}/profile/data/coordination-hooks/claude/installation.v1.json"
+export SHELL=/bin/bash
+
+# The watcher receives this session's messages; the Stop hook wakes the session
+# on them. `exec` below keeps this shell's pid, so --exit-with-parent names the
+# Claude process and the watcher ends with it.
+if [[ "${FLEET_TRANSPORT:-watch}" == "watch" ]]; then
+  if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
+    runtime_dir="$XDG_RUNTIME_DIR/ananta"
+  else
+    runtime_dir="$HOME/.ananta/runtime"
+  fi
+  watch_log="$runtime_dir/{{SOLET_NAME}}.${AGENT_SESSION_ID}.watch.log"
+  typeset -a claim_args
+  if (( label_defaulted )); then
+    claim_args=(--no-claim)
+  else
+    claim_args=(--role "$label")
+  fi
+  if mkdir -p "$runtime_dir" 2>/dev/null && chmod 700 "$runtime_dir" 2>/dev/null; then
+    "$AGENT_WAKE_CLI" watch "${claim_args[@]}" --exit-with-parent "$$" </dev/null >>"$watch_log" 2>&1 &
+    watcher_pid=$!
+    integer attempt=0
+    while (( attempt < 100 )); do
+      grep -Fq '"watch": "armed"' "$watch_log" 2>/dev/null && break
+      kill -0 "$watcher_pid" 2>/dev/null || break
+      sleep 0.1
+      (( attempt += 1 ))
+    done
+    if ! grep -Fq '"watch": "armed"' "$watch_log" 2>/dev/null; then
+      if kill -0 "$watcher_pid" 2>/dev/null; then
+        print -u2 -- "claude-{{SOLET_NAME}}: {{SOLET_NAME}} is not answering yet; messages reach this session once it does"
+      else
+        print -u2 -- "claude-{{SOLET_NAME}}: messages will not wake this session; its watcher stopped (see $watch_log)"
+        tail -n 5 "$watch_log" >&2 2>/dev/null
+      fi
+    fi
+  else
+    print -u2 -- "claude-{{SOLET_NAME}}: messages will not wake this session; cannot write to $runtime_dir"
+  fi
+fi
+
 exec claude --name "$label" "${extra_flags[@]}"

@@ -13,6 +13,7 @@ state; the only side effect is the disclosed target process executions.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -29,7 +30,7 @@ from .base_python import resolve_base_python
 from .colour_census import COLOUR_OUTSIDE_LAUNCHAGENT, ProcessTableReader, read_colour_census
 from .cutover_fingerprint import cutover_fingerprint
 from .cutover_receipts import CutoverTerms
-from .errors import AdapterError, AdapterProtocolError, SourceError, UpdateBlockedError
+from .errors import AdapterError, AdapterProtocolError, SourceError, StateError, UpdateBlockedError
 from .existing_install_adapters import (
     ATTEST_PROCESS_KEY,
     ExistingInstallAdapterRegistry,
@@ -60,12 +61,16 @@ from .models import (
     ManagedArtifactState,
     RuntimePlan,
 )
+from .paths import ManagerPaths
 from .reconciliation_request import ReconciliationOutcome, build_reconciliation_envelope
 from .target_git import GitLayout, run_target_git
 from .update_candidate import UpdateCandidate
 from .update_clone_exclude import planned_exclude_covers
+from .update_journal import FAILURE_TERMINAL_STATUSES, read_update_journal
 from .update_runtime_probe import (
     CACHE_REFRESH_REF,
+    PLUGIN_TRANSITION_REF,
+    RELEASE_REMOVED_PLUGINS,
     artifact_states,
     decode_facts,
     encode_facts,
@@ -270,6 +275,7 @@ class PlanContext:
     #: How ``cache_repository`` is pinned (iss_836499b3 R2-1): the update reads the Manager's bare candidate
     #: cache; the standalone doctor reads the promoted target itself, whose history holds the candidate.
     cache_layout: GitLayout = GitLayout.BARE
+    plugin_baseline_commit: str | None = None
 
 
 def build_runtime_plan(context: PlanContext) -> RuntimePlan:
@@ -408,6 +414,7 @@ def runtime_fingerprint(plan: RuntimePlan, context: PlanContext) -> str:
                 "rollback_class": item.rollback_class,
                 "backup_checkpoint_id": item.backup_checkpoint_id,
                 **({"receipt_approval": item.public_inputs} if item.operation_ref == CACHE_REFRESH_REF and item.public_inputs else {}),
+                **({RELEASE_REMOVED_PLUGINS: item.public_inputs[RELEASE_REMOVED_PLUGINS]} if RELEASE_REMOVED_PLUGINS in item.public_inputs else {}),
             }
             for item in plan.operations
         ],
@@ -452,17 +459,22 @@ def _declared_closure(context: PlanContext, blocked: list[tuple[str, str]]) -> t
     target = Path(context.record.target.canonical_path)
     roster = _selected_plugins(target / "profile" / "config" / "manifest.yaml")
     candidate_plugins = _candidate_plugins(context)
+    removed = release_removed_plugins(context, candidate_plugins)
     pieces: dict[str, DeclaredClosurePiece] = {}
     for distribution, relative in REQUIRED_DISTRIBUTIONS:
         pieces[relative] = DeclaredClosurePiece(distribution, relative, "required")
     for plugin in roster:
         relative = f"plugins/{plugin}"
         if plugin not in candidate_plugins:
-            blocked.append(("closure", "roster_plugin_absent_in_candidate"))
+            if plugin not in removed:
+                blocked.append(("closure", "roster_plugin_absent_in_candidate"))
             continue
         pieces.setdefault(relative, DeclaredClosurePiece(plugin, relative, "roster_plugin"))
     for piece in _release_additions(context, candidate_plugins, blocked):
-        pieces.setdefault(piece.relative_path, DeclaredClosurePiece(piece.distribution, piece.relative_path, "release_addition"))
+        pieces.setdefault(
+            piece.relative_path,
+            DeclaredClosurePiece(piece.distribution, piece.relative_path, "release_addition"),
+        )
     return tuple(pieces[key] for key in sorted(pieces))
 
 
@@ -524,6 +536,79 @@ def _selected_plugins(path: Path) -> tuple[str, ...]:
 def _candidate_plugins(context: PlanContext) -> frozenset[str]:
     listing = _git(context.cache_repository, ("ls-tree", "--name-only", f"{context.candidate.fields.commit}:plugins"), "candidate plugin tree is unreadable", layout=context.cache_layout)
     return frozenset(line.strip() for line in listing.decode("utf-8", "strict").splitlines() if line.strip())
+
+
+def release_removed_plugins(context: PlanContext, candidate_plugins: frozenset[str] | None = None) -> frozenset[str]:
+    """Use tracked directories in the installed release, independent of checkout leftovers."""
+    return shipped_plugin_removals(
+        context.candidate,
+        context.cache_repository,
+        context.baseline_commit,
+        context.plugin_baseline_commit or context.baseline_commit,
+        layout=context.cache_layout,
+        candidate_plugins=candidate_plugins,
+    )
+
+
+def plugin_baseline_commit(paths: ManagerPaths, record: InstanceInventoryRecordV2, journal: dict[str, JsonValue]) -> str:
+    """Recover the predecessor from the original journal, through any number of retries."""
+    candidate = cast(dict[str, JsonValue], journal["candidate"])["commit"]
+    seen = {cast(str, journal["operation_id"])}
+    while isinstance(recovers := journal["recovers"], str):
+        if recovers in seen:
+            raise StateError("the update recovery journal chain contains a cycle")
+        seen.add(recovers)
+        journal = read_update_journal(paths.operation_path(record.instance_id, recovers))
+        if journal["operation_id"] != recovers or journal["instance_id"] != record.instance_id or journal["status"] not in FAILURE_TERMINAL_STATUSES or cast(dict[str, JsonValue], journal["candidate"])["commit"] != candidate:
+            raise StateError("the recovered update journal does not match the recovery chain")
+    baseline = cast(str, cast(dict[str, JsonValue], journal["baseline"])["commit"])
+    # The first attempt can start from source that is already ahead of verification.
+    if record.verified_release is not None and record.verified_release.commit not in (baseline, candidate):
+        return record.verified_release.commit
+    return baseline
+
+
+def shipped_plugin_removals(candidate: UpdateCandidate, repository: Path, source_commit: str, plugin_baseline_commit: str, *, layout: GitLayout = GitLayout.BARE, candidate_plugins: frozenset[str] | None = None) -> frozenset[str]:
+    """Find tracked plugin directories removed by a release that declares this operation."""
+    candidate_commit = candidate.fields.commit
+    if plugin_baseline_commit == candidate_commit or not any(operation.operation_ref == PLUGIN_TRANSITION_REF and RELEASE_REMOVED_PLUGINS in operation.public_inputs and (source_commit == candidate_commit or operation.applies_to(source_commit)) for operation in candidate.bundle.runtime_operations):
+        return frozenset()
+    shipped = _tracked_plugin_directories(repository, plugin_baseline_commit, layout)
+    return shipped - (candidate_plugins if candidate_plugins is not None else _tracked_plugin_directories(repository, candidate_commit, layout))
+
+
+def _tracked_plugin_directories(repository: Path, commit: str, layout: GitLayout) -> frozenset[str]:
+    listing = _git(
+        repository,
+        ("ls-tree", "-dz", "--name-only", commit, "plugins/"),
+        f"plugin tree at {commit} is unreadable",
+        layout=layout,
+    )
+    return frozenset(path.removeprefix("plugins/") for path in listing.decode("utf-8", "strict").split("\0") if path.startswith("plugins/"))
+
+
+def require_release_removals_unbound(target: Path, removed: frozenset[str]) -> None:
+    """Check the live bindings before Git can remove a directory that serves them."""
+    if not removed:
+        return
+    path = target / "profile/config/service_bindings.json"
+    repair = "Restore profile/config/service_bindings.json as a regular file mapping service names to plugin names, then re-preview."
+    try:
+        if path.is_symlink() or not path.is_file():
+            raise OSError("service bindings are missing or not a regular file")
+        bindings: object = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise UpdateBlockedError("service_bindings_unreadable", str(exc), repair=repair) from exc
+    if not isinstance(bindings, dict) or not all(isinstance(plugin, str) for plugin in bindings.values()):
+        raise UpdateBlockedError("service_bindings_invalid", "service bindings do not map service names to plugin names", repair=repair)
+    for service, plugin in sorted(cast(dict[str, str], bindings).items()):
+        if plugin in removed:
+            guidance = f"The new release no longer contains {plugin}, which serves {service}. Move {service} to a plugin the release ships, then re-preview."
+            raise UpdateBlockedError(
+                "removed_plugin_service_bound",
+                guidance,
+                repair=f"The new release no longer contains {plugin}, which serves {service}. Move {service} to a plugin the release ships, then re-preview.",
+            )
 
 
 def _candidate_tree_paths(context: PlanContext) -> frozenset[str]:

@@ -67,6 +67,7 @@ class _Registry:
 class _Service:
     def __init__(self, *, reject: bool = False) -> None:
         self.reject = reject
+        self.page_acks = self
 
     def acknowledge_role_read_page(
         self,

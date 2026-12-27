@@ -17,8 +17,6 @@ from pathlib import Path
 from typing import cast
 from unittest.mock import patch
 
-from ananta.work_folders import WorkFolder, process_binding, register_work_folder
-
 __all__ = ["Fixture", "_group_alive", "_scratch_exception_and_advisory", "_wait_for_groups_exit", "interrupt_cleanup", "stale_scratch"]
 
 _REPO = Path(__file__).resolve().parents[2]
@@ -117,7 +115,6 @@ class Fixture:
         assert len(os.fsencode(ancestor / "abcdefgh" / "b-abcdefgh")) <= 40, "INVALID_SHORT_FIXTURE"
         self.short = tempfile.TemporaryDirectory(prefix="", dir=ancestor)
         self.parent = Path(self.short.name)
-        self.short_folder: WorkFolder = register_work_folder(self.parent, purpose="smoke_scratch_fixture", bound=process_binding())
         self.deep = tempfile.TemporaryDirectory(prefix="runner-scratch-")
         self.home = Path(self.deep.name)
         self.process: subprocess.Popen[str] | None = None
@@ -158,7 +155,6 @@ class Fixture:
                     pass
         finally:
             self.deep.cleanup()
-            self.short_folder.close()
             self.short.cleanup()
 
 

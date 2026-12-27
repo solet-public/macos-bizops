@@ -1,0 +1,4 @@
+# prb_8ee21d00 (chg_467d33f2, public reports #124 to #126): the PostgreSQL admin role read where the login name is not
+# a role, a health answer longer than the public output limit, and a session setup timeout that names its step. Runs
+# scratch PostgreSQL 17 clusters with initdb; exits 77 where PostgreSQL 17 is not installed.
+plugins/github_midwife_plugin/tests/install_reports_smoke.py

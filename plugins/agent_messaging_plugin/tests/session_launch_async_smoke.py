@@ -28,9 +28,11 @@ from session_launch_fixture_support import (  # noqa: E402
     finish_fixture,
     parameters,
     plugin_fixture,
+    run_qualification,
     serial_pair,
 )
 
+from agent_messaging_plugin import session_spawn_params  # noqa: E402
 from agent_messaging_plugin.session_launch_adapters import submit_launch  # noqa: E402
 
 VERBS = ("spawn_session", "qualify_fleet")
@@ -62,9 +64,9 @@ def prove_submission_envelope() -> None:
         return manager.create_job()
 
     bound = plugin_fixture(JobState())
-    plugin = SimpleNamespace(_get_state_service=bound._get_state_service, _dispatch_actor_from_state=bound._dispatch_actor_from_state, _try_acquire_async_job_manager=lambda: manager, _launch_jobs=SimpleNamespace(submit=submit), qualify_fleet=lambda *_args: None)
+    plugin = SimpleNamespace(_get_state_service=bound._get_state_service, _peer_delivery=bound._peer_delivery, _try_acquire_async_job_manager=lambda: manager, _launch_jobs=SimpleNamespace(submit=submit))
     context = {"session_id": "session-fixture", "flow_id": "flow-fixture"}
-    result = submit_launch(cast(Any, plugin), "qualify_fleet", parameters("qualify_fleet"), context)
+    result = submit_launch(cast(Any, plugin), "qualify_fleet", parameters("qualify_fleet"), context, lambda *_args: {})
     assert_envelope(result)
     assert result["data"] == data and "data" not in result["data"], "launch_receipt_data_shape"
     assert receipt == {"action_status": "completed", "data": data}, "receipt must remain unchanged"
@@ -74,7 +76,7 @@ def prove_submission_envelope() -> None:
     )
     for invalid in invalid_receipts:
         receipt = invalid
-        failed = submit_launch(cast(Any, plugin), "qualify_fleet", parameters("qualify_fleet"), context)
+        failed = submit_launch(cast(Any, plugin), "qualify_fleet", parameters("qualify_fleet"), context, lambda *_args: {})
         assert_envelope(failed, "failed")
         assert failed["error"]["code"] == "launch_submission_failed"
     finish_fixture(bound)
@@ -113,13 +115,27 @@ async def prove_progress(verb: str) -> None:
             await task
             finish_fixture(plugin)
             finish_fixture(other_color)
-        manager = plugin._try_acquire_async_job_manager()
-        assert manager.get_job(job_id)["data"]["job"]["status"] == "completed"
-        payload = manager.get_job_payload(job_id, "result")["data"]["payload"]
-        assert payload["data"] == final, payload
-        assert state.rows["session_launch_reservation"] == []
-        assert getattr(plugin, verb)(parameters(verb), {"session_id": "s", "flow_id": "f"})["data"] == final
+        _assert_completed_launch(plugin, state, verb, job_id, final)
     print(f"PASS {verb}: cheap_trailing_read_before_release, cross_color_busy, exact_final_payload")
+
+
+def _assert_completed_launch(plugin: Any, state: JobState, verb: str, job_id: str, final: dict[str, Any]) -> None:
+    manager = plugin._try_acquire_async_job_manager()
+    assert manager.get_job(job_id)["data"]["job"]["status"] == "completed"
+    payload = manager.get_job_payload(job_id, "result")["data"]["payload"]
+    assert payload["data"] == final, payload
+    assert state.rows["session_launch_reservation"] == []
+    context = {"session_id": "s", "flow_id": "f"}
+    if verb == "spawn_session":
+        sync_result = session_spawn_params.spawn_session(
+            parameters(verb),
+            context,
+            get_state_service=plugin._get_state_service,
+            resolve_config_provider=plugin._resolve_config_provider,
+        )
+    else:
+        sync_result = run_qualification(plugin, parameters(verb), context)
+    assert sync_result["data"] == final
 
 
 def assert_busy(verb: str, plugin: Any, other_color: Any, job_id: str) -> None:
@@ -158,12 +174,11 @@ def prove_provider_env_is_not_persisted() -> None:
         _get_state_service=lambda: object(),
         _try_acquire_async_job_manager=lambda: object(),
         _launch_jobs=SimpleNamespace(submit=submit),
-        spawn_session=spawn_session,
     )
     params = {**parameters("spawn_session"), "provider_env": {"PROVIDER_FIXTURE_KEY": overlay_value}}
     context = {"session_id": "session-fixture", "flow_id": "flow-fixture"}
     with patch("agent_messaging_plugin.session_launch_adapters._preflight"):
-        result = submit_launch(cast(Any, plugin), "spawn_session", params, context)
+        result = submit_launch(cast(Any, plugin), "spawn_session", params, context, spawn_session)
     assert_envelope(result)
     assert overlay_value not in persisted["request"], "provider overlay value must not be written to the persisted job payload"
     assert "PROVIDER_FIXTURE_KEY" not in persisted["request"], "provider overlay key must not be written to the persisted job payload"

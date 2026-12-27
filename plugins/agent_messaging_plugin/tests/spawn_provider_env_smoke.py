@@ -29,10 +29,8 @@ import headless_adapter_smoke as headless  # noqa: E402
 import session_lifecycle_verbs_smoke as base  # noqa: E402
 
 from agent_messaging_plugin import headless_adapter, session_hosts  # noqa: E402
-from agent_messaging_plugin.plugin import (  # noqa: E402
-    _SessionLifecyclePolicyConfig,
-    _spawn_session_request_from_params,
-)
+from agent_messaging_plugin.bridge_runtime_config import _SessionLifecyclePolicyConfig  # noqa: E402
+from agent_messaging_plugin.session_spawn_params import _spawn_session_request_from_params  # noqa: E402
 from agent_messaging_plugin.spawn_provider_env import (  # noqa: E402
     provider_env_host_spec,
     refuse_unapplied_provider_env,
@@ -155,7 +153,7 @@ class _SpecCapturingDriver:
         return self.channel
 
     def capability_report(self) -> dict[str, object]:
-        return {}
+        return {"applies_provider_env": True}  # it stands in for the tmux driver
 
     def verify_config(self) -> list[str]:
         return []
@@ -163,7 +161,7 @@ class _SpecCapturingDriver:
 
 def test_end_to_end_host_spec_carries_overlay_and_result_does_not_echo_it() -> None:
     state = base._state()
-    key = (session_hosts.DEFAULT_AGENT_RUNTIME, "tmux")
+    key = (session_hosts.AGENT_RUNTIME_CLAUDE_CODE, "tmux")
     original_driver = session_hosts._REGISTRY[key]  # noqa: SLF001 -- test seam
     capturing = _SpecCapturingDriver()
     session_hosts._REGISTRY[key] = capturing  # noqa: SLF001 -- test seam
@@ -266,7 +264,7 @@ def _check_worker_pair(
 
 def test_headless_provider_env_worker_isolation() -> None:
     state = base._state()
-    key = (session_hosts.DEFAULT_AGENT_RUNTIME, "headless")
+    key = (session_hosts.AGENT_RUNTIME_CLAUDE_CODE, "headless")
     with (
         _headless_fixture() as (driver, capture),
         patch.dict(session_hosts._REGISTRY, {key: driver}),

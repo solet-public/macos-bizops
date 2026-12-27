@@ -157,6 +157,10 @@ class _Ledger:
     refuse_update: Callable[[dict[str, object]], bool] | None = None
     refuse_delete: bool = False
 
+    def __post_init__(self) -> None:
+        self.fields = self
+        self.key_values = self
+
     def _table(self, table: str) -> list[dict[str, object]]:
         return {TABLE_SESSION: self.sessions, TABLE_SOURCE: self.sources, TABLE_SUMMARY: self.summaries}[table]
 

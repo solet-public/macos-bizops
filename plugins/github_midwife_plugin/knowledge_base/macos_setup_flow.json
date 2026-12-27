@@ -128,7 +128,7 @@
     },
     "durable_state": {
       "title": "Durable state and vector search",
-      "description": "The installation needs PostgreSQL 17, a per-solet non-superuser role and database, SCRAM authentication, and pgvector.",
+      "description": "The installation needs PostgreSQL 17 or newer, a per-solet non-superuser role and database, SCRAM authentication, and pgvector.",
       "necessity": "required",
       "satisfaction": {
         "mode": "fixed_component",
@@ -198,7 +198,7 @@
     },
     "session_ingestion": {
       "title": "Session-history ingestion",
-      "description": "Codex and Claude session sources are configured only after separate, explicit consent for their roots and must prove backfill plus retrieval.",
+      "description": "Codex and Claude session sources are configured only after separate, explicit consent for their roots. Setup switches them on; past sessions are imported afterwards, in the background.",
       "necessity": "optional",
       "satisfaction": {
         "mode": "decision",
@@ -384,13 +384,13 @@
           },
           "lm_studio": {
             "label": "LM Studio",
-            "description": "Optional local OpenAI-compatible endpoint; not recommended (Core AI or llama.cpp are).",
+            "description": "Embeddings from the LM Studio already installed on this Mac; setup does not install it, and it is not recommended.",
             "availability": "supported",
             "implications": {
               "cost": "No per-call fee; consumes local compute.",
               "privacy": "Embedding text remains local.",
               "security": "Local HTTP service should remain bound to a trusted interface.",
-              "operator_effort": "Approve automatic CLI installation, model provisioning, and the shared login job.",
+              "operator_effort": "Have LM Studio installed; approve the model downloads and the shared login job.",
               "performance": "Depends on selected model and hardware."
             },
             "activates": {
@@ -546,7 +546,7 @@
           },
           "llama_cpp": {
             "label": "llama.cpp with Qwen3 8B",
-            "description": "Local summaries from the pinned Qwen3 8B GGUF served by a local llama.cpp server, for Macs below macOS 27.",
+            "description": "Local summaries from the pinned Qwen3 8B GGUF served by a local llama.cpp server, for Macs without Apple Foundation Models: macOS 26, or macOS 27 without Apple Intelligence.",
             "available_when": {
               "decision_ref": "setup_profile",
               "operator": "equals",
@@ -572,13 +572,13 @@
           },
           "lm_studio": {
             "label": "LM Studio",
-            "description": "Optional local inference endpoint; not the default (Apple Foundation Models on macOS 27 and llama.cpp on macOS 26 are).",
+            "description": "Summaries from the LM Studio already installed on this Mac; setup does not install it, and it is not recommended.",
             "availability": "supported",
             "implications": {
               "cost": "No per-call fee; significant local compute and memory may be required.",
               "privacy": "Prompts remain local.",
               "security": "Local HTTP service and model downloads must be trusted.",
-              "operator_effort": "Approve automatic CLI installation, model provisioning, and the shared login job.",
+              "operator_effort": "Have LM Studio installed; approve the model downloads and the shared login job.",
               "performance": "Depends heavily on model, context size, and hardware."
             },
             "activates": {
@@ -1136,7 +1136,7 @@
     "session_sources": {
       "title": "Session sources",
       "prompt": "Which local coding-agent histories may this solet index?",
-      "description": "Each selected source asks separately for its exact roots and proves registration, backfill, and retrieval. Declining leaves local history untouched and unindexed.",
+      "description": "Each selected source asks separately for its exact roots and is switched on. Past sessions are imported afterwards, in the background. Declining leaves local history untouched and unindexed.",
       "selection_mode": "multiple",
       "required": true,
       "resolution_stage_ref": "decision_review",
@@ -1151,10 +1151,10 @@
             "description": "Index the approved Codex sessions and archived-sessions roots without moving or deleting them.",
             "availability": "supported",
             "implications": {
-              "cost": "Embedding the initial backfill consumes local model time.",
+              "cost": "Indexing past sessions afterwards consumes local model time.",
               "privacy": "Full local Codex session content becomes searchable inside the solet.",
               "security": "Access is limited to user-approved roots and requires Files and Folders permission where macOS enforces it.",
-              "operator_effort": "Approve roots, restart once, backfill, and verify retrieval."
+              "operator_effort": "Approve roots and restart once."
             },
             "activates": {
               "plugin_refs": [
@@ -1179,10 +1179,10 @@
             "description": "Index the approved Claude projects, history, and tasks roots without moving or deleting them.",
             "availability": "supported",
             "implications": {
-              "cost": "Embedding the initial backfill consumes local model time.",
+              "cost": "Indexing past sessions afterwards consumes local model time.",
               "privacy": "Full local Claude session content becomes searchable inside the solet.",
               "security": "Access is limited to user-approved roots and requires Files and Folders permission where macOS enforces it.",
-              "operator_effort": "Approve roots, restart once, backfill, and verify retrieval."
+              "operator_effort": "Approve roots and restart once."
             },
             "activates": {
               "plugin_refs": [
@@ -1225,7 +1225,7 @@
       ]
     },
     "postgresql_17": {
-      "name": "PostgreSQL 17",
+      "name": "PostgreSQL 17 or newer",
       "kind": "database",
       "description": "Local state store with per-solet role, database, schema, SCRAM policy, and pgvector.",
       "source": "package_manager",
@@ -1258,7 +1258,7 @@
     "lm_studio": {
       "name": "LM Studio",
       "kind": "model_host",
-      "description": "Setup installs the pinned vendor CLI at its absolute user path, disables JIT, downloads and explicitly loads the reviewed model artifacts, and registers a shared host login job. Model decisions are qualified separately in the models stage.",
+      "description": "Setup uses the LM Studio already installed and does not install it. It disables JIT, downloads and explicitly loads the reviewed model artifacts, and registers a shared host login job. Model decisions are qualified separately in the models stage.",
       "source": "vendor_download",
       "lifecycle": "managed_by_setup",
       "input_refs": [
@@ -1409,7 +1409,7 @@
       "kind": "package",
       "description": "Supported local PostgreSQL major version.",
       "necessity": "required",
-      "version_constraint": "17.x",
+      "version_constraint": ">=17",
       "probe_refs": [
         "postgres_binary_version_valid"
       ],
@@ -2690,7 +2690,7 @@
     },
     "default_inference_plugin": {
       "name": "Default local inference",
-      "description": "OpenAI-compatible local inference client; serves the llama.cpp summaries server on macOS 26 and LM Studio when that is selected.",
+      "description": "OpenAI-compatible local inference client; serves the llama.cpp summaries server, or an installed LM Studio when that is selected.",
       "installation_policy": "install_when_selected",
       "configuration_timing": "user_choice",
       "documentation_status": "partial",
@@ -3734,7 +3734,7 @@
     },
     "register_codex_session_source": {
       "name": "Register Codex session source",
-      "description": "Write approved ledger roots, restart the solet, register sources idempotently, backfill, and verify retrieval.",
+      "description": "Write approved ledger roots, restart the solet, and check that the sources are switched on. The periodic poll imports past sessions afterwards.",
       "operation_ref": "hydration::sessions.register_codex_filesystem",
       "runner": "hydration",
       "implementation_status": "adapter_required",
@@ -3758,7 +3758,7 @@
     },
     "register_claude_session_source": {
       "name": "Register Claude session source",
-      "description": "Write approved ledger roots, restart the solet, register sources idempotently, backfill, and verify retrieval.",
+      "description": "Write approved ledger roots, restart the solet, and check that the sources are switched on. The periodic poll imports past sessions afterwards.",
       "operation_ref": "hydration::sessions.register_claude_filesystem",
       "runner": "hydration",
       "implementation_status": "adapter_required",
@@ -4016,8 +4016,8 @@
       }
     },
     "install_lm_studio": {
-      "name": "Install lm studio",
-      "description": "Install the pinned llmster 0.0.23-1 vendor distribution only when the absolute CLI is absent.",
+      "name": "Find LM Studio",
+      "description": "Verify that the owner has installed LM Studio; setup never installs it.",
       "operation_ref": "setup::lm_studio.install",
       "runner": "bootstrap",
       "implementation_status": "implemented",
@@ -4495,8 +4495,8 @@
       "implementation_status": "implemented",
       "level": "precondition",
       "expectation": {
-        "operator": "equals",
-        "value": 17
+        "operator": "truthy",
+        "value": true
       },
       "remediation_operation_refs": [
         "install_postgresql"
@@ -5010,8 +5010,8 @@
       }
     },
     "codex_session_retrieval_valid": {
-      "name": "Codex session retrieval is valid",
-      "description": "Proves source registration, nonzero backfill, and content retrieval after the required restart.",
+      "name": "Codex session source is switched on",
+      "description": "Proves that the source is registered and enabled after the required restart; it does not wait for imported sessions.",
       "probe_ref": "plugin::codex_filesystem_session_source_plugin.qualify",
       "runner": "platform_process",
       "implementation_status": "adapter_required",
@@ -5024,8 +5024,8 @@
       ]
     },
     "claude_session_retrieval_valid": {
-      "name": "Claude session retrieval is valid",
-      "description": "Proves source registration, nonzero backfill, and content retrieval after the required restart.",
+      "name": "Claude session source is switched on",
+      "description": "Proves that the source is registered and enabled after the required restart; it does not wait for imported sessions.",
       "probe_ref": "plugin::claude_code_filesystem_session_source_plugin.qualify",
       "runner": "platform_process",
       "implementation_status": "adapter_required",
@@ -5038,8 +5038,8 @@
       ]
     },
     "session_sources_retrievable": {
-      "name": "Selected session sources are retrievable",
-      "description": "Aggregates live retrieval proof for each consented source; declined sources are reported, not treated as failures.",
+      "name": "Selected session sources are switched on",
+      "description": "Reads for each consented source whether it is registered and enabled, without waiting for imported sessions; declined sources are reported, not treated as failures.",
       "probe_ref": "service_interface::session_ledger_service.qualify_selected_sources",
       "runner": "platform_process",
       "implementation_status": "implemented",
@@ -5246,7 +5246,7 @@
     },
     "lm_studio_cli_available": {
       "name": "Lm studio cli available",
-      "description": "Install the pinned llmster 0.0.23-1 vendor distribution only when the absolute CLI is absent.",
+      "description": "Verify that the owner has installed LM Studio; setup never installs it.",
       "probe_ref": "setup::lm_studio.cli_available",
       "runner": "bootstrap",
       "implementation_status": "implemented",
@@ -5638,7 +5638,7 @@
     },
     "session_sources": {
       "title": "Configure selected session sources",
-      "description": "After separate consent, write approved roots, restart, register, backfill, and verify retrieval without altering local history files.",
+      "description": "After separate consent, write approved roots, restart, and check that the sources are switched on, without altering local history files. The import runs afterwards.",
       "sequence": 70,
       "depends_on_stage_refs": [
         "coding_agents"

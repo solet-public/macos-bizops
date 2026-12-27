@@ -13,8 +13,8 @@ import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
-from unittest.mock import patch
+from typing import Any, cast
+from unittest.mock import Mock, patch
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 _ROOT = REPO_ROOT
@@ -22,8 +22,17 @@ sys.path.insert(0, str(_ROOT))
 sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 sys.path.insert(0, str(REPO_ROOT / "plugins" / "agent_messaging_plugin" / "src"))
 
+from ananta.core.actions.action_attachments import ActionAttachments  # noqa: E402
+from ananta.core.actions.action_completion import ActionCompletion  # noqa: E402
+from ananta.core.actions.action_execution import ActionExecution  # noqa: E402
+from ananta.core.actions.action_failure import ActionFailure  # noqa: E402
 from ananta.core.actions.action_processor import ActionProcessor  # noqa: E402
 from ananta.core.actions.action_queue_poller import ActionQueuePoller  # noqa: E402
+from ananta.core.actions.action_records import ActionRecords  # noqa: E402
+from ananta.core.actions.action_results import ActionResults  # noqa: E402
+from ananta.core.actions.action_status_writes import ActionStatusWrites  # noqa: E402
+from ananta.core.actions.argument_preparation import ArgumentPreparation  # noqa: E402
+from ananta.core.actions.flow_error_routing import FlowErrorRouting  # noqa: E402
 
 import agent_messaging_plugin.mcp_streamable.dispatch as stream_dispatch  # noqa: E402
 import agent_messaging_plugin.peer_dispatch as peer_dispatch  # noqa: E402
@@ -40,6 +49,7 @@ from agent_messaging_plugin.peer_dispatch import (  # noqa: E402
 )
 from agent_messaging_plugin.peer_registry import PeerRegistry  # noqa: E402
 from agent_messaging_plugin.platform_surface import PlatformSurface  # noqa: E402
+from agent_messaging_plugin.process_results import ProcessResults  # noqa: E402
 from agent_messaging_plugin.role_binding_store import ResolvedRole  # noqa: E402
 
 pass_count = 0
@@ -204,7 +214,7 @@ def _real_process_envelope(
 
     Runs the REAL ``ActionProcessor.execute_action``, the REAL poller
     ``_process_action`` (including its REAL failure path, ``_mark_action_failed``)
-    and the REAL ``PlatformSurface.process_result``. Replaced: the database
+    and the REAL ``ProcessResults.process_result``. Replaced: the database
     reads and writes beneath them (including the completed-result write, whose
     argument is the executor's result unchanged) and the in-memory execution
     context store. Every error-handler dispatch the failure path would make is
@@ -225,34 +235,51 @@ def _real_process_envelope(
         flow_token_id=None,
     )
     poller = object.__new__(ActionQueuePoller)
-    poller.action_processor = object.__new__(ActionProcessor)  # type: ignore[assignment]
+    poller.execution = object.__new__(ActionExecution)
+    poller.execution.attachments = object.__new__(ActionAttachments)
+    poller.execution.completion = object.__new__(ActionCompletion)
+    poller.execution.flow_errors = object.__new__(FlowErrorRouting)
+    poller.failure = object.__new__(ActionFailure)
+    poller.status_writes = object.__new__(ActionStatusWrites)
+    poller.status_writes.records = object.__new__(ActionRecords)
+    poller.execution.action_processor = ActionProcessor(cast(Any, SimpleNamespace()))  # type: ignore[assignment]
+    poller.execution.failure = poller.failure
+    poller.execution.completion.status_writes = poller.status_writes
+    poller.execution.completion.records = poller.status_writes.records
+    poller.execution.completion.attachments = poller.execution.attachments
+    poller.execution.completion.failure = poller.failure
+    poller.execution.completion.flow_errors = poller.execution.flow_errors
+    poller.failure.status_writes = poller.status_writes
+    poller.failure.records = poller.status_writes.records
+    poller.failure.flow_errors = poller.execution.flow_errors
+    poller.execution.flow_errors.records = poller.status_writes.records
+    poller.execution.flow_errors.status_writes = poller.status_writes
     failed_details = (_SEND_KEY, "{}", None, None, None, "flow-real", None, None)
     with (
         patch.object(ActionProcessor, "_parse_process_key", return_value=("plugin", "agent_messaging_plugin", "peer_send_by_name")),
-        patch.object(ActionProcessor, "_prepare_arguments", return_value={}),
-        patch.object(ActionProcessor, "_resolve_placeholders", return_value={}),
+        patch.object(ArgumentPreparation, "prepare_arguments", return_value={}),
+        patch.object(ActionResults, "resolve_placeholders", return_value={}),
         patch.object(ActionProcessor, "_execute_by_provider_type", return_value=verb_result),
-        patch.object(ActionProcessor, "_store_result_in_context"),
-        patch.object(ActionQueuePoller, "_is_terminated_flow_sibling", return_value=False),
-        patch.object(ActionQueuePoller, "_prepare_action_for_execution", return_value=True),
-        patch.object(ActionQueuePoller, "_resolve_io_context"),
-        patch.object(ActionQueuePoller, "_requires_main_thread", return_value=True),
-        patch.object(ActionQueuePoller, "_mark_action_completed", side_effect=lambda _id, result, *_a, **_k: stored.append(result)),
-        patch.object(ActionQueuePoller, "_update_action_status_to_failed"),
-        patch.object(ActionQueuePoller, "_retrieve_failed_action_details", return_value=failed_details),
-        patch.object(ActionQueuePoller, "_store_action_result", side_effect=lambda _id, result, _key: stored.append(result)),
-        patch.object(ActionQueuePoller, "_process_error_processor_template"),
-        patch.object(ActionQueuePoller, "_get_error_dispatcher", return_value=_RecordingErrorDispatcher()),
+        patch.object(ActionResults, "store_result_in_context"),
+        patch.object(FlowErrorRouting, "is_terminated_flow_sibling", return_value=False),
+        patch.object(ActionExecution, "_prepare_action_for_execution", return_value=True),
+        patch.object(ActionAttachments, "resolve_io_context"),
+        patch.object(ActionExecution, "_requires_main_thread", return_value=True),
+        patch.object(ActionCompletion, "mark_action_completed", side_effect=lambda _id, result, *_a, **_k: stored.append(result)),
+        patch.object(ActionStatusWrites, "update_action_status_to_failed"),
+        patch.object(ActionRecords, "retrieve_failed_action_details", return_value=failed_details),
+        patch.object(ActionStatusWrites, "store_action_result", side_effect=lambda _id, result, _key: stored.append(result)),
+        patch.object(ActionFailure, "_process_error_processor_template"),
+        patch.object(ActionFailure, "_get_error_dispatcher", return_value=_RecordingErrorDispatcher()),
     ):
-        asyncio.run(poller._process_action(action))  # type: ignore[arg-type]
-    surface = object.__new__(PlatformSurface)
-    surface._state_service = object()  # type: ignore[attr-defined]
+        asyncio.run(poller.execution.process_action(action))  # type: ignore[arg-type]
+    surface = ProcessResults(object(), None, None, Mock())
     status = "completed" if verb_result.get("action_status") == "completed" else "failed"
     event = {"status": status, "process_key": _SEND_KEY, "core__flows_id": "flow-real"}
     latest = {"result_data": stored[-1], "result_source": _SEND_KEY, "created_at": "now"}
     with (
-        patch.object(PlatformSurface, "_read_action_event", return_value=event),
-        patch.object(PlatformSurface, "_read_latest_action_result", return_value=latest),
+        patch.object(ProcessResults, "read_action_event", return_value=event),
+        patch.object(ProcessResults, "read_latest_action_result", return_value=latest),
     ):
         return surface.process_result(action.id)
 

@@ -10,7 +10,7 @@ so the capped read refused — and the bare ``.get("data", {}).get("records",
 [])`` chain swallowed that refusal into an empty list. Identity verification
 then reported "no memories found" where the truth was "the read was refused".
 
-Two properties pinned here, each mutation-checked at authoring time:
+Three properties pinned here, each mutation-checked at authoring time:
 
 1. LOUD, NEVER EMPTY — an error-shaped ``read_state`` result raises
    ``FrameworkError`` from every memory_store read helper; it never renders as
@@ -20,6 +20,12 @@ Two properties pinned here, each mutation-checked at authoring time:
    (``get_all_memories``, ``get_all_memorizations``) pass ``unbounded=True``,
    the row-cap opt-in; the id-filtered single-row readers do NOT, so they keep
    the capped default.
+3. ONE FILTERED TAG READ (chg_20bdc6d2) — ``find_memories_by_tag`` sends one
+   literal ``{"table": "memory", "filters": {...}, "unbounded": True}`` envelope
+   whose ``tags`` filter is ``json_array_contains`` (plus ``status`` when
+   active-only), refuses ``tag=""`` with ``memory.tag_required`` before any
+   read, and returns the rows that read returned, parsed. ``get_all_memories``
+   has no ``tag`` parameter any more.
 
 PURE UNIT (no DB): a spy state service captures queries and returns canned
 ActionResult shapes, including the exact ``query.unbounded_read_over_cap``
@@ -33,6 +39,7 @@ Run::
 from __future__ import annotations
 
 import importlib
+import inspect
 import sys
 from pathlib import Path
 from typing import Any
@@ -94,7 +101,7 @@ def main() -> int:
     # 1. The incident shape: an over-cap refusal must RAISE, never read as empty.
     spy = _SpyStateService(_OVER_CAP_REFUSAL)
     try:
-        memory_store.get_all_memories(spy, tag="identity")
+        memory_store.get_all_memories(spy, status="active")
         _check(False, "over-cap refusal raises from get_all_memories (never an empty list)")
     except FrameworkError as exc:
         _check(
@@ -165,17 +172,7 @@ def main() -> int:
         "the cap really is below the measured live active-memory row count",
     )
 
-    # 6. Healthy path: tag filtering still works client-side on a completed read.
-    rows = [
-        {"id": "m1", "tags": '["identity"]', "content": "who I am"},
-        {"id": "m2", "tags": '["other"]', "content": "unrelated"},
-    ]
-    spy = _SpyStateService(_completed(rows))
-    got = memory_store.get_all_memories(spy, tag="identity")
-    _check(
-        [m["id"] for m in got] == ["m1"],
-        "tag filter still selects exactly the tagged memory on a completed read",
-    )
+    _check_tag_lookup()
 
     print(f"\n{_passed} passed, {len(_failed)} failed")
     if _failed:
@@ -183,6 +180,47 @@ def main() -> int:
             print(f"  FAILED: {label}")
         return 1
     return 0
+
+
+def _check_tag_lookup() -> None:
+    """6. The tag lookup is ONE filtered read, written as a literal envelope, and loud on error."""
+    spy = _SpyStateService(_OVER_CAP_REFUSAL)
+    try:
+        memory_store.find_memories_by_tag(spy, "identity", status=None)
+        _check(False, "an error result raises from find_memories_by_tag (never an empty list)")
+    except FrameworkError as exc:
+        _check(
+            "unbounded_read_over_cap" in str(exc.message),
+            "an error result raises from find_memories_by_tag (never an empty list)",
+        )
+    contains = {"op": "json_array_contains", "value": "identity"}
+    rows = [{"id": "m1", "tags": '["identity", "core"]', "content": "who I am"}]
+    spy = _SpyStateService(_completed(rows))
+    got = memory_store.find_memories_by_tag(spy, "identity", status=None)
+    _check(
+        spy.queries == [{"table": "memory", "filters": {"tags": contains}, "unbounded": True}],
+        f"status=None sends one json_array_contains read, archived included (got {spy.queries})",
+    )
+    _check(
+        [m["id"] for m in got] == ["m1"] and got[0]["tags"] == ["identity", "core"],
+        "find_memories_by_tag returns the read's rows with tags parsed",
+    )
+    spy = _SpyStateService(_completed([]))
+    memory_store.find_memories_by_tag(spy, "identity", status="active")
+    _check(
+        spy.queries == [{"table": "memory", "filters": {"tags": contains, "status": "active"}, "unbounded": True}],
+        f"status='active' adds the status filter to the same one read (got {spy.queries})",
+    )
+    spy = _SpyStateService(_completed([]))
+    try:
+        memory_store.find_memories_by_tag(spy, "", status=None)
+        _check(False, "tag='' is refused with memory.tag_required")
+    except FrameworkError as exc:
+        _check(exc.error_code == "memory.tag_required" and spy.queries == [], "tag='' is refused with memory.tag_required before any read")
+    _check(
+        "tag" not in inspect.signature(memory_store.get_all_memories).parameters,
+        "get_all_memories has no tag parameter (tag reads go through find_memories_by_tag)",
+    )
 
 
 if __name__ == "__main__":

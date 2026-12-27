@@ -19,12 +19,12 @@ from solet_manager.registry import InstanceRegistry  # noqa: E402
 from solet_manager.release_lock import SeedLock  # noqa: E402
 from solet_manager.transaction import Transaction  # noqa: E402
 
-_CHECKS = 0
+_checks = 0
 
 
 def _check(condition: object, label: str) -> None:
-    global _CHECKS
-    _CHECKS += 1
+    global _checks
+    _checks += 1
     if not condition:
         raise AssertionError(label)
 
@@ -104,27 +104,21 @@ def main() -> int:
         root = Path(raw)
         home = root / "home"
         paths = ManagerPaths.resolve(environ={}, home=home, explicit_home=root / "manager")
-        config = CreateConfig(
-            name="fixture", target=home / "Solets" / "fixture", autostart=True
-        )
-        registry = InstanceRegistry(paths.registry_path)
+        config = CreateConfig(name="fixture", target=home / "Solets" / "fixture", autostart=True)
+        registry = InstanceRegistry(paths.registry_path, registry_lock_path=paths.registry_lock_path)
         orphan = _record(config.name, config.target)
         registry.add(orphan)
         created = _create(paths, registry, config)
         reconciled = registry.get(config.name)
         _check(
-            reconciled is not None
-            and reconciled != orphan
-            and reconciled.input_fingerprint == created.input_fingerprint,
+            reconciled is not None and reconciled != orphan and reconciled.input_fingerprint == created.input_fingerprint,
             "apply replaces an orphaned entry with its new provisional record",
         )
         _check(
             create_execution.load_transaction(paths.transaction_path(config.name)) == created,
             "orphan reconciliation persists the matching create transaction",
         )
-        conflicting = CreateConfig(
-            name=config.name, target=home / "Solets" / "different", autostart=True
-        )
+        conflicting = CreateConfig(name=config.name, target=home / "Solets" / "different", autostart=True)
         _raises(
             lambda: _create(paths, registry, conflicting),
             "a live same-name transaction with different create identity refuses loudly",
@@ -133,7 +127,7 @@ def main() -> int:
             registry.get(config.name) == reconciled,
             "live transaction conflict leaves the registered record intact",
         )
-    print(f"stale_instances_registry_smoke: {_CHECKS} checks passed")
+    print(f"stale_instances_registry_smoke: {_checks} checks passed")
     return 0
 
 

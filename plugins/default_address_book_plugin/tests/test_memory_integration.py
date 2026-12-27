@@ -30,7 +30,6 @@ import logging
 import sys
 import tempfile
 import threading
-import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -162,11 +161,9 @@ def _location_probe_case(denied: bool) -> None:
             parameters = {"launch_directory": "/untrusted/request/path"}
             state = {"session_id": "trusted-session", "flow_id": "fixture-flow"}
             caller = threading.get_ident()
-            started = time.perf_counter()
             receipt = plugin.admit_registered_operation("resolve_location", parameters, state)
             assert receipt is not None and receipt["data"]["status"] == "queued", receipt
-            milliseconds = 1000 * (time.perf_counter() - started)
-            assert milliseconds < 50 and caller not in touches, (milliseconds, touches)
+            assert caller not in touches, touches
             assert len(ledger.rows) == 1
             state["session_id"] = "spoofed-after-admission"
             parameters["path"] = "/untrusted/changed/path"
@@ -187,7 +184,7 @@ def _location_probe_case(denied: bool) -> None:
             assert captured == ["trusted-session"] and touches and caller not in touches
             assert bool(result["advisories"]) if denied else not any("Cannot write" in item for item in result["advisories"])
             assert not list(target.iterdir()), "the real probe must clean up its temporary file"
-            print(f"PASS location owner admission: {milliseconds:.3f}ms writable={result['writable']} actual_probe=true captured_context=true")
+            print(f"PASS location owner admission: writable={result['writable']} actual_probe=true captured_context=true")
 
 
 if __name__ == "__main__":

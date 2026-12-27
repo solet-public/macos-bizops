@@ -201,3 +201,42 @@ class FamilyProcesses:
     @selected_site
     def worklogs(self, params: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
         return self._dispatch_async("worklogs", params, state)
+
+    @platform_process(
+        name="issue_properties",
+        display_name="Jira: Issue Properties",
+        description="Store a value on an issue (an entity property), and read, list or delete it. Holds four operations of the vendor group Issue properties; the bulk operations are not here. operation selects the exact vendor method; path, query and body preserve vendor names. Returns a queued job; completion includes site, status and native response.",
+        processor_policy_category=ProcessorPolicyCategory.EDGE,
+        parameters=_parameters("issue_properties"),
+        return_value_schema=ReturnValueSchema(type=ParameterType.OBJECT, description="Queued job_id/status; site-labelled vendor result arrives at completion."),
+        context_handling=ContextHandling.NONE,
+    )
+    @selected_site
+    def issue_properties(self, params: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+        return self._dispatch_async("issue_properties", params, state)
+
+    @platform_process(
+        name="user_search",
+        display_name="Jira: User Search",
+        description="Find the account id of a person by name or email. Holds one operation, findUsers, of the vendor group User search. operation selects the exact vendor method; path, query and body preserve vendor names. Returns a queued job; completion includes site, status and native response.",
+        processor_policy_category=ProcessorPolicyCategory.EDGE,
+        parameters=_parameters("user_search"),
+        return_value_schema=ReturnValueSchema(type=ParameterType.OBJECT, description="Queued job_id/status; site-labelled vendor result arrives at completion."),
+        context_handling=ContextHandling.NONE,
+    )
+    @selected_site
+    def user_search(self, params: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+        return self._dispatch_async("user_search", params, state)
+
+    @platform_process(
+        name="issues",
+        display_name="Jira: Formatted Issues",
+        description="Create or edit an issue with a formatted description such as a task list or a table, and read it back, on REST v3. Holds three operations of the vendor group Issues: createIssue, editIssue, getIssue. operation selects the exact vendor method; path, query and body preserve vendor names. Returns a queued job; completion includes site, status and native response.",
+        processor_policy_category=ProcessorPolicyCategory.EDGE,
+        parameters=_parameters("issues"),
+        return_value_schema=ReturnValueSchema(type=ParameterType.OBJECT, description="Queued job_id/status; site-labelled vendor result arrives at completion."),
+        context_handling=ContextHandling.NONE,
+    )
+    @selected_site
+    def issues(self, params: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+        return self._dispatch_async("issues", params, state)

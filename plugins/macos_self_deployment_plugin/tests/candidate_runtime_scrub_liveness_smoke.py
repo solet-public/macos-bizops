@@ -48,7 +48,7 @@ import socket
 import sys
 import tempfile
 import threading
-from collections.abc import Iterator
+from collections.abc import Generator
 from pathlib import Path
 
 _PLUGIN_SRC = Path(__file__).resolve().parents[1] / "src"
@@ -69,7 +69,7 @@ _COLD_START_ROUTER_WAIT_SECONDS = 0.5
 
 
 @contextlib.contextmanager
-def _scratch_home() -> Iterator[Path]:
+def _scratch_home() -> Generator[Path]:
     """A scratch ``HOME`` so the real ``runtime_dir()`` resolves under it."""
     previous = os.environ.get("HOME")
     with tempfile.TemporaryDirectory(prefix="scrub-", dir=_SCRATCH_ROOT) as temp_dir:
@@ -83,7 +83,7 @@ def _scratch_home() -> Iterator[Path]:
 
 
 @contextlib.contextmanager
-def _live_router(runtime: Path, *, publish_port: int | None) -> Iterator[None]:
+def _live_router(runtime: Path, *, publish_port: int | None) -> Generator[None]:
     """The real router management server answering on ``<name>.router.sock``.
 
     ``publish_port`` is written to ``<name>.router.port`` as ``install_router``
@@ -93,7 +93,8 @@ def _live_router(runtime: Path, *, publish_port: int | None) -> Iterator[None]:
         (runtime / f"{_NAME}.router.port").write_text(str(publish_port), encoding="utf-8")
     loop = asyncio.new_event_loop()
     server = MgmtServer(
-        runtime / f"{_NAME}.router.sock", router_module._make_dispatch(RouterState()),
+        runtime / f"{_NAME}.router.sock",
+        router_module._make_dispatch(RouterState()),
     )
     started = threading.Event()
 
@@ -168,7 +169,7 @@ def _run_prepare_for_readiness(*, color: str | None, wait: object | None = None)
         else:
             os.environ["SOLET_COLOR"] = color
         instance = plugin_module.MacosSelfDeploymentPlugin()
-        instance._reconcile_releases = lambda: None  # type: ignore[method-assign]
+        instance.releases.reconcile_releases = lambda: None  # type: ignore[method-assign]
         instance.set_ready = lambda: None  # type: ignore[method-assign]
         try:
             instance.prepare_for_readiness()
@@ -301,8 +302,7 @@ def _case_recycled_port_pointers_without_router_are_removed(failures: list[str])
             try:
                 stale_runtime_cleanup.cleanup_stale_runtime_files(_NAME)
                 _check(
-                    f"no router ({label}): bridge.port and router.port both naming a "
-                    "live foreign listener -> bridge.port is removed",
+                    f"no router ({label}): bridge.port and router.port both naming a live foreign listener -> bridge.port is removed",
                     not bridge_file.exists(),
                     failures,
                 )

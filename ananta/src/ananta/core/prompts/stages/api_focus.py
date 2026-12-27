@@ -50,10 +50,7 @@ def strip_plan_args(plan_text: str) -> str:
     focused memory never contains ARGS lines.  This method remains
     as a safety net for any legacy plans still in the memory store.
     """
-    return "\n".join(
-        line for line in plan_text.splitlines()
-        if not line.strip().startswith("ARGS:")
-    )
+    return "\n".join(line for line in plan_text.splitlines() if not line.strip().startswith("ARGS:"))
 
 
 def prepare_plan_content(content: str) -> str:
@@ -129,12 +126,14 @@ def format_focused_parts(
 #   Work Manifest  → header + Committed Design Decisions (Global only) + Delivery Identity
 #
 # During WBS execution, artifacts are dropped entirely by the separate
-# _filter_focus_for_wbs_execution filter in APIStage.
+# filter_focus_for_wbs_execution filter in api_focus_blocks.
 
-_MANIFEST_COMPACT_SECTIONS: frozenset[str] = frozenset({
-    "Committed Design Decisions",
-    "Delivery Identity",
-})
+_MANIFEST_COMPACT_SECTIONS: frozenset[str] = frozenset(
+    {
+        "Committed Design Decisions",
+        "Delivery Identity",
+    }
+)
 
 _PHASE_SUBSECTION_PREFIX = "Phase "
 
@@ -203,7 +202,9 @@ def compact_artifact_content(content: str) -> str:
     head = content[:200]
     if "# Work Manifest" in head or "MANIFEST ID:" in head:
         return _extract_compact_sections(
-            content, _MANIFEST_COMPACT_SECTIONS, strip_phase_subsections=True,
+            content,
+            _MANIFEST_COMPACT_SECTIONS,
+            strip_phase_subsections=True,
         )
     return content
 

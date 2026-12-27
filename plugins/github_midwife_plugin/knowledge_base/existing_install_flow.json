@@ -191,6 +191,16 @@
       "origin_id": "31bfa93c-fe20-4988-b019-f8186684e88e",
       "manifest_sha256": "95d5b49ecf9ae731dd2e22e3666f7ee84ad44b0014acd3e88c49f2c020c14361",
       "legacy_anchor_id": null
+    },
+    {
+      "repository": "https://github.com/solet-public/macos-bizops.git",
+      "commit": "135848cbee24435e4f50f27fb7fe5b1b37eccd5e",
+      "tree": "0e1aad6562d015c942c28de6c51011baf3fe4a15",
+      "provenance_sha256": "54852bd338ebbef92b1e73eb008c14509f0ae5f0bd7b3d42ab516ae5bfba700d",
+      "seed_id": "24f9b846-d5f8-5a3f-99f4-b5dac80e2761",
+      "origin_id": "31bfa93c-fe20-4988-b019-f8186684e88e",
+      "manifest_sha256": "95d5b49ecf9ae731dd2e22e3666f7ee84ad44b0014acd3e88c49f2c020c14361",
+      "legacy_anchor_id": null
     }
   ],
   "source_operation": {
@@ -260,7 +270,7 @@
       "applies_when": "any",
       "precondition_probe_refs": ["plugin_transition_state"],
       "postcondition_probe_refs": ["plugin_transition_state"],
-      "public_inputs": [],
+      "public_inputs": ["release_removed_plugins"],
       "requires_confirmation": true
     },
     {
@@ -318,7 +328,7 @@
       "marker": null,
       "stamp": "<!-- rendered-from: {TEMPLATE_REF}@{TEMPLATE_DIGEST} -->",
       "template_ref": "plugins/github_midwife_plugin/knowledge_base/hydration_templates/launchagent.plist.template",
-      "template_digest": "sha256:5e7ecf4b8d86251ddb18ef190786e39374964d0e661c04b8cc4e4a381ceb1e48",
+      "template_digest": "sha256:e610e1e800884602ba259db9fb1b6eec49c0b59e5eef0fc6f562962e5c2d1614",
       "previous_template_digests": [
         "sha256:5e7ecf4b8d86251ddb18ef190786e39374964d0e661c04b8cc4e4a381ceb1e48"
       ]
@@ -363,9 +373,27 @@
       "marker": null,
       "stamp": "<!-- rendered-from: {TEMPLATE_REF}@{TEMPLATE_DIGEST} -->",
       "template_ref": "plugins/github_midwife_plugin/knowledge_base/hydration_templates/feedback_skill_SKILL.md.template",
-      "template_digest": "sha256:b21fd2ab5df8bf622483bfe9423486cef7108056b8d962607acd65e913e75fef",
+      "template_digest": "sha256:c420be228433bfb589e2a184aeefa0972b8ecc2fcbd05d78bef80163c38c4324",
       "previous_template_digests": [
-        "sha256:cf5c4aa4e76627a3f2868fd33f58b0533e96a2d4c9de3a09175ec3c9269f3d11"
+        "sha256:cf5c4aa4e76627a3f2868fd33f58b0533e96a2d4c9de3a09175ec3c9269f3d11",
+        "sha256:b21fd2ab5df8bf622483bfe9423486cef7108056b8d962607acd65e913e75fef",
+        "sha256:dbe3ca27f4b9e7ba99ee9f3bf98c3bf2b8834642b0ec4760160cd600bf31a7d0"
+      ]
+    },
+    {
+      "artifact_id": "rename_skill",
+      "kind": "rendered_whole",
+      "logical_destination": "{HOME}/.claude/skills/rename/SKILL.md",
+      "preservation_class": "manager_generated_whole",
+      "marker": null,
+      "stamp": "<!-- rendered-from: {TEMPLATE_REF}@{TEMPLATE_DIGEST} -->",
+      "template_ref": "plugins/github_midwife_plugin/knowledge_base/hydration_templates/rename_skill_SKILL.md.template",
+      "template_digest": "sha256:4e48f01a565956fa891d5efa205e96a9374cfd304de4fae0ee466ad50d596e68",
+      "previous_template_digests": [
+        "sha256:32449dc03a35af0f4031f1a9974c210d8ad8d2b767c609dd0533ff9f0e57537d",
+        "sha256:150dcaa4a3d78051e0a4766ab4fee24a8cc91e308e923ec5fb508ea51fd34ae4",
+        "sha256:00e715f4ca74cc2edac201fdc082b897ba4d85d8f92e3f99e035c90c084c94a1",
+        "sha256:66c3369616d783a62817450827ac7b63edfca43eedfba6f55cd6c0ffae029e46"
       ]
     },
     {
@@ -391,11 +419,12 @@
       "stamp": "# rendered-from: {TEMPLATE_REF}@{TEMPLATE_DIGEST}",
       "section_end": "# One function per role the operator chose in Step 4a.",
       "template_ref": "plugins/github_midwife_plugin/knowledge_base/hydration_templates/fleet_functions.zsh.template",
-      "template_digest": "sha256:855f3e9166d2d5b939692756005c80d10fab2fd6f40be3c922feeabbebb85150",
+      "template_digest": "sha256:3d468bf6ec05de8ce7cd4273f580fc9160c1d5f88bf5b5475267fbf61c7c186a",
       "previous_template_digests": [
         "sha256:fc0c8a250da87222f50d07a28003332073a76d495d5a70fe93dc33ea80655157",
         "sha256:29dd71b6a903dae327725f027018863be7cac65d5bb3950179cd678b8dfa2b50",
-        "sha256:a3e0c0c0661e1e0e32f65f615f01235736e2558ba2d5965c35379098fea2bf16"
+        "sha256:a3e0c0c0661e1e0e32f65f615f01235736e2558ba2d5965c35379098fea2bf16",
+        "sha256:855f3e9166d2d5b939692756005c80d10fab2fd6f40be3c922feeabbebb85150"
       ]
     },
     {
@@ -406,10 +435,14 @@
       "marker": null,
       "stamp": "# rendered-from: {TEMPLATE_REF}@{TEMPLATE_DIGEST}",
       "template_ref": "plugins/github_midwife_plugin/knowledge_base/hydration_templates/claude_launcher.template",
-      "template_digest": "sha256:a14e04c4d88bc71f2c42b71598ff0517c1c5b36c3ec2d7a2c479de0bd32e0b7a",
+      "template_digest": "sha256:ebadd663e787f8e80a3218bf25446323409c7bd1b54bcba9d9ac18f21a510309",
       "previous_template_digests": [
+        "sha256:d16ce50fac6ab0cf6fac308b1c1e807d3df41dd83e09dc8689fb6fbca0d142a3",
         "sha256:3ea74744d9290845cb15b7b8c48a139cb83dd8d83d59c034025dd2c01da3dd2e",
-        "sha256:2813e5610154c33830f72cd255ce14b89182d3ef2794b7414edf3e0f82928293"
+        "sha256:2813e5610154c33830f72cd255ce14b89182d3ef2794b7414edf3e0f82928293",
+        "sha256:a14e04c4d88bc71f2c42b71598ff0517c1c5b36c3ec2d7a2c479de0bd32e0b7a",
+        "sha256:fad9cab59c442fda761def19b3480cee85753f96630599cbd59106879e49de4e",
+        "sha256:e8911f1e86ae0f868f5034cc4ccdad7694973cd05bedf4fd00c42346b5c0fd87"
       ]
     },
     {
@@ -420,10 +453,12 @@
       "marker": null,
       "stamp": "# rendered-from: {TEMPLATE_REF}@{TEMPLATE_DIGEST}",
       "template_ref": "plugins/github_midwife_plugin/knowledge_base/hydration_templates/codex_launcher.template",
-      "template_digest": "sha256:6e18c7aa3c72cb407680c1ab6cbab283c5284f481352846a78c0614926bd5b54",
+      "template_digest": "sha256:ee6198196ddcae1a60cdf680875d954c0b42c21bca6076ec0555b6805a960f0d",
       "previous_template_digests": [
+        "sha256:6e18c7aa3c72cb407680c1ab6cbab283c5284f481352846a78c0614926bd5b54",
         "sha256:040e4c3b4db764ca4730da1add189f51db7e70561841d3cf0e1ff87843864c80",
-        "sha256:666c21da422dc52ed9dba4b5cb832e397c5815b9987ccfc61c3e93b7873d4952"
+        "sha256:666c21da422dc52ed9dba4b5cb832e397c5815b9987ccfc61c3e93b7873d4952",
+        "sha256:646a506193554687a9adfbd0bd379b2ad109a728737c43d2bb11cb2176edfddc"
       ]
     },
     {
@@ -434,7 +469,7 @@
       "marker": null,
       "stamp": "# rendered-from: {TEMPLATE_REF}@{TEMPLATE_DIGEST}",
       "template_ref": "plugins/github_midwife_plugin/knowledge_base/hydration_templates/fleet_functions.zsh.template",
-      "template_digest": "sha256:855f3e9166d2d5b939692756005c80d10fab2fd6f40be3c922feeabbebb85150",
+      "template_digest": "sha256:3d468bf6ec05de8ce7cd4273f580fc9160c1d5f88bf5b5475267fbf61c7c186a",
       "previous_template_digests": []
     },
     {

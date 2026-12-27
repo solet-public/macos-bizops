@@ -3,7 +3,7 @@
 
 The GTE-06 A2 ruling: the ``EntryPointMissingError`` reject→defer
 downgrade lives at the L1 CALL SITE ONLY
-(``service._preflight_apply_manifest``). If the deferral leaked into the
+(``ManifestApply._preflight_apply_manifest``). If the deferral leaked into the
 shared ``run_manifest_preflight`` / ``check_imports``, the L2 probe —
 which executes the same function — would ALSO defer it, and a
 genuinely-missing entry point would sail through both gates to a green
@@ -86,12 +86,8 @@ class _FakeOrchestratorRef:
 def _seed_app_home(app_home: Path, provider: str) -> None:
     config = app_home / "config"
     config.mkdir(parents=True, exist_ok=True)
-    (config / "manifest.yaml").write_bytes(
-        f"profile_name: local\nplugins:\n- {provider}\n".encode()
-    )
-    (config / "service_bindings.json").write_bytes(
-        ('{"self_deployment_service": "' + provider + '"}\n').encode()
-    )
+    (config / "manifest.yaml").write_bytes(f"profile_name: local\nplugins:\n- {provider}\n".encode())
+    (config / "service_bindings.json").write_bytes(('{"self_deployment_service": "' + provider + '"}\n').encode())
 
 
 def _dry_run(app_home: Path, plugins: list[str]) -> dict[str, Any]:
@@ -109,25 +105,20 @@ def _case_shared_function_rejects() -> None:
     shared_classes = [failure.error_class for failure in shared.failures]
     _check(
         not shared.ok and ENTRY_POINT_MISSING_ERROR_CLASS in shared_classes,
-        f"[1] run_manifest_preflight itself still REJECTS a missing entry "
-        f"point (classes={shared_classes})",
+        f"[1] run_manifest_preflight itself still REJECTS a missing entry point (classes={shared_classes})",
     )
 
 
 def _case_probe_rejects() -> None:
     """[2] the probe context rejects it too — the deferral did not leak."""
     exit_code, envelope, _stderr = run_probe_subprocess(
-        fixture_dir=None, plugins=[_MISSING_PLUGIN],
+        fixture_dir=None,
+        plugins=[_MISSING_PLUGIN],
     )
-    probe_classes = [
-        failure.get("error_class")
-        for failure in ((envelope or {}).get("failures") or [])
-        if isinstance(failure, dict)
-    ]
+    probe_classes = [failure.get("error_class") for failure in ((envelope or {}).get("failures") or []) if isinstance(failure, dict)]
     _check(
         exit_code == 3 and ENTRY_POINT_MISSING_ERROR_CLASS in probe_classes,
-        f"[2] the L2 probe REJECTS a missing entry point "
-        f"(exit={exit_code}, classes={probe_classes})",
+        f"[2] the L2 probe REJECTS a missing entry point (exit={exit_code}, classes={probe_classes})",
     )
 
 
@@ -139,10 +130,8 @@ def _case_l1_call_site_defers(tmp: Path) -> None:
     data = envelope_defer["data"]
     deferred = data.get("preflight_deferred") or []
     _check(
-        data.get("status") == "dry_run"
-        and any(ENTRY_POINT_MISSING_ERROR_CLASS in entry for entry in deferred),
-        f"[3] apply_manifest DEFERS EntryPointMissingError to the probe "
-        f"(status={data.get('status')!r}, preflight_deferred={deferred})",
+        data.get("status") == "dry_run" and any(ENTRY_POINT_MISSING_ERROR_CLASS in entry for entry in deferred),
+        f"[3] apply_manifest DEFERS EntryPointMissingError to the probe (status={data.get('status')!r}, preflight_deferred={deferred})",
     )
 
 
@@ -158,11 +147,8 @@ def _case_other_class_still_rejects(tmp: Path) -> None:
         data_broken = envelope_broken["data"]
         reasons = " ".join(data_broken.get("rejection_reasons") or [])
         _check(
-            data_broken.get("status") == "rejected"
-            and "RuntimeError" in reasons
-            and "planted cache-poison probe target" in reasons,
-            f"[4] positive control: a planted import error still rejects "
-            f"pre-commit (status={data_broken.get('status')!r})",
+            data_broken.get("status") == "rejected" and "RuntimeError" in reasons and "planted cache-poison probe target" in reasons,
+            f"[4] positive control: a planted import error still rejects pre-commit (status={data_broken.get('status')!r})",
         )
     finally:
         sys.path.remove(str(fixture_dir))

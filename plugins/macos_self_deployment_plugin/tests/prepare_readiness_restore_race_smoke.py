@@ -38,6 +38,7 @@ def main() -> int:
         old_color = os.environ.get("SOLET_COLOR")
         try:
             stale_runtime_cleanup.runtime_dir = lambda: runtime
+
             def router_mgmt_status(socket_path: Path) -> dict[str, object] | None:
                 del socket_path
                 return {"ok": True} if router_live[0] else None
@@ -51,7 +52,7 @@ def main() -> int:
             os.environ["SOLET_NAME"] = "race"
             os.environ["SOLET_COLOR"] = "blue"
             instance = plugin_module.MacosSelfDeploymentPlugin()
-            instance._reconcile_releases = lambda: None  # type: ignore[method-assign]
+            instance.releases.reconcile_releases = lambda: None  # type: ignore[method-assign]
             instance.set_ready = lambda: None  # type: ignore[method-assign]
             instance.prepare_for_readiness()
         finally:

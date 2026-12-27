@@ -15,6 +15,9 @@ from typing import Any
 
 import steering_directions_support as steering
 
+from agent_messaging_plugin import session_lifecycle_control
+from agent_messaging_plugin.verb_errors import VerbError
+
 _WRITES = ("D1", "D2", "D4", "D5", "D6", "D7", "D8", "D9", "D10")
 _TIMES = {"D4": "ends_at", "D8": "ends_at", "D10": "next_reset_at"}
 
@@ -313,6 +316,16 @@ class SteeringDirectionsSmoke(unittest.TestCase):
             path.write_text(json.dumps(answers), encoding="utf-8")
             self.assertEqual(steering.main(["grade", str(path)]), 1)
             self.assertEqual(steering.main(["execute", str(path)]), 1)
+
+    def test_a_fleet_row_with_no_runtime_is_refused_by_name(self) -> None:
+        state = steering._state("D7")  # noqa: SLF001 -- the directions' own seeded fleet
+        row = steering.read_managed_session(state, steering._REVIEW_IDS[0])  # noqa: SLF001
+        self.assertEqual(row["agent_runtime"], "claude_code")
+        bare = {key: value for key, value in row.items() if key != "agent_runtime"}
+        with self.assertRaises(VerbError) as caught:
+            session_lifecycle_control._resolve_termination_driver(bare, str(bare["agent_instance_id"]))  # noqa: SLF001
+        self.assertEqual(caught.exception.code, "agent_runtime_missing")
+        self.assertIn(steering._REVIEW_IDS[0], caught.exception.message)  # noqa: SLF001
 
     def test_end_times_need_an_offset(self) -> None:
         for direction_id, key in _TIMES.items():

@@ -23,7 +23,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 _PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 _SRC = _PLUGIN_ROOT / "src"
@@ -67,10 +67,7 @@ def _has_expected_editable_install_order(calls: list[list[str]], target: Path) -
         target / "plugins" / "macos_vault_plugin",
         target / "plugins" / "github_midwife_plugin",
     )
-    return all(
-        any(str(package_dir) in argument for argument in call)
-        for call, package_dir in zip(calls[2:], package_dirs, strict=True)
-    )
+    return all(any(str(package_dir) in argument for argument in call) for call, package_dir in zip(calls[2:], package_dirs, strict=True))
 
 
 # ── probe_target_absent_or_empty ────────────────────────────────────
@@ -169,8 +166,7 @@ def _check_seed_newborn_credential_subprocess_shape() -> None:
     )
     _check(
         "the seed subprocess invokes credential_seed's --seed CLI with --isolation-sibling-db <parentdb>",
-        "github_midwife_plugin.credential_seed" in cmd and "--seed" in cmd
-        and "--isolation-sibling-db" in cmd and "parentdb" in cmd,
+        "github_midwife_plugin.credential_seed" in cmd and "--seed" in cmd and "--isolation-sibling-db" in cmd and "parentdb" in cmd,
         str(cmd),
     )
     _check(
@@ -291,8 +287,12 @@ def _check_existing_clone_seeds_own_credential(root: Path) -> None:
     captured: dict[str, object] = {}
 
     def _fake_run_genesis(
-        *, name: str, clone_root: Path, profile_name: str,
-        credential_provisioner: object = None, **_kw: object,
+        *,
+        name: str,
+        clone_root: Path,
+        profile_name: str,
+        credential_provisioner: object = None,
+        **_kw: object,
     ) -> dict[str, object]:
         del name, clone_root, profile_name
         captured["credential_provisioner"] = credential_provisioner
@@ -312,13 +312,12 @@ def _check_existing_clone_seeds_own_credential(root: Path) -> None:
         del newborn_venv, run
         call_order.append(f"seed:{newborn_name}:sibling={sibling_db}")
 
-    def _fake_verify_db(newborn_name: str, *, run: object) -> None:
+    def _fake_verify_db(newborn_name: str, *, run: object, clone_root: Path) -> None:
         del run
+        assert clone_root == target, clone_root
         call_order.append(f"verify_db:{newborn_name}")
 
-    with patch("github_midwife_plugin.plugin.run_genesis", _fake_run_genesis), \
-         patch.object(venv_provision, "seed_newborn_credential", _fake_seed), \
-         patch.object(venv_provision, "verify_newborn_db_scram_gated", _fake_verify_db):
+    with patch("github_midwife_plugin.plugin.run_genesis", _fake_run_genesis), patch.object(venv_provision, "seed_newborn_credential", _fake_seed), patch.object(venv_provision, "verify_newborn_db_scram_gated", _fake_verify_db):
         plugin._run_genesis_against_clone("newbornhum", target, "macos-free-solet", provision_venv=False)  # noqa: SLF001
         provisioner = captured.get("credential_provisioner")
         _check(
@@ -359,10 +358,12 @@ def _check_provision_venv_variant(root: Path) -> None:
 
     def _run(provision: bool) -> int:
         venv_calls.clear()
-        with patch.object(venv_provision, "create_venv_and_install_seed", _fake_create_venv), \
-             patch("github_midwife_plugin.plugin.run_genesis", _fake_run_genesis), \
-             patch.object(venv_provision, "seed_newborn_credential", lambda *_a, **_k: None), \
-             patch.object(venv_provision, "verify_newborn_db_scram_gated", lambda *_a, **_k: None):
+        with (
+            patch.object(venv_provision, "create_venv_and_install_seed", _fake_create_venv),
+            patch("github_midwife_plugin.plugin.run_genesis", _fake_run_genesis),
+            patch.object(venv_provision, "seed_newborn_credential", lambda *_a, **_k: None),
+            patch.object(venv_provision, "verify_newborn_db_scram_gated", lambda *_a, **_k: None),
+        ):
             plugin._run_genesis_against_clone("hum", target, "macos-free-solet", provision_venv=provision)  # noqa: SLF001
         return len(venv_calls)
 
@@ -387,8 +388,7 @@ def _check_birth_profile_mismatch_precedes_venv(root: Path) -> None:
         json.dumps({"bundle": {"name": "macos-bizops", "platform": "local"}}),
         encoding="utf-8",
     )
-    with patch.object(venv_provision, "create_venv_and_install_seed") as create_venv, \
-         patch("github_midwife_plugin.plugin.run_genesis") as run_genesis:
+    with patch.object(venv_provision, "create_venv_and_install_seed") as create_venv, patch("github_midwife_plugin.plugin.run_genesis") as run_genesis:
         result = plugin.birth_solet(
             name="bizops",
             profile_template="macos_bizops",
@@ -421,8 +421,7 @@ def _check_verify_db_scram_gated_passes_when_wrong_pw_rejected() -> None:
     the newborn's OWN role (== the passed name) to the newborn db, password via
     PGPASSWORD, never argv."""
     keg_only_psql = "/opt/homebrew/opt/postgresql@17/bin/psql"
-    with patch("subprocess.run", return_value=_fake_completed(1)) as mock_run, \
-         patch.object(venv_provision, "_resolve_psql_binary", return_value=keg_only_psql):
+    with patch("subprocess.run", return_value=_fake_completed(1)) as mock_run, patch.object(venv_provision, "_resolve_psql_binary", return_value=keg_only_psql):
         venv_provision.verify_newborn_db_scram_gated("fern-fresh-forge", run=subprocess.run)
     cmd = mock_run.call_args.args[0]
     _, kwargs = mock_run.call_args
@@ -443,10 +442,58 @@ def _check_verify_db_scram_gated_passes_when_wrong_pw_rejected() -> None:
     )
     _check(
         "the verify probe sends its (wrong) password via PGPASSWORD, never argv",
-        bool(kwargs.get("env", {}).get("PGPASSWORD"))
-        and all("PGPASSWORD" not in str(a) for a in cmd),
+        bool(kwargs.get("env", {}).get("PGPASSWORD")) and all("PGPASSWORD" not in str(a) for a in cmd),
         f"cmd={cmd!r} env_has_pgpassword={bool(kwargs.get('env', {}).get('PGPASSWORD'))}",
     )
+
+
+def _check_verify_db_uses_the_recorded_port() -> None:
+    """The negative login probe goes to the port the record names."""
+    with tempfile.TemporaryDirectory() as tmp:
+        record = Path(tmp) / ".ananta" / "runtime" / "fern-fresh-forge.postgres_server.json"
+        record.parent.mkdir(parents=True)
+        record.write_text('{"host": "localhost", "port": 5433, "kind": "second", "formula": "postgresql@19"}')
+        with (
+            patch.object(Path, "home", return_value=Path(tmp)),
+            patch.dict("os.environ", {"SOLET_NAME": "fern-fresh-forge"}),
+            patch("subprocess.run", return_value=_fake_completed(1)) as mock_run,
+            patch.object(venv_provision, "_resolve_psql_binary", return_value="/opt/homebrew/opt/postgresql@19/bin/psql"),
+        ):
+            venv_provision.verify_newborn_db_scram_gated("fern-fresh-forge", run=subprocess.run)
+        cmd = mock_run.call_args.args[0]
+        _check("the verify probe names the recorded port", cmd[cmd.index("-p") + 1] == "5433", f"cmd={cmd!r}")
+
+
+def _check_newborn_probes_leave_the_parent_port() -> None:
+    """A parent on a second server: the newborn's probes go to the newborn's port."""
+    with tempfile.TemporaryDirectory() as tmp:
+        record = Path(tmp) / ".ananta" / "runtime" / "oak-parent.postgres_server.json"
+        record.parent.mkdir(parents=True)
+        record.write_text('{"host": "localhost", "port": 5433, "kind": "second", "formula": "postgresql@19"}')
+        with (
+            patch.object(Path, "home", return_value=Path(tmp)),
+            patch.dict("os.environ", {"SOLET_NAME": "oak-parent"}),
+            patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, "/elsewhere", "")) as mock_run,
+            patch.object(venv_provision, "_resolve_psql_binary", return_value="/fixture/psql"),
+            patch.object(venv_provision, "_admin_role", return_value="admin"),
+        ):
+            try:
+                venv_provision.verify_newborn_db_scram_gated("fern-fresh-forge", run=subprocess.run)
+            except venv_provision.VerbModeProvisionError:
+                pass
+            else:
+                raise SmokeFailureError("newborn-port: a passwordless newborn database passed")
+        probe, cluster = mock_run.call_args_list
+        _check("the pre-seed probe takes the newborn's port, not the parent's", probe.args[0][probe.args[0].index("-p") + 1] == "5432", f"cmd={probe.args[0]!r}")
+        _check("the cluster measurement takes the newborn's port too", cluster.kwargs["env"]["PGPORT"] == "5432", f"env port={cluster.kwargs['env']['PGPORT']}")
+
+
+def _check_seed_advisory_is_logged() -> None:
+    """The child's advisory reaches the parent's log although the seed succeeded."""
+    done = subprocess.CompletedProcess([], 0, "", "noise\nADVISORY: isolation not probed\n")
+    with patch.object(venv_provision.logger, "warning") as warning:
+        venv_provision.seed_newborn_credential("fern-fresh-forge", Path("/fixture"), "oak-parent", run=lambda *_a, **_k: done)
+    _check("a successful seed's advisory line is logged", warning.call_args_list == [call("%s", "ADVISORY: isolation not probed")], repr(warning.call_args_list))
 
 
 def _check_verify_db_scram_gated_refuses_when_wrong_pw_accepted() -> None:
@@ -454,20 +501,20 @@ def _check_verify_db_scram_gated_refuses_when_wrong_pw_accepted() -> None:
     passwordless-accessible) -> refuse LOUD, naming the R3 default-scram lines
     wizard step 1 must add. This is the ONE invisible failure the verb keeps
     checking."""
-    with patch("subprocess.run", return_value=_fake_completed(0)), \
-         patch.object(
-             venv_provision,
-             "_resolve_psql_binary",
-             return_value="/opt/homebrew/opt/postgresql@17/bin/psql",
-         ):
+    with (
+        patch("subprocess.run", return_value=_fake_completed(0)),
+        patch.object(
+            venv_provision,
+            "_resolve_psql_binary",
+            return_value="/opt/homebrew/opt/postgresql@17/bin/psql",
+        ),
+    ):
         try:
             venv_provision.verify_newborn_db_scram_gated("fern-fresh-forge", run=subprocess.run)
         except venv_provision.VerbModeProvisionError as exc:
             _check(
                 "an ungated (passwordless-accessible) newborn db is refused, naming the R3 default-scram fix",
-                "passwordless-accessible" in str(exc)
-                and "scram-sha-256" in str(exc)
-                and "fern-fresh-forge" in str(exc),
+                "passwordless-accessible" in str(exc) and "scram-sha-256" in str(exc) and "fern-fresh-forge" in str(exc),
                 str(exc),
             )
         else:
@@ -496,6 +543,21 @@ def _check_verify_db_rejects_invalid_name_before_any_probe() -> None:
         raise SmokeFailureError("verify-db-rejects-invalid-name: did not raise")
 
 
+def _check_verify_db_uses_the_target_profile(newborn: Path) -> None:
+    # Written into the temp target; a "/" chain would read to the seed contract as a checkout file.
+    config = newborn.joinpath("profile", "config", "plugins", "postgres_state_management_plugin.json")
+    config.parent.mkdir(parents=True)
+    config.write_text('{"database": "renamed", "user": "other"}', encoding="utf-8")
+    with patch("subprocess.run", return_value=_fake_completed(1)) as mock_run, patch.object(venv_provision, "_resolve_psql_binary", return_value="/fixture/psql"):
+        venv_provision.verify_newborn_db_scram_gated("fern-fresh-forge", run=subprocess.run, clone_root=newborn)
+    cmd = mock_run.call_args.args[0]
+    _check(
+        "the verify probe asks the database and login of the target's profile",
+        cmd[cmd.index("-d") + 1] == "renamed" and cmd[cmd.index("-U") + 1] == "other",
+        f"cmd={cmd!r}",
+    )
+
+
 def main() -> int:
     try:
         with tempfile.TemporaryDirectory() as tmp:
@@ -517,8 +579,13 @@ def main() -> int:
         with tempfile.TemporaryDirectory() as tmp:
             _check_birth_profile_mismatch_precedes_venv(Path(tmp))
         _check_verify_db_scram_gated_passes_when_wrong_pw_rejected()
+        _check_verify_db_uses_the_recorded_port()
+        _check_newborn_probes_leave_the_parent_port()
+        _check_seed_advisory_is_logged()
         _check_verify_db_scram_gated_refuses_when_wrong_pw_accepted()
         _check_verify_db_rejects_invalid_name_before_any_probe()
+        with tempfile.TemporaryDirectory() as tmp:
+            _check_verify_db_uses_the_target_profile(Path(tmp))
     except SmokeFailureError as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
         print(f"  ({len(_CHECKS_RUN)} checks attempted before failure)", file=sys.stderr)

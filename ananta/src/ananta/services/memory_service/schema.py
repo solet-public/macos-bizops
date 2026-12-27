@@ -95,6 +95,19 @@ def get_memory_schema() -> SchemaDefinition:
                     IndexDefinition("idx_memory_status", ["status"]),
                     IndexDefinition("idx_memory_strength", ["strength"]),
                     IndexDefinition("idx_memory_session_id", ["session_id"]),
+                    # Tag membership (``tags`` holds a JSON array as TEXT): the
+                    # ``json_array_contains`` lookup compiles to
+                    # ``(tags)::jsonb @> '["<tag>"]'``, which this GIN expression
+                    # index serves. PostgreSQL maintains it in every writer's own
+                    # transaction. The expression is spelled as PostgreSQL prints
+                    # the key, so adoption matches it whole.
+                    IndexDefinition(
+                        name="idx_memory_tags_jsonb",
+                        columns=["tags_jsonb"],
+                        using="gin",
+                        expression_columns={"tags_jsonb": "(tags::jsonb)"},
+                        column_operator_classes={"tags_jsonb": "jsonb_path_ops"},
+                    ),
                 ],
             ),
             "memorization": TableSchema(
@@ -141,9 +154,7 @@ def get_memory_schema() -> SchemaDefinition:
                     # Standard fields auto-provided: id, external_id, name, created_at, updated_at
                 },
                 indexes=[
-                    IndexDefinition(
-                        "idx_memorization_memory_id", ["actr_memory_plugin__memory_id"]
-                    ),
+                    IndexDefinition("idx_memorization_memory_id", ["actr_memory_plugin__memory_id"]),
                     IndexDefinition("idx_memorization_status", ["status"]),
                     IndexDefinition("idx_memorization_next_review", ["next_review_at"]),
                 ],

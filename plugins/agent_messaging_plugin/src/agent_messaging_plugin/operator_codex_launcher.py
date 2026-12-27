@@ -26,6 +26,7 @@ from typing import TextIO, cast
 from .codex_common import CODEX_AUTO_COMPACT_TOKEN_LIMIT, _without_parent_runtime_env  # pyright: ignore[reportPrivateUsage]
 from .operator_repository_mapping import OperatorRepositoryTarget, resolve_repository_target
 from .solet_cli import expose_worker_cli
+from .tmux_launch_fault import fault_text
 
 
 class OperatorLaunchError(RuntimeError):
@@ -50,7 +51,7 @@ def resolve_operator_target(cwd: Path) -> OperatorRepositoryTarget:
     try:
         return resolve_repository_target(cwd)
     except ValueError as exc:
-        raise OperatorLaunchError(str(exc)) from exc
+        raise OperatorLaunchError(f"operator repository authority refused the checkout: {fault_text(exc)}") from exc
 
 
 def _checked_target(spec: LaunchSpec) -> OperatorRepositoryTarget:
@@ -82,7 +83,7 @@ def _host_name(solet: str, role: str) -> str:
 
 def _binary(path: Path) -> str:
     if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
-        raise OperatorLaunchError(f"required absolute executable is unavailable: {path}")
+        raise OperatorLaunchError(f"required absolute executable is unavailable: {path.name}")
     return str(path)
 
 
@@ -90,13 +91,13 @@ def _run(argv: list[str]) -> subprocess.CompletedProcess[str]:
     try:
         return subprocess.run(argv, capture_output=True, text=True, timeout=10, check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise OperatorLaunchError(f"launcher command failed: {argv[0]}: {exc}") from exc
+        raise OperatorLaunchError(f"launcher command failed: {Path(argv[0]).name}: {fault_text(exc)}") from exc
 
 
 def _checked(argv: list[str]) -> str:
     result = _run(argv)
     if result.returncode:
-        raise OperatorLaunchError(f"launcher command failed: {result.stderr.strip()}")
+        raise OperatorLaunchError(f"launcher command failed: {Path(argv[0]).name} exit {result.returncode}")
     return result.stdout
 
 
@@ -240,11 +241,11 @@ def _wait_for_arm(tmux: str, host: str, instance_id: str, log_path: Path) -> Non
     deadline = time.monotonic() + 45
     while time.monotonic() < deadline:
         if _run([tmux, "has-session", "-t", "=" + host]).returncode:
-            raise OperatorLaunchError(f"Codex exited before watcher qualification; see {log_path}")
+            raise OperatorLaunchError("Codex exited before watcher qualification; see watch.log in the launch directory")
         if _armed(log_path, instance_id):
             return
         time.sleep(0.2)
-    raise OperatorLaunchError(f"watcher did not qualify within 45 seconds; see {log_path}")
+    raise OperatorLaunchError("watcher did not qualify within 45 seconds; see watch.log in the launch directory")
 
 
 def _stop_failed_host(tmux: str, host: str, instance_id: str) -> None:
@@ -363,7 +364,8 @@ def main() -> int:
             raise OperatorLaunchError("tmux disappeared after qualification")
         os.execv(tmux, [tmux, "attach-session", "-t", "=" + host])
     except (OperatorLaunchError, ValueError, OSError) as exc:
-        print(f"operator Codex launch refused: {exc}", file=sys.stderr)
+        reason = str(exc) if isinstance(exc, OperatorLaunchError) else fault_text(exc)
+        print(f"operator Codex launch refused: {reason}", file=sys.stderr)
         return 1
     return 0
 

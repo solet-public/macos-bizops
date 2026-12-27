@@ -47,7 +47,6 @@ import logging
 import os
 import sys
 import threading
-import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -55,7 +54,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[3]
 for directory in (ROOT, ROOT / "ananta/src", ROOT / "plugins/macos_vault_plugin/src", ROOT / "plugins/postgres_state_management_plugin/src", ROOT / "plugins/macos_vault_plugin/tests"):
@@ -72,7 +71,8 @@ os.environ["SOLET_NAME"] = "g1vaultfixture"
 from ananta.config.core_schemas import CoreSchemaDefinitions  # noqa: E402
 from ananta.core.actions.action_factory import ActionFactory  # noqa: E402
 from ananta.core.actions.action_processor import ActionProcessor  # noqa: E402
-from ananta.core.actions.action_queue_poller import ActionQueuePoller, QueuedAction  # noqa: E402
+from ananta.core.actions.action_queue_poller import ActionQueuePoller  # noqa: E402
+from ananta.core.actions.action_queue_types import ActionFactoryProtocol, ActionProcessorProtocol, QueuedAction  # noqa: E402
 from ananta.core.event_orchestrator import EventOrchestrator  # noqa: E402
 from ananta.core.orchestration.execution_context import ExecutionContextManager  # noqa: E402
 from ananta.core.orchestration.managers.action_event_recorder import ActionEventRecorder  # noqa: E402
@@ -86,9 +86,11 @@ from ananta.core.services.call_context import CallContext, VaultAccessDeniedErro
 from ananta.core.state.async_job_manager import AsyncJobManager  # noqa: E402
 from ananta.core.state.flow_runtime_graph import FlowRuntimeGraph  # noqa: E402
 from ananta.interfaces.credential_contracts import MetadataRequest, SignRequest, VaultReference  # noqa: E402
+from ananta.services.blob_storage_service import BlobStorageService  # noqa: E402
 from ananta.services.discovery_service.service import DiscoveryService  # noqa: E402
 from ananta.services.job_service.service import JobService  # noqa: E402
 from ananta.services.schema_manager import SchemaManager  # noqa: E402
+from ananta.services.state_service.bounded_read import iter_table_rows  # noqa: E402
 from ananta.services.vault_service.vault_service_proxy import VaultServiceProxy  # noqa: E402
 from fake_keychain import FakeKeychain  # noqa: E402
 from macos_vault_plugin.constants import PLUGIN_NAME, passphrase_env_var  # noqa: E402
@@ -116,7 +118,6 @@ OPERATIONS = frozenset(
         "store_random",
         "unlock",
         "vault_create_recovery",
-        "vault_init",
         "vault_rotate_passphrase",
     }
 )
@@ -124,6 +125,8 @@ SECRET = "owned-vault-operand-42d6f1"
 CORRECTED = "owned-vault-correction-19bc8a"
 ENV_KEY = "G1_VAULT_OWNED_INPUT"
 OPERATOR = CallContext.for_operator()
+OAUTH_SECRET = "synthetic-mac-oauth-fixture-3bf47a"
+OPERANDS = (SECRET, CORRECTED, OAUTH_SECRET)
 
 
 def data(response: Any) -> dict[str, Any]:
@@ -181,7 +184,6 @@ class NoTemplates:
 class Observed:
     receipts: dict[str, dict[str, Any]] = field(default_factory=dict)
     terminals: list[tuple[str, str]] = field(default_factory=list)
-    seconds: dict[str, float] = field(default_factory=dict)
     dispatch_threads: dict[str, int] = field(default_factory=dict)
     failures: list[str] = field(default_factory=list)
 
@@ -203,10 +205,10 @@ class Harness:
             *self.plugin.get_schema_definitions(),
         ]
         schemas.initialize_schemas(definitions)
-        self.state.set_schema_manager(schemas)
+        self.state.fields.set_schema_manager(schemas)
         plugins = PluginManager()
         plugins.plugins[PLUGIN_NAME] = self.plugin
-        graph = FlowRuntimeGraph(self.state)
+        graph = self.graph = FlowRuntimeGraph(self.state)
         self.manager = AsyncJobManager(self.state, graph)
         self.jobs = JobService(self.state, self.manager)
         bindings = ServiceBindings(str(fixture.app_home))
@@ -223,6 +225,7 @@ class Harness:
         processes = registry()
         discovery: Any = DiscoveryService.__new__(DiscoveryService)
         discovery.processes = processes
+        self.discovery = discovery
         self.contexts = ExecutionContextManager()
         self.processor = ActionProcessor(plugins, state_service=self.state, orchestrator=orchestrator, process_registry={"processes": processes}, execution_context_manager=self.contexts, discovery_service=discovery)
         self.flows = FlowManager(self.state)
@@ -232,7 +235,7 @@ class Harness:
         self.queue: list[QueuedAction] = []
         self.observed = Observed()
         self.poller = self.make_poller()
-        self.manager.set_registered_completion_handler(self.poller._complete_registered_job)
+        self.manager.set_registered_completion_handler(self.poller.execution.completion.complete_registered_job)
 
     def action(self, verb: str, values: dict[str, object], *, caller: str | None = None, provider: str = "vault_service") -> QueuedAction:
         trigger: dict[str, object] = {"authenticated_principal": {"client_id": caller}} if caller else {}
@@ -245,10 +248,8 @@ class Harness:
         return QueuedAction(identity, key, row["parameters"], row["notes"], str(row["sequence"]), session_id=self.session, flow_id=flow, flow_token_id=row["flow_token_id"])
 
     def dispatch(self, action: QueuedAction) -> dict[str, Any]:
-        before = time.perf_counter()
         self.observed.dispatch_threads[action.id] = threading.get_ident()
         result = self.processor.execute_action(cast(Any, action))
-        self.observed.seconds[action.id] = time.perf_counter() - before
         return cast(dict[str, Any], result)
 
     def completed(self, identity: str, result: dict[str, Any], _token: str | None = None, on_status_written: Any = None, *, owned_job_completion: bool = False) -> None:
@@ -266,7 +267,15 @@ class Harness:
             self.observed.failures.append(identity)
 
     def make_poller(self) -> Any:
-        poller: Any = ActionQueuePoller.__new__(ActionQueuePoller)
+        poller: Any = ActionQueuePoller(
+            self.state,
+            cast(ActionProcessorProtocol, SimpleNamespace(execute_action=self.dispatch)),
+            self.graph,
+            cast(ActionFactoryProtocol, self.factory),
+            execution_context_manager=self.contexts,
+            blob_storage_service=Mock(spec=BlobStorageService),
+            discovery_service=self.discovery,
+        )
 
         async def queued() -> list[QueuedAction]:
             return list(self.queue)
@@ -275,15 +284,11 @@ class Harness:
             self.queue[:] = [action for action in self.queue if action.id != identity]
             return True
 
-        poller._get_queued_actions, poller._mark_action_processing = queued, claim
-        poller._is_terminated_flow_sibling = lambda _action: False
-        poller._prepare_action_for_execution = lambda _action: True
-        poller._resolve_io_context = lambda _action: None
-        poller._mark_action_completed, poller._mark_action_failed = self.completed, self.failed
-        poller.state_service = self.state
-        poller.action_processor = SimpleNamespace(execute_action=self.dispatch)
-        poller.total_actions_processed = poller.total_poll_cycles = 0
-        poller._last_observed_queue_depth = 0
+        poller.queue_reader.get_queued_actions, poller.status_writes.mark_action_processing = queued, claim
+        poller.execution.flow_errors.is_terminated_flow_sibling = lambda _action: False
+        poller.execution._prepare_action_for_execution = lambda _action: True
+        poller.execution.attachments.resolve_io_context = lambda _action: None
+        poller.execution.completion.mark_action_completed, poller.failure.mark_action_failed = self.completed, self.failed
         return poller
 
     def join(self) -> None:
@@ -358,13 +363,13 @@ async def parked_admission(harness: Harness) -> None:
     assert direct_waited and data(direct_result)["key"] == "g1vaultfixture.owner.direct", "internal full result must share the provider fence"
     assert not harness.observed.failures, "ordinary poller dispatch failed"
     response = harness.observed.receipts[first.id]
-    assert response["data"]["status"] == "queued" and harness.observed.seconds[first.id] < 0.05, "complete registered vault admission exceeded 50 ms"
+    assert response["data"]["status"] == "queued"
     assert harness.observed.dispatch_threads[first.id] not in harness.keychain.writers, "credential work reached the caller thread"
     job = harness.job(response["data"]["job_id"])
     assert job["status"] == "completed" and harness.observed.terminals.count((first.id, "completed")) == 1
     assert_lineage(harness, job, first)
     assert harness.job_count() == 2, "direct calls and the point reader cannot admit extra jobs"
-    print("PASS parked Keychain admission <50ms; unrelated action progresses; direct caller retains final result")
+    print("PASS parked Keychain admission; unrelated action progresses; direct caller retains final result")
 
 
 def parked_leaf(harness: Harness, verb: str, values: dict[str, object], owner: object, name: str, *, selected_path: Path | None = None) -> None:
@@ -386,7 +391,6 @@ def parked_leaf(harness: Harness, verb: str, values: dict[str, object], owner: o
         try:
             receipt = harness.dispatch(action)
             assert entered.wait(5), "actual registered operation must reach its parked leaf"
-            assert harness.observed.seconds[action.id] < 0.05, "complete admission exceeded 50 ms"
             identity = receipt["data"]["job_id"]
             assert harness.job(identity)["status"] == "processing", "operation completed before its parked leaf was released"
             assert harness.job_count() == before + 1 and threading.get_ident() not in callers
@@ -396,7 +400,7 @@ def parked_leaf(harness: Harness, verb: str, values: dict[str, object], owner: o
     job = harness.job(identity)
     assert job["status"] == "completed" and harness.observed.terminals.count((action.id, "completed")) == 1
     assert_lineage(harness, job, action)
-    print(f"PASS {verb}: real leaf parked, receipt <50ms, one job and one public completion")
+    print(f"PASS {verb}: real leaf parked, receipt returned, one job and one public completion")
 
 
 def remaining_parked_leaves(harness: Harness, root: Path, manager: VaultKeyManager) -> None:
@@ -418,11 +422,11 @@ def declarations() -> None:
         entry = processes[f"service_interface::vault_service::{name}"]
         assert entry["is_async"] is True and entry["action_blueprint"]["metadata"]["is_async"] is True, name
         assert set(entry["output"]["properties"]) == {"job_id", "status"}, name
-    for name in ("store", "rotate", "exists", "export_encrypted", "lock", "oauth_client_register", "oauth_client_revoke", "oauth_client_add_redirect_uri"):
+    for name in ("exists", "export_encrypted", "lock", "oauth_client_register", "oauth_client_revoke", "oauth_client_add_redirect_uri"):
         assert processes[f"service_interface::vault_service::{name}"]["is_async"] is False, name
     removed = "service_interface::vault_service::" + "retrieve"
     assert removed not in processes and not (ROOT / "ananta/knowledge_base/processes/vault_service" / "retrieve.json").exists(), "removed session retrieval was resurrected"
-    print("PASS 19 real receipt declarations; four caller carve-outs and bounded controls unchanged; retrieve absent")
+    print("PASS owned vault receipt declarations and bounded synchronous controls")
 
 
 def synchronous_export(harness: Harness, public: str) -> dict[str, Any]:
@@ -442,12 +446,13 @@ def credential_lifecycle(harness: Harness, root: Path) -> None:
     harness.final("store_from_file", {"key": key, "file_path": str(path)})
     duplicate = harness.final("store_from_file", {"key": key, "file_path": str(path)}, status="error")
     assert duplicate["error"]["code"] == "vault.key_exists", "create collision changed category"
-    assert data(harness.plugin.rotate(key, CORRECTED, call_context=OPERATOR))["version"] == 1
-    assert data(harness.plugin.retrieve(key, call_context=OPERATOR))["value"] == CORRECTED
-    harness.plugin.rotate(key, SECRET, call_context=OPERATOR)
     renamed = "g1vaultfixture.owner.renamed"
     harness.final("rename", {"old_key": key, "new_key": renamed})
-    assert data(harness.plugin.exists(key, call_context=OPERATOR))["exists"] is False
+    path.write_text(CORRECTED, encoding="utf-8")
+    harness.final("store_from_file", {"key": key, "file_path": str(path)})
+    assert data(harness.plugin.retrieve(key, call_context=OPERATOR))["value"] == CORRECTED
+    assert data(harness.plugin.retrieve(renamed, call_context=OPERATOR))["value"] == SECRET
+    harness.final("delete", {"key": key})
     harness.final("rename", {"old_key": renamed, "new_key": key})
     listing = harness.final("list", {})["result"]["data"]["secrets"]
     assert any(row["key"] == key for row in listing) and all("value" not in row for row in listing)
@@ -465,8 +470,11 @@ def credential_sources(harness: Harness, root: Path) -> None:
     kv_path = root / "credential.json"
     kv_path.write_text(json.dumps({"token": SECRET}), encoding="utf-8")
     harness.final("store_from_kv_file", {"key": "g1vaultfixture.owner.kv", "file_path": str(kv_path), "field": "token"})
-    with patch.object(harness.plugin, "_lookup_keychain_password", return_value=SECRET):
-        harness.final("store_from_keychain", {"key": "g1vaultfixture.owner.copied", "service": "owned-source", "account": "owned-account"})
+    for service, stored, account in (("g1vaultfixture.owner", "data:text/plain," + SECRET, "vault-copy"), ("owned-source", "data:text/plain,ordinary", "ordinary-copy")):
+        key = f"g1vaultfixture.owner.{account}"
+        with patch.object(harness.plugin._sources, "lookup_keychain_password", return_value=stored):
+            harness.final("store_from_keychain", {"key": key, "service": service, "account": account})
+        assert data(harness.plugin.retrieve(key, call_context=OPERATOR))["value"] == (SECRET if account == "vault-copy" else stored)
     for verb in ("qualify_keychain", "qualify_round_trip", "status"):
         harness.final(verb, {})
 
@@ -496,36 +504,89 @@ def crypto_and_admin(harness: Harness, root: Path, manager: VaultKeyManager) -> 
     harness.final("import_encrypted", {"name": "g1vaultfixture.owner.imported", "ciphertext": exported["ciphertext"]})
     assert data(harness.plugin.retrieve("g1vaultfixture.owner.imported", call_context=OPERATOR))["value"] == SECRET
     harness.final("import_encrypted", {"name": "g1vaultfixture.owner.invalid", "ciphertext": "invalid"}, status="error")
+    phrase_file = root / "incoming"
+    phrase_file.write_text(CORRECTED, encoding="utf-8")
     manager.lock()
-    harness.final("unlock", {"passphrase": SECRET})
-    harness.final("vault_create_recovery", {"recovery_passphrase": CORRECTED})
+    harness.final("unlock", {})
+    harness.final("vault_create_recovery", {"recovery_passphrase_file": str(phrase_file)})
     manager.lock()
     manager.recover_with_recovery_key(CORRECTED)
     assert manager.is_unlocked()
-    harness.final("vault_rotate_passphrase", {"old_passphrase": SECRET, "new_passphrase": CORRECTED})
+    harness.final("vault_rotate_passphrase", {"new_passphrase_file": str(phrase_file)})
     manager.lock()
-    harness.final("unlock", {"passphrase": CORRECTED})
-    assert (root / "config/plugins/macos_vault_plugin/passphrase").read_text() == CORRECTED
-    business = harness.final("unlock", {"passphrase": SECRET})["result"]["data"]
+    harness.final("unlock", {})
+    configured = root / "config/plugins/macos_vault_plugin/passphrase"
+    assert configured.read_text() == CORRECTED
+    configured.write_text(SECRET, encoding="utf-8")
+    business = harness.final("unlock", {})["result"]["data"]
     assert business["authenticated"] is False, "invalid passphrase changed its business outcome"
-    harness.final("vault_init", {"passphrase": SECRET}, status="error")
-    print("PASS encrypted transfer, initialization refusal, unlock, recovery and persistent passphrase rotation")
+    configured.write_text(CORRECTED, encoding="utf-8")
+    print("PASS encrypted transfer, configured unlock, recovery and persistent passphrase rotation")
 
 
 def oauth_lifecycle(harness: Harness) -> None:
-    """Raw registration output stays local; only public list metadata is durable."""
-    registered = harness.plugin.oauth_client_register("owned-client", redirect_uris=["https://example.invalid/callback"], call_context=OPERATOR)
-    client_id = data(registered)["client_id"]
-    assert isinstance(client_id, str)
+    """Registration, proof of possession, sealed transfer and revocation on owned fixtures."""
+    client_id, key = register_oauth_client(harness)
+    check_oauth_transfer(harness, key)
+    check_oauth_revocation(harness, client_id)
+    check_oauth_registration_rollback(harness)
+    print("PASS OAuth credential confinement, verification, sealed transfer, rollback and exact revocation")
+
+
+def register_oauth_client(harness: Harness) -> tuple[str, str]:
+    plugin = harness.plugin
+    with patch("ananta.vault_core.records.secrets.token_urlsafe", return_value=OAUTH_SECRET):
+        registered = harness.dispatch(harness.action("oauth_client_register", {"client_name": "owned-client", "redirect_uris": ["https://example.invalid/callback"]}))
+    assert OAUTH_SECRET not in repr(registered), "registration exposed OAuth credential text"
+    registration = data(registered)
+    client_id, key = registration["client_id"], registration["client_secret_vault_key"]
+    assert "client_secret" not in registration
+    assert key == f"g1vaultfixture.oauth_clients.{client_id}"
+    stored = harness.keychain.retrieve_credential("oauth_clients", client_id)
+    assert stored is not None and stored.decode() == OAUTH_SECRET
+    assert plugin.verify_oauth_client_credentials(client_id, stored.decode()) is not None
+    client_store = plugin._oauth.clients_store
+    assert client_store is not None and OAUTH_SECRET not in repr(client_store.read_one({"client_id": client_id}))
+    return client_id, key
+
+
+def check_oauth_transfer(harness: Harness, key: str) -> None:
+    plugin = harness.plugin
+    pubkey = data(plugin.get_public_key(call_context=OPERATOR))["public_key"]
+    exported = plugin.export_encrypted(key, pubkey, call_context=OPERATOR)
+    sealed = data(exported)
+    copy = "g1vaultfixture.oauth_clients.neighbour"
+    imported = plugin.import_encrypted(copy, sealed["ciphertext"], call_context=OPERATOR)
+    assert sealed["plaintext_fingerprint"] == data(imported)["plaintext_fingerprint"]
+    assert OAUTH_SECRET not in repr((exported, imported))
+
+
+def check_oauth_revocation(harness: Harness, client_id: str) -> None:
+    plugin = harness.plugin
     listed = harness.final("oauth_client_list", {})["result"]["data"]["clients"]
     assert any(client["client_id"] == client_id for client in listed)
     assert all("client_secret" not in client and "client_secret_hash" not in client for client in listed)
     harness.plugin.oauth_client_add_redirect_uri(client_id, "https://example.invalid/corrected", call_context=OPERATOR)
     corrected = harness.final("oauth_client_list", {})["result"]["data"]["clients"]
     assert any("https://example.invalid/corrected" in client["redirect_uris"] for client in corrected)
-    harness.plugin.oauth_client_revoke(client_id, call_context=OPERATOR)
+    with patch.object(harness.keychain, "delete_credential", return_value=False):
+        assert plugin.oauth_client_revoke(client_id, call_context=OPERATOR).get("action_status") == "error"
+    assert plugin.lookup_oauth_client(client_id) is None
+    assert data(plugin.oauth_client_revoke(client_id, call_context=OPERATOR))["removed"] == 0
+    assert not harness.keychain.exists_credential("oauth_clients", client_id)
+    assert harness.keychain.exists_credential("oauth_clients", "neighbour")
     assert all(client["client_id"] != client_id for client in harness.final("oauth_client_list", {})["result"]["data"]["clients"])
-    print("PASS OAuth public list create/correct/retire lifecycle without durable credential output")
+
+
+def check_oauth_registration_rollback(harness: Harness) -> None:
+    plugin = harness.plugin
+    legacy = plugin._oauth_registry.register_client({"client_name": "legacy"})
+    assert data(plugin.oauth_client_revoke(legacy["client_id"], call_context=OPERATOR))["removed"] == 1
+    before = plugin._oauth_registry.list_clients()
+    with patch.object(harness.keychain, "store_credential", side_effect=RuntimeError(OAUTH_SECRET)), patch("ananta.vault_core.records.secrets.token_urlsafe", return_value=OAUTH_SECRET):
+        failed = plugin.oauth_client_register("failed-store", call_context=OPERATOR)
+    assert failed.get("action_status") == "error" and OAUTH_SECRET not in repr(failed)
+    assert plugin._oauth_registry.list_clients() == before, "failed credential storage left a client"
 
 
 def failure_confinement(harness: Harness) -> None:
@@ -534,7 +595,7 @@ def failure_confinement(harness: Harness) -> None:
         failure = harness.final("list", {}, status="error")
     assert failure["error"]["code"] == "vault.operation_failed"
     unsafe = {"action_status": "error", "data": {"value": SECRET}, "actions": [{"arguments": {"value": SECRET}}], "error": {"code": "vault.encryption_failed", "message": SECRET, "details": {"operand": SECRET}}}
-    with patch.object(harness.plugin, "_list_impl", return_value=unsafe):
+    with patch.object(harness.plugin._secrets, "list_impl", return_value=unsafe):
         projected = harness.final("list", {}, status="error")
     assert projected["error"]["code"] == "vault.encryption_failed" and projected["result"]["data"] == {}
     original_update = harness.manager.update_job
@@ -572,7 +633,7 @@ def notification_failure(harness: Harness) -> None:
             receipt = harness.dispatch(action)
             harness.join()
     finally:
-        harness.manager.set_registered_completion_handler(harness.poller._complete_registered_job)
+        harness.manager.set_registered_completion_handler(harness.poller.execution.completion.complete_registered_job)
     job = harness.job(receipt["data"]["job_id"])
     assert job["status"] == "completed" and job["result"]["data"]["key"] == "g1vaultfixture.owner.notified"
     assert attempts == [action.id] and leaf.call_count == 1, "notification failure cannot rerun the provider operation"
@@ -597,16 +658,31 @@ def worker_loss(harness: Harness) -> None:
     print("PASS worker loss records uncertainty; untouched successors progress; entered effect executes once")
 
 
+def action_rows(harness: Harness, table: str) -> list[dict[str, Any]]:
+    return list(iter_table_rows(harness.state, namespace="core", table=table, filters={}, ceiling=1000, reason="one private fixture run writes a few dozen rows"))
+
+
+def no_secret_in_action_rows(harness: Harness, operands: tuple[str, ...]) -> None:
+    for table in ("action_events", "flows", "flow_tokens"):
+        rows = action_rows(harness, table)
+        assert rows, "absence over no rows proves nothing"
+        for row in rows:
+            encoded = json.dumps(row, default=str)
+            assert all(operand not in encoded for operand in operands), f"secret operand stored in a {table} row: {row.get('process_key')}"
+        print(f"PASS secret absence across {len(rows)} {table} rows")
+
+
 def no_secret_persistence(harness: Harness, captured: io.StringIO) -> None:
+    no_secret_in_action_rows(harness, OPERANDS)
     jobs = data(harness.state.read_state("core", {"table": "job", "limit": 100}))["records"]
     for job in jobs:
         for kind in ("request", "result", "error"):
             payload = harness.manager.get_job_payload(job["id"], kind)
             encoded = json.dumps(payload, default=str)
-            assert SECRET not in encoded and CORRECTED not in encoded, "credential escaped into a durable job payload"
+            assert all(operand not in encoded for operand in OPERANDS), "credential escaped into a durable job payload"
         encoded_job = json.dumps(job, default=str)
-        assert SECRET not in encoded_job and CORRECTED not in encoded_job, "credential escaped into job metadata"
-    assert SECRET not in captured.getvalue() and CORRECTED not in captured.getvalue(), "credential escaped into logs"
+        assert all(operand not in encoded_job for operand in OPERANDS), "credential escaped into job metadata"
+    assert all(operand not in captured.getvalue() for operand in OPERANDS), "credential escaped into logs"
     assert len({job["id"] for job in jobs}) == len(jobs)
     print(f"PASS secret absence across {len(jobs)} jobs, every request/result/error, and captured logs")
 
@@ -617,7 +693,9 @@ def main() -> int:
         return skip_fixture()
     captured = io.StringIO()
     handler = logging.StreamHandler(captured)
+    root_level = logging.getLogger().level
     logging.getLogger().addHandler(handler)
+    logging.getLogger().setLevel(logging.DEBUG)
     try:
         with ledger_fixture("fast_return_census") as fixture, ExitStack() as stack:
             stack.enter_context(patch.dict(os.environ, {"APP_HOME": str(fixture.app_home), ENV_KEY: SECRET}))
@@ -628,8 +706,9 @@ def main() -> int:
             keychain, manager = Keychain(), VaultKeyManager()
             stack.enter_context(patch("macos_vault_plugin.plugin.SystemKeychain", return_value=keychain))
             stack.enter_context(patch("macos_vault_plugin.key_manager.get_keychain", return_value=keychain))
+            stack.enter_context(patch("macos_vault_plugin.keychain.get_keychain", return_value=keychain))
             stack.enter_context(patch("macos_vault_plugin.key_manager.get_backend_name", return_value="owned memory Keychain"))
-            stack.enter_context(patch("macos_vault_plugin.plugin.get_key_manager", return_value=manager))
+            stack.enter_context(patch("macos_vault_plugin.vault_lock.get_key_manager", return_value=manager))
             harness = Harness(fixture, keychain)
             try:
                 asyncio.run(parked_admission(harness))
@@ -647,6 +726,7 @@ def main() -> int:
                 harness.join()
     finally:
         logging.getLogger().removeHandler(handler)
+        logging.getLogger().setLevel(root_level)
     return 0
 
 

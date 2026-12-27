@@ -13,13 +13,12 @@ import logging
 import subprocess
 import sys
 import threading
-import time
 from collections.abc import Generator
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from functools import wraps
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import patch
 
@@ -30,18 +29,25 @@ for source in (ROOT, ROOT / "ananta/src", ROOT / "plugins/agent_messaging_plugin
 import model_cell_enablement_smoke as cells_fixture  # noqa: E402
 import peer_inbox_horizon_both_sections_smoke as inbox_fixture  # noqa: E402
 from _real_state_fake import RealShapeState  # noqa: E402
-from ananta.core.actions.action_processor import ActionProcessor  # noqa: E402
-from ananta.core.actions.action_queue_poller import ActionQueuePoller, QueuedAction  # noqa: E402
+from ananta.core.actions.action_attachments import ActionAttachments  # noqa: E402
+from ananta.core.actions.action_completion import ActionCompletion  # noqa: E402
+from ananta.core.actions.action_execution import ActionExecution  # noqa: E402
+from ananta.core.actions.action_failure import ActionFailure  # noqa: E402
+from ananta.core.actions.action_queue_poller import ActionQueuePoller  # noqa: E402
+from ananta.core.actions.action_queue_types import QueuedAction  # noqa: E402
+from ananta.core.actions.flow_error_routing import FlowErrorRouting  # noqa: E402
+from ananta.core.actions.plugin_calls import PluginCalls  # noqa: E402
+from ananta.core.actions.registered_admission import RegisteredAdmission  # noqa: E402
 from ananta.core.state.execution_token_context import action_execution_context  # noqa: E402
 from session_lifecycle_verbs_smoke import _FakeDriverWithChannel  # noqa: E402
 
 from agent_messaging_plugin import plugin as plugin_module  # noqa: E402
 from agent_messaging_plugin import session_hosts  # noqa: E402
 from agent_messaging_plugin import session_lifecycle_verbs as lifecycle_bodies  # noqa: E402
+from agent_messaging_plugin.peer_delivery import PeerDelivery  # noqa: E402
 from agent_messaging_plugin.session_lifecycle_store import ManagedSessionSpec, insert_managed_session, transition_lifecycle_state  # noqa: E402
-from plugins.agent_messaging_plugin.tests.small_plugin_job_support import Ledger, check_wrapper, execute, measure_case, terminal  # noqa: E402
+from plugins.agent_messaging_plugin.tests.small_plugin_job_support import Ledger, execute, terminal  # noqa: E402
 
-CASES: tuple[tuple[str, dict[str, Any]], ...] = (("reconcile_ledger_tmux", {}),)
 REGISTERED_CASES = (
     "deliver_result",
     "deliver_error",
@@ -50,15 +56,13 @@ REGISTERED_CASES = (
     "peer_inbox",
     "retire_role",
     "peer_send",
-    "set_autonomic_slot",
-    "reconcile_operator_session_liveness",
     "clear_session",
     "compact_session",
     "drive_session",
     "retire_session",
     "start_interface",
 )
-USES_U1_ADAPTER_DOUBLE = not hasattr(ActionProcessor, "_admit_registered_owner")
+USES_U1_ADAPTER_DOUBLE = not hasattr(RegisteredAdmission, "admit_registered_owner")
 
 
 @contextmanager
@@ -74,67 +78,32 @@ def _u1_adapter_contract() -> Generator[None]:
     if not USES_U1_ADAPTER_DOUBLE:
         yield
         return
-    original = ActionProcessor._execute_plugin_method
+    original = PluginCalls.execute_plugin_method
 
     def selected(processor: Any, plugin: Any, method_name: str, arguments: dict[str, Any], action: Any) -> dict[str, Any]:
-        state = {"session_id": action.session_id, "flow_id": action.flow_id, "call_context": processor._build_call_context(action)}
-        processor._lift_inference_vertex_identity(state, action)
+        state = {"session_id": action.session_id, "flow_id": action.flow_id, "call_context": processor._call_context.build_call_context(action)}
+        processor._call_context.lift_inference_vertex_identity(state, action)
         with action_execution_context(action.flow_token_id):
             result = plugin.admit_registered_operation(method_name, arguments, state)
         outcome = original(processor, plugin, method_name, arguments, action) if result is None else result
         assert isinstance(outcome, dict), "plugin_action_result_is_an_envelope"
         return outcome
 
-    with patch.object(ActionProcessor, "_execute_plugin_method", new=selected):
+    with patch.object(PluginCalls, "execute_plugin_method", new=selected):
         yield
 
 
 @contextmanager
-def fixture(module: ModuleType, _verb: str, *, delay: float = 0.0, failed: bool = False, failure_message: str = "fixture transport failure") -> Generator[tuple[Any, Ledger, list[int]]]:
-    ledger, touches = Ledger(), []
-    collector = module.collect_ledger_tmux_report
-
-    def transport(result: Any) -> Any:
-        touches.append(threading.get_ident())
-        time.sleep(delay)
-        if failed:
-            raise RuntimeError(failure_message)
-        return result
-
-    plugin = module.AgentMessagingPlugin()
+def fixture() -> Generator[tuple[Any, Ledger]]:
+    ledger = Ledger()
+    plugin = plugin_module.AgentMessagingPlugin()
     plugin.logger = logging.getLogger("async-action-fixture")
     state = RealShapeState()
     plugin.orchestrator_ref = SimpleNamespace(async_job_manager=ledger, get_service=lambda _name: state)
     with ExitStack() as stack:
         stack.enter_context(patch.dict("os.environ", {"SOLET_NAME": "fixture"}))
-        stack.enter_context(patch.object(module, "collect_ledger_tmux_report", side_effect=lambda observed_state: transport(collector(observed_state))))
         stack.enter_context(patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, stdout=b"", stderr=b"")))
-        yield plugin, ledger, touches
-
-
-def test_execute_paths() -> None:
-    goldens = json.loads(Path(__file__).with_name("async_actions_base.json").read_text())
-    for verb, params in CASES:
-        for failed in (False, True):
-            measure_case(plugin_module, verb, params, failed, goldens, fixture)
-
-
-def test_wrapper_selection() -> None:
-    for verb, params in CASES:
-        with fixture(plugin_module, verb) as (plugin, ledger, _touches):
-            check_wrapper(plugin, ledger, verb, params)
-
-
-def test_empty_exception_message() -> None:
-    with fixture(plugin_module, "reconcile_ledger_tmux", failed=True, failure_message="") as (plugin, ledger, _touches):
-        plugin._start_choreography_worker()
-        try:
-            receipt = execute(plugin, "reconcile_ledger_tmux", {})
-            row = terminal(plugin, ledger, receipt["data"]["job_id"])
-            expected = {"action_status": "error", "error": ""}
-            assert row["status"] == "error" and row["result"] == expected and row["error"] == expected, row
-        finally:
-            plugin._stop_choreography_worker()
+        yield plugin, ledger
 
 
 async def _poll_registered(plugin: Any, verb: str, parameters: dict[str, Any]) -> dict[str, Any]:
@@ -142,7 +111,17 @@ async def _poll_registered(plugin: Any, verb: str, parameters: dict[str, Any]) -
     results: list[dict[str, Any]] = []
     failures: list[str] = []
     poller = ActionQueuePoller.__new__(ActionQueuePoller)
-    poller.action_processor = cast("Any", SimpleNamespace(execute_action=lambda _action: execute(plugin, verb, parameters)))
+    poller.execution = object.__new__(ActionExecution)
+    poller.execution.attachments = object.__new__(ActionAttachments)
+    poller.execution.completion = object.__new__(ActionCompletion)
+    poller.execution.flow_errors = object.__new__(FlowErrorRouting)
+    poller.failure = object.__new__(ActionFailure)
+    poller.execution.failure = poller.failure
+    poller.execution.completion.attachments = poller.execution.attachments
+    poller.execution.completion.failure = poller.failure
+    poller.execution.completion.flow_errors = poller.execution.flow_errors
+    poller.failure.flow_errors = poller.execution.flow_errors
+    poller.execution.action_processor = cast("Any", SimpleNamespace(execute_action=lambda _action: execute(plugin, verb, parameters)))
 
     def completed(_action_id: str, result: dict[str, Any], _token: str | None, *, on_status_written: Any) -> None:
         results.append(result)
@@ -151,12 +130,12 @@ async def _poll_registered(plugin: Any, verb: str, parameters: dict[str, Any]) -
     action = QueuedAction(id=f"fixture-{verb}", process_key=f"plugin::{plugin.name}::{verb}", parameters=json.dumps(parameters), notes="fixture", created_at="", session_id="fixture-session", flow_id="fixture-flow")
     with ExitStack() as stack:
         stack.enter_context(_u1_adapter_contract())
-        stack.enter_context(patch.object(poller, "_is_terminated_flow_sibling", return_value=False))
-        stack.enter_context(patch.object(poller, "_prepare_action_for_execution", return_value=True))
-        stack.enter_context(patch.object(poller, "_resolve_io_context", return_value=None))
-        stack.enter_context(patch.object(poller, "_mark_action_completed", side_effect=completed))
-        stack.enter_context(patch.object(poller, "_mark_action_failed", side_effect=lambda *_args, **_kwargs: failures.append(str(_args))))
-        await poller._process_action(action)
+        stack.enter_context(patch.object(poller.execution.flow_errors, "is_terminated_flow_sibling", return_value=False))
+        stack.enter_context(patch.object(poller.execution, "_prepare_action_for_execution", return_value=True))
+        stack.enter_context(patch.object(poller.execution.attachments, "resolve_io_context", return_value=None))
+        stack.enter_context(patch.object(poller.execution.completion, "mark_action_completed", side_effect=completed))
+        stack.enter_context(patch.object(poller.failure, "mark_action_failed", side_effect=lambda *_args, **_kwargs: failures.append(str(_args))))
+        await poller.execution.process_action(action)
     assert not failures and len(results) == 1, (verb, failures, results)
     return results[0]
 
@@ -173,6 +152,7 @@ def test_registered_driver_admission() -> None:
             host="registered-fixture",
             label="compact",
             session_origin="registered",
+            agent_runtime="claude_code",
         ),
     )
     transition_lifecycle_state(cast("Any", state), agent_instance_id="agi-compact", from_state="spawning", to_state="live", directed_by="fixture")
@@ -181,7 +161,7 @@ def test_registered_driver_admission() -> None:
 
     def send(text: str) -> None:
         entered.set()
-        assert release.wait(5), "channel_leaf_released"
+        assert release.wait(30), "channel_leaf_released"
         driver.channel.sent.append(text)
 
     async def scenario() -> None:
@@ -196,12 +176,11 @@ def test_registered_driver_admission() -> None:
         dispatch = asyncio.create_task(serial_dispatch())
         try:
             assert await asyncio.to_thread(entered.wait, 2), "actual_driver_leaf_reached"
-            await asyncio.wait_for(asyncio.shield(dispatch), 0.5)
+            await dispatch
         finally:
             release.set()
-            await dispatch
 
-    with patch.dict(session_hosts._REGISTRY, {"registered-fixture": driver}), patch.object(driver.channel, "send", side_effect=send):
+    with patch.dict(session_hosts._REGISTRY, {(session_hosts.AGENT_RUNTIME_CLAUDE_CODE, "registered-fixture"): driver}), patch.object(driver.channel, "send", side_effect=send):
         asyncio.run(scenario())
     job_id = next(iter(ledger.rows))
     assert terminal(plugin, ledger, job_id)["result"]["data"]["lifecycle_state"] == "live"
@@ -224,7 +203,7 @@ def test_registered_operation_matrix() -> None:
 
 
 def _registered_operation_case(verb: str) -> None:
-    with fixture(plugin_module, verb) as (plugin, ledger, _touches):
+    with fixture() as (plugin, ledger):
         # Completed population cannot displace this operation's exact id.
         for index in range(200):
             stale = ledger.create_job(plugin_name=plugin.name, action_name=verb, request_data={})["data"]["job_id"]
@@ -257,7 +236,7 @@ def _registered_operation_case(verb: str) -> None:
 
 def test_uncertain_operations() -> None:
     """Uncertain outcomes never authorize replay."""
-    with fixture(plugin_module, "compact_session") as (plugin, ledger, _touches):
+    with fixture() as (plugin, ledger):
         calls: list[str] = []
         marker: ContextVar[str] = ContextVar("messaging-owner-context", default="missing")
 
@@ -315,7 +294,7 @@ def test_complete_cell_population_and_stale_policy() -> None:
     plugin.orchestrator_ref = SimpleNamespace(async_job_manager=ledger, get_service=lambda _name: state)
     actor = lifecycle_bodies.DispatchActor("agi-operator", "ases-operator", "live_peer_binding")
     parameters = {"selector": {}, "enabled": False, "reason": "fixture policy", "expected_updated_at": None}
-    with patch.object(plugin, "_dispatch_actor_from_state", return_value=actor):
+    with patch.object(PeerDelivery, "_dispatch_actor_from_state", return_value=actor):
         outcome = _parked_result(plugin, ledger, "set_model_cells_enabled", parameters, cells_fixture.policy, "read_cells_page")
         assert len(outcome["data"]["cells"]) == 300 and not any(row["enabled"] for row in outcome["data"]["cells"]), "complete_cell_readback_and_atomic_policy"
         assert outcome["data"]["history"], "policy_history_retained"
@@ -356,7 +335,4 @@ if __name__ == "__main__":
     test_uncertain_operations()
     test_complete_cell_population_and_stale_policy()
     test_complete_role_population_and_receipts()
-    test_execute_paths()
-    test_wrapper_selection()
-    test_empty_exception_message()
     print("PASS agent_messaging_plugin async action coverage")

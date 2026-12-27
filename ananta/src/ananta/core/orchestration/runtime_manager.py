@@ -44,8 +44,7 @@ class RuntimeManager:
         """
         logger.debug("RuntimeManager: Starting runtime operations")
 
-        # Set main loop and signal ready
-        self.orchestrator._main_loop = asyncio.get_running_loop()
+        # Signal ready
         self.orchestrator.ready_event.set()
 
         # NOTE: Service plugins already started in startup sequence
@@ -104,9 +103,7 @@ class RuntimeManager:
         plugin_manager = self.orchestrator.plugin_manager
         mark_serving = getattr(plugin_manager, "_mark_serving", None)
         if not callable(mark_serving):
-            raise RuntimeError(
-                "PluginManager must expose _mark_serving before action dispatch starts"
-            )
+            raise RuntimeError("PluginManager must expose _mark_serving before action dispatch starts")
         mark_serving()
         self_deployment_plugin = plugin_manager.plugins.get(
             "macos_self_deployment_plugin",
@@ -120,8 +117,7 @@ class RuntimeManager:
         )
         if not callable(arm_registration_deadline):
             raise RuntimeError(
-                "macos_self_deployment_plugin must expose "
-                "arm_registration_deadline after action dispatch starts",
+                "macos_self_deployment_plugin must expose arm_registration_deadline after action dispatch starts",
             )
         arm_registration_deadline()
 
@@ -136,15 +132,12 @@ class RuntimeManager:
                 # Keep the main event loop alive by waiting for a shutdown signal.
                 # The ActionQueuePoller runs as a concurrent async task. The
                 # ``shutdown_event`` break lets the SIGTERM handler
-                # (EventOrchestrator._on_sigterm) stop the loop promptly (<=1s)
+                # (ProcessEnd._on_sigterm) stop the loop promptly (<=1s)
                 # so a drained color exits well inside the swap finisher's
                 # SIGKILL grace window — a SIGKILL'd color can't exit 0, which
                 # would defeat respawn-suppression and ghost-respawn under
                 # launchd KeepAlive.
-                while (
-                    self.orchestrator.action_queue_poller.running
-                    and not self.orchestrator.shutdown_event.is_set()
-                ):
+                while self.orchestrator.action_queue_poller.running and not self.orchestrator.shutdown_event.is_set():
                     await asyncio.sleep(1)
             except Exception:
                 raise

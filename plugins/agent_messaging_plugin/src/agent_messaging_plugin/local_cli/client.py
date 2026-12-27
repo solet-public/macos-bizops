@@ -35,11 +35,10 @@ DEFAULT_REQUEST_TIMEOUT_S: Final[float] = 30.0
 LONG_POLL_REQUEST_TIMEOUT_S: Final[float] = 35.0
 DEFAULT_POLL_TIMEOUT_S: Final[float] = 120.0
 POLL_INTERVAL_S: Final[float] = 0.5
+_INITIAL_POLL_DELAY_S: Final[float] = 0.02
 
-# Born-async job awaiting (second hop). A job's real work is external — a
-# Google API round trip, an export — so it is polled far more slowly than the
-# ms-scale action dispatch above; 0.5s here would be pure noise against the
-# platform.
+# For born-async jobs, the first reads pick up work that has already finished.
+# The cap keeps the slower poll rate for long-running jobs.
 JOB_POLL_INTERVAL_S: Final[float] = 2.0
 DEFAULT_JOB_TIMEOUT_S: Final[float] = 300.0
 GET_JOB_PROCESS_KEY: Final[str] = "service_interface::job_service::get_job"
@@ -58,6 +57,11 @@ _NAME_PLACEHOLDER: Final[str] = "solet"
 NON_TERMINAL_STATUSES: Final[frozenset[str]] = frozenset(
     {"queued", "pending", "dispatched", "processing", "running"},
 )
+
+
+def _sleep_before_poll(delay_s: float, cap_s: float, remaining_s: float) -> float:
+    time.sleep(min(delay_s, remaining_s))
+    return min(delay_s * 2, cap_s)
 
 
 def _envelope_data_sections(payload: dict[str, Any]) -> list[dict[str, Any]]:
@@ -256,7 +260,11 @@ class _BridgeHttp(Protocol):
 
     def _require_bridge(self) -> str: ...
 
-    def _get(self, path: str) -> dict[str, Any]: ...
+    def _get(self, path: str, *, timeout: float | None = None) -> dict[str, Any]: ...
+
+
+# The health command is a probe of the installer too: a slow history read must not hold it.
+_HISTORY_HEALTH_TIMEOUT_S = 0.5
 
 
 class _QueueFreePeerReads:
@@ -269,6 +277,10 @@ class _QueueFreePeerReads:
     Kept apart from ``BridgeClient``'s own surface: they share one property (no
     queue, no registration), not the lifecycle/process/watch surface.
     """
+
+    def session_history_health(self: _BridgeHttp) -> dict[str, Any]:
+        """Whether past conversations stay whole and searchable; a verdict of its own beside the health read."""
+        return self._get(f"{API_PREFIX}/health/session-history", timeout=_HISTORY_HEALTH_TIMEOUT_S)
 
     def peer_holds_role(
         self: _BridgeHttp,
@@ -378,6 +390,7 @@ class _JobWaiter:
         deadline = time.monotonic() + job_timeout_s
         started = time.monotonic()
         status = "unknown"
+        delay_s = _INITIAL_POLL_DELAY_S
         while True:
             payload = self.call_and_wait(
                 GET_JOB_PROCESS_KEY,
@@ -392,11 +405,12 @@ class _JobWaiter:
                     return job
             if on_poll is not None:
                 on_poll(status, time.monotonic() - started)
-            if time.monotonic() >= deadline:
+            remaining_s = deadline - time.monotonic()
+            if remaining_s <= 0:
                 raise BridgeResultTimeoutError(
                     f"job {job_id} still '{status}' after {job_timeout_s:.0f}s",
                 )
-            time.sleep(JOB_POLL_INTERVAL_S)
+            delay_s = _sleep_before_poll(delay_s, JOB_POLL_INTERVAL_S, remaining_s)
 
     def release_job_waiter(self: _JobHttp, job_id: str) -> dict[str, Any]:
         """One owner-authenticated release attempt, without retry or cancellation."""
@@ -508,17 +522,19 @@ class BridgeClient(_QueueFreePeerReads, _JobWaiter):
         makes ``solet-bridge call`` nondeterministically omit successful output.
         """
         deadline = time.monotonic() + poll_timeout_s
+        delay_s = _INITIAL_POLL_DELAY_S
         while True:
             payload = self.process_result(action_id)
             status = str(payload.get("status", ""))
             completed_result_pending = status == "completed" and "result" not in payload
             if status not in NON_TERMINAL_STATUSES and not completed_result_pending:
                 return payload
-            if time.monotonic() >= deadline:
+            remaining_s = deadline - time.monotonic()
+            if remaining_s <= 0:
                 raise BridgeResultTimeoutError(
                     f"action {action_id} still '{status}' after {poll_timeout_s:.0f}s",
                 )
-            time.sleep(POLL_INTERVAL_S)
+            delay_s = _sleep_before_poll(delay_s, POLL_INTERVAL_S, remaining_s)
 
     def process_call(
         self,
@@ -756,8 +772,8 @@ class BridgeClient(_QueueFreePeerReads, _JobWaiter):
     def _post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
         return self._unwrap(self._client.post(path, json=body), path)
 
-    def _get(self, path: str) -> dict[str, Any]:
-        return self._unwrap(self._client.get(path), path)
+    def _get(self, path: str, *, timeout: float | None = None) -> dict[str, Any]:
+        return self._unwrap(self._client.get(path, timeout=httpx.USE_CLIENT_DEFAULT if timeout is None else timeout), path)
 
     @staticmethod
     def _unwrap(response: httpx.Response, path: str) -> dict[str, Any]:
@@ -768,7 +784,7 @@ class BridgeClient(_QueueFreePeerReads, _JobWaiter):
                 refusal = None
             code = refusal.get("code") if isinstance(refusal, dict) else None
             raise BridgeCallError(
-                f"{path} failed ({response.status_code}): {response.text}",
+                f"{path} failed ({response.status_code}): {response.text.strip()}",
                 code=code if isinstance(code, str) else None,
                 status_code=response.status_code,
             )

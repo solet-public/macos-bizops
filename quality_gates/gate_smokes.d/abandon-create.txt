@@ -1,0 +1,1 @@
+solet_cli/tests/abandon_create_smoke.py

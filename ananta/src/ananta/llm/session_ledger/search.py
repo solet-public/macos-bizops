@@ -205,7 +205,7 @@ class EventEmbeddingExclusionMap:
 def _event_at_naive(value: object) -> datetime:
     """Parse a row's serialized ``event_at`` back to a naive-UTC datetime.
 
-    ``query_ordered`` runs ``_serialize_for_json`` so the value arrives as a
+    ``query_ordered`` runs ``statement_values.serialize_for_json`` so the value arrives as a
     naive ISO string (the column is ``timestamp without time zone``); an
     offline shim may hand back a ``datetime`` directly. Either way the result
     is normalized to naive UTC so it compares against the ``_naive_utc``-
@@ -479,7 +479,7 @@ class SessionLedgerSearchMixin(SessionLedgerRepositoryBase):
         if current != expected:
             raise RuntimeError("event embedding checkpoint changed; stale generation refused")
         if checkpoint is None:
-            result = self._state.delete_key_value(namespace=_EVENT_EMBED_CURSOR_KV_NAMESPACE, key="event_embed_sweep_checkpoint")
+            result = self._state.key_values.delete_key_value(namespace=_EVENT_EMBED_CURSOR_KV_NAMESPACE, key="event_embed_sweep_checkpoint")
             if result.get("action_status") != "completed":
                 raise RuntimeError(f"event embedding checkpoint retirement failed: {result.get('error')!r}")
         else:
@@ -487,13 +487,13 @@ class SessionLedgerSearchMixin(SessionLedgerRepositoryBase):
         logger.info("event embedding checkpoint transition: previous=%s current=%s", expected, checkpoint)
 
     def _read_embed_value(self, key: str) -> object:
-        result = self._state.get_key_value(namespace=_EVENT_EMBED_CURSOR_KV_NAMESPACE, key=key)
+        result = self._state.key_values.get_key_value(namespace=_EVENT_EMBED_CURSOR_KV_NAMESPACE, key=key)
         if result.get("action_status") != "completed":
             raise RuntimeError(f"event embedding KV read failed ({key}): {result.get('error')!r}")
         return (result.get("data") or {}).get("value")
 
     def _write_embed_value(self, key: str, value: object) -> None:
-        result = self._state.set_key_value(namespace=_EVENT_EMBED_CURSOR_KV_NAMESPACE, key=key, value=value)
+        result = self._state.key_values.set_key_value(namespace=_EVENT_EMBED_CURSOR_KV_NAMESPACE, key=key, value=value)
         if result.get("action_status") != "completed":
             raise RuntimeError(f"event embedding KV write failed ({key}): {result.get('error')!r}")
 

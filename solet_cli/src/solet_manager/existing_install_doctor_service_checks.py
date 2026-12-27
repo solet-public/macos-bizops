@@ -23,7 +23,7 @@ from .existing_install_doctor_probe import DoctorProbe, artifact_check, artifact
 from .existing_solet_diagnostics import DiagnosticCheck, DiagnosticStatus
 from .launch_topology import LEGACY_DIRECT, MATERIALIZED_SUPERVISOR, launchagent_plist_path, parse_plist
 from .models import CheckpointStatus, DoctorContractKind, JsonValue
-from .update_runtime_plan import CACHE_REFRESH_REF, AttestationObservation, knowledge_removed_articles, rehosted_receipt_selection, roster_plugins
+from .update_runtime_plan import CACHE_REFRESH_REF, AttestationObservation, decode_facts, knowledge_removed_articles, rehosted_receipt_selection, roster_plugins
 
 __all__ = ["availability", "coding_agents", "knowledge", "launchers", "migrations", "roster", "service"]
 
@@ -356,10 +356,10 @@ def _rehosted_receipt_check(result: OperationResult | None, name: str, target: P
         selection = rehosted_receipt_selection(result, name, target)
     except AdapterProtocolError:
         return ()
-    if selection is None:
-        return ()
-    selected = selection["selected_selector"]
     configured = f"coordination-hooks@{name.replace('_', '-')}"
+    if selection is None:
+        return _load_error_check(result, configured)
+    selected = selection["selected_selector"]
     prefix = f"Claude did not load {configured}. It loaded {selected}."
     if result.checkpoint_status is CheckpointStatus.PENDING:
         check_id = RECEIPT_MISSING_CHECK
@@ -368,6 +368,18 @@ def _rehosted_receipt_check(result: OperationResult | None, name: str, target: P
         check_id = RECEIPT_REHOSTED_CHECK
         summary = f"Advisory. {prefix} The loaded copy has a current ownership receipt."
     return (check(check_id, DiagnosticStatus.MISSING, summary, f"existing_probe:{CACHE_REFRESH_REF}", reason="claude_coordination_plugin_not_loaded", repair="refresh_plugin_cache", observed=selected, expected=configured),)
+
+
+def _load_error_check(result: OperationResult, configured: str) -> tuple[DiagnosticCheck, ...]:
+    """Claude did not load the enabled copy, and no other copy can own the receipt: hooks and wakes are off."""
+    facts = next((decode_facts(row.get("observed")) for row in result.evidence if row.get("id") == "cache.coordination_hooks"), {})
+    error = facts.get("load_error")
+    if error is None:
+        return ()
+    configured = facts.get("selector", configured)
+    stale = " This copy does not match this release." if facts.get("diff_empty") == "false" else ""
+    summary = f"Advisory. Claude did not load {configured}: {error}.{stale} Sessions are not woken by messages. If company policy blocks this marketplace, install coordination-hooks with the hooks of this release from an allowed one; otherwise repair what `claude plugin list` reports."
+    return (check(RECEIPT_REHOSTED_CHECK, DiagnosticStatus.MISSING, summary, f"existing_probe:{CACHE_REFRESH_REF}", reason="claude_coordination_plugin_not_loaded", repair="refresh_plugin_cache", observed=error, expected=configured),)
 
 
 def _stale_processes(probe: DoctorProbe) -> DiagnosticCheck:

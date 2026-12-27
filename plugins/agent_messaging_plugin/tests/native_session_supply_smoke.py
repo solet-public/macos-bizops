@@ -21,9 +21,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import patch
 
@@ -41,6 +45,8 @@ from agent_messaging_plugin.session_supply_result import CallIdentity
 from agent_messaging_plugin.session_supply_start import SupplyFailure
 
 if TYPE_CHECKING:
+    from collections.abc import Generator
+
     from generic_spawn_smoke import _Fixture
 
 _KEY_FIELDS = ["agent_instance_id", "asker", "invocation_digest", "label"]
@@ -48,6 +54,7 @@ _ACCEPTED_KEYS = {"state", "turn_id", "sequence", "byte_count", "sha256"}
 _SRC = ROOT / "plugins/agent_messaging_plugin/src/agent_messaging_plugin"
 _KB = ROOT / "plugins/agent_messaging_plugin/knowledge_base/processes/read_accepted_user_turn.json"
 _LOCAL_PATH = "/Users/fixture-person/.claude/projects/-private-lane/transcript-0001.jsonl"
+_MARKER = "fixture-marker-9c1f"
 
 
 def _strings(value: object) -> list[str]:
@@ -110,7 +117,7 @@ class _DurableTurnHost(_RecordingDriver):
     def spawn(self, spec: object) -> str:
         ref = super().spawn(spec)
         instance = str(cast(dict[str, object], spec)["agent_instance_id"])
-        self._path(instance).write_text(json.dumps({"host_ref": ref, "turns": []}), encoding="utf-8")
+        self._path(instance).write_text(json.dumps({"agent_instance_id": instance, "host_ref": ref, "turns": []}), encoding="utf-8")
         if self.lose_ref:
             raise RuntimeError("host connection lost after launch; no reference returned")
         return ref
@@ -124,7 +131,7 @@ class _DurableTurnHost(_RecordingDriver):
     def accept(self, instance: str, text: str) -> None:
         if self.hold:
             return
-        record = self._record(instance) or {"host_ref": None, "turns": []}
+        record = self._record(instance) or {"agent_instance_id": instance, "host_ref": None, "turns": []}
         turns = cast(list[dict[str, Any]], record["turns"])
         turns.append({"turn_id": f"turn-{instance}-{len(turns) + 1}", "sequence": len(turns) + 1, "content_hex": text.encode("utf-8").hex()})
         self._path(instance).write_text(json.dumps(record), encoding="utf-8")
@@ -138,11 +145,14 @@ class _DurableTurnHost(_RecordingDriver):
         if record is None or not record["turns"]:
             return None
         first = record["turns"][0]
-        return AcceptedUserTurn(turn_id=first["turn_id"], sequence=first["sequence"], content=bytes.fromhex(first["content_hex"]))
+        return AcceptedUserTurn(turn_id=first["turn_id"], sequence=first["sequence"], content=bytes.fromhex(first["content_hex"]), agent_instance_id=record["agent_instance_id"])
 
     def recorded_host_ref(self, agent_instance_id: str) -> str | None:
         record = self._record(agent_instance_id)
         return None if record is None else cast(str | None, record["host_ref"])
+
+    def accepted_start_turns(self, agent_instance_id: str) -> int | None:
+        return None
 
 
 class _ForgettingHost(_DurableTurnHost):
@@ -161,6 +171,69 @@ class _FailingHost(_DurableTurnHost):
 
     def accepted_user_turn(self, agent_instance_id: str) -> AcceptedUserTurn | None:
         raise self.error
+
+
+class _ForeignTurnHost(_DurableTurnHost):
+    """A host that answers one instance's read with a turn that names another instance."""
+
+    def accepted_user_turn(self, agent_instance_id: str) -> AcceptedUserTurn | None:
+        turn = SimpleNamespace(turn_id="turn-foreign", sequence=1, content=_MARKER.encode(), agent_instance_id="agi-foreign")
+        return cast(AcceptedUserTurn, turn)
+
+
+class _TurnIdHost(_DurableTurnHost):
+    """A host that answers with its own turn under the given turn_id."""
+
+    def __init__(self, root: Path, turn_id: str) -> None:
+        super().__init__(root)
+        self.turn_id = turn_id
+
+    def accepted_user_turn(self, agent_instance_id: str) -> AcceptedUserTurn | None:
+        turn = super().accepted_user_turn(agent_instance_id)
+        return None if turn is None else replace(turn, turn_id=self.turn_id)
+
+
+class _CountingTurnHost(_DurableTurnHost):
+    """A host that counts the accepted turns holding the first one's bytes."""
+
+    def accepted_start_turns(self, agent_instance_id: str) -> int | None:
+        record = self._record(agent_instance_id)
+        if record is None or not record["turns"]:
+            return None
+        contents = [turn["content_hex"] for turn in record["turns"]]
+        return contents.count(contents[0])
+
+
+class _FailingCountHost(_DurableTurnHost):
+    """A host whose count fails with an exception carrying the turn text and a local path."""
+
+    def accepted_start_turns(self, agent_instance_id: str) -> int | None:
+        raise RuntimeError(f"{_LOCAL_PATH}: {_FIRST_MESSAGE}")
+
+
+@contextmanager
+def _logged() -> Generator[list[logging.LogRecord]]:
+    """Every record that reaches the root logger while the block runs."""
+    records: list[logging.LogRecord] = []
+    handler = logging.Handler()
+    handler.emit = records.append
+    logging.getLogger().addHandler(handler)
+    try:
+        yield records
+    finally:
+        logging.getLogger().removeHandler(handler)
+
+
+def _unavailable_with_one_warning(fx: _Fixture, *secrets: str) -> None:
+    """The read answers unavailable, writes one warning line and shows no secret in either."""
+    instance = _instance(fx)
+    with _logged() as records:
+        envelope = _read(fx, agent_instance_id=instance)
+    assert _reply(envelope) == {"state": "unavailable"}, envelope
+    warnings = [record.getMessage() for record in records if record.levelno == logging.WARNING]
+    assert len(warnings) == 1 and instance in warnings[0], warnings
+    _no_leak(envelope, *secrets)
+    _no_leak([logging.Formatter().format(record) for record in records], *secrets)
 
 
 def _host(fx: _Fixture, host: _RecordingDriver) -> _RecordingDriver:
@@ -358,6 +431,47 @@ def case_n10_storage_fault_leaks_nothing() -> None:
         _no_leak({"code": failure.code, "message": failure.message, "data": failure.data}, _FIRST_MESSAGE, _LOCAL_PATH)
 
 
+def case_n11_turn_of_another_instance() -> None:
+    with _supply_fixture() as fx, tempfile.TemporaryDirectory() as root:
+        _host(fx, _ForeignTurnHost(Path(root)))
+        _data(_ensure(fx), "acknowledged")
+        _unavailable_with_one_warning(fx, _MARKER, "agi-foreign", "turn-foreign")
+
+
+def case_n12_turn_id_is_no_token() -> None:
+    for turn_id in (f"{_LOCAL_PATH}.{_MARKER}", "", "a" * 129):
+        with _supply_fixture() as fx, tempfile.TemporaryDirectory() as root:
+            _host(fx, _TurnIdHost(Path(root), turn_id))
+            _data(_ensure(fx), "acknowledged")
+            _unavailable_with_one_warning(fx, turn_id, _FIRST_MESSAGE)
+
+
+def case_n13_start_turns_counted() -> None:
+    cases: tuple[tuple[type[_DurableTurnHost], tuple[str, ...], int | None], ...] = (
+        (_CountingTurnHost, (), 1),
+        (_CountingTurnHost, (_FIRST_MESSAGE,), 2),
+        (_CountingTurnHost, ("another turn",), 1),
+        (_DurableTurnHost, (_FIRST_MESSAGE,), None),
+        (_FailingCountHost, (), None),
+    )
+    raw = _FIRST_MESSAGE.encode("utf-8")
+    for kind, later, count in cases:
+        with _supply_fixture() as fx, tempfile.TemporaryDirectory() as root:
+            host = cast(_DurableTurnHost, _host(fx, kind(Path(root))))
+            _data(_ensure(fx), "acknowledged")
+            instance = _instance(fx)
+            for text in later:
+                host.accept(instance, text)
+            with _logged() as records:
+                envelope = _read(fx, agent_instance_id=instance)
+            expected: dict[str, object] = {"state": "accepted", "turn_id": f"turn-{instance}-1", "sequence": 1, "byte_count": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+            if count is not None:
+                expected["accepted_start_turns"] = count
+            assert _reply(envelope) == expected, envelope
+            _no_leak(envelope, _FIRST_MESSAGE, _LOCAL_PATH)
+            _no_leak([logging.Formatter().format(record) for record in records], _FIRST_MESSAGE, _LOCAL_PATH)
+
+
 def main() -> int:
     assert Path(str(agent_messaging_plugin.__file__)).resolve().is_relative_to(ROOT), "lane source provenance"
     cases = (
@@ -371,6 +485,9 @@ def main() -> int:
         case_n08_lost_host_ref,
         case_n09_host_fault_leaks_nothing,
         case_n10_storage_fault_leaks_nothing,
+        case_n11_turn_of_another_instance,
+        case_n12_turn_id_is_no_token,
+        case_n13_start_turns_counted,
     )
     failures = 0
     for case in cases:

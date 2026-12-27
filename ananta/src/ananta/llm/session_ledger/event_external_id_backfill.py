@@ -402,7 +402,7 @@ class SessionLedgerEventExternalIdBackfillMixin(SessionLedgerRepositoryBase):
         return value
 
     def _read_backfill_checkpoint(self) -> object:
-        result = self._state.get_key_value(namespace=NAMESPACE, key=_BACKFILL_CHECKPOINT_KEY)
+        result = self._state.key_values.get_key_value(namespace=NAMESPACE, key=_BACKFILL_CHECKPOINT_KEY)
         if result.get("action_status") != ActionStatus.COMPLETED.value:
             raise LedgerRepositoryError(
                 f"backfill_event_external_ids: checkpoint read failed: {result.get('error')!r}",
@@ -411,7 +411,7 @@ class SessionLedgerEventExternalIdBackfillMixin(SessionLedgerRepositoryBase):
         return data.get("value") if isinstance(data, dict) else None
 
     def _write_backfill_checkpoint(self, checkpoint: _BackfillCheckpoint) -> None:
-        result = self._state.set_key_value(
+        result = self._state.key_values.set_key_value(
             namespace=NAMESPACE,
             key=_BACKFILL_CHECKPOINT_KEY,
             value=checkpoint.payload(),

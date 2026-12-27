@@ -48,9 +48,7 @@ _QUALIFIED_SOURCE_KINDS = {
 _KNOWLEDGE_LAUNCH_RESULT_RESERVE_SECONDS = 5
 _KNOWLEDGE_READINESS_POLL_INITIAL_SECONDS = 0.5
 _KNOWLEDGE_READINESS_POLL_MAX_SECONDS = 5.0
-_KNOWLEDGE_RESULT_REQUIRED_FIELDS = frozenset(
-    {"content", "knowledge_base", "file_path", "score", "tier", "memory_id"}
-)
+_KNOWLEDGE_RESULT_REQUIRED_FIELDS = frozenset({"content", "knowledge_base", "file_path", "score", "tier", "memory_id"})
 
 
 def partition_session_roots(roots: list[Path]) -> tuple[list[Path], list[Path]]:
@@ -87,10 +85,7 @@ def _absent_root_evidence(source_kind: str, absent: list[Path]) -> list[JsonObje
             evidence_id=f"{source_kind}_session_roots_absent",
             kind="behavior",
             status="verified",
-            summary=(
-                f"{source_kind} session roots are not created until the agent CLI "
-                "first runs; nothing to read and nothing to repair"
-            ),
+            summary=(f"{source_kind} session roots are not created until the agent CLI first runs; nothing to read and nothing to repair"),
             observed=[str(path) for path in absent],
             expected=True,
             source="filesystem:approved_roots",
@@ -101,11 +96,7 @@ def _absent_root_evidence(source_kind: str, absent: list[Path]) -> list[JsonObje
 def session_roots(request: AdapterRequest, runtime: Runtime) -> JsonObject:
     from .setup_operations import _SESSION_ROOTS
 
-    source_id = (
-        "hydration::sessions.register_codex_filesystem"
-        if "codex" in request.operation_ref
-        else "hydration::sessions.register_claude_filesystem"
-    )
+    source_id = "hydration::sessions.register_codex_filesystem" if "codex" in request.operation_ref else "hydration::sessions.register_claude_filesystem"
     roots = [runtime.home / relative for _kind, relative in _SESSION_ROOTS[source_id]]
     source_kind = "codex" if "codex" in request.operation_ref else "claude"
     absent, unreadable = partition_session_roots(roots)
@@ -140,26 +131,22 @@ def session_retrieval(request: AdapterRequest, runtime: Runtime) -> JsonObject:
         )
     payload = _merged_call_payload(outcome)
     empty_sources = _sources_with_absent_roots(runtime)
-    valid = _selected_sources_qualification_valid(payload, empty_sources)
+    valid = _selected_sources_qualification_valid(payload)
     return _boolean_probe(
         request,
         "selected_session_sources",
         valid,
         _selected_sources_observation(payload, empty_sources),
         "service_interface::session_ledger_service::qualify_selected_sources",
-        "Repair manager-answer identity, source registration, backfill, and retrieval proof.",
+        "Repair the recorded setup answers or the registration of the named source, then retry.",
     )
 
 
 def _sources_with_absent_roots(runtime: Runtime) -> frozenset[str]:
     """Decision options whose qualified ledger root does not exist on this host.
 
-    A target whose agent CLI has never run has nothing to ingest, so this stage's
-    exit demand for ``backfill_count > 0`` is unsatisfiable there for a reason
-    that is not a failure — the same fresh-target shape the entry probe stopped
-    treating as a permission denial. Measured, never assumed: only a root proven
-    absent excuses an empty backfill, so a root that exists and still yields
-    nothing keeps blocking, because that one really can be a broken ingest.
+    A fact for the evidence, not a condition: a coding agent that has never run
+    has no sessions yet, and its source is switched on all the same.
     """
 
     from .setup_operations import _SESSION_ROOTS
@@ -167,32 +154,23 @@ def _sources_with_absent_roots(runtime: Runtime) -> frozenset[str]:
     absent: set[str] = set()
     for source, operation_ref in _SESSION_SOURCE_OPERATION_REFS.items():
         qualified_kind = _QUALIFIED_SOURCE_KINDS[source]
-        roots = [
-            runtime.home / relative
-            for kind, relative in _SESSION_ROOTS[operation_ref]
-            if kind == qualified_kind
-        ]
+        roots = [runtime.home / relative for kind, relative in _SESSION_ROOTS[operation_ref] if kind == qualified_kind]
         if roots and all(not path.exists() for path in roots):
             absent.add(source)
     return frozenset(absent)
 
 
-def _selected_sources_qualification_valid(
-    payload: JsonObject,
-    empty_sources: frozenset[str],
-) -> bool:
+def _selected_sources_qualification_valid(payload: JsonObject) -> bool:
     if payload.get("target_identity_matched") is not True:
         return False
     if payload.get("answers_fingerprint_matched") is not True:
         return False
     sources = payload.get("sources")
-    return isinstance(sources, list) and bool(sources) and all(
-        _selected_source_row_valid(source, empty_sources) for source in sources
-    )
+    return isinstance(sources, list) and bool(sources) and all(_selected_source_row_valid(source) for source in sources)
 
 
-def _selected_source_row_valid(source: JsonValue, empty_sources: frozenset[str]) -> bool:
-    """Require measured registration and retrieval for each consented selection."""
+def _selected_source_row_valid(source: JsonValue) -> bool:
+    """A consented selection is done when its source is switched on; setup does not import (rul_76655be7)."""
 
     if not isinstance(source, dict):
         return False
@@ -200,18 +178,7 @@ def _selected_source_row_valid(source: JsonValue, empty_sources: frozenset[str])
     consented = source.get("consented")
     if not isinstance(selected, bool) or not isinstance(consented, bool):
         return False
-    if not (selected and consented):
-        return True
-    if source.get("registered") is not True:
-        return False
-    if source.get("source") in empty_sources:
-        return True
-    backfill_count = source.get("backfill_count")
-    return (
-        isinstance(backfill_count, int)
-        and backfill_count > 0
-        and source.get("retrieval_ok") is True
-    )
+    return not (selected and consented) or source.get("registered") is True
 
 
 def _selected_sources_observation(
@@ -233,31 +200,30 @@ def _selected_sources_observation(
                     "selected": source.get("selected") is True,
                     "consented": source.get("consented") is True,
                     "registered": source.get("registered") is True,
-                    "backfill_count": source.get("backfill_count")
-                    if isinstance(source.get("backfill_count"), int)
-                    else 0,
-                    "retrieval_ok": source.get("retrieval_ok") is True,
                     "roots_absent": name in empty_sources,
                 }
             )
     observed: JsonObject = {
-        "record_source": payload.get("record_source")
-        if isinstance(payload.get("record_source"), str)
-        else "unknown",
+        "record_source": payload.get("record_source") if isinstance(payload.get("record_source"), str) else "unknown",
         "target_identity_matched": payload.get("target_identity_matched") is True,
         "answers_fingerprint_matched": payload.get("answers_fingerprint_matched") is True,
-        "qualification_reason": payload.get("qualification_reason")
-        if isinstance(payload.get("qualification_reason"), str)
-        else None,
+        "qualification_reason": payload.get("qualification_reason") if isinstance(payload.get("qualification_reason"), str) else None,
         "sources": bounded_sources,
     }
-    return [
-        f"{key}={json.dumps(value, sort_keys=True, separators=(',', ':'))}"
-        for key, value in sorted(observed.items())
-    ]
+    return [f"{key}={json.dumps(value, sort_keys=True, separators=(',', ':'))}" for key, value in sorted(observed.items())]
 
 
-def router(request: AdapterRequest, runtime: Runtime) -> JsonObject:
+_ROUTER_WAIT_MARGIN_SECONDS = 90
+_ROUTER_POLL_SECONDS = 5.0
+
+
+def router(
+    request: AdapterRequest,
+    runtime: Runtime,
+    *,
+    monotonic: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> JsonObject:
     router_selected = _router_selected(request)
     if router_selected is False:
         return result(request, status="not_applicable")
@@ -270,6 +236,18 @@ def router(request: AdapterRequest, runtime: Runtime) -> JsonObject:
             "profile/config/manifest.yaml",
             "Repair the generated profile manifest before checking router readiness.",
         )
+    wait = request.timeout_seconds - _ROUTER_WAIT_MARGIN_SECONDS if request.probe_purpose in ("stage_exit", "completion") else 0
+    deadline = monotonic() + max(0, wait)
+    while True:
+        observed, final = _router_observation(request, runtime)
+        remaining = deadline - monotonic()
+        if final or remaining <= 0:
+            return observed
+        sleep(min(_ROUTER_POLL_SECONDS, remaining))
+
+
+def _router_observation(request: AdapterRequest, runtime: Runtime) -> tuple[JsonObject, bool]:
+    """One ``swap_status`` call: its result, and whether another call could not change it."""
     outcome = _solet_call(
         request,
         runtime,
@@ -277,11 +255,12 @@ def router(request: AdapterRequest, runtime: Runtime) -> JsonObject:
         {},
     )
     if outcome.stdout_truncated or outcome.stderr_truncated:
-        return truncated_solet_call_output(
+        truncated = truncated_solet_call_output(
             request,
             "service_interface::local_self_deployment_service::swap_status",
             outcome,
         )
+        return truncated, True
     transport_error_kind = _router_transport_error_kind(outcome)
     if transport_error_kind is not None:
         return _boolean_probe(
@@ -293,7 +272,7 @@ def router(request: AdapterRequest, runtime: Runtime) -> JsonObject:
             "Restore router reachability before checking its active identity.",
             duration_ms=outcome.duration_ms,
             error_kind=transport_error_kind,
-        )
+        ), False
     payload = _merged_call_payload(outcome)
     router = payload.get("router_status")
     if _router_mgmt_unreachable(router):
@@ -306,7 +285,7 @@ def router(request: AdapterRequest, runtime: Runtime) -> JsonObject:
             "Restore router management-socket reachability before checking its active identity.",
             duration_ms=outcome.duration_ms,
             error_kind="router_mgmt_unreachable",
-        )
+        ), False
     active = router.get("active_instance_id") if isinstance(router, dict) else None
     valid = _router_identity_valid(router)
     return _boolean_probe(
@@ -316,7 +295,7 @@ def router(request: AdapterRequest, runtime: Runtime) -> JsonObject:
         _bounded_router_instance_id(active),
         "service_interface::local_self_deployment_service::swap_status",
         "Repair router activation until the active identity belongs to this target.",
-    )
+    ), valid
 
 
 def _router_transport_error_kind(outcome: CommandOutcome) -> str | None:
@@ -371,28 +350,21 @@ def _router_active_values_valid(active_color: object, active_instance_id: object
 def _bounded_router_instance_id(value: object) -> str | None:
     if not isinstance(value, str):
         return None
-    return _canonical_router_instance_id("blue", value) or _canonical_router_instance_id(
-        "green", value
-    )
+    return _canonical_router_instance_id("blue", value) or _canonical_router_instance_id("green", value)
 
 
 def _canonical_router_instance_id(color: str, value: str) -> str | None:
     return value if re.fullmatch(rf"solet-{color}-[0-9a-f]{{8}}", value) is not None else None
 
 
-def _router_active_roster_matches(
-    colors: list[object], active_color: str, active_instance_id: str
-) -> bool:
+def _router_active_roster_matches(colors: list[object], active_color: str, active_instance_id: str) -> bool:
     active_rows: list[dict[str, object]] = []
     for entry in colors:
         if not _router_roster_row_valid(entry):
             return False
         if entry["status"] == "active":
             active_rows.append(entry)
-    return len(active_rows) == 1 and (
-        active_rows[0].get("color") == active_color
-        and active_rows[0].get("instance_id") == active_instance_id
-    )
+    return len(active_rows) == 1 and (active_rows[0].get("color") == active_color and active_rows[0].get("instance_id") == active_instance_id)
 
 
 def _router_roster_row_valid(entry: object) -> TypeGuard[dict[str, object]]:
@@ -401,12 +373,7 @@ def _router_roster_row_valid(entry: object) -> TypeGuard[dict[str, object]]:
     color = entry.get("color")
     instance_id = entry.get("instance_id")
     status = entry.get("status")
-    return (
-        isinstance(color, str)
-        and isinstance(instance_id, str)
-        and status in {"active", "inactive"}
-        and _router_active_values_valid(color, instance_id)
-    )
+    return isinstance(color, str) and isinstance(instance_id, str) and status in {"active", "inactive"} and _router_active_values_valid(color, instance_id)
 
 
 def peer_identity(request: AdapterRequest, runtime: Runtime) -> JsonObject:
@@ -418,12 +385,7 @@ def peer_identity(request: AdapterRequest, runtime: Runtime) -> JsonObject:
             outcome,
         )
     payload = _call_payload(outcome)
-    valid = (
-        _call_succeeded(outcome)
-        and isinstance(payload.get("bridge_identity"), str)
-        and _launcher_identity_valid(request, _selected_coding_agents(request))
-        and _named_cli_valid(request, runtime)
-    )
+    valid = _call_succeeded(outcome) and isinstance(payload.get("bridge_identity"), str) and _launcher_identity_valid(request, _selected_coding_agents(request)) and _named_cli_valid(request, runtime)
     return _boolean_probe(
         request,
         "peer_identity",
@@ -441,32 +403,27 @@ def _launcher_identity_valid(
     if selected is None:
         return False
     launchers = {
-        "claude_code": (request.target / "client/bin" / f"claude-{request.name}", (
-            f'SOLET_NAME="{request.name}"',
-            "AGENT_SESSION_ID=",
-        )),
-        "codex": (request.target / "client/bin" / f"codex-{request.name}", (
-            f'export SOLET_NAME="{request.name}"',
-            "export AGENT_SESSION_ID=",
-        )),
+        "claude_code": (
+            request.target / "client/bin" / f"claude-{request.name}",
+            (
+                f'SOLET_NAME="{request.name}"',
+                "AGENT_SESSION_ID=",
+            ),
+        ),
+        "codex": (
+            request.target / "client/bin" / f"codex-{request.name}",
+            (
+                f'export SOLET_NAME="{request.name}"',
+                "export AGENT_SESSION_ID=",
+            ),
+        ),
     }
-    return all(
-        all(marker in _read_text(launchers[agent][0]) for marker in launchers[agent][1])
-        for agent in selected
-    )
+    return all(all(marker in _read_text(launchers[agent][0]) for marker in launchers[agent][1]) for agent in selected)
 
 
 def _selected_coding_agents(request: AdapterRequest) -> tuple[str, ...] | None:
     value = request.public_inputs.get("selected_coding_agents")
-    if (
-        not isinstance(value, list)
-        or not value
-        or not all(
-            isinstance(item, str) and item in {"codex", "claude_code"}
-            for item in value
-        )
-        or len(value) != len(set(value))
-    ):
+    if not isinstance(value, list) or not value or not all(isinstance(item, str) and item in {"codex", "claude_code"} for item in value) or len(value) != len(set(value)):
         return None
     return tuple(item for item in value if isinstance(item, str))
 
@@ -474,9 +431,7 @@ def _selected_coding_agents(request: AdapterRequest) -> tuple[str, ...] | None:
 def _named_cli_valid(request: AdapterRequest, runtime: Runtime) -> bool:
     launcher = runtime.home / ".local/bin" / request.name
     try:
-        return launcher.resolve(strict=True) == (request.target / ".venv/bin/solet-bridge").resolve(
-            strict=True
-        )
+        return launcher.resolve(strict=True) == (request.target / ".venv/bin/solet-bridge").resolve(strict=True)
     except OSError:
         return False
 
@@ -524,9 +479,7 @@ def _wait_for_knowledge_retrieval(
         attempts += 1
         remaining = deadline - monotonic()
         if outcome.stdout_truncated or outcome.stderr_truncated:
-            response = truncated_solet_call_output(
-                request, "service_interface::knowledge_service::search", outcome
-            )
+            response = truncated_solet_call_output(request, "service_interface::knowledge_service::search", outcome)
             terminal = "output_truncated"
             break
         state = _knowledge_state(outcome)
@@ -557,21 +510,23 @@ def _knowledge_timing(
 ) -> None:
     items = response.get("evidence")
     if isinstance(items, list):
-        items.append(evidence(
-            evidence_id="knowledge_readiness_timing",
-            kind="behavior",
-            status=str(response["checkpoint_status"]),
-            summary="Bounded retrieval readiness timing; does not prove all KBs hydrated.",
-            observed=[
-                f"attempts={attempts}",
-                f"elapsed_seconds={elapsed:.6f}",
-                f"parent_seconds={request.timeout_seconds}",
-                f"launch_result_reserve_seconds={_KNOWLEDGE_LAUNCH_RESULT_RESERVE_SECONDS}",
-                f"terminal={terminal}",
-            ],
-            expected="canonical nonempty retrieval before inner deadline",
-            source="monotonic:knowledge_stage_exit",
-        ))
+        items.append(
+            evidence(
+                evidence_id="knowledge_readiness_timing",
+                kind="behavior",
+                status=str(response["checkpoint_status"]),
+                summary="Bounded retrieval readiness timing; does not prove all KBs hydrated.",
+                observed=[
+                    f"attempts={attempts}",
+                    f"elapsed_seconds={elapsed:.6f}",
+                    f"parent_seconds={request.timeout_seconds}",
+                    f"launch_result_reserve_seconds={_KNOWLEDGE_LAUNCH_RESULT_RESERVE_SECONDS}",
+                    f"terminal={terminal}",
+                ],
+                expected="canonical nonempty retrieval before inner deadline",
+                source="monotonic:knowledge_stage_exit",
+            )
+        )
 
 
 def _knowledge_probe(request: AdapterRequest, runtime: Runtime) -> JsonObject:
@@ -614,7 +569,6 @@ def _knowledge_state(outcome: CommandOutcome) -> str:
     return "nonempty" if count > 0 or bool(results) else "empty"
 
 
-
 def _knowledge_envelope_valid(outcome: CommandOutcome) -> bool:
     """Reject contradictory transport/service status even with a success payload."""
     raw = json.loads(outcome.stdout)
@@ -623,14 +577,8 @@ def _knowledge_envelope_valid(outcome: CommandOutcome) -> bool:
     outer = raw.get("result")
     if not isinstance(outer, dict):
         return False
-    return (
-        raw.get("status") in (None, "completed")
-        and raw.get("error_message") is None
-        and raw.get("error") is None
-        and raw.get("success", True) is True
-        and outer.get("status") in (None, "success", "completed")
-        and outer.get("action_status") in (None, "completed")
-    )
+    return raw.get("status") in (None, "completed") and raw.get("error_message") is None and raw.get("error") is None and raw.get("success", True) is True and outer.get("status") in (None, "success", "completed") and outer.get("action_status") in (None, "completed")
+
 
 def _valid_knowledge_payload(
     data_shape: tuple[object, object],
@@ -664,7 +612,10 @@ def _knowledge_probe_result(
     failure_kind = _knowledge_command_failure(outcome)
     if failure_kind is not None:
         return _boolean_probe(
-            request, "knowledge_retrieval", False, [f"attempts={attempts}"],
+            request,
+            "knowledge_retrieval",
+            False,
+            [f"attempts={attempts}"],
             "service_interface::knowledge_service::search",
             "Repair the knowledge bridge or service before retrying.",
             error_kind=failure_kind,
@@ -676,13 +627,10 @@ def _knowledge_probe_result(
     evidence_items = base.get("evidence")
     if isinstance(evidence_items, list) and evidence_items and isinstance(evidence_items[0], dict):
         evidence_items[0]["summary"] = public_text(
-            f"knowledge retrieval verified after {attempts} measured indexing readiness poll(s)"
-            if state == "nonempty"
-            else f"knowledge retrieval remained empty through {attempts} measured indexing readiness poll(s)",
+            f"knowledge retrieval verified after {attempts} measured indexing readiness poll(s)" if state == "nonempty" else f"knowledge retrieval remained empty through {attempts} measured indexing readiness poll(s)",
             512,
         )
     return base
-
 
 
 def _knowledge_command_failure(outcome: CommandOutcome) -> str | None:
@@ -699,6 +647,7 @@ def _knowledge_command_failure(outcome: CommandOutcome) -> str | None:
         if isinstance(outer, dict) and outer.get("success") is False:
             return "knowledge_retrieval_service_failed"
     return None
+
 
 def _knowledge_protocol_failure(request: AdapterRequest, attempts: int) -> JsonObject:
     return _boolean_probe(

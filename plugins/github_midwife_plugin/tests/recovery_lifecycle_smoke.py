@@ -129,7 +129,7 @@ class RecoveryTests(RecoveryBase):
         self.assertEqual(f.cli("show", turn.saves[0])["state"], "present")
         self.assertEqual(f.cli("list", "--undelivered"), [])
 
-    def test_delivery_later_version_propagates_and_grace(self) -> None:
+    def test_delivery_needs_each_packets_own_content_and_grace(self) -> None:
         f = self.fixture
         f.configure(grace_seconds=0.05, trash_seconds=100)
         f.write("f", b"intermediate\n")
@@ -142,7 +142,8 @@ class RecoveryTests(RecoveryBase):
         self.assertEqual(first["pruned"], [])
         time.sleep(0.06)
         second = f.cli("prune", "--apply")
-        self.assertEqual(set(second["pruned"]), {old, final})
+        self.assertEqual(second["pruned"], [final])
+        self.assertEqual(f.cli("show", old)["state"], "present")
 
 
 if __name__ == "__main__":

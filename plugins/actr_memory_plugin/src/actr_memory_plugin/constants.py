@@ -1,8 +1,32 @@
 """Constants for ACT-R Memory Plugin."""
 
+import logging
 from typing import Final
 
 PLUGIN_NAME = "actr_memory_plugin"
+
+# Retain the ACT-R backend log channel across its implementation modules.
+backend_logger = logging.getLogger("actr_memory_plugin.backend")
+
+# Canonical tag on knowledge-base chunks (must match default_knowledge_plugin's
+# TAG_DOMAIN_OFFICIAL and the recall-time exclude_tags / purge exemptions). KB
+# chunks are stored as EPISODIC memories carrying this tag, so they are pulled
+# by consolidate()'s episodic scan and MUST be exempted below — otherwise an
+# aged, never-reinforced chunk (recall via score_by_similarity skips the
+# retrieval boost, so its strength sits at -10.0) is consolidated away and
+# forgotten, silently dropping it out of KB search.
+KNOWLEDGE_OFFICIAL_TAG = "knowledge:official"
+
+# Umbrella tag on every agent-memory-passthrough projection record (unified
+# memory passthrough, 2026-07-16). These records back a frontier agent's local
+# memory dir and are recalled by similarity (score_by_similarity=True skips the
+# retrieval boost), so they are NEVER reinforced — identical decay hazard to KB
+# chunks: an aged, never-boosted record sinks below the consolidation threshold
+# and, once past the 7-day age gate, would be archived + vector-deleted. So the
+# tag earns the SAME protection knowledge:official gets, at all three sites
+# (consolidation exclusion below, purge exclusion via PURGE_PROTECTED_TAGS, and
+# the recall-boost skip that is an intentional no-op). All three move together.
+AGENT_MEMORY_TAG = "agent_memory"
 
 # Export/import workspace-root containment (unified-memory-passthrough Slice 1(d),
 # 2026-07-16). Mirrors the salesforce / external_postgres export_allowed_roots

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Smoke for the stdio-bridge `agent_session_id` PER-AGENT-KIND carrier chain.
 
-Covers `_resolve_agent_session_id(agent_id)` / `SESSION_ID_ENV_VARS_BY_AGENT` /
-`DEFAULT_SESSION_ID_ENV_VARS` in `agent_messaging_plugin.mcp_bridge.__main__`.
+Covers `_resolve_agent_session_id(agent_id)` / each runtime's declared
+carrier chain in `agent_messaging_plugin.client_runtimes`.
 
 The stable logical-session key drives the reconnect self-refresh CAS +
 `peer_claim_role`. `refresh_role_binding_cas` re-points roles filtered on
@@ -48,24 +48,19 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "plugins" / "agent_messaging_plugin" / "src"))
 sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 
-from agent_messaging_plugin.mcp_bridge.__main__ import (  # noqa: E402
-    AGENT_SESSION_ID_ENV,
-    CODEX_AGENT_ID,
-    DEFAULT_AGENT_ID,
-    DEFAULT_SESSION_ID_ENV_VARS,
-    SESSION_ID_ENV_VARS_BY_AGENT,
-    _resolve_agent_session_id,
-)
+from agent_messaging_plugin.client_runtimes import client_runtime  # noqa: E402
+from agent_messaging_plugin.env_contract import AGENT_SESSION_ID_ENV  # noqa: E402
+from agent_messaging_plugin.mcp_bridge.__main__ import _resolve_agent_session_id  # noqa: E402
 
+CODEX_AGENT_ID = "codex"
+DEFAULT_AGENT_ID = "claude_code"
 _UNKNOWN_AGENT_ID = "some_other_agent"
+DEFAULT_SESSION_ID_ENV_VARS = client_runtime(_UNKNOWN_AGENT_ID).session_id_env_vars
+SESSION_ID_ENV_VARS_BY_AGENT = {CODEX_AGENT_ID: client_runtime(CODEX_AGENT_ID).session_id_env_vars}
 
 # Every carrier env-var name that appears in ANY chain — cleared per test so a
 # carrier set in the real launching environment cannot leak into an assertion.
-_ALL_CARRIERS = frozenset(
-    name
-    for chain in (*SESSION_ID_ENV_VARS_BY_AGENT.values(), DEFAULT_SESSION_ID_ENV_VARS)
-    for name in chain
-)
+_ALL_CARRIERS = frozenset(name for chain in (*SESSION_ID_ENV_VARS_BY_AGENT.values(), DEFAULT_SESSION_ID_ENV_VARS) for name in chain)
 
 _passed = 0
 _failed: list[str] = []
@@ -116,8 +111,7 @@ def test_codex_prefers_thread_id_over_export() -> None:
         resolved = _resolve_agent_session_id(CODEX_AGENT_ID)
     _check(
         resolved == "thread-authoritative",
-        f"codex: CODEX_THREAD_ID wins over an inherited solet session id "
-        f"(got {resolved!r})",
+        f"codex: CODEX_THREAD_ID wins over an inherited solet session id (got {resolved!r})",
     )
 
 
@@ -126,8 +120,7 @@ def test_codex_thread_id_only() -> None:
         resolved = _resolve_agent_session_id(CODEX_AGENT_ID)
     _check(
         resolved == "thread-abc123",
-        f"codex: CODEX_THREAD_ID resolves (non-empty → self-refresh-eligible) "
-        f"(got {resolved!r})",
+        f"codex: CODEX_THREAD_ID resolves (non-empty → self-refresh-eligible) (got {resolved!r})",
     )
 
 
@@ -136,8 +129,7 @@ def test_codex_uses_solet_carrier_when_no_thread_id() -> None:
         resolved = _resolve_agent_session_id(CODEX_AGENT_ID)
     _check(
         resolved == "sess-exported",
-        f"codex: AGENT_SESSION_ID resolves when no CODEX_THREAD_ID "
-        f"(got {resolved!r})",
+        f"codex: AGENT_SESSION_ID resolves when no CODEX_THREAD_ID (got {resolved!r})",
     )
 
 
@@ -161,8 +153,7 @@ def test_claude_code_refuses_leaked_codex_thread_id() -> None:
         resolved = _resolve_agent_session_id(DEFAULT_AGENT_ID)
     _check(
         resolved == "",
-        f"claude_code: a LEAKED CODEX_THREAD_ID is NOT adopted → '' degraded "
-        f"(reverse-nesting pin) (got {resolved!r})",
+        f"claude_code: a LEAKED CODEX_THREAD_ID is NOT adopted → '' degraded (reverse-nesting pin) (got {resolved!r})",
     )
 
 
@@ -171,8 +162,7 @@ def test_claude_code_exported_resolves() -> None:
         resolved = _resolve_agent_session_id(DEFAULT_AGENT_ID)
     _check(
         resolved == "sess-exported",
-        f"claude_code: exported AGENT_SESSION_ID resolves "
-        f"(got {resolved!r})",
+        f"claude_code: exported AGENT_SESSION_ID resolves (got {resolved!r})",
     )
 
 
@@ -184,8 +174,7 @@ def test_claude_code_export_wins_ignores_codex_carrier() -> None:
         resolved = _resolve_agent_session_id(DEFAULT_AGENT_ID)
     _check(
         resolved == "sess-exported",
-        f"claude_code: AGENT_SESSION_ID resolves; CODEX_THREAD_ID ignored "
-        f"even when set (got {resolved!r})",
+        f"claude_code: AGENT_SESSION_ID resolves; CODEX_THREAD_ID ignored even when set (got {resolved!r})",
     )
 
 
@@ -194,8 +183,7 @@ def test_claude_code_neither_degraded() -> None:
         resolved = _resolve_agent_session_id(DEFAULT_AGENT_ID)
     _check(
         resolved == "",
-        f"claude_code: neither carrier → '' "
-        f"(got {resolved!r})",
+        f"claude_code: neither carrier → '' (got {resolved!r})",
     )
 
 
@@ -207,8 +195,7 @@ def test_unknown_agent_kind_refuses_codex_carrier() -> None:
         resolved = _resolve_agent_session_id(_UNKNOWN_AGENT_ID)
     _check(
         resolved == "",
-        f"unknown kind: takes the default chain, refuses CODEX_THREAD_ID → '' "
-        f"(got {resolved!r})",
+        f"unknown kind: takes the default chain, refuses CODEX_THREAD_ID → '' (got {resolved!r})",
     )
 
 
@@ -217,15 +204,12 @@ def test_unknown_agent_kind_refuses_codex_carrier() -> None:
 
 def test_carrier_chain_shapes() -> None:
     _check(
-        SESSION_ID_ENV_VARS_BY_AGENT.get(CODEX_AGENT_ID)
-        == ("CODEX_THREAD_ID", AGENT_SESSION_ID_ENV),
-        f"codex chain is (CODEX_THREAD_ID, AGENT_SESSION_ID) "
-        f"(got {SESSION_ID_ENV_VARS_BY_AGENT.get(CODEX_AGENT_ID)!r})",
+        SESSION_ID_ENV_VARS_BY_AGENT.get(CODEX_AGENT_ID) == ("CODEX_THREAD_ID", AGENT_SESSION_ID_ENV),
+        f"codex chain is (CODEX_THREAD_ID, AGENT_SESSION_ID) (got {SESSION_ID_ENV_VARS_BY_AGENT.get(CODEX_AGENT_ID)!r})",
     )
     _check(
         DEFAULT_SESSION_ID_ENV_VARS == (AGENT_SESSION_ID_ENV,),
-        f"default chain is (AGENT_SESSION_ID,) "
-        f"(got {DEFAULT_SESSION_ID_ENV_VARS!r})",
+        f"default chain is (AGENT_SESSION_ID,) (got {DEFAULT_SESSION_ID_ENV_VARS!r})",
     )
     _check(
         "CODEX_THREAD_ID" not in DEFAULT_SESSION_ID_ENV_VARS,

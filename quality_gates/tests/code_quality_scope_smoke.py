@@ -14,7 +14,7 @@ scrubbed, so the run never reads or writes this checkout's Git state.
 Routines, in run order:
   R1  an integration merge scopes syntax and radon to its two touched files
   R2  a HEAD with one parent runs every scoped class full, with an advisory
-  R3  syntax compiles only the touched files and catches a defect in one
+  R3  syntax respects scope, batches files without caches, and reports errors
   R4  the radon gates block a seeded complex function in a touched file
   R5  a radon global input forces full, with an advisory naming the file
   R6  an empty scope is inherited, and nothing is refused
@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import ast
 import io
+import json
 import os
 import subprocess
 import sys
@@ -46,6 +47,7 @@ if str(_GATE_DIR) not in sys.path:
     sys.path.insert(0, str(_GATE_DIR))
 
 import code_quality_check as cqc  # noqa: E402
+from gate_scope import GateCrashError  # noqa: E402
 
 _FAILURES: list[str] = []
 _GIT_ROUTING_VARIABLES = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY")
@@ -165,19 +167,19 @@ def _blocking_coherence(root: Path) -> list[str]:
         return cqc._check_coherence_gates(root, Path(sys.executable), results)
 
 
-def _run_counting_py_compile(call: Callable[[], Any]) -> tuple[Any, list[str]]:
-    """Run ``call`` and return its result with the file name each py_compile launch was given."""
+def _run_counting_syntax_children(call: Callable[[], list[str]]) -> tuple[list[str], list[list[str]]]:
+    """Run the real check and capture the path batch sent to each child."""
     real_run = subprocess.run
-    compiled: list[str] = []
+    batches: list[list[str]] = []
 
     def counting_run(argv: list[str], *args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        if "py_compile" in argv:
-            compiled.append(argv[-1])
+        assert argv[0] == sys.executable, "SYNTAX_USES_CONFIGURED_INTERPRETER"
+        batches.append(json.loads(kwargs["input"]))
         return real_run(argv, *args, **kwargs)
 
     with redirect_stdout(io.StringIO()), patch.object(subprocess, "run", side_effect=counting_run):
         result = call()
-    return result, compiled
+    return result, batches
 
 
 def _wired_class_names() -> set[str]:
@@ -194,7 +196,7 @@ def _wired_class_names() -> set[str]:
 
 
 def _assert_integration_merge_scopes_to_touched_files() -> None:
-    print("R1: an integration merge scopes syntax and radon to its two touched files, and plans all twenty-two classes")
+    print("R1: an integration merge scopes syntax and radon to its two touched files, and plans all twenty-one classes")
     with _scratch("code_quality_scope_r1_") as root:
         _build_repo(root, base={_EXISTING: _CLEAN}, topic={_ALPHA: _CLEAN, _BETA: _CLEAN})
         seam = getattr(cqc, "plan_run_scope", None)
@@ -203,7 +205,7 @@ def _assert_integration_merge_scopes_to_touched_files() -> None:
         touched = {path.relative_to(root).as_posix() for path in plan["syntax"].paths}
         assert touched == {_ALPHA, _BETA}, "TOUCHED_SET_IS_MERGE_DIFF"
         scope = _require_scope()
-        check("all twenty-two classes are planned", len(plan) == 22 and set(plan) == set(scope.CLASS_NAMES))
+        check("all twenty-one classes are planned", len(plan) == 21 and set(plan) == set(scope.CLASS_NAMES))
         check("syntax, radon_cc and radon_mi are scoped", all(plan[name].mode == "scoped" for name in scope.SCOPED_CLASSES))
         check("radon_cc is scoped to the same two files", {p.relative_to(root).as_posix() for p in plan["radon_cc"].paths} == {_ALPHA, _BETA})
         # D2 in code_quality_scope_dependents_smoke.py proves the direct-importer case; this fixture has none, so the expected set is the touched files.
@@ -229,15 +231,41 @@ def _assert_syntax_catches_seeded_defect_in_touched_file() -> None:
     with _scratch("code_quality_scope_r3_pass_") as root:
         _build_repo(root, base=base, topic={_ALPHA: _CLEAN})
         plan = cqc.plan_run_scope(root)
-        errors, compiled = _run_counting_py_compile(lambda: cqc._check_syntax(root, Path(sys.executable), plan["syntax"].paths))
-        compiled_rel = [Path(name).relative_to(root).as_posix() for name in compiled]
-        assert len(compiled) == 1 and compiled_rel == [_ALPHA], "SYNTAX_COMPILES_ONLY_TOUCHED"
+        errors, batches = _run_counting_syntax_children(lambda: cqc._check_syntax(root, Path(sys.executable), plan["syntax"].paths))
+        assert batches == [[str(root / _ALPHA)]], "SYNTAX_COMPILES_ONLY_TOUCHED"
         check("a clean touched file has no syntax errors", not errors)
     with _scratch("code_quality_scope_r3_catch_") as root:
         _build_repo(root, base=base, topic={_ALPHA: "def broken_touched(:\n    pass\n"})
         plan = cqc.plan_run_scope(root)
-        errors, _ = _run_counting_py_compile(lambda: cqc._check_syntax(root, Path(sys.executable), plan["syntax"].paths))
-        check("a seeded syntax error in the touched file is caught", any(_ALPHA in error for error in errors))
+        errors, _ = _run_counting_syntax_children(lambda: cqc._check_syntax(root, Path(sys.executable), plan["syntax"].paths))
+        check("a seeded syntax error in the touched file is caught", any(error.startswith(f"{root / _ALPHA}:") and "SyntaxError" in error for error in errors))
+
+
+def _assert_full_syntax_batches_without_git_or_caches() -> None:
+    broken = "def broken(:\n    pass\n"
+    with _scratch("code_quality_scope_r3_venv_parent_") as root:
+        compiler = Path(sys.executable)
+        _write_all(root, {_ALPHA: _CLEAN, _BETA: _CLEAN, ".git/packet/broken.py": broken, ".venv/broken.py": broken, "venv/broken.py": broken})
+        with patch.object(os, "scandir", wraps=os.scandir) as scandir:
+            errors, batches = _run_counting_syntax_children(lambda: cqc._check_syntax(root, compiler))
+        assert len(batches) == 1 and sorted(batches[0]) == [str(root / _ALPHA), str(root / _BETA)], "SYNTAX_BATCHES_ONLY_SOURCE"
+        check("broken files under Git and virtual environments are excluded", not errors)
+        visited = [Path(call.args[0]) for call in scandir.call_args_list]
+        check("the syntax walk does not descend into Git", not any(path.is_relative_to(root / ".git") for path in visited))
+        check("compilation creates no __pycache__ directory", not any(root.rglob("__pycache__")))
+        errors, batches = _run_counting_syntax_children(lambda: cqc._check_syntax(root, compiler, (root / ".git/packet/broken.py",)))
+        check("a scoped list with only an excluded file starts no child", not errors and not batches)
+
+
+def _assert_syntax_child_failure_has_no_verdict() -> None:
+    with _scratch("code_quality_scope_r3_crash_") as root, redirect_stdout(io.StringIO()):
+        for child in ("raise SystemExit(1)", "print('invalid JSON')", "print('null')"):
+            with patch.object(cqc, "_COMPILE_SYNTAX", child):
+                try:
+                    cqc._check_syntax(root, Path(sys.executable), (root / _ALPHA,))
+                except GateCrashError:
+                    continue
+                raise AssertionError(f"SYNTAX_CRASH_HAS_NO_VERDICT: {child!r}")
 
 
 def _assert_radon_gates_catch_seeded_complexity_in_touched_file() -> None:
@@ -343,6 +371,8 @@ _ROUTINES = (
     _assert_integration_merge_scopes_to_touched_files,
     _assert_non_merge_head_runs_every_class_full_with_advisory,
     _assert_syntax_catches_seeded_defect_in_touched_file,
+    _assert_full_syntax_batches_without_git_or_caches,
+    _assert_syntax_child_failure_has_no_verdict,
     _assert_radon_gates_catch_seeded_complexity_in_touched_file,
     _assert_global_input_forces_full_with_advisory,
     _assert_empty_scope_is_inherited_not_refused,

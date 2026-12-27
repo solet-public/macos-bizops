@@ -36,6 +36,9 @@ Cases (behavioral — a spy ``action_processor`` records ``execute_action``):
      signal that reports the failure).
   F. Predicate + bounded-FIFO: ``_is_terminated_flow_sibling`` truth table and
      the tombstone cap eviction (memory is bounded without a TTL).
+  G. Bridge calls without a vertex, empty boot flows, and durable swap jobs
+     keep their recorded outcomes without an inference continuation. Channel
+     flows and bridge calls with a bound vertex keep their continuations.
 
 Project policy: no pytest. Offline — no live solet / LM Studio / Postgres. Exits 0
 on success, 1 on first-failed-check aggregate.
@@ -47,20 +50,19 @@ Run from repo root:
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(_REPO_ROOT / "ananta" / "src"))
 
-from ananta.core.actions.action_queue_poller import (  # noqa: E402
-    _INFERENCE_PROCESS_ERROR_KEY,
-    _INFERENCE_PROCESS_RESULTS_KEY,
-    _TERMINATED_FLOW_TOMBSTONE_CAP,
-    QueuedAction,
-)
+from ananta.core.actions.action_queue_types import QueuedAction  # noqa: E402
+from ananta.core.actions.action_records import INFERENCE_PROCESS_ERROR_KEY  # noqa: E402
+from ananta.core.actions.flow_error_routing import _INFERENCE_PROCESS_RESULTS_KEY, _TERMINATED_FLOW_TOMBSTONE_CAP  # noqa: E402
 
 # substrate_contract_fixtures lives beside this file; import as a sibling module.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -95,16 +97,16 @@ def _make_poller(state: RecordingStateService) -> tuple[Any, SpyActionProcessor]
     ``_terminated_flow_ids``) is real.
     """
     poller: Any = build_offline_poller(state)
-    poller._terminated_flow_ids = OrderedDict()
+    poller.execution.flow_errors._terminated_flow_ids = OrderedDict()
     spy = SpyActionProcessor()
-    poller.action_processor = spy
+    poller.execution.action_processor = spy
     # Post-gate isolation: the gate runs BEFORE _prepare_action_for_execution,
     # so stubbing these does not weaken the drop/pass-through assertions — it
     # only removes the FRG/validation collaborators the guard does not touch.
-    poller._prepare_action_for_execution = lambda *_: True
-    poller._resolve_io_context = lambda *_: None
-    poller._requires_main_thread = lambda *_: True
-    poller._mark_action_completed = lambda *_: None
+    poller.execution._prepare_action_for_execution = lambda *_: True
+    poller.execution.attachments.resolve_io_context = lambda *_: None
+    poller.execution._requires_main_thread = lambda *_: True
+    poller.execution.completion.mark_action_completed = lambda *_, **_kwargs: None
     return poller, spy
 
 
@@ -126,12 +128,7 @@ def _failed_writes_guarded_on_processing(state: RecordingStateService) -> bool:
     other post-claim failure write (iss_30fb08fd review N1); with the fixture
     now returning the real state-plugin envelope, the guard is exercised.
     """
-    writes = [
-        call["query"].get("filters", {})
-        for call in state.update_calls
-        if call["query"].get("table") == "action_events"
-        and call["updates"].get("status") == "failed"
-    ]
+    writes = [call["query"].get("filters", {}) for call in state.update_calls if call["query"].get("table") == "action_events" and call["updates"].get("status") == "failed"]
     return bool(writes) and all(f.get("status") == "processing" for f in writes)
 
 
@@ -153,13 +150,92 @@ def _flow_failed(state: RecordingStateService, flow_id: str) -> bool:
     for call in state.update_calls:
         query = call.get("query", {})
         updates = call.get("updates", {})
-        if (
-            query.get("table") == "flows"
-            and query.get("filters", {}).get("id") == flow_id
-            and updates.get("status") == "failed"
-        ):
+        if query.get("table") == "flows" and query.get("filters", {}).get("id") == flow_id and updates.get("status") == "failed":
             return True
     return False
+
+
+class ContinuationState(RecordingStateService):
+    def __init__(self, flow: dict[str, object] | None) -> None:
+        super().__init__()
+        self.flow = flow
+        self.results: list[dict[str, Any]] = []
+
+    def read_state(self, *, namespace: str, query: dict[str, Any]) -> dict[str, object]:
+        assert namespace == "core" and query.get("table") == "flows"
+        return {"action_status": "completed", "data": {"records": [self.flow] if self.flow else []}}
+
+    def write_state(self, *, namespace: str, data: dict[str, Any]) -> dict[str, object]:
+        assert namespace == "core" and data.get("table") == "action_results"
+        self.results.append(json.loads(data["record"]["result_data"]))
+        return {"action_status": "completed"}
+
+
+def _check_continuations(
+    checker: Checker,
+    trigger: str,
+    flow: dict[str, object] | None,
+    process_key: str,
+    *,
+    expects_inference: bool,
+    success_process_key: str | None = None,
+) -> None:
+    state = ContinuationState(flow)
+    poller, _ = _make_poller(state)
+    submit = Mock(return_value="recovery-action")
+    dispatch = Mock()
+    poller.failure.action_factory = Mock(submit_result_with_template=submit)
+    poller.execution.completion._dispatch_result_processing = dispatch
+    flow_id = "flow-smoke" if flow else "flow-localbg-smoke"
+    template = json.dumps({"process_key": INFERENCE_PROCESS_ERROR_KEY, "arguments": {}})
+    poller.status_writes.records.retrieve_failed_action_details = Mock(return_value=(process_key, None, None, template, "session-smoke", flow_id, None, None))
+    poller.failure.mark_action_failed("action-smoke", "original failure")
+    checker.check("action-smoke" in _failed_action_ids(state), f"{trigger}: original action marked failed")
+    checker.check(
+        len(state.results) == 1 and state.results[0]["error"]["message"] == "original failure",
+        f"{trigger}: caller can read the original error",
+    )
+    checker.check(submit.call_count == int(expects_inference), f"{trigger}: default error continuation")
+    poller.execution.completion._maybe_dispatch_result_processing(
+        action_id="action-smoke",
+        process_key=success_process_key or process_key,
+        result={"action_status": "completed"},
+        notes=None,
+        result_processor=None,
+        result_processor_target=None,
+        error_processor=None,
+        result_processor_kind="inference",
+        error_processor_kind=None,
+        session_id="session-smoke",
+        flow_id=flow_id,
+        context_id=None,
+        action_parameters=None,
+        flow_token_id=None,
+        actions_submitted=True,
+    )
+    checker.check(dispatch.call_count == int(expects_inference), f"{trigger}: default result continuation")
+
+
+def _recipient_cases(checker: Checker) -> None:
+    bridge: dict[str, object] = {"trigger_type": "bridge_process_call", "trigger_data": '{"source_namespace":"agent_messaging_plugin"}'}
+    startup: dict[str, object] = {"trigger_type": "system_startup", "trigger_data": {"starting_prompt": ""}}
+    channel: dict[str, object] = {"trigger_type": "io_message", "trigger_data": {"source_namespace": "io_console"}}
+    bound_bridge: dict[str, object] = {
+        **bridge,
+        "trigger_data": {"source_namespace": "agent_messaging_plugin", "inference_vertex_role": "Coordinator"},
+    }
+    _check_continuations(checker, "bridge", bridge, "plugin::agent_messaging_plugin::deliver_result", expects_inference=False)
+    _check_continuations(
+        checker,
+        "startup",
+        startup,
+        "plugin::agent_messaging_plugin::start_interface",
+        expects_inference=False,
+        success_process_key="service_interface::session_ledger_service::register_source",
+    )
+    _check_continuations(checker, "finisher", None, "service_interface::local_self_deployment_service::complete_swap", expects_inference=False)
+    _check_continuations(checker, "channel", channel, _EDGE_SINK_KEY, expects_inference=True)
+    _check_continuations(checker, "bound bridge", bound_bridge, "plugin::agent_messaging_plugin::deliver_result", expects_inference=True)
 
 
 def main() -> int:
@@ -168,9 +244,9 @@ def main() -> int:
     # ── Case A: _terminate_flow is the choke point — tombstones + fails flow ──
     state_a = RecordingStateService()
     poller_a, _ = _make_poller(state_a)
-    poller_a._terminate_flow("flow-doomed")
+    poller_a.execution.flow_errors._terminate_flow("flow-doomed")
     checker.check(
-        "flow-doomed" in poller_a._terminated_flow_ids,
+        "flow-doomed" in poller_a.execution.flow_errors._terminated_flow_ids,
         "A1: _terminate_flow tombstones the flow_id",
     )
     checker.check(
@@ -181,10 +257,10 @@ def main() -> int:
     # ── Case B: process_error sibling of a tombstoned flow is DROPPED ──
     state_b = RecordingStateService()
     poller_b, spy_b = _make_poller(state_b)
-    poller_b._terminate_flow("flow-doomed")
+    poller_b.execution.flow_errors._terminate_flow("flow-doomed")
     state_b.update_calls.clear()  # isolate the sibling's writes from the terminate
-    sibling_err = _action(_INFERENCE_PROCESS_ERROR_KEY, "flow-doomed", "ae-sib-err")
-    asyncio.run(poller_b._process_action(sibling_err))
+    sibling_err = _action(INFERENCE_PROCESS_ERROR_KEY, "flow-doomed", "ae-sib-err")
+    asyncio.run(poller_b.execution.process_action(sibling_err))
     checker.check(
         spy_b.execute_calls == [],
         "B1: doomed process_error sibling never reaches execute_action",
@@ -201,9 +277,9 @@ def main() -> int:
     # ── Case C: process_results sibling of a tombstoned flow is DROPPED ──
     state_c = RecordingStateService()
     poller_c, spy_c = _make_poller(state_c)
-    poller_c._terminate_flow("flow-doomed")
+    poller_c.execution.flow_errors._terminate_flow("flow-doomed")
     sibling_res = _action(_INFERENCE_PROCESS_RESULTS_KEY, "flow-doomed", "ae-sib-res")
-    asyncio.run(poller_c._process_action(sibling_res))
+    asyncio.run(poller_c.execution.process_action(sibling_res))
     checker.check(
         spy_c.execute_calls == [],
         "C1: doomed process_results sibling never reaches execute_action",
@@ -212,9 +288,9 @@ def main() -> int:
     # ── Case D: tombstone MISS — a live flow's process_error executes ──
     state_d = RecordingStateService()
     poller_d, spy_d = _make_poller(state_d)
-    poller_d._terminate_flow("flow-doomed")  # a DIFFERENT flow is tombstoned
-    live = _action(_INFERENCE_PROCESS_ERROR_KEY, "flow-live", "ae-live")
-    asyncio.run(poller_d._process_action(live))
+    poller_d.execution.flow_errors._terminate_flow("flow-doomed")  # a DIFFERENT flow is tombstoned
+    live = _action(INFERENCE_PROCESS_ERROR_KEY, "flow-live", "ae-live")
+    asyncio.run(poller_d.execution.process_action(live))
     checker.check(
         spy_d.execute_calls == ["ae-live"],
         "D1: tombstone-miss process_error executes normally",
@@ -223,9 +299,9 @@ def main() -> int:
     # ── Case E: EDGE_SINK delivery for a tombstoned flow still executes ──
     state_e = RecordingStateService()
     poller_e, spy_e = _make_poller(state_e)
-    poller_e._terminate_flow("flow-doomed")
+    poller_e.execution.flow_errors._terminate_flow("flow-doomed")
     edge_sink = _action(_EDGE_SINK_KEY, "flow-doomed", "ae-edge")
-    asyncio.run(poller_e._process_action(edge_sink))
+    asyncio.run(poller_e.execution.process_action(edge_sink))
     checker.check(
         spy_e.execute_calls == ["ae-edge"],
         "E1: terminal EDGE_SINK delivery of a failed flow is NOT dropped",
@@ -234,35 +310,25 @@ def main() -> int:
     # ── Case F: predicate truth table + bounded-FIFO cap ──
     state_f = RecordingStateService()
     poller_f, _ = _make_poller(state_f)
-    poller_f._remember_terminated_flow("flow-doomed")
+    poller_f.execution.flow_errors._remember_terminated_flow("flow-doomed")
     checker.check(
-        poller_f._is_terminated_flow_sibling(
-            _action(_INFERENCE_PROCESS_ERROR_KEY, "flow-doomed", "x")
-        ),
+        poller_f.execution.flow_errors.is_terminated_flow_sibling(_action(INFERENCE_PROCESS_ERROR_KEY, "flow-doomed", "x")),
         "F1: process_error + tombstoned flow => True",
     )
     checker.check(
-        poller_f._is_terminated_flow_sibling(
-            _action(_INFERENCE_PROCESS_RESULTS_KEY, "flow-doomed", "x")
-        ),
+        poller_f.execution.flow_errors.is_terminated_flow_sibling(_action(_INFERENCE_PROCESS_RESULTS_KEY, "flow-doomed", "x")),
         "F2: process_results + tombstoned flow => True",
     )
     checker.check(
-        not poller_f._is_terminated_flow_sibling(
-            _action(_EDGE_SINK_KEY, "flow-doomed", "x")
-        ),
+        not poller_f.execution.flow_errors.is_terminated_flow_sibling(_action(_EDGE_SINK_KEY, "flow-doomed", "x")),
         "F3: non-processing key (EDGE_SINK) + tombstoned flow => False",
     )
     checker.check(
-        not poller_f._is_terminated_flow_sibling(
-            _action(_INFERENCE_PROCESS_ERROR_KEY, "flow-live", "x")
-        ),
+        not poller_f.execution.flow_errors.is_terminated_flow_sibling(_action(INFERENCE_PROCESS_ERROR_KEY, "flow-live", "x")),
         "F4: process_error + non-tombstoned flow => False",
     )
     checker.check(
-        not poller_f._is_terminated_flow_sibling(
-            _action(_INFERENCE_PROCESS_ERROR_KEY, None, "x")
-        ),
+        not poller_f.execution.flow_errors.is_terminated_flow_sibling(_action(INFERENCE_PROCESS_ERROR_KEY, None, "x")),
         "F5: process_error with no flow_id => False",
     )
 
@@ -271,17 +337,17 @@ def main() -> int:
     state_g = RecordingStateService()
     poller_g, _ = _make_poller(state_g)
     for i in range(_TERMINATED_FLOW_TOMBSTONE_CAP + 5):
-        poller_g._remember_terminated_flow(f"flow-{i}")
+        poller_g.execution.flow_errors._remember_terminated_flow(f"flow-{i}")
     checker.check(
-        len(poller_g._terminated_flow_ids) == _TERMINATED_FLOW_TOMBSTONE_CAP,
+        len(poller_g.execution.flow_errors._terminated_flow_ids) == _TERMINATED_FLOW_TOMBSTONE_CAP,
         "F6: tombstone size is bounded by the cap",
     )
     checker.check(
-        "flow-0" not in poller_g._terminated_flow_ids
-        and f"flow-{_TERMINATED_FLOW_TOMBSTONE_CAP + 4}" in poller_g._terminated_flow_ids,
+        "flow-0" not in poller_g.execution.flow_errors._terminated_flow_ids and f"flow-{_TERMINATED_FLOW_TOMBSTONE_CAP + 4}" in poller_g.execution.flow_errors._terminated_flow_ids,
         "F7: bounded FIFO evicts oldest, keeps newest",
     )
 
+    _recipient_cases(checker)
     return checker.summary()
 
 

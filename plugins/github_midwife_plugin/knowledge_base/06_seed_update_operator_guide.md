@@ -86,11 +86,11 @@ you'd rather do it.
 - Once a solet has been updated, check it with `solet-manager doctor
   <name>`. The older `solet status <name>` may keep showing `blocked`, and
   `solet doctor <name>` may refuse with a contract error; neither changes
-  anything on your machine (iss_0a10e6db). A solet you imported, rather
-  than created, is not known to `solet status`, `solet start` or
-  `solet doctor`: they refuse with `instance_imported` and name
-  `solet-manager doctor <name>`; start it through launchd
-  (`launchctl kickstart -k gui/$(id -u)/local.solet.<name>`).
+  anything on your machine (iss_0a10e6db). For a solet you imported, rather
+  than created, `solet list` shows it, `solet status <name>` asks its own
+  health, `solet doctor <name>` runs the same check as `solet-manager doctor
+  <name>`, and `solet start <name>` starts it through launchd without
+  stopping a running process.
 - You'll need a terminal window and about 10 minutes, most of which is
   waiting.
 

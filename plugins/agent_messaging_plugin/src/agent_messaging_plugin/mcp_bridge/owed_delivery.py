@@ -1,15 +1,14 @@
 """Client-side at-least-once delivery of OWED ROLE messages (v10 Control #5).
 
-The :class:`Forwarder` owns the bridge HTTP session and the live ``/events``
-long-poll. This module owns the *owed-delivery* concern layered on top of it,
-extracted so the already-large ``Forwarder`` stays coherent (the god-class gate
-counts its full non-process surface).
+:class:`~.bridge_transport.BridgeTransport` owns the bridge HTTP session.
+:class:`~.event_poll.EventPoll` owns the live ``/events`` long-poll.
+This module owns owed delivery layered on top of that poll.
 
 * **single-flight emit ledger** (``_emits``, session-scoped): a per-id emit TASK
   keyed on the role ``external_id``, so a message is emitted to the MCP client
   at most once no matter how many paths surface it concurrently.
 * **live path:** a role ``peer_message`` arriving on ``/events`` carries the
-  Control #5 meta keys (:data:`META_KEY_RECIPIENT_KIND` etc.); the forwarder
+  Control #5 meta keys (:data:`META_KEY_RECIPIENT_KIND` etc.); ``EventPoll``
   routes it here, which emits it (if new) and re-confirms ``delivered=true``.
 * **repair drain:** a periodic, non-overlapping pass that POSTs ``/peer/drain``
   for the oldest owed role rows, emits + confirms each, and re-queries until
@@ -98,9 +97,8 @@ def _log(msg: str) -> None:
 class OwedDeliveryTransport(Protocol):
     """The slice of the bridge session the coordinator drives.
 
-    Structurally satisfied by :class:`~.forwarder.Forwarder`; declared as a
-    Protocol so this module has no concrete dependency back on the forwarder
-    (no import cycle, and the coordinator is unit-testable against a fake).
+    :class:`~.event_poll.EventPoll` satisfies this protocol. The protocol keeps
+    the coordinator independent of the poller and lets tests supply a fake.
     """
 
     @property
@@ -145,7 +143,7 @@ class OwedDeliveryCoordinator:
         self._repair_task: asyncio.Task[None] | None = None
 
     # ------------------------------------------------------------------
-    # Lifecycle (driven by Forwarder.open_bridge / Forwarder.close)
+    # Lifecycle (driven by EventPoll.start / EventPoll.stop)
     # ------------------------------------------------------------------
 
     def start(self) -> None:

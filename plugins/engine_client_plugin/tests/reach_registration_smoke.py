@@ -487,7 +487,7 @@ class ReachRegistrationSmoke(unittest.TestCase):
         request = {"trigger": "selector_stale"}
         terminal = ThreadingMock(wraps=manager.update_job, timeout=5)
         with (
-            patch("agent_messaging_plugin.plugin.catalog_refresh", return_value={"source": "/developer/local"}) as refresh,
+            patch("agent_messaging_plugin.fleet_qualification.catalog_refresh", return_value={"source": "/developer/local"}) as refresh,
             patch.object(manager, "update_job", terminal),
             patch.object(manager, "create_job", wraps=manager.create_job) as admit,
         ):

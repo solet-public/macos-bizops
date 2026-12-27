@@ -1,8 +1,7 @@
 """MCP-pushed Claude Code session events.
 
 Spec §17.3 M3 (pushed variant). The shipper (delivered by
-``session_shipper_bootstrap_plugin``) or any equivalent producer (e.g.
-a sibling stream off ``session_bridge_plugin``'s spool) pushes chunks
+``session_shipper_bootstrap_plugin``) or any equivalent producer pushes chunks
 to ``service_interface::session_ledger_service::ingest_raw_chunk`` and
 the ledger service dispatches them to ``parse_chunk`` here.
 

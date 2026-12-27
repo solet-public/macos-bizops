@@ -1,0 +1,18 @@
+{
+  "process_key": "plugin::jira_plugin::issues",
+  "display_name": "Jira: Formatted Issues",
+  "description": "Create or edit an issue with a formatted description such as a task list or a table, and read it back, on REST v3. Holds three operations of the vendor group Issues: createIssue, editIssue, getIssue. Create or edit an issue whose description is formatted (a task list, a table) in Atlassian Document Format, and read it back, on REST v3. The body of createIssue and editIssue is {\"fields\": {...}}; without the wrapper fields the local check says nothing and the call goes to Jira wrong. Read it back with getIssue and query fields, which is a list such as [\"summary\", \"description\"] (a string is refused); the description comes back as the same document. The examples are a task list on create and a table on edit. Returns job_id/status queued; completion includes site, HTTP status and native response. Examples (arguments of this verb; add site for a site other than the default): Example: {\"operation\": \"createIssue\", \"body\": {\"fields\": {\"project\": {\"key\": \"DEMO\"}, \"issuetype\": {\"name\": \"Task\"}, \"summary\": \"Release checklist\", \"description\": {\"type\": \"doc\", \"version\": 1, \"content\": [{\"type\": \"taskList\", \"attrs\": {\"localId\": \"list-1\"}, \"content\": [{\"type\": \"taskItem\", \"attrs\": {\"localId\": \"item-1\", \"state\": \"TODO\"}, \"content\": [{\"type\": \"text\", \"text\": \"Write the release note\"}]}]}]}}}} Example: {\"operation\": \"editIssue\", \"path\": {\"issueIdOrKey\": \"DEMO-12\"}, \"body\": {\"fields\": {\"description\": {\"type\": \"doc\", \"version\": 1, \"content\": [{\"type\": \"table\", \"content\": [{\"type\": \"tableRow\", \"content\": [{\"type\": \"tableHeader\", \"content\": [{\"type\": \"paragraph\", \"content\": [{\"type\": \"text\", \"text\": \"Step\"}]}]}, {\"type\": \"tableHeader\", \"content\": [{\"type\": \"paragraph\", \"content\": [{\"type\": \"text\", \"text\": \"Owner role\"}]}]}]}, {\"type\": \"tableRow\", \"content\": [{\"type\": \"tableCell\", \"content\": [{\"type\": \"paragraph\", \"content\": [{\"type\": \"text\", \"text\": \"Review\"}]}]}, {\"type\": \"tableCell\", \"content\": [{\"type\": \"paragraph\", \"content\": [{\"type\": \"text\", \"text\": \"Maintainer\"}]}]}]}]}]}}}} Example: {\"operation\": \"getIssue\", \"path\": {\"issueIdOrKey\": \"DEMO-12\"}, \"query\": {\"fields\": [\"summary\", \"description\"]}}",
+  "embedding_description": "Create or edit a Jira issue with a formatted description, such as a task list with checkboxes or a table, written as an Atlassian Document Format document, and read that description back unchanged. Use this instead of the plain-text issue verbs when layout matters.",
+  "result_processor_customizations": {
+    "action_label": "Jira issues queued",
+    "result_type": "jira_issues_result",
+    "result_description": "Queued job_id/status and site; completion includes site, operation, status, response and next_query.",
+    "presentation_guidance": "Queued does not prove the vendor applied a write. Report vendor results and errors."
+  },
+  "error_processor_customizations": {
+    "action_context": "Jira issues operation",
+    "error_interpretation": "jira.invalid_params for invalid vendor shapes; auth_failed/permission_denied/not_found/conflict/rate_limited for vendor status; unknown_site for missing binding.",
+    "recovery_guidance": "Verify site and vendor permissions, correct fields and honor Retry-After. Do not retry mutations without checking their result.",
+    "retryable": false
+  }
+}

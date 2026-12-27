@@ -11,18 +11,20 @@ from datetime import UTC, datetime, timedelta
 from subprocess import CompletedProcess
 from threading import Barrier, BrokenBarrierError, Event, Lock
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from ananta.core.actions.action_processor import ActionProcessor
 from ananta.core.actions.action_queue_poller import ActionQueuePoller
+from ananta.core.actions.action_queue_types import ActionFactoryProtocol, ActionProcessorProtocol
 from ananta.core.plugins.plugin_manager import PluginManager
 from ananta.core.state.flow_runtime_graph import FlowRuntimeGraph, TokenOwnerType
+from ananta.services.blob_storage_service import BlobStorageService
 from generic_spawn_smoke import _error_code, _fixture
-from session_launch_fixture_support import action, finish_fixture
+from session_launch_fixture_support import action, finish_fixture, run_qualification
 
-from agent_messaging_plugin import host_end_notice, session_hosts, session_launch_adapters, session_lifecycle_verbs, session_limits
+from agent_messaging_plugin import fleet_qualification, host_end_notice, session_hosts, session_launch_adapters, session_lifecycle_verbs, session_limits, session_spawn_params
 from agent_messaging_plugin.model_capability_store import CatalogError
-from agent_messaging_plugin.platform_surface import PlatformSurface
+from agent_messaging_plugin.process_results import ProcessResults
 from agent_messaging_plugin.schema import LIFECYCLE_LIVE, LIFECYCLE_SPAWNING, LIFECYCLE_TERMINATED, TABLE_MANAGED_SESSION, TABLE_MODEL_CAPABILITY_REFRESH_RUN, TABLE_MODEL_CELL_POLICY
 from agent_messaging_plugin.session_lifecycle_store import ManagedSessionSpec, insert_managed_session, read_managed_session, set_host_ref, transition_lifecycle_state
 from agent_messaging_plugin.session_lifecycle_verbs import SpawnSessionRequest, VerbError, spawn_session
@@ -216,7 +218,12 @@ def _limit(fx: _Fixture, sessions: int = 1, *, ends_at: str | None = None) -> st
 
 
 def _operation(fx: _Fixture, **overrides: object) -> dict[str, Any]:
-    return cast(dict[str, Any], fx.plugin.spawn_session(fx.generic_params(**overrides), {}))
+    return session_spawn_params.spawn_session(
+        fx.generic_params(**overrides),
+        {},
+        get_state_service=fx.plugin._get_state_service,
+        resolve_config_provider=fx.plugin._resolve_config_provider,
+    )
 
 
 def _refusal(result: dict[str, Any], code: str) -> dict[str, Any]:
@@ -305,7 +312,7 @@ def case_limit_pass_path() -> None:
 def _seed_counted(fx: _Fixture, host: str, host_ref: str) -> str:
     instance = "agi-counted"
     state = cast(Any, fx.state)
-    insert_managed_session(state, ManagedSessionSpec(agent_instance_id=instance, host=host, session_origin="spawned", local_name="counted"))
+    insert_managed_session(state, ManagedSessionSpec(agent_instance_id=instance, host=host, session_origin="spawned", local_name="counted", agent_runtime="claude_code"))
     set_host_ref(state, agent_instance_id=instance, host_ref=host_ref)
     transition_lifecycle_state(state, agent_instance_id=instance, from_state=LIFECYCLE_SPAWNING, to_state=LIFECYCLE_LIVE, directed_by="supply-smoke")
     return instance
@@ -341,31 +348,33 @@ def _dispatch_start(fx: _Fixture) -> dict[str, Any]:
     plugins = PluginManager()
     plugins.plugins["agent_messaging_plugin"] = fx.plugin
     processor = ActionProcessor(plugins, state_service=cast(Any, fx.state))
-    poller = object.__new__(ActionQueuePoller)
-    poller.action_processor = processor
-    poller.state_service = cast(Any, fx.state)
-    poller._flow_runtime_graph = graph  # noqa: SLF001
+    poller = ActionQueuePoller(
+        cast(Any, fx.state),
+        cast(ActionProcessorProtocol, processor),
+        graph,
+        Mock(spec=ActionFactoryProtocol),
+        blob_storage_service=Mock(spec=BlobStorageService),
+    )
 
     def complete(action_id: str, result: dict[str, object], _token: object, *, on_status_written: Callable[[], None]) -> None:
         fx.state.update_state("core", {"table": "action_events", "filters": {"id": action_id}}, {"status": "completed"})
-        poller._store_action_result(action_id, result, queued.process_key)  # noqa: SLF001
+        poller.status_writes.store_action_result(action_id, result, queued.process_key)  # noqa: SLF001
         on_status_written()
 
     # Use real claim, dispatch, failure write and bridge readback. Stub
     # execution-context setup and the unrelated failure notification.
     with (
-        patch.object(processor, "_resolve_placeholders", side_effect=lambda arguments, _action: arguments),
-        patch.object(processor, "_store_result_in_context"),
-        patch.object(poller, "_is_terminated_flow_sibling", return_value=False),
-        patch.object(poller, "_prepare_action_for_execution", return_value=True),
-        patch.object(poller, "_resolve_io_context"),
-        patch.object(poller, "_get_error_dispatcher"),
-        patch.object(poller, "_mark_action_completed", side_effect=complete),
+        patch.object(processor.results, "resolve_placeholders", side_effect=lambda arguments, _action: arguments),
+        patch.object(processor.results, "store_result_in_context"),
+        patch.object(poller.execution.flow_errors, "is_terminated_flow_sibling", return_value=False),
+        patch.object(poller.execution, "_prepare_action_for_execution", return_value=True),
+        patch.object(poller.execution.attachments, "resolve_io_context"),
+        patch.object(poller.failure, "_get_error_dispatcher"),
+        patch.object(poller.execution.completion, "mark_action_completed", side_effect=complete),
     ):
-        assert poller._mark_action_processing(queued.id)  # noqa: SLF001
-        asyncio.run(poller._process_action(queued))  # noqa: SLF001
-    surface = object.__new__(PlatformSurface)
-    surface._state_service = fx.state  # noqa: SLF001
+        assert poller.status_writes.mark_action_processing(queued.id)  # noqa: SLF001
+        asyncio.run(poller.execution.process_action(queued))  # noqa: SLF001
+    surface = ProcessResults(fx.state, None, None, Mock())
     return surface.process_result(queued.id, follow_job=False)
 
 
@@ -379,8 +388,8 @@ def case_immediate_preflight_refusal_reaches_bridge_error_details() -> None:
         first = _seed_counted(fx, "headless", "9876")
         result = _dispatch_start(fx)
         assert result["status"] == "failed" and _error_code(result["result"]) == "limit_reached", result
-        assert result["result"]["data"] is None, result
         details = result["result"]["error"]["details"]
+        assert result["result"]["data"] == details, result
         assert details.get("advisories") == [_unverified(first, "host unverified (bare pid)")], details
         assert (details["limit"], details["words"], details["count"], details["in_use"]) == (limit, _LIMIT_WORDS, 1, [first]), details
         assert not fx.driver.specs and not fx.rows("job")
@@ -466,10 +475,10 @@ def case_qualification_shares_global_limit() -> None:
         drivers = {(request.agent_runtime, session_hosts.QUALIFICATION_HOST): fx.driver}
         with (
             patch.dict(session_hosts._REGISTRY, drivers),  # noqa: SLF001 -- replace the real host
-            patch.object(fx.plugin, "_qualify_fleet_worker", return_value=(False, False, None)),
-            patch.object(fx.plugin, "_retire_qualification_worker"),
+            patch.object(fleet_qualification, "_qualify_fleet_worker", return_value=(False, False, None)),
+            patch.object(fleet_qualification, "_retire_qualification_worker"),
         ):
-            operation = fx.plugin.qualify_fleet({}, {})
+            operation = run_qualification(fx.plugin)
             submission = fx.call("qualify_fleet", {}, caller=None)
             finish_fixture(fx.plugin)
         for result in (submission, operation):

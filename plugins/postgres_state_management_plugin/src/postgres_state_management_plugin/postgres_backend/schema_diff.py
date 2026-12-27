@@ -108,19 +108,12 @@ def diff_schema(
 
     # New tables
     for table_name in declared_table_names - current_table_names:
-        create_table_ops.extend(
-            emit_create_table_ops(namespace, declared.tables[table_name], schema_name)
-        )
+        create_table_ops.extend(emit_create_table_ops(namespace, declared.tables[table_name], schema_name))
 
     # Removed tables: refuse in update, drop in purge
     removed_table_names = current_table_names - declared_table_names
     if removed_table_names and mode == "update":
-        raise NotImplementedError(
-            f"diff_schema: declared schema for {namespace} omits tables "
-            f"{sorted(removed_table_names)} that are recorded in ownership. "
-            "Active update cannot drop tables. Call uninstall_plugin_schema "
-            "(data-preserving) or purge_plugin_schema (destructive) to remove a table."
-        )
+        raise NotImplementedError(f"diff_schema: declared schema for {namespace} omits tables {sorted(removed_table_names)} that are recorded in ownership. Active update cannot drop tables. Call uninstall_plugin_schema (data-preserving) or purge_plugin_schema (destructive) to remove a table.")
     if mode == "purge":
         for table_name in removed_table_names:
             drop_table_ops.append(emit_drop_table_op(namespace, table_name, schema_name))
@@ -132,12 +125,8 @@ def diff_schema(
 
         _refuse_table_level_changes(namespace, table_name, current_table, declared_table)
 
-        add_column_ops.extend(
-            _diff_columns_add(namespace, table_name, current_table, declared_table, schema_name)
-        )
-        drop_column_ops.extend(
-            _diff_columns_drop(namespace, table_name, current_table, declared_table, schema_name)
-        )
+        add_column_ops.extend(_diff_columns_add(namespace, table_name, current_table, declared_table, schema_name))
+        drop_column_ops.extend(_diff_columns_drop(namespace, table_name, current_table, declared_table, schema_name))
         # Per M21-RCA Fix 1 (2026-06-11 PT): additive-CHECK-enum-expansion
         # is the one supported in-place column mutation. The dispatcher
         # also raises NotImplementedError on every other shape change
@@ -151,7 +140,11 @@ def diff_schema(
         # alongside add-column in the ordering).
         add_column_ops.extend(
             _diff_or_refuse_column_changes(
-                namespace, table_name, current_table, declared_table, schema_name,
+                namespace,
+                table_name,
+                current_table,
+                declared_table,
+                schema_name,
             )
         )
 
@@ -191,12 +184,7 @@ def _diff_columns_add(
 ) -> list[sql.Composed]:
     """Columns in ``declared`` but not in ``current`` → ADD COLUMN."""
     new_cols = set(declared_table.columns) - set(current_table.columns)
-    return [
-        emit_add_column_op(
-            namespace, table_name, col_name, declared_table.columns[col_name], schema_name
-        )
-        for col_name in sorted(new_cols)
-    ]
+    return [emit_add_column_op(namespace, table_name, col_name, declared_table.columns[col_name], schema_name) for col_name in sorted(new_cols)]
 
 
 def _diff_columns_drop(
@@ -208,10 +196,7 @@ def _diff_columns_drop(
 ) -> list[sql.Composed]:
     """Columns in ``current`` but not in ``declared`` → DROP COLUMN."""
     removed_cols = set(current_table.columns) - set(declared_table.columns)
-    return [
-        emit_drop_column_op(namespace, table_name, col_name, schema_name)
-        for col_name in sorted(removed_cols)
-    ]
+    return [emit_drop_column_op(namespace, table_name, col_name, schema_name) for col_name in sorted(removed_cols)]
 
 
 def _diff_or_refuse_column_changes(
@@ -252,16 +237,28 @@ def _diff_or_refuse_column_changes(
             continue
         if _is_additive_check_only_change(current_col, declared_col):
             constraint_name = build_default_check_constraint_name(
-                namespace, table_name, col_name,
+                namespace,
+                table_name,
+                col_name,
             )
-            ops.append(emit_drop_constraint_op(
-                namespace, table_name, constraint_name, schema_name,
-            ))
+            ops.append(
+                emit_drop_constraint_op(
+                    namespace,
+                    table_name,
+                    constraint_name,
+                    schema_name,
+                )
+            )
             assert declared_col.check is not None  # narrowed by additive helper
-            ops.append(emit_add_check_constraint_op(
-                namespace, table_name, constraint_name,
-                declared_col.check, schema_name,
-            ))
+            ops.append(
+                emit_add_check_constraint_op(
+                    namespace,
+                    table_name,
+                    constraint_name,
+                    declared_col.check,
+                    schema_name,
+                )
+            )
             continue
         if _is_nullability_relaxation_only(current_col, declared_col):
             ops.append(
@@ -275,16 +272,29 @@ def _diff_or_refuse_column_changes(
             continue
         if _is_unique_only_change(current_col, declared_col):
             constraint_name = build_default_unique_constraint_name(
-                namespace, table_name, col_name,
+                namespace,
+                table_name,
+                col_name,
             )
             if current_col.unique and not declared_col.unique:
-                ops.append(emit_drop_constraint_op(
-                    namespace, table_name, constraint_name, schema_name,
-                ))
+                ops.append(
+                    emit_drop_constraint_op(
+                        namespace,
+                        table_name,
+                        constraint_name,
+                        schema_name,
+                    )
+                )
             else:
-                ops.append(emit_add_unique_constraint_op(
-                    namespace, table_name, constraint_name, col_name, schema_name,
-                ))
+                ops.append(
+                    emit_add_unique_constraint_op(
+                        namespace,
+                        table_name,
+                        constraint_name,
+                        col_name,
+                        schema_name,
+                    )
+                )
             continue
         raise NotImplementedError(
             f"diff_schema: column {namespace}.{table_name}.{col_name} changed shape "
@@ -384,7 +394,8 @@ def _is_additive_check_only_change(
         and current_col.type_params == declared_col.type_params
         and current_col.check != declared_col.check
         and _check_is_additive_enum_expansion(
-            current_col.check, declared_col.check,
+            current_col.check,
+            declared_col.check,
         )
     )
 
@@ -436,15 +447,7 @@ def _columns_equivalent(a: ColumnDefinition, b: ColumnDefinition) -> bool:
     Annotation-only fields (``description``, ``data_sensitivity``) don't drive
     DDL and are ignored here. Snapshot updates carry them; emission doesn't.
     """
-    return (
-        a.type == b.type
-        and a.primary_key == b.primary_key
-        and a.not_null == b.not_null
-        and a.default == b.default
-        and a.unique == b.unique
-        and a.check == b.check
-        and a.type_params == b.type_params
-    )
+    return a.type == b.type and a.primary_key == b.primary_key and a.not_null == b.not_null and a.default == b.default and a.unique == b.unique and a.check == b.check and a.type_params == b.type_params
 
 
 def _refuse_table_level_changes(
@@ -455,21 +458,11 @@ def _refuse_table_level_changes(
 ) -> None:
     """Raise on with_history / id_prefix / check_constraint mutations."""
     if current_table.with_history != declared_table.with_history:
-        raise NotImplementedError(
-            f"diff_schema: with_history toggle on {namespace}.{table_name} "
-            f"({current_table.with_history} -> {declared_table.with_history}) "
-            "is not implemented. History-table generation itself is also out of scope in v1."
-        )
+        raise NotImplementedError(f"diff_schema: with_history toggle on {namespace}.{table_name} ({current_table.with_history} -> {declared_table.with_history}) is not implemented. History-table generation itself is also out of scope in v1.")
     if current_table.id_prefix != declared_table.id_prefix:
-        raise NotImplementedError(
-            f"diff_schema: id_prefix change on {namespace}.{table_name} "
-            f"({current_table.id_prefix!r} -> {declared_table.id_prefix!r}) is not implemented."
-        )
+        raise NotImplementedError(f"diff_schema: id_prefix change on {namespace}.{table_name} ({current_table.id_prefix!r} -> {declared_table.id_prefix!r}) is not implemented.")
     if list(current_table.check_constraints) != list(declared_table.check_constraints):
-        raise NotImplementedError(
-            f"diff_schema: check_constraints mutation on {namespace}.{table_name} "
-            "is not implemented."
-        )
+        raise NotImplementedError(f"diff_schema: check_constraints mutation on {namespace}.{table_name} is not implemented.")
 
 
 def _diff_indexes(
@@ -499,9 +492,7 @@ def _diff_indexes(
     for logical_name, current_idx in current_by_name.items():
         declared_idx = declared_by_name.get(logical_name)
         if declared_idx is None or not _indexes_equivalent(current_idx, declared_idx):
-            physical_name = current_physical_names.get(logical_name) or resolve_index_name(
-                namespace, table_name, logical_name
-            )
+            physical_name = current_physical_names.get(logical_name) or resolve_index_name(namespace, table_name, logical_name)
             drops.append(emit_drop_index_op(physical_name, schema_name))
 
     # Create indexes that are new or have changed shape
@@ -519,7 +510,9 @@ def _indexes_equivalent(a: IndexDefinition, b: IndexDefinition) -> bool:
     W5.E §5.2 G2: equivalence now covers ``using`` (index method),
     ``column_operator_classes`` (per-column opclass map), and
     ``index_with_options`` (build-time reloptions like HNSW m/
-    ef_construction). Without these, a declared HNSW (vector_cosine_ops
+    ef_construction), and
+    ``expression_columns`` (expression key text; a changed expression is a
+    recreate). Without these, a declared HNSW (vector_cosine_ops
     + m=16/ef_construction=64) is falsely matched against a live
     default btree on the same column, schema_diff emits no recreate,
     and HNSW never lands. Per the W5.E design memo §5.2:
@@ -528,15 +521,20 @@ def _indexes_equivalent(a: IndexDefinition, b: IndexDefinition) -> bool:
     semantically regardless of source-type (declared dict has typed
     values; live introspection surfaces strings).
     """
+    return _index_shape(a) == _index_shape(b)
+
+
+def _index_shape(index: IndexDefinition) -> tuple[object, ...]:
+    """The fields ``_indexes_equivalent`` compares, with absent maps read as empty."""
     return (
-        a.name == b.name
-        and list(a.columns) == list(b.columns)
-        and a.unique == b.unique
-        and a.where == b.where
-        and a.using == b.using
-        and (a.column_operator_classes or {}) == (b.column_operator_classes or {})
-        and _normalize_with_options(a.index_with_options)
-        == _normalize_with_options(b.index_with_options)
+        index.name,
+        list(index.columns),
+        index.unique,
+        index.where,
+        index.using,
+        index.column_operator_classes or {},
+        index.expression_columns or {},
+        _normalize_with_options(index.index_with_options),
     )
 
 

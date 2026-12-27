@@ -23,15 +23,21 @@ Exits 0 on success, 1 on first failure.
 
 from __future__ import annotations
 
+import os
 import sys
+import tempfile
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "plugins" / "jira_plugin" / "src"))
 
+from jira_plugin import async_jobs  # noqa: E402
 from jira_plugin.attachment_actions import (  # noqa: E402
     OutgoingAttachment,
     add_attachment,
@@ -61,9 +67,108 @@ def _unused_writer(content: bytes, filename: str, mime_type: str) -> str:  # pra
     raise AssertionError("blob writer must not be called on the rejection path")
 
 
+def _blob_saver(params: dict[str, Any], download: Any, store_blob: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    return {**store_blob(), "saved_by": "blob"}
+
+
+@contextmanager
+def _download_world(*kinds: str) -> Generator[SimpleNamespace]:
+    """Real folders: one saved per kind, the session's start folder, a solet home and one outside."""
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(os.path.realpath(temporary))
+        for name in ("repo/profile", "user", "launch", "home", "outside", *kinds):
+            (root / name).mkdir(parents=True)
+        entries = [*((kind, kind, f"file_kind:{kind}") for kind in kinds), ("solet_home", "home", "home")]
+        addresses = [{"name": name, "entries": [{"field_type": "path", "value": str(root / folder)}], "tags": [tag], "updated_at": "2026-12-01T00:00:00+00:00"} for name, folder, tag in entries]
+        book = SimpleNamespace(list_path_addresses=lambda: {"action_status": "completed", "data": {"addresses": addresses}})
+        surface = SimpleNamespace(launch_directory_for_session=lambda session: {"path": str(root / "launch")} if session == "s1" else None)
+        manager = SimpleNamespace(get_plugin=lambda _name: SimpleNamespace(_platform_surface=surface))
+        orchestrator = SimpleNamespace(APP_HOME=str(root / "repo/profile"), get_service=lambda _name: book, plugin_manager=manager)
+        with patch.dict(os.environ, {"HOME": str(root / "user"), "SOLET_NAME": "fixture"}):
+            yield SimpleNamespace(root=root, orchestrator=orchestrator)
+
+
+class _Jobs:
+    """The job ledger one download passes through."""
+
+    def __init__(self) -> None:
+        self.request: dict[str, Any] = {}
+        self.metadata: dict[str, Any] = {}
+        self.row: dict[str, Any] = {}
+
+    def create_job(self, **kwargs: Any) -> dict[str, Any]:
+        self.request, self.metadata = kwargs["request_data"], kwargs["job_metadata"]
+        return {"action_status": "completed", "data": {"job_id": "job-1", "status": "queued"}}
+
+    def get_job(self, job_id: str) -> dict[str, Any]:
+        return {"action_status": "completed", "data": {"job": {"metadata": self.metadata}}}
+
+    def get_job_payload(self, job_id: str, payload_type: str = "request") -> dict[str, Any]:
+        return {"action_status": "completed", "data": {"payload": self.request}}
+
+    def update_job(self, job_id: str, updates: dict[str, Any]) -> dict[str, Any]:
+        self.row.update(updates)
+        return {"action_status": "completed", "data": {}}
+
+
+def _run_download(world: SimpleNamespace, params: dict[str, Any]) -> dict[str, Any]:
+    """Dispatch download_attachment and run its job in the worker's own function."""
+    plugin = JiraPlugin()
+    jobs = _Jobs()
+    client = MagicMock()
+    client.attachment.return_value.raw = {"filename": "log.txt", "mimeType": "text/plain"}
+    client.attachment.return_value.get.return_value = b"bytes"
+    plugin._require_client = lambda: client  # type: ignore[method-assign]
+    plugin._async_job_manager = jobs
+    plugin._blob_storage_service = SimpleNamespace(store_blob=lambda *_args: {"action_status": "completed", "data": {"blob_id": "blob-1"}})
+    plugin.orchestrator_ref = world.orchestrator
+    with patch.object(async_jobs, "ensure_worker_started"):
+        plugin.download_attachment({"attachment_id": "att-1", **params}, {"session_id": "s1", "flow_id": "f1"})
+    async_jobs._process_job(plugin, jobs, "job-1", "download_attachment")
+    return jobs.row
+
+
 # ---------------------------------------------------------------------------
 # download_attachment
 # ---------------------------------------------------------------------------
+
+
+def test_download_lands_in_the_saved_folder() -> None:
+    with _download_world("jira_attachment") as world:
+        row = _run_download(world, {})
+        reply = row["result"]["data"]
+        _assert("saved folder wins over the start folder", reply["saved_by"] == "project" and reply["path"] == str(world.root / "jira_attachment/log.txt"), str(row))
+        _assert("bytes stand there", Path(reply["path"]).read_bytes() == b"bytes")
+        _assert("name, mime and size stay", (reply["filename"], reply["mime"], reply["size"]) == ("log.txt", "text/plain", 5))
+
+
+def test_worker_hands_on_the_session_start_folder() -> None:
+    with _download_world() as world:
+        reply = _run_download(world, {})["result"]["data"]
+        _assert("start folder used", reply["saved_by"] == "launch_directory" and reply["path"] == str(world.root / "launch/log.txt"), str(reply))
+
+
+def test_download_blob_on_request_and_when_nothing_is_writable() -> None:
+    with _download_world("jira_attachment") as world:
+        reply = _run_download(world, {"as_blob": True})["result"]["data"]
+        _assert("blob on request", (reply["saved_by"], reply["attachment_blob_key"]) == ("blob", "blob-1"), str(reply))
+        _assert("no file written", list((world.root / "jira_attachment").iterdir()) == [])
+    with _download_world() as world:
+        (world.root / "launch").rmdir()
+        (world.root / "home/Exports.nosync").write_bytes(b"a file where the folder should be")
+        reply = _run_download(world, {})["result"]["data"]
+        _assert("blob when nothing is writable", (reply["saved_by"], reply["attachment_blob_key"]) == ("blob", "blob-1"), str(reply))
+        _assert("with the reason", "Cannot write to" in reply["advisories"][-1], str(reply))
+
+
+def test_download_path_outside_allowed_folders_is_refused() -> None:
+    with _download_world() as world:
+        target = world.root / "outside/log.txt"
+        row = _run_download(world, {"path": str(target)})
+        error = row["error"]
+        _assert("refused with its own code", row["status"] == "error" and error["code"] == "jira.path_refused", str(row))
+        _assert("the user reads why", "outside the allowed folders" in error["message"], str(error))
+        _assert("nothing written", not target.exists())
 
 
 def test_download_writes_blob() -> None:
@@ -80,7 +185,7 @@ def test_download_writes_blob() -> None:
         captured["mime"] = mime_type
         return "bl-att-1"
 
-    result = download_attachment(client, {"attachment_id": "att-1"}, writer)
+    result = download_attachment(client, {"attachment_id": "att-1"}, writer, _blob_saver)
     _assert("returns attachment_blob_key", result["attachment_blob_key"] == "bl-att-1")
     _assert("filename from raw", result["filename"] == "log.txt")
     _assert("mime from raw", result["mime"] == "text/plain")
@@ -97,7 +202,7 @@ def test_download_non_bytes_rejected() -> None:
     client.attachment.return_value = att
     raised = False
     try:
-        download_attachment(client, {"attachment_id": "att-1"}, _unused_writer)
+        download_attachment(client, {"attachment_id": "att-1"}, _unused_writer, _blob_saver)
     except ValueError:
         raised = True
     _assert("non-bytes content raises ValueError", raised)
@@ -106,7 +211,7 @@ def test_download_non_bytes_rejected() -> None:
 def test_download_requires_id() -> None:
     raised = False
     try:
-        download_attachment(MagicMock(), {}, _unused_writer)
+        download_attachment(MagicMock(), {}, _unused_writer, _blob_saver)
     except ValueError:
         raised = True
     _assert("missing attachment_id raises ValueError", raised)
@@ -173,6 +278,10 @@ def test_add_attachment_path_only_refused_no_local_read() -> None:
 def main() -> int:
     print("\njira_plugin JIR-D attachment blob-bridge smoke tests")
     print("=" * 40)
+    test_download_lands_in_the_saved_folder()
+    test_worker_hands_on_the_session_start_folder()
+    test_download_blob_on_request_and_when_nothing_is_writable()
+    test_download_path_outside_allowed_folders_is_refused()
     test_download_writes_blob()
     test_download_non_bytes_rejected()
     test_download_requires_id()

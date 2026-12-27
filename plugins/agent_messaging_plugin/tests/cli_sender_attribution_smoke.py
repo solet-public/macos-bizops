@@ -21,10 +21,10 @@ Drives the REAL chain, one seam per section, no reimplementations:
 
   1. ``bridge/open`` route (real FastAPI + real ``PeerRegistry`` over an
      in-memory store) parks the key and writes NOTHING to the registry;
-  2. ``PlatformSurface._resolve_caller_attribution`` derives identity from the
-     registry, and ``_build_process_call_trigger_data`` stamps it under a key
+  2. ``ProcessSubmission.resolve_caller_attribution`` derives identity from the
+     registry, and ``ProcessSubmission.build_process_call_trigger_data`` stamps it under a key
      family SEPARATE from ``inference_vertex_*``;
-  3. ``ActionProcessor._lift_inference_vertex_identity`` (the real method) lifts
+  3. ``ActionCallContext.lift_inference_vertex_identity`` (the real method) lifts
      it into the handler ``state``;
   4. ``_resolve_role_send_sender`` (the real ladder) stamps an honest sender;
   5. ``peer_send`` (the real verb body) does the same — it used to
@@ -56,7 +56,7 @@ sys.path.insert(0, str(REPO_ROOT / "plugins" / "agent_messaging_plugin" / "src")
 if TYPE_CHECKING:
     from ananta.core.actions.action_processor import QueuedActionProtocol
 
-from ananta.core.actions.action_processor import ActionProcessor  # noqa: E402
+from ananta.core.actions.action_call_context import ActionCallContext  # noqa: E402
 from ananta.services.store import Store, open_store  # noqa: E402
 from fastapi import FastAPI  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
@@ -68,12 +68,15 @@ from agent_messaging_plugin.peer_registry import (  # noqa: E402
     PeerRegistry,
     PeerSessionAmbiguousError,
 )
-from agent_messaging_plugin.platform_surface import (  # noqa: E402
-    CallerAttribution,
-    PlatformSurface,
-)
+from agent_messaging_plugin.platform_surface import PlatformSurface  # noqa: E402
 from agent_messaging_plugin.plugin import (  # noqa: E402
     AgentMessagingPlugin,
+)
+from agent_messaging_plugin.process_submission import (  # noqa: E402
+    CallerAttribution,
+    ProcessSubmission,
+)
+from agent_messaging_plugin.role_send_sender import (  # noqa: E402
     _resolve_role_send_sender,
 )
 from agent_messaging_plugin.schema import (  # noqa: E402
@@ -280,7 +283,7 @@ def test_open_route_without_key_is_unchanged() -> None:
 
 
 def test_attribution_resolved_from_registry() -> None:
-    attribution = _surface(_registry_with_live_session())._resolve_caller_attribution(
+    attribution = _surface(_registry_with_live_session()).submission.resolve_caller_attribution(
         _cli_bridge(_LIVE_SESSION_ID),
     )
     _check(
@@ -341,7 +344,7 @@ def test_attribution_resolved_from_registry_for_watch_registered_caller() -> Non
         _registry_with_live_watch_session(),
         _RoleStateService({_WATCH_INSTANCE: [_WATCH_ROLE]}),
     )
-    attribution = surface._resolve_caller_attribution(_cli_bridge(_WATCH_SESSION_ID))
+    attribution = surface.submission.resolve_caller_attribution(_cli_bridge(_WATCH_SESSION_ID))
     _check(
         attribution.agent_id == _WATCH_AGENT_ID and attribution.agent_instance_id == _WATCH_INSTANCE and attribution.session_label == _WATCH_LABEL,
         "attribution: a watch-registered caller's identity resolves out of the registered binding exactly like an MCP-registered caller's does",
@@ -354,7 +357,7 @@ def test_attribution_resolved_from_registry_for_watch_registered_caller() -> Non
 
 def test_attribution_degrades_to_empty() -> None:
     surface = _surface(_registry_with_live_session())
-    unknown = surface._resolve_caller_attribution(_cli_bridge("ases-never-registered"))
+    unknown = surface.submission.resolve_caller_attribution(_cli_bridge("ases-never-registered"))
     _check(
         unknown == CallerAttribution(),
         "attribution: an unresolvable key yields NOTHING — an unverifiable claim is never promoted",
@@ -362,7 +365,7 @@ def test_attribution_degrades_to_empty() -> None:
     registered = _cli_bridge(_LIVE_SESSION_ID)
     registered.agent_instance_id = "agi-its-own"
     _check(
-        surface._resolve_caller_attribution(registered) == CallerAttribution(),
+        surface.submission.resolve_caller_attribution(registered) == CallerAttribution(),
         "attribution: a REGISTERED bridge ignores the key — its own identity is strictly better evidence",
     )
 
@@ -370,7 +373,7 @@ def test_attribution_degrades_to_empty() -> None:
 def test_attribution_survives_registry_fault() -> None:
     raised = False
     try:
-        attribution = _surface(_RaisingRegistry())._resolve_caller_attribution(
+        attribution = _surface(_RaisingRegistry()).submission.resolve_caller_attribution(
             _cli_bridge(_LIVE_SESSION_ID),
         )
     except Exception:  # noqa: BLE001 — the whole point is it must NOT propagate
@@ -389,13 +392,13 @@ def test_attribution_survives_registry_fault() -> None:
 def test_trigger_data_keeps_inference_vertex_empty() -> None:
     bridge = _cli_bridge(_LIVE_SESSION_ID)
     surface = _surface(_registry_with_live_session())
-    trigger = PlatformSurface._build_process_call_trigger_data(
+    trigger = ProcessSubmission.build_process_call_trigger_data(
         bridge=bridge,
         process_key="plugin::agent_messaging_plugin::peer_send_by_name",
         reason="cli send",
         inference_vertex_role="",
         operator_equivalent=False,
-        caller_attribution=surface._resolve_caller_attribution(bridge),
+        caller_attribution=surface.submission.resolve_caller_attribution(bridge),
     )
     _check(
         trigger.get("caller_attribution_instance_id") == _LIVE_INSTANCE and trigger.get("caller_attribution_role") == _LIVE_ROLE,
@@ -419,19 +422,19 @@ class _FakeAction:
         self.flow_id = flow_id
 
 
-class _LiftProc(ActionProcessor):
-    """ActionProcessor with a stubbed flow lookup — exercises the REAL lift."""
+class _LiftProc(ActionCallContext):
+    """ActionCallContext with a stubbed flow lookup — exercises the REAL lift."""
 
     def __init__(self, trigger_data: dict[str, Any] | None) -> None:
         self._trigger_data = trigger_data
 
-    def _get_flow_trigger_data(self, flow_id: str) -> dict[str, Any] | None:  # noqa: ARG002
+    def get_flow_trigger_data(self, flow_id: str) -> dict[str, Any] | None:  # noqa: ARG002
         return self._trigger_data
 
 
 def _lift(trigger: dict[str, Any]) -> dict[str, object]:
     state: dict[str, object] = {"session_id": "s", "flow_id": "f"}
-    _LiftProc(trigger)._lift_inference_vertex_identity(
+    _LiftProc(trigger).lift_inference_vertex_identity(
         state,
         cast("QueuedActionProtocol", _FakeAction("f")),
     )

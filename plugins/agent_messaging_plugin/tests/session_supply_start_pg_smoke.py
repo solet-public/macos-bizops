@@ -23,7 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import replace
 from pathlib import Path
-from threading import Barrier, BrokenBarrierError, Event, Thread
+from threading import Barrier, BrokenBarrierError, Event
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import patch
@@ -50,7 +50,7 @@ import ananta  # noqa: E402
 from agent_messaging_plugin import session_hosts, session_launch_jobs, session_supply_start  # noqa: E402
 from agent_messaging_plugin.plugin import AgentMessagingPlugin  # noqa: E402
 from agent_messaging_plugin.schema import LIFECYCLE_SPAWNING, LIFECYCLE_TERMINATED, TABLE_MANAGED_SESSION, TABLE_SESSION_TRANSITION  # noqa: E402
-from agent_messaging_plugin.session_launch_jobs import active_supply_operations, begin_supply_operation, end_supply_operation, owner_is_gone, run_reserved_restart  # noqa: E402
+from agent_messaging_plugin.session_launch_jobs import active_supply_operations, begin_supply_operation, end_supply_operation, owner_is_gone  # noqa: E402
 from agent_messaging_plugin.session_launch_store import LAUNCH_TABLE, owner_alive, release_launch, reserve_launch  # noqa: E402
 from agent_messaging_plugin.session_lifecycle_store import ManagedSessionSpec, managed_session_record  # noqa: E402
 from agent_messaging_plugin.session_supply_store import (  # noqa: E402
@@ -137,10 +137,10 @@ class Fixture:
             owner = self.stack.enter_context(ledger_fixture("messaging_write", schema=physical_schema))
             if index == 0:
                 self.installs = [str(owner.plugin.install_plugin_schema(item.namespace, to_json(item))["status"]) for item in definitions]
-            owner.state.set_schema_manager(SimpleNamespace(get_schema=merged.get))  # pyright: ignore[reportArgumentType]
+            owner.state.fields.set_schema_manager(SimpleNamespace(get_schema=merged.get))  # pyright: ignore[reportArgumentType]
             self.states.append(owner.state)
             self.plugins.append(_plugin(owner.state))
-        self.stack.enter_context(patch.dict(session_hosts._REGISTRY, {(session_hosts.DEFAULT_AGENT_RUNTIME, session_hosts.DEFAULT_HOST): self.driver}))  # noqa: SLF001 -- test seam
+        self.stack.enter_context(patch.dict(session_hosts._REGISTRY, {(session_hosts.AGENT_RUNTIME_CLAUDE_CODE, session_hosts.DEFAULT_HOST): self.driver}))  # noqa: SLF001 -- test seam
         self.stack.enter_context(patch.dict(os.environ, {}, clear=False))
         os.environ.pop("FLEET_SESSION_HOST", None)
 
@@ -153,7 +153,7 @@ class Fixture:
 
     def params(self, label: str, **overrides: object) -> dict[str, Any]:
         return {
-            "agent_runtime": session_hosts.DEFAULT_AGENT_RUNTIME,
+            "agent_runtime": session_hosts.AGENT_RUNTIME_CLAUDE_CODE,
             "model": "claude-fixture-model",
             "effort": "high",
             "workspace": self.workspace,
@@ -327,7 +327,7 @@ def _check_direct_inserts(fx: Fixture, claim: dict[str, Any]) -> None:
     identity = SupplyIdentity(str(claim["asker"]), label, "inv:direct", "sha256:direct", "", "supply-pg-smoke")
     before = canonical_json(fx.claims(label))
     inserted = insert_refused_claim(state, identity, {"code": "direct", "message": "direct", "data": {}})
-    row = managed_session_record(ManagedSessionSpec(agent_instance_id="agi-p02-direct", host="tmux", label=label))
+    row = managed_session_record(ManagedSessionSpec(agent_instance_id="agi-p02-direct", host="tmux", label=label, agent_runtime="claude_code"))
     try:
         insert_started_claim_and_session(state, identity, LaunchOwner(f"session-supply-{'1' * 32}", os.getpid(), "token"), row)
         raised = False
@@ -448,7 +448,6 @@ def check_p04_cleanup_failure_and_holders(fx: Fixture) -> None:
     _check_cleanup_failure(fx)
     _check_active_record_owner(fx)
     _check_spawn_holder(fx)
-    _check_restart_holder(fx)
 
 
 def _check_spawn_holder(fx: Fixture) -> None:
@@ -477,33 +476,6 @@ def _check_spawn_holder(fx: Fixture) -> None:
         "p04_active_spawn_session_holder_answers_launch_busy",
     )
     _check((after, fx.claims("p04-under-spawn"), fx.specs("p04-under-spawn"), fx.slots()) == (observed, [], 0, []), "p04_spawn_holder_row_preserved_no_claim_no_host")
-
-
-def _check_restart_holder(fx: Fixture) -> None:
-    """A restart held inside its effect, under the existing job's reservation, answers launch_busy."""
-    state = fx.states[1]
-    manager = fx.plugins[1]._try_acquire_async_job_manager()
-    job_id = str(manager.create_job("agent_messaging_plugin", "restart_session", {"notes": "p04 restart holder"})["data"]["job_id"])
-    entered, release = Event(), Event()
-
-    def operation(request: dict[str, object]) -> dict[str, object]:
-        del request
-        entered.set()
-        assert release.wait(30), "restart holder release"
-        return {"restarted": True}
-
-    worker = Thread(target=run_reserved_restart, args=(manager, state, job_id, operation))
-    worker.start()
-    try:
-        observed = fx.slots() if entered.wait(30) else []
-        busy = fx.ensure(0, "p04-under-restart")
-        after = fx.slots()
-    finally:
-        release.set()
-        worker.join(30)
-    holder = [row["operation_id"] for row in observed]
-    _check((holder, _busy_owner(busy)) == ([f"restart:{job_id}"], ("pending", "launch_busy", f"restart:{job_id}")), "p04_active_restart_holder_answers_launch_busy")
-    _check((after, fx.claims("p04-under-restart"), fx.specs("p04-under-restart"), fx.slots()) == (observed, [], 0, []), "p04_restart_holder_row_preserved_no_claim_no_host")
 
 
 def _check_abandon_first(fx: Fixture) -> None:

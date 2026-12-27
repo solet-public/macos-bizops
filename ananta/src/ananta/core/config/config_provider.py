@@ -2,7 +2,7 @@ import json
 import logging
 from typing import TypeVar
 
-from ananta.core.config.config_types import PluginOperationalConfig
+from ananta.constants import DEFAULT_LOG_RETENTION_DAYS
 from ananta.core.domain.enums import ErrorSeverity
 from ananta.core.domain.error_codes import ErrorCode
 from ananta.error_handling import (
@@ -110,75 +110,6 @@ class ConfigProvider:
 
         return bool(value)
 
-    def get_dict(
-        self, param_name: str, default: dict[str, object] | None = None
-    ) -> dict[str, object]:
-        value = self.get(param_name, default)
-        if value is None:
-            return {}
-
-        if isinstance(value, dict):
-            # Ensure all keys are strings and values are objects
-            result: dict[str, object] = {}
-            for key, val in value.items():
-                if not isinstance(key, str):
-                    raise InvalidConfigurationFormatError(
-                        message=f"Dictionary key must be a string, got {type(key).__name__}",
-                        plugin_name=self.plugin_name,
-                        param_name=param_name,
-                        expected_type="dict[str, object]",
-                        received_type=f"dict[{type(key).__name__}, object]",
-                        severity=ErrorSeverity.ERROR,
-                    )
-                result[key] = val
-            return result
-
-        if isinstance(value, str):
-            try:
-                parsed = json.loads(value)
-                if not isinstance(parsed, dict):
-                    raise InvalidConfigurationFormatError(
-                        message="JSON value is not a dictionary",
-                        plugin_name=self.plugin_name,
-                        param_name=param_name,
-                        expected_type="dict",
-                        received_type=type(parsed).__name__,
-                        severity=ErrorSeverity.ERROR,
-                    )
-                # Ensure all keys are strings
-                result = {}
-                for key, val in parsed.items():
-                    if not isinstance(key, str):
-                        raise InvalidConfigurationFormatError(
-                            message=f"Dictionary key must be a string, got {type(key).__name__}",
-                            plugin_name=self.plugin_name,
-                            param_name=param_name,
-                            expected_type="dict[str, object]",
-                            received_type=f"dict[{type(key).__name__}, object]",
-                            severity=ErrorSeverity.ERROR,
-                        )
-                    result[key] = val
-                return result
-            except json.JSONDecodeError as e:
-                raise InvalidConfigurationFormatError(
-                    message=f"Invalid JSON value for {param_name}",
-                    plugin_name=self.plugin_name,
-                    param_name=param_name,
-                    expected_type="dict",
-                    received_type="str (invalid JSON)",
-                    original_error=e,
-                    severity=ErrorSeverity.ERROR,
-                ) from e
-
-        raise InvalidConfigurationFormatError(
-            message=f"Cannot convert {type(value).__name__} to dictionary",
-            plugin_name=self.plugin_name,
-            param_name=param_name,
-            expected_type="dict",
-            received_type=type(value).__name__,
-            severity=ErrorSeverity.ERROR,
-        )
-
     def _parse_json_list(self, value: str) -> list[object]:
         """Parse a JSON array string into a list."""
         parsed = json.loads(value)
@@ -233,9 +164,7 @@ class ConfigProvider:
             return log_level.lower()
         return str(log_level).lower()
 
-    def get_log_format(
-        self, default: str = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
-    ) -> str:
+    def get_log_format(self, default: str = "%(asctime)s - %(name)s - %(levelname)s - %(message)s") -> str:
         value = self.get("log_format", default)
         if isinstance(value, str):
             return value
@@ -247,57 +176,5 @@ class ConfigProvider:
     def get_log_backup_count(self, default: int = 5) -> int:
         return self.get_int("log_backup_count", default)
 
-    def get_log_outputs(self, default: list[str] | None = None) -> list[str]:
-        outputs_str = self.get("log_outputs")
-        if outputs_str:
-            if isinstance(outputs_str, str):
-                return [output.strip() for output in outputs_str.split(",") if output.strip()]
-            elif isinstance(outputs_str, list):
-                # Ensure all items are strings
-                result: list[str] = []
-                for item in outputs_str:
-                    if isinstance(item, str):
-                        result.append(item)
-                    else:
-                        result.append(str(item))
-                return result
-
-        if default is not None:
-            return default
-
-        return ["file"]
-
-    def is_enabled(self, default: bool = True) -> bool:
-        return self.get_bool("enabled", default)
-
-    def get_timeout(self, default: int = 30) -> int:
-        return self.get_int("timeout", default)
-
-    def get_retry_count(self, default: int = 3) -> int:
-        return self.get_int("retry_count", default)
-
-    def get_debug_level(self, default: str = "info") -> str:
-        debug_level = self.get("debug_level")
-        if debug_level is not None:
-            if isinstance(debug_level, str):
-                return debug_level.lower()
-            return str(debug_level).lower()
-        return default
-
-    def to_operational_config(self) -> PluginOperationalConfig:
-        name_value = self.get("name", self.plugin_name)
-        version_value = self.get("version", "0.1.0")
-
-        # Ensure name and version are strings
-        name = name_value if isinstance(name_value, str) else str(name_value)
-        version = version_value if isinstance(version_value, str) else str(version_value)
-
-        return {
-            "name": name,
-            "version": version,
-            "enabled": self.is_enabled(),
-            "log_level": self.get_log_level(),
-            "log_format": self.get_log_format(),
-            "log_max_size": self.get_log_max_size(),
-            "log_backup_count": self.get_log_backup_count(),
-        }
+    def get_log_retention_days(self, default: int = DEFAULT_LOG_RETENTION_DAYS) -> int:
+        return self.get_int("log_retention_days", default)

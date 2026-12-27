@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Live-Postgres behavioral smoke for the actr cleanup_orphaned_vectors REBUILD.
 
-Pins ``ACTRMemoryBackend.cleanup_orphaned_vectors`` after its restructure
+Pins ``VectorUpkeep.cleanup_orphaned_vectors`` after its restructure
 (D1/GAP-5, Architect RECIPROCAL ruling): the raw foreign-SQL orphan sweep is now
 a one-shot operator-gated namespace REBUILD — clear EVERY vector in
 ``VECTOR_NAMESPACE`` (delete_all_in_namespace), then reindex every live memory
@@ -57,13 +57,15 @@ import psycopg
 REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 sys.path.insert(
-    0, str(REPO_ROOT / "plugins" / "postgres_state_management_plugin" / "src"),
+    0,
+    str(REPO_ROOT / "plugins" / "postgres_state_management_plugin" / "src"),
 )
 sys.path.insert(0, str(REPO_ROOT / "plugins" / "actr_memory_plugin" / "src"))
 
 importlib.import_module("ananta.core.config.config_manager")
-import actr_memory_plugin.backend as _backend_mod  # noqa: E402
-from actr_memory_plugin.backend import ACTRMemoryBackend  # noqa: E402
+import actr_memory_plugin.vector_upkeep as _backend_mod  # noqa: E402
+from actr_memory_plugin.embedder import MemoryEmbedder  # noqa: E402
+from actr_memory_plugin.vector_upkeep import VectorUpkeep  # noqa: E402
 from ananta.services.memory_service.actr.constants import VECTOR_NAMESPACE  # noqa: E402
 from postgres_state_management_plugin.postgres_backend.config import (  # noqa: E402
     PostgresConfig,
@@ -90,10 +92,7 @@ def _check(condition: object, label: str) -> None:
         print(f"  FAIL  {label}")
 
 
-_PROFILE_PG_CONFIG = (
-    REPO_ROOT / "profile" / "config" / "plugins"
-    / "postgres_state_management_plugin.json"
-)
+_PROFILE_PG_CONFIG = REPO_ROOT / "profile" / "config" / "plugins" / "postgres_state_management_plugin.json"
 
 
 def _load_pg_config(schema_name: str) -> PostgresConfig:
@@ -166,9 +165,7 @@ class _InMemVectorService:
             "error": None,
         }
 
-    def find_missing_external_ids(
-        self, namespace: str, candidate_external_ids: list[str]
-    ) -> dict[str, Any]:
+    def find_missing_external_ids(self, namespace: str, candidate_external_ids: list[str]) -> dict[str, Any]:
         # backend calls this by KEYWORD (namespace=...), so the param name is
         # load-bearing and can't be underscore-prefixed; assert it to use it.
         assert namespace == VECTOR_NAMESPACE
@@ -211,21 +208,14 @@ def _seed_memory(provider: PostgresProvider, schema: str, *, mid: str, content: 
         cur.execute(
             cast(
                 LiteralString,
-                f'INSERT INTO "{schema}"."{_MEMORY_TABLE}" '
-                "(id, namespace, content, status, tags, is_deleted) "
-                "VALUES (%s, %s, %s, %s, %s, 0)",
+                f'INSERT INTO "{schema}"."{_MEMORY_TABLE}" (id, namespace, content, status, tags, is_deleted) VALUES (%s, %s, %s, %s, %s, 0)',
             ),
             (mid, "actr_memory_plugin", content, "active", tags),
         )
 
 
-def _backend(provider: PostgresProvider, vectors: _InMemVectorService) -> ACTRMemoryBackend:
-    backend = object.__new__(ACTRMemoryBackend)
-    backend.state_service = cast("Any", _LiveStateAdapter(provider))
-    backend.vector_service = cast("Any", vectors)
-    backend.embedding_service = cast("Any", _StubEmbedding())
-    backend.actr_enabled = True
-    return backend
+def _backend(provider: PostgresProvider, vectors: _InMemVectorService) -> VectorUpkeep:
+    return VectorUpkeep(_LiveStateAdapter(provider), vectors, True, MemoryEmbedder(_StubEmbedding()))
 
 
 def _seed_memories(provider: PostgresProvider, schema: str) -> None:
@@ -284,9 +274,7 @@ def test_rebuild_regenerates_actr_and_kb(provider: PostgresProvider) -> None:
     _check(_M_KB not in missing, "the kb-chunk memory's vector was REGENERATED (not actr-scoped)")
 
 
-def test_rebuild_drains_across_multiple_batches(
-    provider: PostgresProvider, drain_ids: list[str]
-) -> None:
+def test_rebuild_drains_across_multiple_batches(provider: PostgresProvider, drain_ids: list[str]) -> None:
     """The rebuild must DRAIN over many capped passes, not just terminate on one.
 
     ``_rebuild_all_vectors`` loops ``_find_orphaned_memories`` (capped at
@@ -331,8 +319,7 @@ def test_rebuild_drains_across_multiple_batches(
     nonempty = [s for s in pass_sizes if s > 0]
     _check(
         result.get("reindexed") == total,
-        f"rebuild reindexed ALL {total} memories across batches (a single-batch "
-        f"regression would stop at cap={cap}); got {result.get('reindexed')}",
+        f"rebuild reindexed ALL {total} memories across batches (a single-batch regression would stop at cap={cap}); got {result.get('reindexed')}",
     )
     _check(
         len(nonempty) >= 2,
@@ -340,8 +327,7 @@ def test_rebuild_drains_across_multiple_batches(
     )
     _check(
         bool(nonempty) and max(nonempty) <= cap and pass_sizes[-1] == 0,
-        f"every pass respected cap={cap} and the loop terminated on a drained (empty) pass; "
-        f"pass sizes={pass_sizes}",
+        f"every pass respected cap={cap} and the loop terminated on a drained (empty) pass; pass sizes={pass_sizes}",
     )
     _check(
         sum(pass_sizes) == total and all(s >= 1 for s in pass_sizes[:-1]),

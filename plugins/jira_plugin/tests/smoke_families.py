@@ -27,7 +27,9 @@ from jira_plugin.sites import SiteStore  # noqa: E402
 from smoke_sites import AddressBook, Vault  # noqa: E402
 
 
-class FamilySmoke(unittest.TestCase):
+class FamilyHarness(unittest.TestCase):
+    """Two bound sites and a recording stand-in for the network."""
+
     def setUp(self) -> None:
         self.calls: list[tuple[str, str, dict[str, str], Any]] = []
         self.response = Response(200, {"id": 37, "name": "Sprint 1", "state": "future", "originBoardId": 84}, {})
@@ -42,6 +44,8 @@ class FamilySmoke(unittest.TestCase):
     def call(self, family: str, operation: str, path: dict[str, Any] | None = None, body: Any = None, query: dict[str, Any] | None = None, site: str = "second") -> dict[str, Any]:
         return execute(self.store, site, family, {"operation": operation, "path": path or {}, "query": query or {}, **({"body": body} if body is not None else {})})
 
+
+class FamilySmoke(FamilyHarness):
     def test_sprint_end_to_end_and_vendor_state_reversal(self) -> None:
         create = {"name": "Sprint 1", "originBoardId": 84, "startDate": "2026-11-09T09:00:00.000Z", "endDate": "2026-11-23T09:00:00.000Z", "goal": "Ship connector"}
         self.call("sprints", "createSprint", body=create)
@@ -203,7 +207,7 @@ class FamilySmoke(unittest.TestCase):
         plugin = JiraPlugin()
         edges = plugin.get_edge_process_definitions()
         counts = {name: len(INVENTORY["families"][name]) for name in FAMILY_NAMES}
-        self.assertEqual(counts, {"projects": 13, "boards": 33, "sprints": 13, "backlog": 2, "agile_issues": 4, "versions": 15, "worklogs": 10})
+        self.assertEqual(counts, {"projects": 13, "boards": 33, "sprints": 13, "backlog": 2, "agile_issues": 4, "versions": 15, "worklogs": 10, "issue_properties": 4, "user_search": 1, "issues": 3})
         for name in edges:
             function = getattr(plugin, name)
             self.assertTrue(callable(function))
@@ -260,6 +264,50 @@ class FamilySmoke(unittest.TestCase):
         terminal = manager.update_job.call_args.args[1]
         self.assertEqual(terminal["status"], "error")
         self.assertNotIn(marker, json.dumps(terminal))
+
+
+class PropertyUserAndDescriptionSmoke(FamilyHarness):
+    def test_issue_property_set_read_list_delete(self) -> None:
+        path = {"issueIdOrKey": "DEMO-12", "propertyKey": "team state"}
+        url = "https://second.atlassian.net/rest/api/3/issue/DEMO-12/properties/team%20state"
+        self.call("issue_properties", "setIssueProperty", path, {"approved": True})
+        self.assertEqual(self.calls[-1][0:2] + (self.calls[-1][3],), ("PUT", url, {"approved": True}))
+        execute(self.store, "second", "issue_properties", {"operation": "setIssueProperty", "path": path, "body_json": "true"})
+        self.assertIs(self.calls[-1][3], True)
+        self.response = Response(200, {"key": "team state", "value": True}, {})
+        self.assertIs(self.call("issue_properties", "getIssueProperty", path)["response"]["value"], True)
+        self.assertEqual(self.calls[-1][0:2], ("GET", url))
+        self.response = Response(200, {"keys": [{"key": "team state"}]}, {})
+        listed = self.call("issue_properties", "getIssuePropertyKeys", {"issueIdOrKey": "DEMO-12"})
+        self.assertEqual(listed["response"]["keys"][0]["key"], "team state")
+        self.call("issue_properties", "deleteIssueProperty", path)
+        self.assertEqual(self.calls[-1][0:2], ("DELETE", url))
+
+    def test_user_search_by_display_name_returns_account_id(self) -> None:
+        self.response = Response(200, [{"accountId": "abc123", "displayName": "Alex Example"}], {})
+        found = self.call("user_search", "findUsers", query={"query": "Alex Example", "maxResults": 50})
+        self.assertEqual(found["response"][0]["accountId"], "abc123")
+        self.assertIn("/rest/api/3/user/search?query=Alex+Example", self.calls[-1][1])
+
+    def test_formatted_description_passes_unchanged(self) -> None:
+        description = {
+            "type": "doc",
+            "version": 1,
+            "content": [
+                {"type": "taskList", "attrs": {"localId": "l1"}, "content": [{"type": "taskItem", "attrs": {"localId": "i1", "state": "TODO"}, "content": [{"type": "text", "text": "Ship"}]}]},
+                {"type": "table", "content": [{"type": "tableRow", "content": [{"type": "tableCell", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Cell"}]}]}]}]},
+            ],
+        }
+        body = {"fields": {"project": {"key": "DEMO"}, "issuetype": {"name": "Task"}, "summary": "Checklist", "description": description}}
+        sent = json.loads(json.dumps(body))
+        self.call("issues", "createIssue", body=body)
+        self.assertEqual(self.calls[-1][0:2] + (self.calls[-1][3],), ("POST", "https://second.atlassian.net/rest/api/3/issue", sent))
+        self.call("issues", "editIssue", {"issueIdOrKey": "DEMO-12"}, body)
+        self.assertEqual(self.calls[-1][0:2] + (self.calls[-1][3],), ("PUT", "https://second.atlassian.net/rest/api/3/issue/DEMO-12", sent))
+        self.response = Response(200, {"fields": {"description": description}}, {})
+        read = self.call("issues", "getIssue", {"issueIdOrKey": "DEMO-12"}, query={"fields": ["description"]})
+        self.assertEqual(read["response"]["fields"]["description"], sent["fields"]["description"])
+        self.assertIn("/rest/api/3/issue/DEMO-12?fields=description", self.calls[-1][1])
 
 
 if __name__ == "__main__":

@@ -22,6 +22,7 @@ from ananta.core.prompts.api_stage.serialization import (
     order_blocks,
     serialize_blocks_with_spec,
 )
+from ananta.error_handling import FrameworkError
 from ananta.services.inference_service.assembly_types import (
     PromptAssemblyRequest,
     PromptAssemblyResult,
@@ -30,12 +31,14 @@ from ananta.services.inference_service.assembly_types import (
 # Unicode smart-quote characters that break LM Studio's constrained
 # decoding grammar compiler.  Replaced with ASCII equivalents before
 # messages are sent to the inference provider.
-_SMART_QUOTE_TABLE = str.maketrans({
-    "\u2018": "'",   # left single curly quote
-    "\u2019": "'",   # right single curly quote
-    "\u201c": '"',   # left double curly quote
-    "\u201d": '"',   # right double curly quote
-})
+_SMART_QUOTE_TABLE = str.maketrans(
+    {
+        "\u2018": "'",  # left single curly quote
+        "\u2019": "'",  # right single curly quote
+        "\u201c": '"',  # left double curly quote
+        "\u201d": '"',  # right double curly quote
+    }
+)
 
 if TYPE_CHECKING:
     from ananta.core.prompts.pipeline_factory import PromptPipelineFactory
@@ -47,7 +50,7 @@ logger = logging.getLogger(__name__)
 def assemble_prompt(
     request: PromptAssemblyRequest,
     profile: PromptAssemblyProfile,
-    factory: PromptPipelineFactory,
+    factory: PromptPipelineFactory | None,
 ) -> PromptAssemblyResult:
     """Run the prompt pipeline and return a structured assembly result.
 
@@ -59,6 +62,7 @@ def assemble_prompt(
         profile: Named configuration controlling stage selection and
             serialization behavior.
         factory: Configured factory that resolves stage keys to instances.
+            May be None for a request with pre-built messages.
 
     Returns:
         ``PromptAssemblyResult`` with serialized messages, semantic blocks,
@@ -88,10 +92,7 @@ def _assemble_from_pre_built(
     )
     from ananta.services.inference_service.assembly_types import SerializationSpec
 
-    raw_pairs = [
-        (m.get("role", "user"), m.get("content", ""))
-        for m in request.pre_built_messages or ()
-    ]
+    raw_pairs = [(m.get("role", "user"), m.get("content", "")) for m in request.pre_built_messages or ()]
 
     # Pre-built thinking prompts have deliberately structured message
     # boundaries (separate assistant messages for manifest, sketch,
@@ -107,7 +108,9 @@ def _assemble_from_pre_built(
 
     logger.info(
         "ASSEMBLY: profile=%s (pre-built), messages=%d → %d after merge",
-        profile.name, len(request.pre_built_messages or ()), len(messages),
+        profile.name,
+        len(request.pre_built_messages or ()),
+        len(messages),
     )
 
     return PromptAssemblyResult(
@@ -122,11 +125,14 @@ def _assemble_from_pre_built(
 def _assemble_via_pipeline(
     request: PromptAssemblyRequest,
     profile: PromptAssemblyProfile,
-    factory: PromptPipelineFactory,
+    factory: PromptPipelineFactory | None,
     spec: object,
 ) -> PromptAssemblyResult:
     """Assemble via the full pipeline — execute stages and serialize blocks."""
     from ananta.services.inference_service.assembly_types import SerializationSpec
+
+    if factory is None:
+        raise FrameworkError(f"ASSEMBLY: profile={profile.name} needs a pipeline factory, but none was given")
 
     pipeline = factory.create_pipeline(profile)
 
@@ -167,6 +173,8 @@ def _assemble_via_pipeline(
 
     logger.info(
         "ASSEMBLY: profile=%s, blocks=%d, messages=%d",
-        profile.name, len(ordered), len(messages),
+        profile.name,
+        len(ordered),
+        len(messages),
     )
     return result

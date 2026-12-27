@@ -51,6 +51,7 @@ BLOB_NAMESPACE: Final[str] = "jira_plugin"
 # Pinned deliberately to REST API v2 (plain-text description/comment bodies).
 # v3 uses ADF (Atlassian Document Format) JSON documents for those fields,
 # which would leak ADF structure into verb params; v2 keeps bodies plain text.
+# Formatted descriptions go through the v3 `issues` family instead.
 JIRA_REST_API_VERSION: Final[str] = "2"
 # Sub-key inside the address-book-resolved value that is NOT part of the entry
 # but the client option dict; kept as a constant so plugin.yaml/client agree.
@@ -149,6 +150,7 @@ ERROR_RATE_LIMITED: Final[str] = "jira.rate_limited"
 # the design's jira.malformed_jql, flagged to the coordinator.)
 ERROR_BAD_REQUEST: Final[str] = "jira.bad_request"
 ERROR_API_ERROR: Final[str] = "jira.api_error"
+ERROR_PATH_REFUSED: Final[str] = "jira.path_refused"
 # Expiry-awareness signal code (loud structured warning; §7.3).
 ERROR_TOKEN_EXPIRING: Final[str] = "jira.token_expiring"
 

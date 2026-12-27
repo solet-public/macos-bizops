@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .accepted_turn_record import AcceptedTurnRecordMixin, launch_time, record_launch
+from .accepted_turn_record import launch_time, record_launch
 from .codex_app_server import _CODE_MODE_HOST_PROBE_SECONDS, _codex_config_remedies
 from .codex_common import (
     _ANSI_ESCAPE_RE,
@@ -25,6 +25,7 @@ from .codex_common import (
     _DEFAULT_TMUX_STABLE_SAMPLES,
     _DEFAULT_TMUX_VERIFY_TIMEOUT_SECONDS,
     _MIN_TMUX_VERSION,
+    CodexRuntimeMixin,
     _codex_config_overrides,
     _codex_home,
     _command_succeeded,
@@ -35,6 +36,7 @@ from .codex_common import (
     _toml_string,
     _without_parent_runtime_env,
     codex_busy_reason,
+    codex_runtime_capabilities,
 )
 from .composer_preservation import (
     ComposerTransaction,
@@ -62,7 +64,7 @@ from .tmux_adapter import (
     _sanitize_session_name,
     _sigterm_then_kill_process_group,
 )
-from .tmux_launch_fault import tmux_fault_text
+from .tmux_launch_fault import fault_text
 from .tmux_target import pane_target, session_target
 
 if TYPE_CHECKING:
@@ -145,7 +147,7 @@ class _CodexTmuxDriverChannel:
         # right before the literal send -- the genuine pre-send baseline,
         # reused rather than re-captured (driver-channel strand fix,
         # 2026-08-14, mirrored from the tmux twin's own fix: see
-        # tmux_adapter.py's _TmuxSendKeysDriverChannel.send/
+        # tmux_driver_channel.py's _TmuxSendKeysDriverChannel.send/
         # _wait_for_paste_stable docstrings for the shared defect and fix
         # shape, hermetically reproduced against each class independently).
         baseline = self._wait_until_ready()
@@ -201,6 +203,9 @@ class _CodexTmuxDriverChannel:
     def send(self, text: str) -> None:
         self.insert(text)
         self.submit()
+
+    def idle_only_delivery(self) -> contextlib.AbstractContextManager[None]:
+        return codex_idle_only_delivery(True)
 
     def send_drain_notice(self, text: str) -> DrainReceipt:
         """Ring an idle composer; observe a turn separately from Enter.
@@ -404,7 +409,7 @@ class _CodexTmuxDriverChannel:
             from .session_hosts import DriverChannelSendError  # noqa: PLC0415
 
             raise DriverChannelSendError(
-                f"tmux command failed for Codex session {self._session!r}: {tmux_fault_text(exc)}",
+                f"tmux command failed for Codex session {self._session!r}: {fault_text(exc)}",
             ) from None
 
     def _capture_styled(self) -> str | None:
@@ -493,7 +498,7 @@ class _CodexTmuxDriverChannel:
         """
         budget = f"{self._verify_timeout_seconds:g}s"
         if busy_reason is not None:
-            return f"Codex tmux pane {self._session!r} was still mid-turn after {budget} ({busy_reason!r}); text was not pasted. The pane is healthy and busy, not wedged -- retry once the turn ends, or queue the text instead of driving it."
+            return f"Codex tmux pane {self._session!r} was still mid-turn after {budget}; text was not pasted. The pane is healthy and busy, not wedged -- retry once the turn ends, or queue the text instead of driving it."
         if not captured_any:
             return f"Codex tmux pane {self._session!r} could not be captured within {budget}; text was not pasted."
         if not saw_composer and saw_prompt:
@@ -603,7 +608,7 @@ class _CodexTmuxDriverChannel:
         return False
 
 
-class CodexTmuxHostDriver(AcceptedTurnRecordMixin):
+class CodexTmuxHostDriver(CodexRuntimeMixin):
     """The ``("codex", "tmux")`` swap-durable interactive driver."""
 
     def __init__(
@@ -685,12 +690,12 @@ class CodexTmuxHostDriver(AcceptedTurnRecordMixin):
                 timeout=5,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
-            base.append(f"tmux -V failed: {exc}")
+            base.append(f"tmux -V failed: {fault_text(exc)}")
             return base
         version = _parse_tmux_version(str(getattr(result, "stdout", "") or ""))
         if not _command_succeeded(result) or version is None or version < _MIN_TMUX_VERSION:
             base.append(
-                f"tmux>=3.3 is required; observed {getattr(result, 'stdout', '')!r}.",
+                f"tmux>=3.3 is required; observed {'no readable version' if version is None else 'version ' + '.'.join(map(str, version))}.",
             )
         return base
 
@@ -702,6 +707,7 @@ class CodexTmuxHostDriver(AcceptedTurnRecordMixin):
             "inspectable_via": ["tmux", "codex_thread", "transcript"],
             "driver_channel": "verified-send-keys",
             "first_turn_on_launch": True,
+            **codex_runtime_capabilities(),
         }
 
     def spawn(self, spec: Mapping[str, object]) -> str:
@@ -746,7 +752,7 @@ class CodexTmuxHostDriver(AcceptedTurnRecordMixin):
         )
         launched_at = launch_time()
         self._launch_tmux(command)
-        record_launch(identity.agent_instance_id, session_name, "codex", cwd, launched_at)
+        record_launch(identity.agent_instance_id, session_name, cwd, launched_at)
         self._run_fn(
             [self._tmux_bin, "set", "-g", "allow-passthrough", "on"],
             capture_output=True,
@@ -876,7 +882,7 @@ class CodexTmuxHostDriver(AcceptedTurnRecordMixin):
                 timeout=15,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
-            raise HostCannotSpawnError(f"tmux {operation} raised: {tmux_fault_text(exc)}") from None
+            raise HostCannotSpawnError(f"tmux {operation} raised: {fault_text(exc)}") from None
         if not _command_succeeded(result):
             raise HostCannotSpawnError(f"tmux {operation} failed (exit {result.returncode})")
 
@@ -923,7 +929,8 @@ class CodexTmuxHostDriver(AcceptedTurnRecordMixin):
             parts.append(
                 f"{watch_cmd} --exit-with-parent $$ >/dev/null 2>&1 & ",
             )
-        parts.append(f"exec {shlex.join(_without_parent_runtime_env(codex_cmd))}")
+        # The sidecar still targets the hosting server. Codex keeps TMUX_PANE.
+        parts.append(f"unset TMUX; exec {shlex.join(_without_parent_runtime_env(codex_cmd))}")
         return "".join(parts)
 
     def alive(self, host_ref: str) -> bool:

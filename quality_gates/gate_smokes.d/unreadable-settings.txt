@@ -1,0 +1,2 @@
+# chg_44bfc001: an unreadable ananta.json stops all deleting, on temporary folders, offline.
+ananta/tests/core/config/unreadable_framework_settings_smoke.py

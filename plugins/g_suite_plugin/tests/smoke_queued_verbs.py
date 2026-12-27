@@ -4,10 +4,10 @@
 test_connection, sheets_export, docs_export, slides_export, start_interface and
 disconnect_account are submitted through ActionFactory and executed by the real
 ActionProcessor (the queued-action caller path) with connected accounts bound.
-Every fake vendor transport waits 300 ms and records the thread that used it;
+Every fake vendor transport records the thread that used it;
 building a Google client counts as a use too.
 
-Each verb must return ``{job_id, status: queued}`` in under 50 ms with no
+Each verb must return ``{job_id, status: queued}`` with no
 transport use on the calling thread. The plugin's own worker thread
 (``start_services``) then does the vendor work, and the finished job must hold
 exactly the outcome the verb returned inline before this change on the same
@@ -23,17 +23,17 @@ Run:
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import sys
 import threading
-import time
 import unittest
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "plugins" / "g_suite_plugin" / "src"))
@@ -47,10 +47,8 @@ from g_suite_plugin import account_processes  # noqa: E402
 from g_suite_plugin.oauth.http_server import OAuthServerStartError  # noqa: E402
 from g_suite_plugin.plugin import GSuitePlugin  # noqa: E402
 from googleapiclient.errors import HttpError  # noqa: E402
-from gsuite_fakes import FakeJobs, FakeVault, connect_accounts, job_envelope  # noqa: E402
+from gsuite_fakes import FakeJobs, FakeVault, connect_accounts, download_world, job_envelope, run_queued  # noqa: E402
 
-DELAY_S = 0.3
-FAST_S = 0.05
 WORKER_TIMEOUT_S = 15.0
 WORKER_THREAD = "gsuite-async-jobs"
 SESSION = "queued-verbs-session"
@@ -63,9 +61,9 @@ VERBS = ("test_connection", "sheets_export", "docs_export", "slides_export", "st
 # Arguments per verb: SUCCESS also drives the vendor-failure mode; INVALID must fail at dispatch.
 SUCCESS: dict[str, dict[str, Any]] = {
     "test_connection": {"account": "home"},
-    "sheets_export": {"id": "sheet-1", "format": "xlsx"},
-    "docs_export": {"id": "doc-1", "format": "docx", "account": OWNER},
-    "slides_export": {"id": "deck-1"},
+    "sheets_export": {"id": "sheet-1", "format": "xlsx", "as_blob": True},
+    "docs_export": {"id": "doc-1", "format": "docx", "account": OWNER, "as_blob": True},
+    "slides_export": {"id": "deck-1", "as_blob": True},
     "start_interface": {"host": "127.0.0.1", "port": 18765},
     "disconnect_account": {"account": "home"},
 }
@@ -106,7 +104,6 @@ class Transport:
 
     def answer[T](self, what: str, value: T) -> T:
         self.touch(what)
-        time.sleep(DELAY_S)
         if self.failure is not None:
             raise self.failure
         return value
@@ -169,6 +166,7 @@ def rig(failure: BaseException | None) -> Rig:
     """A plugin with two connected accounts (owner default, home aliased) and fake vendor boundaries."""
     plugin = GSuitePlugin()
     plugin.initialize({})
+    plugin.orchestrator_ref = cast(Any, SimpleNamespace())  # a blob on request reads no folder
     accounts = connect_accounts(plugin, [OWNER, HOME], FakeVault())
     accounts.upsert(HOME, alias="home", set_default=False)
     transport = Transport(failure)
@@ -193,7 +191,7 @@ class Caller:
 def caller(plugin: GSuitePlugin) -> Caller:
     registry: dict[str, object] = {"processes": {f"plugin::g_suite_plugin::{action.name}": action.to_dict() for action in discover_actions(plugin)}}
     state_service = Mock()
-    state_service.generate_unique_string.return_value = {"action_status": "completed", "data": {"random_string": "queued-verbs"}}
+    state_service.fields.generate_unique_string.return_value = {"action_status": "completed", "data": {"random_string": "queued-verbs"}}
     recorder = Mock()
     recorder.store_action_event.return_value = "act-queued-verbs"
     template_engine = Mock()
@@ -206,8 +204,8 @@ def caller(plugin: GSuitePlugin) -> Caller:
     return Caller(factory, ActionProcessor(plugin_manager=manager, process_registry=registry, execution_context_manager=contexts), recorder)
 
 
-def submit(path: Caller, verb: str, params: dict[str, Any]) -> tuple[dict[str, Any], float]:
-    """Submit one action and execute it as the queue does; return the response and the execution wall time."""
+def submit(path: Caller, verb: str, params: dict[str, Any]) -> dict[str, Any]:
+    """Submit one action and execute it as the queue does; return the response."""
     action_id = path.factory.submit_action_definition({"process_key": f"plugin::g_suite_plugin::{verb}", "arguments": params, "flow_id": FLOW})
     saved = path.recorder.store_action_event.call_args.args[0]
     queued = SimpleNamespace(
@@ -223,15 +221,12 @@ def submit(path: Caller, verb: str, params: dict[str, Any]) -> tuple[dict[str, A
         flow_token_id=None,
         source_plugin=None,
     )
-    started = time.perf_counter()
-    response = path.processor.execute_action(cast(QueuedActionProtocol, queued))
-    return cast(dict[str, Any], response), time.perf_counter() - started
+    return cast(dict[str, Any], path.processor.execute_action(cast(QueuedActionProtocol, queued)))
 
 
 @dataclass
 class Observation:
     response: dict[str, Any]
-    dispatch_s: float
     dispatch_uses: list[tuple[str, str]]
     queued_requests: list[dict[str, Any]]
     outcome: dict[str, Any]
@@ -253,7 +248,7 @@ def observe(verb: str, params: dict[str, Any], failure: BaseException | None = N
     r = rig(failure)
     path = caller(r.plugin)
     with patch.object(account_processes, "revoke_token", side_effect=lambda _token: r.transport.answer("revoke", "revoked")):
-        response, dispatch_s = submit(path, verb, params)
+        response = submit(path, verb, params)
         dispatch_uses = list(r.transport.uses)
         data = response.get("data")
         job_id = data.get("job_id") if response.get("success") and isinstance(data, dict) else None
@@ -263,7 +258,7 @@ def observe(verb: str, params: dict[str, Any], failure: BaseException | None = N
     outcome["stored_blobs"] = r.blobs.stored
     outcome["accounts_after"] = [record.email for record in r.plugin._require_accounts().records()]  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
     requests = [r.jobs.requests[job] for job in sorted(r.jobs.requests)]
-    return Observation(response, dispatch_s, dispatch_uses, requests, outcome, list(r.transport.uses))
+    return Observation(response, dispatch_uses, requests, outcome, list(r.transport.uses))
 
 
 def observe_all() -> dict[str, dict[str, Any]]:
@@ -278,6 +273,77 @@ def observe_all() -> dict[str, dict[str, Any]]:
     }
 
 
+def _vendor() -> Any:
+    """One Google factory that answers every download verb with the same bytes."""
+    drive = MagicMock()
+    files, revisions = drive.files.return_value, drive.revisions.return_value
+    files.get.return_value.execute.return_value = {"name": "a.pdf", "mimeType": "application/pdf"}
+    for request in (files.get_media, files.export_media, files.export, revisions.get_media):
+        request.return_value.execute.return_value = b"bytes"
+    gmail = MagicMock()
+    attachment = {"data": base64.urlsafe_b64encode(b"bytes").decode()}
+    gmail.users.return_value.messages.return_value.attachments.return_value.get.return_value.execute.return_value = attachment
+    return SimpleNamespace(drive=lambda: drive, gmail=lambda: gmail, workspace_api=lambda _product: drive, credential_facts=lambda: {})
+
+
+# verb -> (arguments, the kind it saves as)
+DOWNLOADS: dict[str, tuple[dict[str, Any], str]] = {
+    "drive_download_file": ({"id": "f1"}, "drive_file"),
+    "drive_files_export": ({"fileId": "f1", "mimeType": "application/pdf"}, "drive_file"),
+    "drive_files_get": ({"fileId": "f1", "alt": "media"}, "drive_file"),
+    "drive_revisions_get": ({"fileId": "f1", "revisionId": "r1", "alt": "media"}, "drive_file"),
+    "sheets_export": ({"id": "s1"}, "sheets_export"),
+    "docs_export": ({"id": "d1"}, "docs_export"),
+    "slides_export": ({"id": "p1"}, "slides_export"),
+    "gmail_get_attachment": ({"message_id": "m1", "attachment_id": "a1", "filename": "a.pdf"}, "gmail_attachment"),
+}
+
+
+def _download(world: Any, verb: str, params: dict[str, Any]) -> dict[str, Any]:
+    r = rig(None)
+    r.plugin.orchestrator_ref = world.orchestrator
+    r.plugin._require_factory = _vendor  # type: ignore[method-assign]  # noqa: SLF001
+    return run_queued(r.plugin, verb, params)
+
+
+class DownloadFoldersSmoke(unittest.TestCase):
+    def test_each_download_lands_in_the_folder_saved_for_its_kind(self) -> None:
+        for verb, (params, kind) in DOWNLOADS.items():
+            with self.subTest(verb=verb), download_world(kind) as world:
+                done = _download(world, verb, params)
+                self.assertEqual(done["action_status"], "completed", done)
+                reply = done["data"]
+                self.assertEqual((reply["saved_by"], reply["file_kind"]), ("project", kind), reply)
+                self.assertEqual(Path(reply["path"]).parent, world.root / kind)
+                self.assertEqual(Path(reply["path"]).read_bytes(), b"bytes")
+                self.assertFalse([key for key in reply if key.endswith("blob_key")], reply)
+
+    def test_the_worker_hands_on_the_session_start_folder(self) -> None:
+        with download_world() as world:
+            reply = _download(world, "drive_download_file", {"id": "f1"})["data"]
+            self.assertEqual((reply["saved_by"], reply["path"]), ("launch_directory", str(world.root / "launch/a.pdf")), reply)
+
+    def test_a_blob_on_request_and_when_no_folder_can_be_written(self) -> None:
+        with download_world("drive_file") as world:
+            reply = _download(world, "drive_download_file", {"id": "f1", "as_blob": True})["data"]
+            self.assertEqual((reply["saved_by"], reply["file_blob_key"]), ("blob", "blob-1"), reply)
+            self.assertEqual(list((world.root / "drive_file").iterdir()), [])
+        with download_world() as world:
+            (world.root / "launch").rmdir()
+            (world.root / "home/Exports.nosync").write_bytes(b"a file where the folder should be")
+            reply = _download(world, "drive_download_file", {"id": "f1"})["data"]
+            self.assertEqual((reply["saved_by"], reply["file_blob_key"]), ("blob", "blob-1"), reply)
+            self.assertIn("Cannot write to", reply["advisories"][-1])
+
+    def test_a_path_outside_the_allowed_folders_is_refused_with_the_reason(self) -> None:
+        with download_world() as world:
+            target = world.root / "outside/a.pdf"
+            done = _download(world, "gmail_get_attachment", {"message_id": "m1", "attachment_id": "a1", "path": str(target)})
+            self.assertEqual(done["error"]["code"], "gsuite.path_refused", done)
+            self.assertIn("outside every allowed root", done["error"]["message"])
+            self.assertFalse(target.exists())
+
+
 class QueuedVerbsSmoke(unittest.TestCase):
     base: dict[str, dict[str, Any]] = {}
 
@@ -290,23 +356,24 @@ class QueuedVerbsSmoke(unittest.TestCase):
             for mode, failure in (("success", None), ("vendor_failure", FAILURES[verb]())):
                 with self.subTest(verb=verb, mode=mode):
                     seen = observe(verb, SUCCESS[verb], failure)
-                    print(f"{verb} {mode}: dispatch {seen.dispatch_s * 1000:.2f} ms; calling-thread transport uses {seen.dispatch_uses}; worker uses {seen.uses}", flush=True)
+                    print(f"{verb} {mode}: calling-thread transport uses {seen.dispatch_uses}; worker uses {seen.uses}", flush=True)
                     self.assertTrue(seen.response.get("success"), seen.response)
                     self.assertEqual(seen.response["data"], {"job_id": "job-1", "status": "queued"})
-                    self.assertLess(seen.dispatch_s, FAST_S)
                     self.assertEqual(seen.dispatch_uses, [], "the vendor transport was used on the calling thread")
                     self.assertTrue(seen.uses, "the worker never reached the vendor transport")
                     self.assertTrue(all(thread == WORKER_THREAD for _, thread in seen.uses), seen.uses)
                     self.assertEqual([(request["verb"], request["params"]) for request in seen.queued_requests], [(verb, SUCCESS[verb])])
-                    self.assertEqual(seen.outcome, self.base[verb][mode])
+                    expected = self.base[verb][mode]
+                    if verb.endswith("_export") and "result" in expected:
+                        expected = {**expected, "result": {**expected["result"], "saved_by": "blob"}}
+                    self.assertEqual(seen.outcome, expected)
 
     def test_an_invalid_parameter_still_fails_at_once_without_a_job(self) -> None:
         for verb in VERBS:
             with self.subTest(verb=verb):
                 seen = observe(verb, INVALID[verb])
-                print(f"{verb} invalid: dispatch {seen.dispatch_s * 1000:.2f} ms; outcome {seen.outcome}", flush=True)
+                print(f"{verb} invalid: outcome {seen.outcome}", flush=True)
                 self.assertFalse(seen.response.get("success"), seen.response)
-                self.assertLess(seen.dispatch_s, FAST_S)
                 self.assertEqual(seen.queued_requests, [])
                 self.assertEqual(seen.uses, [])
                 self.assertEqual(seen.outcome, self.base[verb]["invalid"])

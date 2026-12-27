@@ -26,6 +26,7 @@ from collections.abc import Callable
 from typing import Any, Final, cast
 
 from ananta.core.plugins.plugin_base import ServicePlugin
+from ananta.file_locations.downloads import Download, Saver
 
 from . import docs_actions, drive_actions, sheets_actions, slides_actions
 from .account_processes import ACTIVE_ACCOUNT, AccountProcesses, VerbFailureError, account_selector
@@ -50,7 +51,7 @@ from .oauth.token_store import TokenStore, TokenStoreError
 
 ERROR_SERVICE_NOT_AVAILABLE: Final[str] = "service_not_available"
 
-Export = Callable[[Any, dict[str, Any], BlobWriter], dict[str, Any]]
+Export = Callable[[Any, dict[str, Any], BlobWriter, Saver], dict[str, Any]]
 Producer = Callable[[dict[str, Any]], object]
 
 # verb -> (default format, format -> export mime, the Drive export helper)
@@ -87,6 +88,9 @@ class QueuedVerbs:
         raise NotImplementedError
 
     def _store_blob(self, content: bytes, filename: str, mime_type: str) -> str:
+        raise NotImplementedError
+
+    def _save_download(self, params: dict[str, Any], download: Download, store_blob: Callable[[], dict[str, Any]]) -> dict[str, Any]:
         raise NotImplementedError
 
     # -- calling thread --------------------------------------------------------
@@ -133,7 +137,7 @@ class QueuedVerbs:
         return {"start_interface": self._start_interface_now, "disconnect_account": cast(AccountProcesses, self)._disconnect_now}
 
     def _export_producer(self, export: Export) -> Producer:
-        return lambda params: export(self._require_factory().drive(), params, self._store_blob)
+        return lambda params: export(self._require_factory().drive(), params, self._store_blob, self._save_download)
 
     def _test_connection_now(self, params: dict[str, Any]) -> dict[str, Any]:
         """Gmail's minimal profile read, plus the bound account's recorded tier and scopes."""
@@ -148,7 +152,8 @@ class QueuedVerbs:
             "harmless_read_ok": True,
             "account_tier": facts["account_tier"],
             "granted_scopes": granted,
-            "missing_default_scopes": sorted(set(OAUTH_SCOPES) - set(granted)) if granted is not None else None,
+            # openid only mirrors the userinfo grant, so an account without it has nothing to reconnect for.
+            "missing_default_scopes": sorted(set(OAUTH_SCOPES) - set(granted) - {"openid"}) if granted is not None else None,
         }
 
     def _start_interface_now(self, params: dict[str, Any]) -> dict[str, Any]:

@@ -30,6 +30,7 @@ import yaml
 
 from .constants import PROFILE_BASELINE_SUBDIR, PROFILE_TEMPLATES_SUBDIR
 from .profile_implementations import ProfileImplementationError, resolve_implementations
+from .server_record import recorded_port
 
 # The plugin whose boot-time seed loader reads the entries file this module
 # materializes (finding F9). Its `prepare_for_readiness` calls
@@ -45,14 +46,14 @@ _ADDRESS_BOOK_PLUGIN = "default_address_book_plugin"
 # 2026-07-12).
 _SOLET_NAME_PLACEHOLDER = "${SOLET_NAME}"
 _SOLET_APP_HOME_PLACEHOLDER = "${SOLET_APP_HOME}"
-_PROFILE_OVERRIDE_PLACEHOLDER_PATTERN = re.compile(
-    r"\$\{SOLET_NAME\}|\$\{SOLET_APP_HOME\}"
-)
+_PROFILE_OVERRIDE_PLACEHOLDER_PATTERN = re.compile(r"\$\{SOLET_NAME\}|\$\{SOLET_APP_HOME\}")
 
 # The state plugin whose materialized config MUST connect as this newborn's OWN
 # role (per-solet isolation, operator override 2026-07-12) -- verified
 # fail-loud after overrides are applied, for any profile that uses it.
 _STATE_PLUGIN = "postgres_state_management_plugin"
+_PGVECTOR_PLUGIN = "pgvector_service_plugin"
+_PGVECTOR_ADDRESS_ENTRY = "pgvector_service_db"
 
 # The knowledge plugin whose materialized config MUST carry the
 # per-installation `knowledge_base_root` (the profile_baseline README's Slice D
@@ -94,7 +95,9 @@ class ConfigMaterializeError(RuntimeError):
 
 
 def _substitute_profile_override_placeholders(
-    serialized_override: str, name: str, app_home: Path,
+    serialized_override: str,
+    name: str,
+    app_home: Path,
 ) -> str:
     """Resolve only the named placeholders in serialized override JSON.
 
@@ -108,10 +111,7 @@ def _substitute_profile_override_placeholders(
         return serialized_override.replace(_SOLET_NAME_PLACEHOLDER, name)
 
     if not app_home.is_absolute():
-        raise ConfigMaterializeError(
-            f"{_SOLET_APP_HOME_PLACEHOLDER} requires an absolute target profile path; "
-            f"got {app_home}"
-        )
+        raise ConfigMaterializeError(f"{_SOLET_APP_HOME_PLACEHOLDER} requires an absolute target profile path; got {app_home}")
 
     replacement_values = {
         _SOLET_NAME_PLACEHOLDER: json.dumps(name)[1:-1],
@@ -121,13 +121,13 @@ def _substitute_profile_override_placeholders(
     def replace_placeholder(match: re.Match[str]) -> str:
         return replacement_values[match.group(0)]
 
-    return _PROFILE_OVERRIDE_PLACEHOLDER_PATTERN.sub(
-        replace_placeholder, serialized_override
-    )
+    return _PROFILE_OVERRIDE_PLACEHOLDER_PATTERN.sub(replace_placeholder, serialized_override)
 
 
 def load_profile(
-    kb_root: Path, profile_name: str, implementations: Mapping[str, str] | None = None,
+    kb_root: Path,
+    profile_name: str,
+    implementations: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Load `<kb_root>/profile_templates/<profile_name>.yaml` as a raw dict.
 
@@ -143,9 +143,7 @@ def load_profile(
         raise ConfigMaterializeError(f"profile template not found: {path}")
     raw: Any = yaml.safe_load(path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
-        raise ConfigMaterializeError(
-            f"profile template did not parse to a mapping: {path}"
-        )
+        raise ConfigMaterializeError(f"profile template did not parse to a mapping: {path}")
     try:
         return resolve_implementations(raw, implementations or {})
     except ProfileImplementationError as exc:
@@ -185,7 +183,9 @@ def write_starting_actions(target: Path, profile: dict[str, Any]) -> Path:
 
 
 def copy_baseline_plugin_configs(
-    target: Path, kb_root: Path, profile: dict[str, Any],
+    target: Path,
+    kb_root: Path,
+    profile: dict[str, Any],
 ) -> list[Path]:
     """Copy the checked-in `profile_baseline/*.json` templates, filtered to
     the profile's plugin allowlist — mirrors
@@ -236,9 +236,7 @@ def apply_profile_overrides(target: Path, profile: dict[str, Any], name: str) ->
         if not isinstance(override, dict):
             continue
         serialized_override = json.dumps(override)
-        substituted_json = _substitute_profile_override_placeholders(
-            serialized_override, name, target / "profile"
-        )
+        substituted_json = _substitute_profile_override_placeholders(serialized_override, name, target / "profile")
         substituted = json.loads(substituted_json)
         config_path = dest_dir / f"{plugin_name}.json"
         existing: dict[str, Any] = {}
@@ -250,6 +248,32 @@ def apply_profile_overrides(target: Path, profile: dict[str, Any], name: str) ->
         write_json(config_path, existing)
         written.append(config_path)
     return written
+
+
+def apply_recorded_port(target: Path, profile: dict[str, Any], port: int) -> list[Path]:
+    """Point the solet's PostgreSQL and pgvector settings at the server on `port`."""
+    written: list[Path] = []
+    plugins = set(profile.get("plugins") or [])
+    for plugin_name in (_STATE_PLUGIN, _PGVECTOR_PLUGIN):
+        if plugin_name not in plugins:
+            continue
+        path = target / "profile" / "config" / "plugins" / f"{plugin_name}.json"
+        settings = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+        settings["port"] = port
+        write_json(path, settings)
+        written.append(path)
+    return written
+
+
+def _with_recorded_port(entries: list[Any], port: int) -> list[Any]:
+    """The address-book database entry names the same server as the plugin settings."""
+    changed: list[Any] = []
+    for entry in entries:
+        if isinstance(entry, dict) and entry.get("name") == _PGVECTOR_ADDRESS_ENTRY:
+            fields = [{**item, "value": str(port)} if item.get("field_type") == "port" else item for item in entry["entries"]]
+            entry = {**entry, "entries": fields}
+        changed.append(entry)
+    return changed
 
 
 def create_runtime_scaffold_dirs(target: Path) -> list[Path]:
@@ -282,9 +306,12 @@ def write_identity_config(target: Path, name: str) -> list[Path]:
     if path.exists():
         return []
     display = name[:1].upper() + name[1:]
-    write_json(path, {
-        "identity": [f"My name is {display}. I am a friendly and professional assistant."],
-    })
+    write_json(
+        path,
+        {
+            "identity": [f"My name is {display}. I am a friendly and professional assistant."],
+        },
+    )
     return [path]
 
 
@@ -299,15 +326,14 @@ def write_global_system_prompt_config(target: Path, name: str) -> list[Path]:
     if path.exists():
         return []
     display = name[:1].upper() + name[1:]
-    write_json(path, {
-        "prompt": {
-            "system": (
-                f"You are {display}, a local solet. Use the available "
-                "platform services carefully, preserve operator privacy, and "
-                "answer with clear operational judgment."
-            ),
+    write_json(
+        path,
+        {
+            "prompt": {
+                "system": (f"You are {display}, a local solet. Use the available platform services carefully, preserve operator privacy, and answer with clear operational judgment."),
+            },
         },
-    })
+    )
     return [path]
 
 
@@ -349,20 +375,12 @@ def _verify_knowledge_base_root_configured(target: Path, profile: dict[str, Any]
         return
     config_path = target / "profile" / "config" / "plugins" / f"{_KNOWLEDGE_PLUGIN}.json"
     if not config_path.is_file():
-        raise ConfigMaterializeError(
-            f"{_KNOWLEDGE_PLUGIN} is in the profile's plugins but its config was not "
-            f"materialized at {config_path} -- the newborn would crash-loop at "
-            "readiness (knowledge_base_root not configured)."
-        )
+        raise ConfigMaterializeError(f"{_KNOWLEDGE_PLUGIN} is in the profile's plugins but its config was not materialized at {config_path} -- the newborn would crash-loop at readiness (knowledge_base_root not configured).")
     parsed = json.loads(config_path.read_text(encoding="utf-8"))
     resolved = parsed.get(_KNOWLEDGE_BASE_ROOT_KEY) if isinstance(parsed, dict) else None
     expected = str(target / _KNOWLEDGE_BASES_DIRNAME)
     if resolved != expected:
-        raise ConfigMaterializeError(
-            f"{_KNOWLEDGE_PLUGIN} config `{_KNOWLEDGE_BASE_ROOT_KEY}` resolved to "
-            f"{resolved!r}, expected {expected!r} -- the injection was clobbered or "
-            "skipped; the newborn would crash-loop at readiness."
-        )
+        raise ConfigMaterializeError(f"{_KNOWLEDGE_PLUGIN} config `{_KNOWLEDGE_BASE_ROOT_KEY}` resolved to {resolved!r}, expected {expected!r} -- the injection was clobbered or skipped; the newborn would crash-loop at readiness.")
 
 
 def _verify_postgres_user_isolated(target: Path, profile: dict[str, Any], name: str) -> None:
@@ -381,11 +399,7 @@ def _verify_postgres_user_isolated(target: Path, profile: dict[str, Any], name: 
         return
     config_path = target / "profile" / "config" / "plugins" / f"{_STATE_PLUGIN}.json"
     if not config_path.is_file():
-        raise ConfigMaterializeError(
-            f"{_STATE_PLUGIN} is in the profile's plugins but its config was not "
-            f"materialized at {config_path} -- cannot verify per-solet role "
-            "isolation."
-        )
+        raise ConfigMaterializeError(f"{_STATE_PLUGIN} is in the profile's plugins but its config was not materialized at {config_path} -- cannot verify per-solet role isolation.")
     parsed = json.loads(config_path.read_text(encoding="utf-8"))
     resolved_user = parsed.get("user") if isinstance(parsed, dict) else None
     if resolved_user != name:
@@ -410,25 +424,17 @@ def _validate_address_book_entry(entry: Any, index: int) -> dict[str, Any]:
         raise ConfigMaterializeError(f"address_book_entries[{index}] must be a mapping")
     name = entry.get("name")
     if not isinstance(name, str) or not name:
-        raise ConfigMaterializeError(
-            f"address_book_entries[{index}] missing a non-empty string 'name'"
-        )
+        raise ConfigMaterializeError(f"address_book_entries[{index}] missing a non-empty string 'name'")
     address_type = entry.get("address_type")
     if not isinstance(address_type, str) or not address_type:
-        raise ConfigMaterializeError(
-            f"address_book_entries entry {name!r} missing a non-empty string 'address_type'"
-        )
+        raise ConfigMaterializeError(f"address_book_entries entry {name!r} missing a non-empty string 'address_type'")
     field_entries = entry.get("entries")
     if not isinstance(field_entries, list) or not field_entries:
-        raise ConfigMaterializeError(
-            f"address_book_entries entry {name!r} must have a non-empty 'entries' list"
-        )
+        raise ConfigMaterializeError(f"address_book_entries entry {name!r} must have a non-empty 'entries' list")
     return entry
 
 
-def write_address_book_entries(
-    target: Path, profile: dict[str, Any], name: str
-) -> list[Path]:
+def write_address_book_entries(target: Path, profile: dict[str, Any], name: str) -> list[Path]:
     """Materialize the address-book auto-seed file the newborn reads at boot,
     IFF the profile declares any `address_book_entries` (Architect ruling R1).
 
@@ -469,7 +475,11 @@ def write_address_book_entries(
 
 
 def materialize_profile(
-    *, target: Path, kb_root: Path, profile_name: str, name: str,
+    *,
+    target: Path,
+    kb_root: Path,
+    profile_name: str,
+    name: str,
     implementations: Mapping[str, str] | None = None,
 ) -> dict[str, list[Path]]:
     """Run every writer in the canonical order; return a paths-written map.
@@ -491,6 +501,11 @@ def materialize_profile(
     # (the postgres `user` override merges onto the copied baseline).
     written["plugin_configs"] = copy_baseline_plugin_configs(target, kb_root, profile)
     written["overrides"] = apply_profile_overrides(target, profile, name)
+    port = recorded_port(name)
+    if port is not None:
+        # A server on a port of its own: no record leaves every file as the profile has it.
+        written["recorded_port"] = apply_recorded_port(target, profile, port)
+        profile = {**profile, "address_book_entries": _with_recorded_port(profile.get("address_book_entries") or [], port)}
     # After overrides so nothing can clobber the injected per-installation value.
     written["knowledge_base_root"] = inject_knowledge_base_root(target, profile)
     written["address_book_entries"] = write_address_book_entries(target, profile, name)

@@ -89,7 +89,8 @@ class FixtureApp:
     def __init__(self, args: argparse.Namespace) -> None:
         self.text = ""
         self.cursor = 0
-        self.history: list[str] = []
+        self.claude_echo = bool(args.claude_echo)
+        self.history: list[str] = list(args.history)
         self.busy_until = 0.0
         self.lost_enters = int(args.lose_enters)
         self.busy_seconds = float(args.busy_seconds)
@@ -143,7 +144,7 @@ class FixtureApp:
         self.record("submit", submitted=submitted)
 
     def rows(self, width: int) -> tuple[list[str], tuple[int, int]]:
-        rows = [f"› {line}"[:width] for line in self.history[-3:]] + [""]
+        rows = [self.echo_row(line, width) for line in self.history[-3:]] + [""]
         if self.busy:
             rows.append(BUSY_LINE)
         composer, cursor = self.composer_rows(width, len(rows))
@@ -152,6 +153,15 @@ class FixtureApp:
             rows.append("  /status   show current session status")
         rows.append(FOOTER)
         return rows, cursor
+
+    def echo_row(self, line: str, width: int) -> str:
+        """One submitted prompt as it stays on screen.
+
+        With ``--claude-echo`` it is drawn with the bytes measured on live Claude
+        panes: grey background, the glyph, a plain space and bright-white text."""
+        if not self.claude_echo:
+            return f"› {line}"[:width]
+        return f"\x1b[37m\x1b[100m❯ \x1b[97m{line[: width - 2]}\x1b[39m\x1b[49m"
 
     def composer_rows(self, width: int, top: int) -> tuple[list[str], tuple[int, int]]:
         """Prompt and continuation rows, with the cursor's (row, column)."""
@@ -255,6 +265,8 @@ def main() -> int:
     parser.add_argument("--claude-like", action="store_true")
     parser.add_argument("--claude-text-sgr", default="97", help="SGR for composer text in --claude-like mode; 97 is the stranded-input signature")
     parser.add_argument("--suggestion", default="", help="--claude-like only: faint prompt-suggestion text shown in the empty composer until any key or paste")
+    parser.add_argument("--claude-echo", action="store_true", help="draw submitted prompts as Claude Code's own echo rows")
+    parser.add_argument("--history", action="append", default=[], help="seed one already-submitted prompt (repeatable)")
     app = FixtureApp(parser.parse_args())
     saved = termios.tcgetattr(sys.stdin.fileno())
     tty.setraw(sys.stdin.fileno())

@@ -40,6 +40,10 @@ ingestion is enabled it is also the path for session-ledger recall:
 {{SOLET_NAME}} call service_interface::session_ledger_service::search_event_content '{"query": "<topic>", "limit": 8}'
 ```
 
+The newest messages may not be found yet: a message is searchable only after
+it was imported and indexed. The answer says up to when under `recency`, also
+when it is empty; an empty answer about something later proves nothing.
+
 Background-job verbs — connector writes and exports (Google Workspace,
 Snowflake, external Postgres, and similar) — return
 `{"job_id": ..., "status": "queued"}` immediately; the finished result is
@@ -148,8 +152,8 @@ here — search for the terms below rather than assuming the mechanism:
   channels; several distinct layers get loosely called "the bridge."
 - `peer registry role binding durable claim` — why an entry in a raw peer
   list is presence, not a claim, and how `peer_send_by_name` actually
-  resolves; the `<name> watch` / `<name> wake` no-MCP messaging path this
-  session's launcher arms via the rename skill.
+  resolves; the `<name> watch` / `<name> wake` no-MCP messaging path, whose
+  watcher the launcher starts and the rename skill arms when none runs.
 - `first days owner onboarding` / `solet charter template` / `operator
   decision brief` / `operator collaboration craft` — the governance set for
   working with your operator.

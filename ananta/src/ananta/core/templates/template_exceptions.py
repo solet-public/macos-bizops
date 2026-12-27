@@ -37,8 +37,7 @@ class UnresolvedTemplateVariablesError(TemplateResolutionError):
     ) -> None:
         variables_str = ", ".join(f"<<<{var}>>>" for var in unresolved_variables)
         super().__init__(
-            f"Unresolved template variables in action '{action_name}': {variables_str}. "
-            "All template variables must be resolved before validation.",
+            f"Unresolved template variables in action '{action_name}': {variables_str}. All template variables must be resolved before validation.",
             template_context={
                 "action_name": action_name,
                 "unresolved_variables": unresolved_variables,
@@ -75,29 +74,6 @@ class UnknownTemplateFunctionError(TemplateResolutionError):
             severity=severity,
         )
         self.function_name = function_name
-
-
-class TemplateFileNotFoundError(TemplateResolutionError):
-    def __init__(
-        self,
-        file_path: str,
-        searched_paths: list[str] | None = None,
-        error_code: str = ErrorCode.ACTION_INVALID_FORMAT,
-        original_error: Exception | None = None,
-        severity: str | ErrorSeverity = ErrorSeverity.ERROR,
-    ) -> None:
-        message = f"Template file not found: {file_path}"
-        if searched_paths:
-            message += f". Searched in: {', '.join(searched_paths)}"
-
-        super().__init__(
-            message,
-            template_context={"file_path": file_path, "searched_paths": searched_paths or []},
-            error_code=error_code,
-            original_error=original_error,
-            severity=severity,
-        )
-        self.file_path = file_path
 
 
 class TemplateFunctionError(TemplateResolutionError):

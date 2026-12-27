@@ -86,8 +86,8 @@ def _call(plugin: Any, verb: str, params: dict[str, Any], caller: str | None = N
     """One call through the platform's dispatch, carrying ``caller`` as the server-derived trigger identity."""
     processor = ActionProcessor(PluginManager())
     trigger = {"inference_vertex_session_id": caller} if caller else {}
-    with patch.object(processor, "_get_flow_trigger_data", return_value=trigger):
-        return cast(dict[str, Any], processor._execute_plugin_method(plugin, verb, params, action(verb)))  # noqa: SLF001
+    with patch.object(processor.call_context, "get_flow_trigger_data", return_value=trigger):
+        return cast(dict[str, Any], processor.plugin_calls.execute_plugin_method(plugin, verb, params, action(verb)))  # noqa: SLF001
 
 
 def _read(fx: Fixture, index: int, label: str, session_ref: str) -> dict[str, Any]:
@@ -348,7 +348,7 @@ def _r07a_failed_admission(fx: Fixture) -> None:
 def _direct(fx: Fixture, label: str, owner: LaunchOwner, job_id: str | None = None) -> str:
     """A started claim and its spawning row with no host_ref, as ensure_session commits them; returns the instance."""
     identity = SupplyIdentity(_ASKER, label, _INVOCATION, "sha256:direct", "", "supply-result-pg")
-    row = managed_session_record(ManagedSessionSpec(agent_instance_id=f"agi-{label}-{uuid4().hex[:8]}", host="tmux", asker=_ASKER, label=label))
+    row = managed_session_record(ManagedSessionSpec(agent_instance_id=f"agi-{label}-{uuid4().hex[:8]}", host="tmux", asker=_ASKER, label=label, agent_runtime="claude_code"))
     claim = insert_started_claim_and_session(fx.states[0], identity, owner, row)
     if job_id is not None:
         assert bind_launch_job(fx.states[0], str(claim["id"]), job_id), "bind the job"

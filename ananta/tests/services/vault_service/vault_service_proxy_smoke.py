@@ -12,8 +12,8 @@ Verifies the Tier 1 binding mechanism:
 
 2. **spoofing-negative — ActionProcessor injection** — caller queues a
    service-interface action whose `parameters` blob carries a spoofed
-   `call_context` AND/OR `source_plugin`. ActionProcessor's
-   `_inject_call_context` MUST overwrite the caller-supplied value
+   `call_context` AND/OR `source_plugin`. ActionCallContext's
+   `inject_call_context` MUST overwrite the caller-supplied value
    with a server-built CallContext. The smoke asserts the final
    resolved kwarg matches the server-built shape, not the spoof.
 
@@ -134,13 +134,13 @@ def _subsmoke_parity() -> None:
 
 
 def _subsmoke_spoofing_negative() -> None:
-    """ActionProcessor's `_inject_call_context` always overwrites caller-supplied."""
+    """ActionCallContext's `inject_call_context` always overwrites caller-supplied."""
 
     # Import here to ensure ananta.src is on sys.path
-    from ananta.core.actions.action_processor import ActionProcessor
+    from ananta.core.actions.action_call_context import ActionCallContext
 
-    # The unit under test is `_build_call_context(action)` — the server-side
-    # construction routine that ActionProcessor calls. We assert that the
+    # The unit under test is `build_call_context(action)` — the server-side
+    # construction routine. We assert that the
     # resolved CallContext is built from server-controlled signals
     # (source_plugin, trigger_data.authenticated_principal) and NEVER from
     # caller-supplied `parameters["call_context"]`.
@@ -161,20 +161,16 @@ def _subsmoke_spoofing_negative() -> None:
     # here.
     spoofed_action.trigger_data = None
 
-    # ActionProcessor is constructed with many deps in production; we only
-    # need the `_build_call_context` classmethod-equivalent. Bind via the
-    # class to avoid the constructor's heavy machinery.
-    build = ActionProcessor._build_call_context  # type: ignore[attr-defined]
-    # Call as unbound: `build(self, action)`. Pass `None` for self —
-    # `_build_call_context` does not access self state beyond logger
-    # access (which we make optional via duck-typing below).
+    build = ActionCallContext.build_call_context  # type: ignore[attr-defined]
+    # Called unbound: with a source_plugin set, `build_call_context` reads nothing
+    # from self, so a mock stands in.
     fake_self = MagicMock()
     fake_self.logger = MagicMock()
     resolved: CallContext = build(fake_self, spoofed_action)
 
     # The resolved context MUST be derived from source_plugin (the
     # server-built signal), not from the caller-supplied parameters blob.
-    assert isinstance(resolved, CallContext), f"[spoofing-negative] _build_call_context returned non-CallContext: {type(resolved).__name__}"
+    assert isinstance(resolved, CallContext), f"[spoofing-negative] build_call_context returned non-CallContext: {type(resolved).__name__}"
     assert resolved.calling_plugin == "innocent_plugin", f"[spoofing-negative] resolved.calling_plugin came from caller spoof, not source_plugin: got {resolved.calling_plugin!r}, expected 'innocent_plugin'"
     assert resolved.principal_kind == "plugin", f"[spoofing-negative] resolved.principal_kind != 'plugin'; caller spoof took effect: got {resolved.principal_kind!r}"
     # The caller-supplied principal_id MUST be ignored.
@@ -268,8 +264,8 @@ def _subsmoke_operator_only_methods() -> None:
     # will gate behind `CallContext.is_operator_principal`.
     # This set MIRRORS the live OPERATOR_ONLY_METHODS source-of-truth constant
     # (the smoke's design contract). Beyond the original dispatch Phase E list,
-    # W-VAULT-CALLER-ENFORCE sub-2 promoted six more verbs into operator-only:
-    # rename, vault_init, vault_create_recovery, vault_rotate_passphrase, and
+    # W-VAULT-CALLER-ENFORCE sub-2 promoted these verbs into operator-only:
+    # rename, vault_create_recovery, vault_rotate_passphrase, and
     # get_public_key + oauth_client_list (plugin-callable -> operator-only).
     # Every one of those deltas moves in the MORE-RESTRICTIVE direction — this is
     # mirroring shipped, gate-reviewed hardening, not a reclassification by the
@@ -296,7 +292,6 @@ def _subsmoke_operator_only_methods() -> None:
             "oauth_client_list",
             "get_public_key",
             "rename",
-            "vault_init",
             "vault_create_recovery",
             "vault_rotate_passphrase",
         }
@@ -381,6 +376,13 @@ def _subsmoke_no_direct_get_service() -> None:
 # ---------------------------------------------------------------------------
 
 
+def _assert_vault_credential_inputs(processes: dict[str, object]) -> None:
+    forbidden = {"value", "new_value", "passphrase", "recovery_passphrase", "old_passphrase", "new_passphrase"}
+    vault_prefix = "service_interface::vault_service::"
+    assert all(not (forbidden & entry["parameters"].keys()) for key, entry in processes.items() if key.startswith(vault_prefix) and isinstance(entry, dict)), "an offered vault process still takes credential text"
+    assert all(vault_prefix + verb not in processes for verb in ("store", "rotate", "vault_init"))
+
+
 def _subsmoke_session_plaintext_routes() -> None:
     """Exercise real scanners and bridge submission with fixture collaborators."""
     from ananta.core.actions.action_factory import ActionFactory
@@ -401,6 +403,7 @@ def _subsmoke_session_plaintext_routes() -> None:
     scanner = ServiceInterfaceScanner(InvocationSchemaGenerator())
     scanner._scan_class_methods(VaultServiceAPI, processes)
     scanner._scan_class_methods(AddressBookServiceAPI, processes)
+    _assert_vault_credential_inputs(processes)
     registry: dict[str, object] = {"processes": processes}
     plugin = DefaultAddressBookPlugin()
     plugin_scanner = PluginProcessScanner(
@@ -426,7 +429,7 @@ def _subsmoke_session_plaintext_routes() -> None:
     templates = MagicMock()
     templates.resolve_templates.side_effect = lambda definition, _context: definition
     state = MagicMock()
-    state.generate_unique_string.return_value = {"action_status": "completed", "data": {"random_string": "fixture"}}
+    state.fields.generate_unique_string.return_value = {"action_status": "completed", "data": {"random_string": "fixture"}}
     recorder = MagicMock()
     recorder.store_action_event.return_value = "ae-fixture"
     factory = ActionFactory(registry, templates, state, recorder)
@@ -468,20 +471,22 @@ def _use_fixture() -> tuple[Any, dict[str, str], list[CallContext | None]]:
     """Use the real local provider with a fixture-only credential substrate."""
     import logging
 
+    from macos_vault_plugin.keychain_secrets import KeychainSecrets
     from macos_vault_plugin.plugin import MacosVaultPlugin
 
     vault: Any = object.__new__(MacosVaultPlugin)
     vault.name = "macos_vault_plugin"
     vault.logger = logging.getLogger("vault-use-fixture")
+    vault._secrets = KeychainSecrets(vault.name, None, vault.logger)
     values = {"example.plugin_A.fixture": "Jefe"}
     seen: list[CallContext | None] = []
 
     def read(key: str) -> dict[str, Any]:
         return {"action_status": "completed", "data": {"key": key, "value": values[key]} if key in values else {"found": False}, "actions": [], "error": None, "timestamp": "fixture"}
 
-    vault._retrieve_impl = read
-    vault._exists_impl = lambda key: {"action_status": "completed", "data": {"exists": key in values}}
-    vault._list_impl = lambda _tag: {"action_status": "completed", "data": {"secrets": [{"key": key, "value": value} for key, value in values.items()]}}
+    vault._secrets.retrieve_impl = read
+    vault._secrets.exists_impl = lambda key: {"action_status": "completed", "data": {"exists": key in values}}
+    vault._secrets.list_impl = lambda _tag: {"action_status": "completed", "data": {"secrets": [{"key": key, "value": value} for key, value in values.items()]}}
     vault.status = lambda **_kwargs: {"action_status": "completed", "data": {"initialized": True, "locked": False, "value": "Jefe"}}
     original_read = vault.retrieve
 
@@ -524,9 +529,9 @@ def _assert_use_failure_privacy(vault: Any, proxy: VaultServiceProxy, reference:
     logger.addHandler(handler)
     try:
         with redirect_stdout(output), redirect_stderr(output):
-            vault._retrieve_impl = MagicMock(side_effect=RuntimeError("Jefe"))
+            vault._secrets.retrieve_impl = MagicMock(side_effect=RuntimeError("Jefe"))
             thrown = proxy.use(SignRequest(reference, message))
-            vault._retrieve_impl = MagicMock(return_value={"action_status": "error", "data": {"value": "Jefe"}, "error": {"message": "Jefe"}})
+            vault._secrets.retrieve_impl = MagicMock(return_value={"action_status": "error", "data": {"value": "Jefe"}, "error": {"message": "Jefe"}})
             enveloped = proxy.use(SignRequest(reference, message))
     finally:
         logger.removeHandler(handler)

@@ -25,7 +25,7 @@ from unittest.mock import call, patch
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(_REPO_ROOT))
 
-from quality_gates import full_smoke_campaign, run_smokes, smoke_process  # noqa: E402
+from quality_gates import run_smokes, smoke_budget, smoke_process  # noqa: E402
 from quality_gates.smoke_budgets import load_budgets  # noqa: E402
 from quality_gates.tests import _run_smokes_head_receipt_fixture, _smoke_process_fixture  # noqa: E402
 from quality_gates.tests._run_smokes_scratch_fixture import _group_alive  # noqa: E402
@@ -48,6 +48,7 @@ _candidate_paths_for_digest = cast(
     vars(run_smokes)["_candidate_paths_for_digest"],
 )
 _candidate_digest = cast(Callable[[Path], str], vars(run_smokes)["_candidate_digest"])
+_HEAVY_JOBS = cast(int, vars(run_smokes)["_HEAVY_JOBS"])
 
 
 @contextlib.contextmanager
@@ -561,12 +562,12 @@ def _assert_natural_exit_and_cancellation_clean_owned_sessions() -> int:
 
 
 def _assert_calibration_rows_feed_only_the_advisory_estimate() -> int:
-    """Retained calibration rows shape the campaign estimate and never a deadline."""
+    """Retained calibration rows feed the advisory suite estimate."""
     calibrated = {**run_smokes._HISTORICAL_ENTRY_BUDGETS_SECONDS, **load_budgets(_REPO_ROOT / "quality_gates" / "smoke_budgets.json")}
-    default = cast(int, inspect.signature(full_smoke_campaign.campaign_budget).parameters["per_smoke_seconds"].default)
+    default = cast(int, inspect.signature(smoke_budget.estimate_suite_budget).parameters["per_smoke_seconds"].default)
     with tempfile.TemporaryDirectory() as temporary:
-        unmeasured = full_smoke_campaign.campaign_budget(Path(temporary), registered_count=1, entries=["unmeasured_fixture_smoke.py"])
-        observed = {entry: full_smoke_campaign.campaign_budget(Path(temporary), registered_count=1, entries=[entry])["seconds"] for entry in calibrated}
+        unmeasured = smoke_budget.estimate_suite_budget(Path(temporary), registered_count=1, entries=["unmeasured_fixture_smoke.py"])
+        observed = {entry: smoke_budget.estimate_suite_budget(Path(temporary), registered_count=1, entries=[entry])["seconds"] for entry in calibrated}
     headroom = unmeasured["seconds"] / default
     expected = {entry: max(default, seconds) * headroom for entry, seconds in calibrated.items()}
     assert (observed, unmeasured["evidence"], max(calibrated.values()) > default) == (expected, None, True), (observed, expected, unmeasured)
@@ -645,9 +646,9 @@ class _PoolProbe:
             self.observed["heavy"] += int(is_heavy)
             self.observed["peak"] = max(self.observed["peak"], self.observed["active"])
             self.observed["heavy_peak"] = max(self.observed["heavy_peak"], self.observed["heavy"])
-            if self.observed["heavy"] >= min(4, self.jobs):
+            if self.observed["heavy"] >= min(_HEAVY_JOBS, self.jobs):
                 self.heavy_full.set()
-        if self.jobs > 4:
+        if self.jobs > _HEAVY_JOBS:
             if is_heavy:
                 assert self.light_started.wait(3), "heavy queue starved light work"
             else:
@@ -671,12 +672,12 @@ def _assert_pool_observation(
     missing: list[str],
 ) -> None:
     assert not skipped and not failures and not missing
-    assert probe.observed["heavy_peak"] == min(4, jobs), probe.observed
+    assert probe.observed["heavy_peak"] == min(_HEAVY_JOBS, jobs), probe.observed
     assert probe.observed["peak"] <= jobs, probe.observed
     assert probe.observed["active"] == probe.observed["heavy"] == 0, probe.observed
     reported = [line.split()[1] for line in output.getvalue().splitlines() if line.startswith("  ok ")]
     assert reported == entries, reported
-    if jobs > 4:
+    if jobs > _HEAVY_JOBS:
         assert probe.light_started.is_set()
 
 
@@ -711,7 +712,7 @@ def _assert_pool_limits(jobs: int) -> int:
 
 
 def _assert_heavy_pool_and_jobs_bound() -> int:
-    return _assert_heavy_classification() + sum(_assert_pool_limits(jobs) for jobs in (1, 2, 4, 5, 12))
+    return _assert_heavy_classification() + sum(_assert_pool_limits(jobs) for jobs in (1, 2, 4, 5, 6, 7, 12))
 
 
 def _assert_changed_head_gets_distinct_receipt() -> int:

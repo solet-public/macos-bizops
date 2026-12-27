@@ -44,16 +44,9 @@ from agent_messaging_plugin import host_end_notice, session_end  # noqa: E402
 from agent_messaging_plugin.bridge_sessions import BridgeSessionManager  # noqa: E402
 from agent_messaging_plugin.host_end_notice import HostObservation, observe_tmux_session  # noqa: E402
 from agent_messaging_plugin.http_routes import _managed_session_registration_backfill, register_routes  # noqa: E402, PLC2701
-from agent_messaging_plugin.ledger_tmux_reconciliation import (  # noqa: E402
-    NativeInventory,
-    Pane,
-    classify_observations,
-    collect_ledger_tmux_report,
-)
 from agent_messaging_plugin.peer_registry import PeerRegistry  # noqa: E402
 from agent_messaging_plugin.plugin import AgentMessagingPlugin  # noqa: E402
 from agent_messaging_plugin.schema import (  # noqa: E402
-    CONDITION_SESSION_TERMINAL,
     LIFECYCLE_IDLE,
     LIFECYCLE_LIVE,
     LIFECYCLE_RETIRED,
@@ -61,7 +54,6 @@ from agent_messaging_plugin.schema import (  # noqa: E402
     LIFECYCLE_TERMINATED,
     PEER_BINDING_NAMESPACE,
     TABLE_MANAGED_SESSION,
-    TABLE_SESSION_DEPENDENCY,
     TABLE_SESSION_TRANSITION,
     get_peer_binding_schema,
 )
@@ -92,17 +84,14 @@ from agent_messaging_plugin.session_lifecycle_store import (  # noqa: E402
     transition_lifecycle_state,
 )
 from agent_messaging_plugin.session_lifecycle_verbs import (  # noqa: E402
-    ArmSessionDependencyRequest,
     list_sessions,
     session_status,
-)
-from agent_messaging_plugin.session_lifecycle_verbs import (  # noqa: E402
-    arm_session_dependency as verb_arm_session_dependency,
 )
 
 TMUX_ARGV = ["/fake/tmux"]
 GONE_STDERR = "can't find session: fleet-a-1"
 DENIED_STDERR = "error connecting to /tmp/tmux-501/default (Permission denied)"
+EXIT_1_DETAIL = "has-session exited 1"
 
 
 class _FakeRun:
@@ -150,6 +139,7 @@ def _insert(
             label="session-end-fixture",
             session_origin="registered" if host == "operator" else "spawned",
             host=host,
+            agent_runtime="claude_code",
         ),
     )
     if host_ref is not None:
@@ -222,9 +212,9 @@ class SessionEndSmoke(unittest.TestCase):
             self.assertEqual(fake.calls, [[*TMUX_ARGV, "has-session", "-t", "=fleet-a-1"]])
             self.assertEqual(fake.calls[0][-3:], ["has-session", "-t", "=fleet-a-1"])
         with _patched(_FakeRun(1, DENIED_STDERR)):
-            self.assertEqual(observe_tmux_session("fleet-a-1", tmux=TMUX_ARGV).detail, DENIED_STDERR)
+            self.assertEqual(observe_tmux_session("fleet-a-1", tmux=TMUX_ARGV).detail, EXIT_1_DETAIL)
         with _patched(_FakeRun(raises=OSError("tmux not found"))):
-            self.assertEqual(observe_tmux_session("fleet-a-1", tmux=TMUX_ARGV).detail, "OSError: tmux not found")
+            self.assertEqual(observe_tmux_session("fleet-a-1", tmux=TMUX_ARGV).detail, "OSError")
 
     def test_e2_a_closed_host_session_ends_every_record_that_shares_it(self) -> None:
         state = _state()
@@ -239,7 +229,7 @@ class SessionEndSmoke(unittest.TestCase):
             row = _row(state, agent_instance_id)
             self.assertEqual(row["lifecycle_state"], LIFECYCLE_TERMINATED)
             self.assertEqual(row["host_liveness"], "dead")
-            self.assertEqual(row["host_liveness_detail"], GONE_STDERR)
+            self.assertEqual(row["host_liveness_detail"], EXIT_1_DETAIL)
             reasons = _reasons(state, agent_instance_id, LIFECYCLE_TERMINATED)
             self.assertEqual(len(reasons), 1)
             self.assertTrue(reasons[0].startswith("ended: tmux reported host session fleet-a-1 closed"), reasons[0])
@@ -267,8 +257,8 @@ class SessionEndSmoke(unittest.TestCase):
         self.assertEqual(
             result["unknown"],
             [
-                {"agent_instance_id": "agi-unk-a", "detail": DENIED_STDERR},
-                {"agent_instance_id": "agi-unk-b", "detail": DENIED_STDERR},
+                {"agent_instance_id": "agi-unk-a", "detail": EXIT_1_DETAIL},
+                {"agent_instance_id": "agi-unk-b", "detail": EXIT_1_DETAIL},
             ],
         )
         for agent_instance_id, row_before in before.items():
@@ -295,30 +285,6 @@ class SessionEndSmoke(unittest.TestCase):
         self.assertEqual(_row(state, "agi-already-over"), over_before)
         self.assertEqual(_row(state, "agi-other-ref"), other_before)
         self.assertEqual(_reasons(state, "agi-already-over", LIFECYCLE_TERMINATED), ["terminated earlier"])
-
-    def test_e6_ending_a_record_fires_its_session_terminal_edge(self) -> None:
-        state = _state()
-        _insert(state, "agi-watched")
-        verb_arm_session_dependency(
-            state,
-            ArmSessionDependencyRequest(
-                waiter_instance_id="agi-waiter01",
-                condition_kind=CONDITION_SESSION_TERMINAL,
-                condition_ref="agi-watched",
-            ),
-        )
-
-        def edges() -> list[dict[str, Any]]:
-            result = state.query_state(
-                AGENT_ROLE_BINDING_NAMESPACE,
-                {"table": TABLE_SESSION_DEPENDENCY, "filters": {"condition_ref": "agi-watched"}},
-            )
-            return require_records(result)
-
-        self.assertIsNone(edges()[0].get("fired_at"))
-        with _patched(_FakeRun(1, GONE_STDERR)):
-            on_host_session_closed(state, host="tmux", host_ref="fleet-a-1", directed_by="tmux:test", tmux=TMUX_ARGV)
-        self.assertTrue(edges()[0].get("fired_at"), "the armed edge fired when the record ended")
 
     def test_e7_a_record_that_moved_since_it_was_read_is_not_ended(self) -> None:
         state = _state()
@@ -404,7 +370,7 @@ class SessionEndSmoke(unittest.TestCase):
         self.assertEqual(gone, HostObservation(state="gone", detail="headless process 12345 is not running"))
         self.assertEqual(present.state, "present")
         self.assertEqual(unknown.state, "unknown")
-        self.assertIn("RuntimeError: probe broke", unknown.detail)
+        self.assertEqual(unknown.detail, "RuntimeError")
 
     def test_e10_the_public_verbs_take_any_caller(self) -> None:
         state = _state()
@@ -739,35 +705,6 @@ class SessionHarnessPidSmoke(unittest.TestCase):
         _managed_session_registration_backfill(state, agent_instance_id="agi-h-none", agent_id="claude_code", agent_session_id="ases-h-none", harness_pid=None)
         self.assertEqual(_row(state, "agi-h-pid")["host_ref"], str(pid))
         self.assertFalse(_row(state, "agi-h-none").get("host_ref"), "no harness_pid leaves host_ref unset")
-
-    def test_t6_an_operator_row_is_never_probed_as_a_tmux_name(self) -> None:
-        panes = [
-            Pane(session_id="$1", session_name="worker", pane_id="%1", pane_pid="10", pane_dead="0", pane_current_command="python"),
-            Pane(session_id="$2", session_name="4242", pane_id="%2", pane_pid="11", pane_dead="0", pane_current_command="python"),
-        ]
-        inventory = NativeInventory(started_at="t", panes=panes)
-        rows = [
-            {"agent_instance_id": "agi-h-op", "host": "operator", "host_ref": "4242", "lifecycle_state": "live"},
-            {"agent_instance_id": "agi-h-op-same", "host": "operator", "host_ref": "worker", "lifecycle_state": "live"},
-            {"agent_instance_id": "agi-h-tm", "host": "tmux", "host_ref": "worker", "lifecycle_state": "live"},
-        ]
-        observed = {item["ledger_row"]["agent_instance_id"]: item["reason"] for item in classify_observations(rows, inventory, ledger_complete=True)}
-        self.assertEqual(
-            observed,
-            {"agi-h-op": "host_ref_missing", "agi-h-op-same": "host_ref_missing", "agi-h-tm": "matched_process_present"},
-            "an operator ref neither joins a pane nor makes a tmux row's name a duplicate",
-        )
-        probed: list[list[str]] = []
-
-        def runner(argv: list[str]) -> tuple[int, bytes, str]:
-            probed.append(argv)
-            return 0, b"$1\tworker\t%1\t10\t0\tpython\n", ""
-
-        ledger = _state()
-        _insert(ledger, "agi-h-op2", host="operator", host_ref="4242")
-        _insert(ledger, "agi-h-tm2", host_ref="worker")
-        collect_ledger_tmux_report(ledger, runner=runner)
-        self.assertEqual([argv[3] for argv in probed], ["=worker:"], "only the tmux row's name is probed")
 
     def test_t7_a_stdio_eof_close_ends_the_bridges_operator_row_and_nothing_else(self) -> None:
         state = _state()

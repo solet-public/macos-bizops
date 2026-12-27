@@ -25,12 +25,7 @@ def active_probe_ids(
     """Filter probe refs through the selected requirement/plugin graph."""
 
     activated = _activated_probe_ids(bundle, decisions)
-    return tuple(
-        probe_id
-        for probe_id in candidate_ids
-        if probe_id in activated
-        and _probe_condition_matches(bundle.probes[probe_id], decisions)
-    )
+    return tuple(probe_id for probe_id in candidate_ids if probe_id in activated and _probe_condition_matches(bundle.probes[probe_id], decisions))
 
 
 def _activated_probe_ids(
@@ -55,10 +50,7 @@ def _activated_probe_ids(
 
 
 def _is_required_bundled_plugin(plugin: dict[str, JsonValue]) -> bool:
-    return (
-        plugin.get("installation_policy") == "bundled_install_now"
-        and plugin.get("cardinality") == "exactly_one"
-    )
+    return plugin.get("installation_policy") == "bundled_install_now" and plugin.get("cardinality") == "exactly_one"
 
 
 def _add_selected_option_probes(
@@ -125,11 +117,7 @@ def render_decisions(bundle: ContractBundle, plan: SetupPlan) -> list[JsonValue]
 
 
 def _resolution_sources(evidence: list[JsonValue]) -> dict[str, str]:
-    return {
-        str(item["id"]): str(item["source"])
-        for item in evidence
-        if isinstance(item, dict) and "id" in item and "source" in item
-    }
+    return {str(item["id"]): str(item["source"]) for item in evidence if isinstance(item, dict) and "id" in item and "source" in item}
 
 
 def _render_decision(
@@ -144,9 +132,7 @@ def _render_decision(
     selected = decisions.get(decision_id)
     required = definition.get("required") is True
     condition = definition.get("required_when")
-    active = required and (
-        condition is None or condition_matches(condition, decisions)
-    )
+    active = required and (condition is None or condition_matches(condition, decisions))
     if selected is None and not active:
         return None
     return {
@@ -181,14 +167,22 @@ def approval_fingerprint(
         "answers": plan.answers,
         "answers_fingerprint": canonical_sha256(plan.answers),
         "operations": [operation.to_dict() for operation in plan.operations],
-        "probe_observations": probe_observations,
+        "probe_observations": _without_run_times(probe_observations),
         "consents": consent_states,
         "planned_actions": planned_actions,
-        "permission_preflight": permission_preflight_fingerprint_content(
-            permission_preflight
-        ),
+        "permission_preflight": permission_preflight_fingerprint_content(permission_preflight),
     }
     return canonical_sha256(value)
+
+
+def _without_run_times(value: JsonValue) -> JsonValue:
+    """Leave the readiness budget evidence, whole, out of what is approved: it is elapsed time."""
+
+    if isinstance(value, dict):
+        return {key: _without_run_times(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_without_run_times(item) for item in value if not (isinstance(item, dict) and item.get("id") == "lm_studio_served_deadline")]
+    return value
 
 
 def canonical_planned_actions(
@@ -241,20 +235,12 @@ def _render_consent(
         return None
     definition = bundle.consents[consent_id]
     decline = definition.get("decline")
-    if not isinstance(decline, dict) or not isinstance(
-        decline.get("consequence"), str
-    ):
-        raise ContractError(
-            f"consent {consent_id!r} lacks an exact decline consequence"
-        )
+    if not isinstance(decline, dict) or not isinstance(decline.get("consequence"), str):
+        raise ContractError(f"consent {consent_id!r} lacks an exact decline consequence")
     scope = definition.get("scope")
     if not isinstance(scope, list) or not all(isinstance(item, str) for item in scope):
         raise ContractError(f"consent {consent_id!r} lacks an exact public scope")
-    mutations = [
-        action
-        for action in planned_actions
-        if isinstance(action, dict) and action.get("operation_id") in operation_ids
-    ]
+    mutations = [action for action in planned_actions if isinstance(action, dict) and action.get("operation_id") in operation_ids]
     return cast(
         JsonValue,
         {
@@ -286,9 +272,7 @@ def _consent_operation_ids(
 
 def consent_map(answers: dict[str, JsonValue]) -> dict[str, bool]:
     raw = answers.get("consents")
-    if not isinstance(raw, dict) or not all(
-        isinstance(value, bool) for value in raw.values()
-    ):
+    if not isinstance(raw, dict) or not all(isinstance(value, bool) for value in raw.values()):
         raise ContractError("normalized consent answers must be a boolean map")
     return {key: value for key, value in raw.items() if isinstance(value, bool)}
 

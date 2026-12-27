@@ -28,7 +28,12 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[3]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
+from ananta.core.actions.action_execution import ActionExecution  # noqa: E402
+from ananta.core.actions.action_failure import ActionFailure  # noqa: E402
 from ananta.core.actions.action_queue_poller import ActionQueuePoller  # noqa: E402
+from ananta.core.actions.action_status_writes import ActionStatusWrites  # noqa: E402
+from ananta.core.actions.detached_deploys import DetachedDeploys  # noqa: E402
+from ananta.core.actions.queue_reader import QueueReader  # noqa: E402
 from macos_self_deployment_plugin import heartbeat_lifecycle  # noqa: E402
 from macos_self_deployment_plugin.blue_green_router import router as router_module  # noqa: E402
 from macos_self_deployment_plugin.constants import (  # noqa: E402
@@ -144,12 +149,21 @@ class _PollerHarness:
         self.claimed: list[str] = []
         self.dispatched: list[str] = []
         poller = ActionQueuePoller.__new__(ActionQueuePoller)
-        poller._get_queued_actions = self._get_queued_actions  # type: ignore[method-assign,assignment]
-        poller._mark_action_processing = self._mark_action_processing  # type: ignore[method-assign]
-        poller._process_action = self._process_action  # type: ignore[method-assign,assignment]
-        poller._mark_action_failed = self._mark_action_failed  # type: ignore[method-assign]
+        poller.deploys = object.__new__(DetachedDeploys)
+        poller.execution = object.__new__(ActionExecution)
+        poller.failure = object.__new__(ActionFailure)
+        poller.queue_reader = object.__new__(QueueReader)
+        poller.status_writes = object.__new__(ActionStatusWrites)
+        poller.execution.failure = poller.failure
+        poller.failure.status_writes = poller.status_writes
+        poller.queue_reader.deploys = poller.deploys
+        poller.queue_reader.failure = poller.failure
+        poller.queue_reader.get_queued_actions = self._get_queued_actions  # type: ignore[method-assign,assignment]
+        poller.status_writes.mark_action_processing = self._mark_action_processing  # type: ignore[method-assign]
+        poller.execution.process_action = self._process_action  # type: ignore[method-assign,assignment]
+        poller.failure.mark_action_failed = self._mark_action_failed  # type: ignore[method-assign]
         poller.total_actions_processed = 0
-        poller._last_observed_queue_depth = 0
+        poller.queue_reader.last_observed_queue_depth = 0
         self._poller = poller
 
     @property
@@ -157,7 +171,7 @@ class _PollerHarness:
         return self._poller.total_actions_processed
 
     async def _get_queued_actions(self) -> list[SimpleNamespace]:
-        self._poller._last_observed_queue_depth = len(self._actions)
+        self._poller.queue_reader.last_observed_queue_depth = len(self._actions)
         return self._actions
 
     def _mark_action_processing(self, action_id: str) -> bool:

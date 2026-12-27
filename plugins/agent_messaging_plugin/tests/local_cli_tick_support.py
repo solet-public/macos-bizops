@@ -144,6 +144,7 @@ def _working_lifecycle_case() -> Generator[_WorkingLifecycleCase]:
             host="operator",
             # A registered row re-arms only from a window it declares, so the fixture states one.
             report_by_seconds=300,
+            agent_runtime="claude_code",
         ),
     )
     plugin = object.__new__(AgentMessagingPlugin)

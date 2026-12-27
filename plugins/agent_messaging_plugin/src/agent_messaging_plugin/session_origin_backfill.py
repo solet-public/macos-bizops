@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from ananta.llm.agent_messaging.role_binding import AGENT_ROLE_BINDING_NAMESPACE as NAMESPACE
 from ananta.llm.agent_messaging.state_results import require_completed, require_updated
@@ -13,6 +13,7 @@ from .session_limits import LIVE_STATES
 
 if TYPE_CHECKING:
     from ananta.interfaces.state_management_interface import StateManagementInterface
+    from ananta.interfaces.state_service_protocol import StateServiceProtocol
 
 
 SESSION_ORIGIN_MARKER = "managed_session_origin_backfill_v1_complete"
@@ -53,12 +54,12 @@ def _live_origin_status(state: StateManagementInterface) -> dict[str, object]:
 
 
 def _history_checkpoint(state: StateManagementInterface) -> object:
-    data = require_completed(state.get_key_value(NAMESPACE, SESSION_ORIGIN_MARKER), "read session origin history checkpoint")
+    data = require_completed(cast("StateServiceProtocol", state).key_values.get_key_value(NAMESPACE, SESSION_ORIGIN_MARKER), "read session origin history checkpoint")
     return data["value"] if data["found"] else None
 
 
 def _record_history_scan(state: StateManagementInterface) -> None:
-    require_completed(state.set_key_value(NAMESPACE, SESSION_ORIGIN_MARKER, _HISTORY_SCANNED), "record session origin history scan")
+    require_completed(cast("StateServiceProtocol", state).key_values.set_key_value(NAMESPACE, SESSION_ORIGIN_MARKER, _HISTORY_SCANNED), "record session origin history scan")
 
 
 def read_session_origin_completion(state: StateManagementInterface) -> dict[str, object]:

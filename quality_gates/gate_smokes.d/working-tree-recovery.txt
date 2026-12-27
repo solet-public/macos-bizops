@@ -5,3 +5,5 @@ plugins/github_midwife_plugin/tests/recovery_refs_smoke.py
 plugins/github_midwife_plugin/tests/recovery_lifecycle_smoke.py
 plugins/github_midwife_plugin/tests/recovery_capture_smoke.py
 plugins/github_midwife_plugin/tests/recovery_runtime_smoke.py
+plugins/github_midwife_plugin/tests/recovery_slices_smoke.py
+plugins/github_midwife_plugin/tests/recovery_compress_smoke.py

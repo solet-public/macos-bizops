@@ -65,10 +65,10 @@ class LaunchDirectoryOpenBodySmoke(unittest.TestCase):
                     if explicit is not None:
                         os.environ["SOLET_LAUNCH_DIRECTORY"] = explicit
                     forwarder = Forwarder("http://test", "smoke", agent_id="codex", agent_instance_id="agi-test", agent_session_id="ases-test", session_label="test", parent_pid=1, provides_inference=False)
-                    await forwarder._client.aclose()
-                    forwarder._client = httpx.AsyncClient(base_url="http://test", transport=httpx.MockTransport(handle))
+                    await forwarder._transport.client.aclose()
+                    forwarder._transport.client = httpx.AsyncClient(base_url="http://test", transport=httpx.MockTransport(handle))
                     try:
-                        await forwarder._open_with_retry()
+                        await forwarder._connection.open_with_retry()
                         self.assertEqual(bodies[-1].get("launch_directory"), {"path": explicit or os.getcwd(), "source": "launcher" if explicit else "cwd_fallback"})
                         self.assertEqual(bodies[-1]["caller_agent_session_id"], "ases-test")
                     finally:
@@ -98,7 +98,7 @@ class LaunchDirectoryOpenBodySmoke(unittest.TestCase):
                     assert bridge is not None
                     self.assertEqual(surface.launch_directory_for_session(bridge.session_id), capture)
                     # Trigger metadata is process-agnostic; use the bound service's registered read verb.
-                    trigger = surface._build_process_call_trigger_data(bridge=bridge, process_key="service_interface::address_book_service::resolve", reason="smoke", inference_vertex_role="", operator_equivalent=False)
+                    trigger = surface.submission.build_process_call_trigger_data(bridge=bridge, process_key="service_interface::address_book_service::resolve", reason="smoke", inference_vertex_role="", operator_equivalent=False)
                     self.assertNotIn("launch_directory", trigger, "capture must never be copied into persisted flow metadata")
                     with patch("default_address_book_plugin.plugin.path_addresses", return_value=Located((), ())), patch("default_address_book_plugin.plugin.default_solet_home", return_value=Located(home, ())):
                         resolved = cast(dict[str, Any], plugin.resolve_location_action({"launch_directory": str(project)}, {"session_id": bridge.session_id})["data"])

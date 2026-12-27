@@ -100,11 +100,7 @@ _FIXTURE_NAME = "fresh_install_smoke_plugin"
 _PROBE_NAME = "install_atomicity_probe_plugin"
 _CLONE_NAME = "install_atomicity_clone_plugin"
 _ENTRY_POINT_GROUP = "ananta.plugins"
-# Source file the single-writer AST guard (Case 7) scans.
-_LIFECYCLE_SERVICE_SRC = (
-    REPO_ROOT / "ananta" / "src" / "ananta" / "services"
-    / "lifecycle_management_service" / "service.py"
-)
+_LIFECYCLE_SRC = REPO_ROOT / "ananta" / "src" / "ananta" / "services" / "lifecycle_management_service"
 
 _passed = 0
 _failed: list[str] = []
@@ -130,22 +126,20 @@ def _pip_uninstall_silent(plugin_name: str) -> None:
     """
     completed = subprocess.run(
         [sys.executable, "-m", "pip", "uninstall", "--yes", plugin_name],
-        capture_output=True, text=True, check=False,
+        capture_output=True,
+        text=True,
+        check=False,
     )
     if completed.returncode not in (0, 1):
         print(
-            f"  WARN  pip uninstall {plugin_name} returned "
-            f"{completed.returncode}: {completed.stderr.strip()}",
+            f"  WARN  pip uninstall {plugin_name} returned {completed.returncode}: {completed.stderr.strip()}",
             file=sys.stderr,
         )
 
 
 def _entry_point_names() -> set[str]:
     """Return the set of currently-visible ananta.plugins entry-point names."""
-    return {
-        ep.name
-        for ep in importlib.metadata.entry_points().select(group=_ENTRY_POINT_GROUP)
-    }
+    return {ep.name for ep in importlib.metadata.entry_points().select(group=_ENTRY_POINT_GROUP)}
 
 
 def _site_packages_distinfo_present(plugin_name: str) -> bool:
@@ -160,11 +154,7 @@ def _site_packages_distinfo_present(plugin_name: str) -> bool:
         if not sitepkgs.is_dir():
             continue
         for entry in sitepkgs.iterdir():
-            if (
-                entry.is_dir()
-                and entry.name.startswith(f"{plugin_name}-")
-                and entry.name.endswith(".dist-info")
-            ):
+            if entry.is_dir() and entry.name.startswith(f"{plugin_name}-") and entry.name.endswith(".dist-info"):
                 return True
     return False
 
@@ -232,10 +222,7 @@ class _RaisingKnowledgeService:
 
     def refresh_plugin_processes(self, plugin_name: str) -> dict[str, object]:
         if plugin_name == self._fail_for:
-            raise RuntimeError(
-                "install-atomicity smoke: forced registry refresh failure "
-                f"for {plugin_name!r}"
-            )
+            raise RuntimeError(f"install-atomicity smoke: forced registry refresh failure for {plugin_name!r}")
         return {"plugin_name": plugin_name, "refreshed": True}
 
 
@@ -312,10 +299,7 @@ class _RaisingUnregisterProcessRegistryManager:
     """
 
     def unregister_dynamic_processes(self, process_keys: list[str]) -> None:
-        raise RuntimeError(
-            "install-atomicity smoke: forced de-register failure for "
-            f"{process_keys!r}"
-        )
+        raise RuntimeError(f"install-atomicity smoke: forced de-register failure for {process_keys!r}")
 
 
 class _MinimalOrchestrator:
@@ -399,7 +383,8 @@ def _fresh_state(
 
 
 def _install_via_verb(
-    service: LifecycleManagementService, source: Path,
+    service: LifecycleManagementService,
+    source: Path,
 ) -> dict[str, Any]:
     """Drive the canonical platform path: the live verb method."""
     return service.install_plugin_from_path(str(source))
@@ -408,11 +393,14 @@ def _install_via_verb(
 def _case_a1_a2_a3_synthetic_fixture() -> None:
     """A1 + A2 + A3 covered by one install + four positive-outcome checks."""
     print("\nCase 1: A1+A2+A3 synthetic fixture install via the canonical verb")
-    with _fresh_state(
-        knowledge_service=_SuccessKnowledgeService(),
-    ) as (service, plugin_manager), _temp_fixture_copy(
-        _FIXTURE_DIR,
-    ) as fixture_src:
+    with (
+        _fresh_state(
+            knowledge_service=_SuccessKnowledgeService(),
+        ) as (service, plugin_manager),
+        _temp_fixture_copy(
+            _FIXTURE_DIR,
+        ) as fixture_src,
+    ):
         _check(
             not _site_packages_distinfo_present(_FIXTURE_NAME),
             "  precondition: fixture plugin not installed before the verb runs",
@@ -515,20 +503,20 @@ def _broken_plugin_source() -> Generator[Path]:
         pkg_dir.mkdir(parents=True)
         (base / "pyproject.toml").write_text(
             "[build-system]\n"
-            "requires = [\"setuptools>=68.0.0\", \"wheel\"]\n"
-            "build-backend = \"setuptools.build_meta\"\n"
+            'requires = ["setuptools>=68.0.0", "wheel"]\n'
+            'build-backend = "setuptools.build_meta"\n'
             "\n"
             "[project]\n"
-            f"name = \"{broken_name}\"\n"
-            "version = \"1.0.0\"\n"
-            "requires-python = \"==3.13.*\"\n"
+            f'name = "{broken_name}"\n'
+            'version = "1.0.0"\n'
+            'requires-python = "==3.13.*"\n'
             "dependencies = []\n"
             "\n"
-            "[project.entry-points.\"ananta.plugins\"]\n"
-            f"{broken_name} = \"{broken_name}.plugin:Broken\"\n"
+            '[project.entry-points."ananta.plugins"]\n'
+            f'{broken_name} = "{broken_name}.plugin:Broken"\n'
             "\n"
             "[tool.setuptools.packages.find]\n"
-            "where = [\"src\"]\n",
+            'where = ["src"]\n',
             encoding="utf-8",
         )
         (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
@@ -536,9 +524,7 @@ def _broken_plugin_source() -> Generator[Path]:
         # plugin never enters plugin_manager.plugins. install_plugin_from_path
         # then hits the post-pip validation-failure branch and rolls back.
         (pkg_dir / "plugin.py").write_text(
-            "raise RuntimeError("
-            "'er6 smoke: deliberately broken plugin module'"
-            ")\n",
+            "raise RuntimeError('er6 smoke: deliberately broken plugin module')\n",
             encoding="utf-8",
         )
         yield base
@@ -548,7 +534,9 @@ def _broken_plugin_source() -> Generator[Path]:
 
 @contextmanager
 def _materialize_variant(
-    new_name: str, *, prepare_raises: bool = False,
+    new_name: str,
+    *,
+    prepare_raises: bool = False,
 ) -> Generator[Path]:
     """Materialise a fixture-A clone under a fresh package name in a tempdir.
 
@@ -563,7 +551,9 @@ def _materialize_variant(
     base = Path(tempfile.mkdtemp(prefix="c1a_variant_"))
     target = base / new_name
     shutil.copytree(
-        _FIXTURE_DIR, target, ignore=shutil.ignore_patterns("__pycache__"),
+        _FIXTURE_DIR,
+        target,
+        ignore=shutil.ignore_patterns("__pycache__"),
     )
     try:
         (target / "src" / _FIXTURE_NAME).rename(target / "src" / new_name)
@@ -573,10 +563,7 @@ def _materialize_variant(
             if prepare_raises and rel.endswith("plugin.py"):
                 text = text.replace(
                     "        self.set_ready()",
-                    "        raise RuntimeError(\n"
-                    "            \"install-atomicity smoke: deliberate "
-                    "prepare_for_readiness failure\"\n"
-                    "        )",
+                    '        raise RuntimeError(\n            "install-atomicity smoke: deliberate prepare_for_readiness failure"\n        )',
                 )
             path.write_text(text, encoding="utf-8")
         yield target
@@ -586,11 +573,7 @@ def _materialize_variant(
 
 def _is_plugins_subscript(target: ast.expr) -> bool:
     """True if ``target`` is a ``<expr>.plugins[<key>]`` subscript node."""
-    return (
-        isinstance(target, ast.Subscript)
-        and isinstance(target.value, ast.Attribute)
-        and target.value.attr == "plugins"
-    )
+    return isinstance(target, ast.Subscript) and isinstance(target.value, ast.Attribute) and target.value.attr == "plugins"
 
 
 # Roster mutations the scanned methods must never contain — clear-and-rebuild
@@ -600,11 +583,13 @@ def _is_plugins_subscript(target: ast.expr) -> bool:
 # `_rediscover_plugins` no longer exists in service.py (deleted with C1b,
 # zero remaining callers) — kept here as a defensive name in case a future
 # edit reintroduces a same-named helper.
-_FORBIDDEN_ROSTER_CALLS = frozenset({
-    "discover_plugins",
-    "_rediscover_plugins",
-    "_rediscover_plugins_with_allowlist",
-})
+_FORBIDDEN_ROSTER_CALLS = frozenset(
+    {
+        "discover_plugins",
+        "_rediscover_plugins",
+        "_rediscover_plugins_with_allowlist",
+    }
+)
 _MUTATING_DICT_METHODS = frozenset({"pop", "clear", "update", "setdefault", "popitem"})
 
 
@@ -616,24 +601,16 @@ def _forbidden_call_hit(node: ast.AST) -> str | None:
     if attr in _FORBIDDEN_ROSTER_CALLS:
         return f"calls {attr}()"
     value = node.func.value
-    if (
-        attr in _MUTATING_DICT_METHODS
-        and isinstance(value, ast.Attribute)
-        and value.attr == "plugins"
-    ):
+    if attr in _MUTATING_DICT_METHODS and isinstance(value, ast.Attribute) and value.attr == "plugins":
         return f"calls .plugins.{attr}()"
     return None
 
 
 def _subscript_mutation_hit(node: ast.AST) -> str | None:
     """Describe a ``.plugins[...]`` assignment or ``del``, or None."""
-    if isinstance(node, ast.Assign) and any(
-        _is_plugins_subscript(t) for t in node.targets
-    ):
+    if isinstance(node, ast.Assign) and any(_is_plugins_subscript(t) for t in node.targets):
         return "assigns .plugins[...]"
-    if isinstance(node, ast.Delete) and any(
-        _is_plugins_subscript(t) for t in node.targets
-    ):
+    if isinstance(node, ast.Delete) and any(_is_plugins_subscript(t) for t in node.targets):
         return "deletes .plugins[...]"
     return None
 
@@ -646,10 +623,13 @@ def _roster_mutation_hit(node: ast.AST) -> str | None:
 def _case3_install_atomicity_red_matrix() -> None:
     """R1-R7: a wiring-phase install failure leaves the victim byte-identical."""
     print("\nCase 3: install-atomicity red matrix (R1-R7) — victim survives a failed install")
-    with _fresh_state(
-        extra_uninstall=(_PROBE_NAME,),
-        knowledge_service=_SuccessKnowledgeService(),
-    ) as (service, plugin_manager), _temp_fixture_copy(_FIXTURE_DIR) as fixture_a:
+    with (
+        _fresh_state(
+            extra_uninstall=(_PROBE_NAME,),
+            knowledge_service=_SuccessKnowledgeService(),
+        ) as (service, plugin_manager),
+        _temp_fixture_copy(_FIXTURE_DIR) as fixture_a,
+    ):
         setup = _install_via_verb(service, fixture_a)
         _check(
             setup.get("action_status") == "completed",
@@ -720,11 +700,14 @@ def _case6_remove_atomicity_unwind() -> None:
     print("\nCase 6: remove-atomicity — post-commit registry-refresh failure unwinds atomically")
     prm = _FakeProcessRegistryManager()
     ks = _RaisingKnowledgeService(fail_for=_CLONE_NAME)
-    with _fresh_state(
-        extra_uninstall=(_CLONE_NAME,),
-        knowledge_service=ks,
-        process_registry_manager=prm,
-    ) as (service, plugin_manager), _temp_fixture_copy(_FIXTURE_DIR) as fixture_a:
+    with (
+        _fresh_state(
+            extra_uninstall=(_CLONE_NAME,),
+            knowledge_service=ks,
+            process_registry_manager=prm,
+        ) as (service, plugin_manager),
+        _temp_fixture_copy(_FIXTURE_DIR) as fixture_a,
+    ):
         setup = _install_via_verb(service, fixture_a)
         _check(
             setup.get("action_status") == "completed",
@@ -733,9 +716,7 @@ def _case6_remove_atomicity_unwind() -> None:
         victim = plugin_manager.plugins.get(_FIXTURE_NAME)
         orchestrator = plugin_manager.orchestrator_ref
         _check(
-            victim is not None
-            and victim.orchestrator_ref is orchestrator
-            and victim.is_ready(),
+            victim is not None and victim.orchestrator_ref is orchestrator and victim.is_ready(),
             "  setup: victim wired + ready",
         )
 
@@ -771,9 +752,7 @@ def _case6_remove_atomicity_unwind() -> None:
         )
         surviving = plugin_manager.plugins.get(_FIXTURE_NAME)
         _check(
-            surviving is not None
-            and surviving.orchestrator_ref is orchestrator
-            and surviving.is_ready(),
+            surviving is not None and surviving.orchestrator_ref is orchestrator and surviving.is_ready(),
             "  victim still wired + ready (master: zombie)",
         )
         error_message = str(result.get("error") or "")
@@ -796,11 +775,10 @@ def _method_roster_violations(method: ast.FunctionDef) -> list[str]:
 def _case7_single_writer_guard() -> None:
     """AST guard: the install path mutates the roster ONLY via the installer."""
     print("\nCase 7: single-writer invariant — install path mutates roster only via installer")
-    tree = ast.parse(_LIFECYCLE_SERVICE_SRC.read_text(encoding="utf-8"))
     scanned_methods = {
         "install_plugin_from_path",
         "_stage_commit_or_rollback",
-        "_wire_plugin_instance",
+        "wire_plugin_instance",
         "_unwind_committed_install",
         # LIF-01/C1b: set_plugin_enabled's enable-if-absent branch now routes
         # through the same installer; disable's `.pop()` is still its own
@@ -810,7 +788,10 @@ def _case7_single_writer_guard() -> None:
         "_install_plugin_for_enable",
         "_entry_point_not_found_result",
     }
-    functions = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]
+    functions: list[ast.FunctionDef] = []
+    for filename in ("plugin_install.py", "plugin_runtime.py", "plugin_settings.py"):
+        tree = ast.parse((_LIFECYCLE_SRC / filename).read_text(encoding="utf-8"))
+        functions.extend(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef))
     violations: list[str] = []
     for func in functions:
         if func.name in scanned_methods:
@@ -818,8 +799,7 @@ def _case7_single_writer_guard() -> None:
 
     _check(
         not violations,
-        f"  install path never clear-and-rebuilds nor directly mutates the roster "
-        f"(violations: {violations})",
+        f"  install path never clear-and-rebuilds nor directly mutates the roster (violations: {violations})",
     )
     defined = {func.name for func in functions}
     _check(
@@ -831,11 +811,14 @@ def _case7_single_writer_guard() -> None:
 def _case8_already_loaded_no_destructive_pip() -> None:
     """Codex B1: an already-loaded re-install must NOT run pip (no destructive uninstall)."""
     print("\nCase 8: already-loaded re-install must NOT touch pip (no destructive uninstall)")
-    with _fresh_state(
-        knowledge_service=_SuccessKnowledgeService(),
-    ) as (service, plugin_manager), _temp_fixture_copy(
-        _FIXTURE_DIR,
-    ) as fixture_a:
+    with (
+        _fresh_state(
+            knowledge_service=_SuccessKnowledgeService(),
+        ) as (service, plugin_manager),
+        _temp_fixture_copy(
+            _FIXTURE_DIR,
+        ) as fixture_a,
+    ):
         setup = _install_via_verb(service, fixture_a)
         _check(
             setup.get("action_status") == "completed",
@@ -882,8 +865,7 @@ def _case9_refresh_errors_fail_closed() -> None:
             result = service.install_plugin_from_path(str(clone_src))
         _check(
             result.get("action_status") == "error",
-            f"  install fails closed on refresh errors (got {result.get('action_status')!r}) "
-            f"[pre-fix: false success]",
+            f"  install fails closed on refresh errors (got {result.get('action_status')!r}) [pre-fix: false success]",
         )
         _check(
             _CLONE_NAME not in plugin_manager.plugins,
@@ -933,8 +915,7 @@ def _case10_unwind_partial_honest_report() -> None:
         error_message = str(result.get("error") or "")
         _check(
             "PARTIAL" in error_message,
-            f"  caller told rollback was PARTIAL, not a definitive success "
-            f"[pre-fix: unconditional 'rolled back'] (got {error_message!r})",
+            f"  caller told rollback was PARTIAL, not a definitive success [pre-fix: unconditional 'rolled back'] (got {error_message!r})",
         )
 
 
@@ -945,9 +926,12 @@ def _case11_installed_not_loaded_no_destructive_pip() -> None:
     # refresh (call 2) — so if the installed-guard is ABSENT, the re-install
     # runs pip then fails at strict refresh, and the rollback destroys the
     # pre-existing dist by name (the exact harm the guard prevents).
-    with _fresh_state(
-        knowledge_service=_FailOnSecondRefreshKnowledgeService(),
-    ) as (service, plugin_manager), _temp_fixture_copy(_FIXTURE_DIR) as fixture_a:
+    with (
+        _fresh_state(
+            knowledge_service=_FailOnSecondRefreshKnowledgeService(),
+        ) as (service, plugin_manager),
+        _temp_fixture_copy(_FIXTURE_DIR) as fixture_a,
+    ):
         setup = _install_via_verb(service, fixture_a)
         _check(
             setup.get("action_status") == "completed",
@@ -1001,8 +985,7 @@ def _case12_missing_knowledge_service_fail_closed() -> None:
             result = service.install_plugin_from_path(str(clone_src))
         _check(
             result.get("action_status") == "error",
-            f"  install fails closed when knowledge_service is absent (got "
-            f"{result.get('action_status')!r}) [pre-fix: false success]",
+            f"  install fails closed when knowledge_service is absent (got {result.get('action_status')!r}) [pre-fix: false success]",
         )
         _check(
             _CLONE_NAME not in plugin_manager.plugins,

@@ -27,7 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from quality_gates import run_smokes, smoke_proof
 from quality_gates.smoke_identity import FrozenTree, canonical, digest, freeze_request
 from quality_gates.smoke_pass_store import SmokePassStore, StaleProofVersionError, clean_observation
-from quality_gates.smoke_proof import TRUNCATED_OUTPUT_MARKER, _observation, execute_registered, finish_full_proofs, main, prepare_full_proofs, proof_operation, run_request_cli, run_selected_smokes, select_smokes
+from quality_gates.smoke_proof import TRUNCATED_OUTPUT_MARKER, _observation, execute_registered, main, proof_operation, run_request_cli, run_selected_smokes, select_smokes
 from quality_gates.tests._focused_smoke_selector_fixture import FrozenProofFixture, git_environment
 
 # A deliberately small retained tail, so a short child overflows it.
@@ -180,28 +180,6 @@ class ContractTests(unittest.TestCase):
                 self.assertNotEqual(old_key, changed["selected"][0]["key"])
                 self.assertFalse(changed["selected"][0]["reusable"])
 
-    def test_physical_full_ignores_cache_and_invalidates_before_execution(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            fixture = FrozenProofFixture(Path(directory))
-            store = SmokePassStore(fixture.root / "proofs")
-            observed = {"import_environment": {"state": "verified"}, "smoke_results": {"suite/check_smoke.py": {"verdict": "passed", "attempts": [{"output": "3 passed"}]}}}
-            with fixture.patches(), patch("quality_gates.smoke_identity.delta_entries", return_value=[]), patch("quality_gates.smoke_proof.SmokePassStore", return_value=store):
-                request = freeze_request(fixture.root, fixture.candidate.commit, fixture.candidate.commit, repository_id="rep_7111540c-ac4a-468c-8f84-b67d8756d1d0", named_smokes=["suite/check_smoke.py"])
-                clean = run_selected_smokes(fixture.root, request, store=store, principal="fixture", executor=lambda _: observed)
-                key = clean["proofs"][0]["proof"]["key"]
-                self.assertTrue(store.get(key)["reusable"])
-                context = prepare_full_proofs(fixture.root, fixture.candidate.commit, principal="fixture", attribution={})
-                self.assertTrue(context["selection"]["selected"][0]["reusable"])
-                self.assertFalse(context["runtime_rows"][0]["reusable"])
-                self.assertFalse(store.get(key)["reusable"])
-                with self.assertRaises(ValueError):
-                    store.reinstate(key, current_key=key, expected_version=3, principal="fixture", reason="cannot revive prior pass during work")
-                red = {"smoke_results": [{"smoke": "suite/check_smoke.py", "verdict": "failed", "attempts": [{"output": "original assertion RED"}]}]}
-                proofs = finish_full_proofs(fixture.root, context, red, {"state": "verified"}, principal="fixture")
-                self.assertFalse(proofs[0]["proof"]["reusable"])
-                self.assertEqual([event["operation"] for event in store.history(key)], ["begin", "observe", "begin", "observe"])
-                self.assertIn("original assertion RED", store.get(key)["observation"]["attempts"][0]["output"])
-
     def test_cli_run_reports_failure_and_keeps_stdout_structured(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             fixture = FrozenProofFixture(Path(directory))
@@ -287,20 +265,6 @@ class ContractTests(unittest.TestCase):
                     observed.append((proof["observation"]["harness_defect"], proof["observation"]["complete"], proof["reusable"], result["counts"]["harness_defect"]))
             # A listed defect is flagged and counted; an unlisted run leaves it unknown.
             self.assertEqual(observed, [(True, False, False, 1), (None, False, False, 0)])
-
-    def test_full_campaign_harness_defects_reach_each_published_proof(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            fixture = FrozenProofFixture(Path(directory))
-            store = SmokePassStore(fixture.root / "proofs")
-            listed = {"harness_defects": ["suite/check_smoke.py"], "smoke_results": [{"smoke": "suite/check_smoke.py", "verdict": "not_run", "attempts": [{"output": "HARNESS-DEFECT", "verdict": "not_run"}]}]}
-            unpublished = {"result": "interrupted", "exit_code": None, "harness_defects": None}
-            flags: list[object] = []
-            with fixture.patches(), patch("quality_gates.smoke_identity.delta_entries", return_value=[]), patch("quality_gates.smoke_proof.SmokePassStore", return_value=store):
-                for result in (listed, unpublished):
-                    context = prepare_full_proofs(fixture.root, fixture.candidate.commit, principal="fixture", attribution={})
-                    proofs = finish_full_proofs(fixture.root, context, result, {"state": "verified"}, principal="fixture")
-                    flags.append(proofs[0]["proof"]["observation"]["harness_defect"])
-            self.assertEqual(flags, [True, None])
 
     def test_cli_run_reports_harness_defect_without_changing_exit_code(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -527,7 +491,7 @@ class RunPathTests(unittest.TestCase):
             self.assertNotIn(_FIRST, second["run"]["smoke_results"])
             self.assertTrue(second["proofs"][0]["reused"])
 
-    def test_a_campaign_writing_during_a_run_loses_no_event_and_does_not_fail_it(self) -> None:
+    def test_concurrent_proof_writes_keep_every_event(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             fixture = FrozenProofFixture(Path(directory))
             _register(fixture, (_FIRST, _SECOND))
@@ -536,17 +500,17 @@ class RunPathTests(unittest.TestCase):
             with fixture.patches():
                 keys = {row["smoke"]: row["key"] for row in select_smokes(fixture.root, fixture.request(), store=store)["selected"]}
 
-                def campaign_writes(entries: list[str]) -> dict[str, Any]:
-                    # What a campaign start does to one key and a campaign finish does to another, while this run executes.
-                    store.begin(keys[_FIRST], {"smoke": _FIRST}, expected_version=store.get(keys[_FIRST])["version"], principal="campaign")
-                    store.observe(keys[_SECOND], {"key": keys[_SECOND], "smoke": _SECOND, "verdict": "failed"}, expected_version=store.get(keys[_SECOND])["version"], principal="campaign")
+                def another_run_writes(entries: list[str]) -> dict[str, Any]:
+                    # Another run begins one key and publishes another while this run executes.
+                    store.begin(keys[_FIRST], {"smoke": _FIRST}, expected_version=store.get(keys[_FIRST])["version"], principal="other-run")
+                    store.observe(keys[_SECOND], {"key": keys[_SECOND], "smoke": _SECOND, "verdict": "failed"}, expected_version=store.get(keys[_SECOND])["version"], principal="other-run")
                     return _passing(entries)
 
-                result = run_selected_smokes(fixture.root, fixture.request(), store=store, principal="fixture", executor=campaign_writes)
+                result = run_selected_smokes(fixture.root, fixture.request(), store=store, principal="fixture", executor=another_run_writes)
             self.assertEqual(result["executed_count"], 2)
             history = {smoke: [(event["operation"], event["principal"]) for event in store.history(key)] for smoke, key in keys.items()}
-            self.assertEqual(history[_FIRST], [("begin", "fixture"), ("begin", "campaign"), ("observe", "fixture")])
-            self.assertEqual(history[_SECOND], [("begin", "fixture"), ("observe", "campaign"), ("observe", "fixture")])
+            self.assertEqual(history[_FIRST], [("begin", "fixture"), ("begin", "other-run"), ("observe", "fixture")])
+            self.assertEqual(history[_SECOND], [("begin", "fixture"), ("observe", "other-run"), ("observe", "fixture")])
             self.assertEqual(store.get(keys[_SECOND])["observation"]["verdict"], "passed")
 
     def test_a_write_that_meets_three_writers_lands_and_five_stale_attempts_raise(self) -> None:
@@ -604,35 +568,21 @@ class RunPathTests(unittest.TestCase):
                 first = run_selected_smokes(fixture.root, fixture.request(), store=store, principal="fixture", executor=_passing)
                 key = first["selection"]["selected"][0]["key"]
 
-                def campaign_begins(entries: list[str]) -> dict[str, Any]:
-                    store.begin(key, {"smoke": _FIRST}, expected_version=store.get(key)["version"], principal="campaign")
+                def another_run_begins(entries: list[str]) -> dict[str, Any]:
+                    store.begin(key, {"smoke": _FIRST}, expected_version=store.get(key)["version"], principal="other-run")
                     return _passing(entries)
 
                 def operator_retires(entries: list[str]) -> dict[str, Any]:
                     store.retire(key, expected_version=store.get(key)["version"], principal="operator", reason="retired while consumed")
                     return _passing(entries)
 
-                reused = run_selected_smokes(fixture.root, fixture.request(), store=store, principal="fixture", executor=campaign_begins)
+                reused = run_selected_smokes(fixture.root, fixture.request(), store=store, principal="fixture", executor=another_run_begins)
                 self.assertEqual((reused["executed_count"], reused["reused_count"], reused["proofs"][0]["reused"]), (0, 1, True))
                 self.assertEqual([event["operation"] for event in store.history(key)], ["begin", "observe", "begin"])
-                # The campaign's begin made the key unreusable for the next selection; a fresh run executes and observes.
+                # The other run's begin made the key unreusable for the next selection; a fresh run executes and observes.
                 run_selected_smokes(fixture.root, fixture.request(), store=store, principal="fixture", executor=_passing)
                 with self.assertRaisesRegex(ValueError, "proof changed during consumption"):
                     run_selected_smokes(fixture.root, fixture.request(), store=store, principal="fixture", executor=operator_retires)
-
-    def test_a_campaign_that_finishes_after_a_landing_publishes_every_key(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            fixture = FrozenProofFixture(Path(directory))
-            store = SmokePassStore(fixture.root / "proofs")
-            with fixture.patches(), patch("quality_gates.smoke_identity.delta_entries", return_value=[]), patch("quality_gates.smoke_proof.SmokePassStore", return_value=store):
-                context = prepare_full_proofs(fixture.root, fixture.candidate.commit, principal="campaign", attribution={})
-                request = freeze_request(fixture.root, fixture.candidate.commit, fixture.candidate.commit, repository_id=_REPOSITORY, named_smokes=[_FIRST])
-                landing = run_selected_smokes(fixture.root, request, store=store, principal="landing", executor=_passing)
-                key = landing["proofs"][0]["proof"]["key"]
-                green = {"smoke_results": [{"smoke": _FIRST, "verdict": "passed", "attempts": [{"output": "3 passed", "verdict": "passed"}]}]}
-                proofs = finish_full_proofs(fixture.root, context, green, {"state": "verified"}, principal="campaign")
-            self.assertEqual([(event["operation"], event["principal"]) for event in store.history(key)], [("begin", "campaign"), ("begin", "landing"), ("observe", "landing"), ("observe", "campaign")])
-            self.assertEqual((len(proofs), proofs[0]["proof"]["version"]), (1, 4))
 
     def test_lifecycle_writes_keep_the_strict_compare_and_set(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

@@ -573,6 +573,8 @@ def _seed_fleet(state: StateManagementInterface, direction_id: str) -> None:
             lifecycle_state=LIFECYCLE_LIVE,
             kind="review" if instance_id in _REVIEW_IDS else "planning",
             host="no-fixture-driver" if direction_id == "D7" and instance_id == _REVIEW_IDS[1] else "operator",
+            # Every writer states the runtime, never leaning on the column default (chg_cc341da9).
+            agent_runtime="claude_code",
         )
     if direction_id == "D13":
         for provider, runtime, (model, cost) in zip(("anthropic", "openai"), ("claude_code", "codex"), COSTS, strict=True):

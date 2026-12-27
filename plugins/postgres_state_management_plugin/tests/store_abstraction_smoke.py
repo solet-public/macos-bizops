@@ -67,13 +67,7 @@ assert _pg_store_module.PostgresStore is not None
 
 SMOKE_NAMESPACE = "store_smoke"
 SMOKE_TABLE = "thing"
-PROFILE_CONFIG_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "profile"
-    / "config"
-    / "plugins"
-    / "postgres_state_management_plugin.json"
-)
+PROFILE_CONFIG_PATH = Path(__file__).resolve().parents[3] / "profile" / "config" / "plugins" / "postgres_state_management_plugin.json"
 
 
 def build_schema() -> TableSchema:
@@ -134,11 +128,13 @@ def install_smoke_table(provider: PostgresProvider) -> None:
         "name": ColumnDefinition(type=ColumnType.TEXT),
         "is_deleted": ColumnDefinition(type=ColumnType.INTEGER, default=0),
         "thing_key": ColumnDefinition(
-            type=ColumnType.TEXT, not_null=True, unique=True,
+            type=ColumnType.TEXT,
+            not_null=True,
+            unique=True,
         ),
         "label": ColumnDefinition(type=ColumnType.TEXT),
     }
-    provider.create_table(
+    provider.tables.create_table(
         namespace=SMOKE_NAMESPACE,
         table=SMOKE_TABLE,
         columns=columns,
@@ -177,9 +173,7 @@ def _step_insert_and_read_alpha(store: Store) -> tuple[str, dict[str, Any]]:
     assert row_a["label"] == "first"
     assert row_a["namespace"] == SMOKE_NAMESPACE
     assert row_a["is_deleted"] in (0, False)
-    assert row_a["created_at"] == row_a["updated_at"], (
-        "fresh insert: created_at == updated_at"
-    )
+    assert row_a["created_at"] == row_a["updated_at"], "fresh insert: created_at == updated_at"
     print("  2. read alpha — standard fields present")
     return id_a, row_a
 
@@ -217,9 +211,7 @@ def _step_update_alpha(store: Store) -> dict[str, Any]:
     row_a_v2 = store.read_one({"thing_key": "alpha"})
     assert row_a_v2 is not None
     assert row_a_v2["label"] == "first-updated"
-    assert row_a_v2["updated_at"] > row_a_v2["created_at"], (
-        "update should bump updated_at"
-    )
+    assert row_a_v2["updated_at"] > row_a_v2["created_at"], "update should bump updated_at"
     print("  7-8. update alpha -> updated_at advanced")
     return row_a_v2
 
@@ -231,9 +223,7 @@ def _step_touch_alpha(store: Store, prev_row: dict[str, Any]) -> None:
     row_a_v3 = store.read_one({"thing_key": "alpha"})
     assert row_a_v3 is not None
     assert row_a_v3["label"] == "first-updated", "touch must not change other fields"
-    assert row_a_v3["updated_at"] > prev_row["updated_at"], (
-        "touch should advance updated_at"
-    )
+    assert row_a_v3["updated_at"] > prev_row["updated_at"], "touch should advance updated_at"
     print("  9. touch alpha -> updated_at advanced, label unchanged")
 
 
@@ -323,7 +313,8 @@ def run_sequence(store: Store, label: str) -> dict[str, Any]:
 
 
 def verify_lifetime_contract(
-    schema: TableSchema, provider: PostgresProvider,
+    schema: TableSchema,
+    provider: PostgresProvider,
 ) -> None:
     """Demonstrate the two backends' different lifetime semantics."""
     print("--- lifetime contract")
@@ -337,23 +328,22 @@ def verify_lifetime_contract(
     # Postgres: a freshly-constructed store sees rows from the prior
     # run (charlie survived; alpha was soft-deleted; bravo was hard-deleted).
     fresh_pg = open_store(
-        schema, namespace=SMOKE_NAMESPACE, backend="postgres", provider=provider,
+        schema,
+        namespace=SMOKE_NAMESPACE,
+        backend="postgres",
+        provider=provider,
     )
     survivors = fresh_pg.read(include_deleted=True)
     survivor_keys = sorted(r["thing_key"] for r in survivors)
     # alpha (soft-deleted, still in table) + charlie (live)
-    assert survivor_keys == ["alpha", "charlie"], (
-        f"expected ['alpha', 'charlie'], got {survivor_keys}"
-    )
+    assert survivor_keys == ["alpha", "charlie"], f"expected ['alpha', 'charlie'], got {survivor_keys}"
     print(f"  postgres: rows survived restart ({survivor_keys})")
 
 
 def assert_parity(in_memory: dict[str, Any], postgres: dict[str, Any]) -> None:
     """Cross-backend assertions: id_prefix shape + namespace echo line up."""
     print("--- cross-backend parity")
-    assert in_memory["id_prefix_ok"] and postgres["id_prefix_ok"], (
-        "both backends must auto-id with schema.id_prefix"
-    )
+    assert in_memory["id_prefix_ok"] and postgres["id_prefix_ok"], "both backends must auto-id with schema.id_prefix"
     assert in_memory["alpha_namespace"] == postgres["alpha_namespace"] == SMOKE_NAMESPACE
     print(f"  both backends: id_prefix=thg, namespace={SMOKE_NAMESPACE}")
 
@@ -366,8 +356,7 @@ def assert_parity(in_memory: dict[str, Any], postgres: dict[str, Any]) -> None:
 def main() -> int:
     if os.environ.get("STORE_ABSTRACTION_SMOKE") != "1":
         print(
-            "  SKIP  STORE_ABSTRACTION_SMOKE != 1; creates/drops a sandbox "
-            "table in the live DB.",
+            "  SKIP  STORE_ABSTRACTION_SMOKE != 1; creates/drops a sandbox table in the live DB.",
         )
         return 0
 
@@ -378,7 +367,9 @@ def main() -> int:
     install_smoke_table(provider)
     try:
         in_memory_store = open_store(
-            schema, namespace=SMOKE_NAMESPACE, backend="in_memory",
+            schema,
+            namespace=SMOKE_NAMESPACE,
+            backend="in_memory",
         )
         postgres_store = open_store(
             schema,

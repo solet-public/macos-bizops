@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Callable
 from pathlib import Path
 from typing import cast
 
@@ -12,15 +11,20 @@ from ananta.llm.session_ledger.root_uri import canonicalize_root_uri_for_storage
 
 from .installation_state_doctor import partition_session_roots, session_retrieval
 from .setup_adapter_contract import AdapterRequest, JsonObject, JsonValue, planned_action, result
-from .setup_adapter_runtime import CommandOutcome, Runtime, read_json_object
+from .setup_adapter_runtime import (
+    _STRUCTURED_OUTPUT_LIMIT,
+    CommandOutcome,
+    Runtime,
+    read_json_object,
+)
 from .setup_operations import (
     _SESSION_ROOTS,
     _blocked,
     _failed_outcome,
     _kickstart,
     _solet_success_payload,
-    solet_call,
-    solet_call_succeeded,
+    command_failure_reason,
+    wait_for_target_health,
 )
 
 # Measured on a real guest (2026-09-19): a `launchctl kickstart -k` restart
@@ -28,37 +32,9 @@ from .setup_operations import (
 # Python, establish its Postgres pool, and register with the blue-green
 # router before `solet-bridge health` reports healthy. 60s keeps a >2x margin.
 _KICKSTART_HEALTH_BUDGET_SECONDS = 60
-_KICKSTART_HEALTH_POLL_INTERVAL_SECONDS = 1.0
-
-
-def _wait_for_kickstart_health(
-    request: AdapterRequest,
-    runtime: Runtime,
-    *,
-    monotonic: Callable[[], float] = time.monotonic,
-    sleep: Callable[[float], None] = time.sleep,
-) -> bool:
-    """Poll the restarted target's bridge health until it answers or the budget lapses."""
-
-    deadline = monotonic() + _KICKSTART_HEALTH_BUDGET_SECONDS
-    while True:
-        remaining = deadline - monotonic()
-        if remaining <= 0:
-            return False
-        outcome = runtime.run(
-            (str(request.target / ".venv/bin/solet-bridge"), "health"),
-            timeout_seconds=max(1, min(10, int(remaining) + 1)),
-            cwd=request.target,
-            extra_env={"SOLET_NAME": request.name},
-        )
-        if outcome.ok:
-            try:
-                healthy = json.loads(outcome.stdout).get("status") == "healthy"
-            except (json.JSONDecodeError, AttributeError):
-                healthy = False
-            if healthy:
-                return True
-        sleep(_KICKSTART_HEALTH_POLL_INTERVAL_SECONDS)
+# The Manager kills the adapter at ``request.timeout_seconds`` with a result that names no step,
+# so the adapter stops itself this long before and says which step it was in.
+_ANSWER_MARGIN_SECONDS = 10
 
 
 def session_source(request: AdapterRequest, runtime: Runtime) -> JsonObject:
@@ -104,8 +80,8 @@ def _session_source_preview(
             evidence_ref="session_config_requires_restart",
         ),
         planned_action(
-            action_id="sessions.register_and_backfill",
-            title="Register approved sources and run one bounded backfill",
+            action_id="sessions.register_sources",
+            title="Switch the approved sources on; past sessions are imported afterwards, in the background",
             mutation_kind="session_ingestion",
             target=",".join(roots),
             evidence_ref="session_source_not_verified",
@@ -114,21 +90,15 @@ def _session_source_preview(
     return result(request, status="pending", actions=actions, repair="Approve only the displayed roots.")
 
 
-def _apply_session_source(
-    request: AdapterRequest,
-    runtime: Runtime,
-    absolute_rows: list[tuple[str, Path]],
-    config_path: Path,
-) -> JsonObject:
-    current = read_json_object(config_path) or {}
-    roots = sorted({str(path) for _kind, path in absolute_rows})
-    updated = dict(current)
-    updated["ledger_allowed_roots"] = cast(JsonValue, roots)
-    runtime.atomic_write(config_path, json.dumps(updated, indent=2, sort_keys=True) + "\n", mode=0o600)
+def _restart_target(request: AdapterRequest, runtime: Runtime) -> JsonObject | None:
+    """Restart the target and wait until it answers healthy; the failure result otherwise."""
+
     started = _kickstart(request, runtime)
+    if started.timed_out:
+        return _step_timeout(request, "restart the target", started)
     if not started.ok:
         return _failed_outcome(request, started, "session_source_restart_failed")
-    if not _wait_for_kickstart_health(request, runtime):
+    if not wait_for_target_health(request, runtime, budget_seconds=_KICKSTART_HEALTH_BUDGET_SECONDS):
         return result(
             request,
             status="failed",
@@ -136,16 +106,30 @@ def _apply_session_source(
             retry_safe=True,
             repair=(f"The restarted target did not report healthy within {_KICKSTART_HEALTH_BUDGET_SECONDS}s. Retry setup once the platform LaunchAgent has finished starting."),
         )
-    listed = solet_call(
-        request,
-        runtime,
-        "service_interface::session_ledger_service::list_sources",
-        {},
-    )
+    return None
+
+
+def _apply_session_source(
+    request: AdapterRequest,
+    runtime: Runtime,
+    absolute_rows: list[tuple[str, Path]],
+    config_path: Path,
+) -> JsonObject:
+    deadline = time.monotonic() + request.timeout_seconds - _ANSWER_MARGIN_SECONDS
+    current = read_json_object(config_path) or {}
+    roots = sorted({str(path) for _kind, path in absolute_rows})
+    updated = dict(current)
+    updated["ledger_allowed_roots"] = cast(JsonValue, roots)
+    runtime.atomic_write(config_path, json.dumps(updated, indent=2, sort_keys=True) + "\n", mode=0o600)
+    restart_failure = _restart_target(request, runtime)
+    if restart_failure is not None:
+        return restart_failure
+    listed = _session_call(request, runtime, "list_sources", {}, deadline=deadline)
+    if listed is None or listed.timed_out:
+        return _step_timeout(request, "list_sources", listed)
     if _solet_success_payload(listed) is None:
         return _failed_outcome(request, listed, "session_source_register_failed")
-    source_ids = _registered_source_ids(listed, absolute_rows)
-    if source_ids is None:
+    if not _sources_enabled(listed, absolute_rows):
         return result(
             request,
             status="failed",
@@ -160,23 +144,55 @@ def _apply_session_source(
                 "is listed there, then retry."
             ),
         )
-    for source_id in source_ids:
-        backfill = solet_call(
-            request,
-            runtime,
-            "service_interface::session_ledger_service::poll_source",
-            {"source_id": source_id},
-        )
-        if not solet_call_succeeded(backfill):
-            return _failed_outcome(request, backfill, "session_backfill_failed")
+    # The solet's periodic poll imports from here on; a busy host only makes that slower.
     return result(request, status="applied", retry_safe=True)
 
 
-def _registered_source_ids(
-    outcome: CommandOutcome,
-    absolute_rows: list[tuple[str, Path]],
-) -> list[str] | None:
-    """Read back enabled boot-registered sources before polling them.
+def _session_call(
+    request: AdapterRequest,
+    runtime: Runtime,
+    verb: str,
+    arguments: JsonObject,
+    *,
+    deadline: float,
+) -> CommandOutcome | None:
+    """One ledger call with all the time the operation has left; ``None`` when it has none."""
+
+    remaining = int(deadline - time.monotonic())
+    if remaining < 1:
+        return None
+    return runtime.run(
+        (
+            str(request.target / ".venv/bin/solet-bridge"),
+            "call",
+            f"service_interface::session_ledger_service::{verb}",
+            json.dumps(arguments, separators=(",", ":")),
+            "--wait",
+        ),
+        timeout_seconds=remaining,
+        cwd=request.target,
+        extra_env={"SOLET_NAME": request.name},
+        output_limit=_STRUCTURED_OUTPUT_LIMIT,
+    )
+
+
+def _step_timeout(request: AdapterRequest, step: str, outcome: CommandOutcome | None) -> JsonObject:
+    waited = "no time was left to start it" if outcome is None else f"it did not finish in {outcome.duration_ms // 1000}s"
+    return result(
+        request,
+        status="failed",
+        error_kind="adapter_timeout",
+        retry_safe=True,
+        exit_code=None,
+        timed_out=True,
+        duration_ms=0 if outcome is None else outcome.duration_ms,
+        reason=None if outcome is None else command_failure_reason(outcome),
+        repair=f"Session source setup ran out of time at step {step}: {waited}. Retry setup.",
+    )
+
+
+def _sources_enabled(outcome: CommandOutcome, absolute_rows: list[tuple[str, Path]]) -> bool:
+    """Read back that boot registered every approved source and that each is enabled.
 
     Setup writes the allow-list and restarts the target; boot then registers the
     declared pulling sources through the trusted internal seam.  The setup
@@ -184,35 +200,15 @@ def _registered_source_ids(
     than re-invoking the authorization-gated public registration verb.
     """
     payload = _solet_success_payload(outcome)
-    if payload is None:
-        return None
-    sources = payload.get("sources")
+    sources = payload.get("sources") if payload is not None else None
     if not isinstance(sources, list):
-        return None
-    source_ids: dict[tuple[str, str], str] = {}
-    expected = [(source_kind, canonicalize_root_uri_for_storage(str(root))) for source_kind, root in absolute_rows]
-    for source in sources:
-        entry = _source_entry_id(source)
-        if entry is None:
-            continue
-        key, source_id = entry
-        if key in expected and key not in source_ids:
-            source_ids[key] = source_id
-    if len(source_ids) != len(expected):
-        return None
-    return [source_ids[key] for key in expected]
+        return False
+    enabled = {key for source in sources if (key := _enabled_source(source)) is not None}
+    return enabled.issuperset((kind, canonicalize_root_uri_for_storage(str(root))) for kind, root in absolute_rows)
 
 
-def _source_entry_id(source: object) -> tuple[tuple[str, str], str] | None:
-    if not isinstance(source, dict):
+def _enabled_source(source: object) -> tuple[str, str] | None:
+    if not isinstance(source, dict) or source.get("enabled") is not True or not source.get("source_id"):
         return None
-    source_kind = source.get("source_kind")
-    root_uri = source.get("root_uri")
-    source_id = source.get("source_id")
-    if not isinstance(source_kind, str) or not isinstance(root_uri, str):
-        return None
-    if not isinstance(source_id, str) or not source_id:
-        return None
-    if source.get("enabled") is not True:
-        return None
-    return (source_kind, root_uri), source_id
+    source_kind, root_uri = source.get("source_kind"), source.get("root_uri")
+    return (source_kind, root_uri) if isinstance(source_kind, str) and isinstance(root_uri, str) else None

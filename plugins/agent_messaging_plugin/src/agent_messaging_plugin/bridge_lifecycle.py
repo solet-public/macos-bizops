@@ -15,20 +15,11 @@ The fix has two halves:
   explicit ``close_bridge`` route and the idle sweeper run, so an
   idle-swept session is INDISTINGUISHABLE from a cleanly-closed one. Step
   order is preserved from the historical close route: sidecar clear (+
-  tombstone) → the sys:autonomic Trigger-2 hook → registry unregister.
-  The first two are best-effort (cleanup must converge even if one layer
-  faults); the unregister is the durable-state ground truth and always
-  runs.
+  tombstone) then registry unregister. Registry unregister runs even if
+  the best-effort sidecar cleanup faults.
 * :class:`BridgeLifecycleSweeper` — the missing DRIVER: a daemon thread
   that periodically runs ``sweep_idle`` and routes every expired bridge
-  through the full cleanup. In-process by design (deterministic plugin
-  logic, same idiom as the Trigger-2 grace timer — not a scheduling-service
-  model turn).
-
-Trigger-2 interaction (deliberate decision, coordinator-concurred): an
-idle-swept ``sys:autonomic`` holder DOES fire grace succession — swept is
-exactly the ended/crash class the succession exists for, and the grace
-window + the reconnect NO-OP absorb a holder that comes back.
+  through the full cleanup.
 """
 
 from __future__ import annotations
@@ -70,19 +61,15 @@ def purge_preboot_bindings(registry: _ReconcilableRegistry) -> int:
     a dead bridge's queue.
     """
     grouped = registry.list_agent_ids()
-    bridge_ids = {
-        binding.bridge_id
-        for bindings in grouped.values()
-        for binding in bindings
-    }
+    bridge_ids = {binding.bridge_id for bindings in grouped.values() for binding in bindings}
     removed = 0
     for bridge_id in sorted(bridge_ids):
         removed += registry.unregister(bridge_id)
     if removed:
         logger.warning(
-            "startup reconciliation: purged %d zombie peer_binding row(s) "
-            "across %d pre-restart bridge(s); live sessions re-register on "
-            "reconnect", removed, len(bridge_ids),
+            "startup reconciliation: purged %d zombie peer_binding row(s) across %d pre-restart bridge(s); live sessions re-register on reconnect",
+            removed,
+            len(bridge_ids),
         )
     return removed
 
@@ -91,7 +78,6 @@ def run_full_bridge_cleanup(
     bridge_id: str,
     *,
     inference_provider_clear: Callable[[str], int] | None,
-    autonomic_on_close: Callable[[str], str] | None,
     unregister: Callable[[str], int],
 ) -> int:
     """Run unregister's FULL cleanup for one departing bridge.
@@ -107,16 +93,9 @@ def run_full_bridge_cleanup(
             inference_provider_clear(bridge_id)
         except Exception:  # noqa: BLE001 — sidecar cleanup is best-effort; unregister must still run
             logger.warning(
-                "bridge cleanup: inference_provider_clear raised for %s; "
-                "continuing", bridge_id, exc_info=True,
-            )
-    if autonomic_on_close is not None:
-        try:
-            autonomic_on_close(bridge_id)
-        except Exception:  # noqa: BLE001 — lifecycle policy never blocks the cleanup
-            logger.warning(
-                "bridge cleanup: autonomic_on_close raised for %s; "
-                "continuing", bridge_id, exc_info=True,
+                "bridge cleanup: inference_provider_clear raised for %s; continuing",
+                bridge_id,
+                exc_info=True,
             )
     return unregister(bridge_id)
 
@@ -140,10 +119,8 @@ class BridgeLifecycleSweeper:
         self._bridge_manager = bridge_manager
         self._cleanup = cleanup
         self._interval_seconds = interval_seconds
-        # Optional per-tick rider (INF-02 completion serve-timeout sweep
-        # piggybacks the existing cadence instead of growing its own
-        # thread). Runs AFTER the idle sweep; a rider fault is logged loud
-        # and never kills the reaper.
+        # The optional rider runs after the idle sweep. Log and isolate
+        # faults so the reaper continues.
         self._on_tick = on_tick
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -153,7 +130,9 @@ class BridgeLifecycleSweeper:
             raise RuntimeError("BridgeLifecycleSweeper already running")
         self._stop_event.clear()
         self._thread = threading.Thread(
-            target=self._run, name="bridge-lifecycle-sweeper", daemon=True,
+            target=self._run,
+            name="bridge-lifecycle-sweeper",
+            daemon=True,
         )
         self._thread.start()
 
@@ -170,8 +149,9 @@ class BridgeLifecycleSweeper:
         for bridge_id in expired:
             removed = self._cleanup(bridge_id)
             logger.info(
-                "idle sweep: bridge %s expired → full cleanup "
-                "(%d binding(s) unregistered)", bridge_id, removed,
+                "idle sweep: bridge %s expired → full cleanup (%d binding(s) unregistered)",
+                bridge_id,
+                removed,
             )
         if self._on_tick is not None:
             try:

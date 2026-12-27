@@ -20,11 +20,13 @@ import tempfile
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import patch
 
 _ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(_ROOT / "solet_cli" / "src"), str(_ROOT / "solet_setup_contracts" / "src"), str(_ROOT / "plugins" / "github_midwife_plugin" / "src"), str(_ROOT), str(_ROOT / "solet_cli" / "tests")]
+from doctor_postgres_pin_census_smoke import FakeMac  # noqa: E402
 from existing_install_inspection_contract_smoke import _classification_witnesses  # noqa: E402
-from solet_manager import errors  # noqa: E402
+from solet_manager import errors, host_software  # noqa: E402
 from solet_manager.errors import StateConflictError, StateError  # noqa: E402
 from solet_manager.executed_code import BOOTSTRAP_ROOTS, RosterUnreadableError, executed_code_roots  # noqa: E402
 from solet_manager.existing_install_inspection import (  # noqa: E402
@@ -261,6 +263,22 @@ def _assert_host_rows(root: Path) -> None:
     _assert_present_host(seams, target)
     _assert_absent_and_unknown_host(seams, target)
     _assert_instance_rows(seams, target, bridge)
+    _assert_postgresql_presence(seams, target)
+
+
+def _assert_postgresql_presence(seams: RuntimeSeams, target: Path) -> None:
+    """Tools that are not on PATH count; presence asks no server and stays advisory."""
+    for place in ("app", "edb", None):
+        with tempfile.TemporaryDirectory() as raw:
+            mac = FakeMac(Path(raw))
+            client = mac.install(place, 19) if place else None
+            found = replace(seams, which=lambda name: name if Path(name).is_absolute() and Path(name).is_file() else None)
+            with patch.object(host_software, "_TOOLS", mac.tools()):
+                row = _rows(found, target)["postgresql_client_present"]
+                reason = host_requirement_reason(host_checks(found, target))
+            expected = DiagnosticStatus.VERIFIED if client else DiagnosticStatus.MISSING
+            _check(row.status is expected and row.observed == (str(client) if client else None), f"psql presence with {place}: {row}")
+            _check(reason is None and not mac.calls, "presence refuses nothing and runs nothing")
 
 
 def _rows(seams: RuntimeSeams, target: Path) -> dict[str, HostCheck]:

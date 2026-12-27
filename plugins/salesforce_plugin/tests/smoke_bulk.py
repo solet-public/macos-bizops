@@ -8,12 +8,12 @@ bound to a temp workspace root (the containment boundary is exactly what
 must not be mocked — mirrors smoke_soql.py's own pattern).
 
 Exercises:
-  1. bulk_ingest_submit — argv shape per operation (insert/update/delete);
-     upsert argv carries --external-id
+  1. bulk_ingest_submit — whole command per operation, with --line-ending
+     (CRLF and LF files); insert runs `import`; upsert carries --external-id
   2. bulk_ingest_submit — upsert REQUIRES external_id_field (rejected absent);
      external_id_field REJECTED for every non-upsert operation
   3. bulk_ingest_submit — hardDelete is first-class: `sf data delete bulk
-     --hard-delete --async` (vendor RBAC decides; no local refusal)
+     --hard-delete` (vendor RBAC decides; no local refusal)
   4. bulk_ingest_submit — unknown operation rejected
   5. bulk_ingest_submit — csv_path containment: refused outside every
      import_allowed_roots entry, refused when import_allowed_roots is empty
@@ -27,7 +27,7 @@ Exercises:
   9. bulk_job_results — writes all three CSVs (successful/failed/unprocessed)
      under export_allowed_roots containment (same gate export_soql uses, .csv
      suffix); refused outside the allowed root, no file written, no REST call
-     made on refusal
+     made on refusal; a refused fetch names a Failed job's state and reason
   10. TOPOLOGY-LEAK (SECURITY): an unrecognized bulk job response shape
       raises a classifiable error, never a raw exception string
   11. EDGE parity: all 13 verbs (this smoke only asserts the 4 bulk verbs are
@@ -61,7 +61,7 @@ sys.path.insert(0, str(REPO_ROOT / "plugins" / "salesforce_plugin" / "src"))
 
 from salesforce_plugin import bulk_actions  # noqa: E402
 from salesforce_plugin.constants import CSV_SUFFIX  # noqa: E402
-from salesforce_plugin.errors import SalesforceCliCallError, classify_salesforce_error  # noqa: E402
+from salesforce_plugin.errors import SalesforceCliCallError, SalesforceServiceError, classify_salesforce_error  # noqa: E402
 
 _passed = 0
 _failed: list[str] = []
@@ -126,51 +126,53 @@ def test_submit_argv_shape_per_operation() -> None:
         resolved_csv_path = str(Path(csv_path).resolve())
         gate = _real_import_gate([workspace])
 
-        for operation in ("insert", "update", "delete"):
+        id_reply = {"jobId": _job_info()["id"]}
+        info_reply = {"jobInfo": _job_info(), "records": {}}
+        for operation, command, reply, extra_params, extra_argv in (
+            ("insert", "import", id_reply, {}, []),
+            ("update", "update", id_reply, {}, []),
+            ("upsert", "upsert", info_reply, {"external_id_field": "External_Id__c"}, ["--external-id", "External_Id__c"]),
+            ("delete", "delete", info_reply, {}, []),
+            ("hardDelete", "delete", info_reply, {}, ["--hard-delete"]),
+        ):
             executor = _fake_executor()
-            executor.run_json.return_value = _job_info()
-            bulk_actions.bulk_ingest_submit(
-                executor,
-                {"operation": operation, "sobject": "Account", "csv_path": csv_path},
-                gate,
-            )
+            executor.run_json.return_value = reply
+            executor.run_rest.return_value = _job_info()
+            result = bulk_actions.bulk_ingest_submit(executor, {"operation": operation, "sobject": "Account", "csv_path": csv_path, **extra_params}, gate)
             argv = executor.run_json.call_args.args[0]
-            _assert(
-                f"{operation}: argv shape",
-                argv == ["data", operation, "bulk", "--sobject", "Account", "--file", resolved_csv_path, "--async"],
-                str(argv),
-            )
+            expected = ["data", command, "bulk", "--sobject", "Account", "--file", resolved_csv_path, "--line-ending", "LF", *extra_argv]
+            _assert(f"{operation}: whole command", argv == expected, str(argv))
+            _assert(f"{operation}: answers the job id and state", (result["job_id"], result["state"]) == (_job_info()["id"], "Open"), str(result))
+            _assert(f"{operation}: the job is read only when the reply holds the id alone", executor.run_rest.called == ("jobId" in reply))
 
+
+def test_submit_line_ending_follows_the_file() -> None:
+    with tempfile.TemporaryDirectory(prefix="sf_bulk_smoke_") as workspace:
+        for ending, newline in (("CRLF", b"\r\n"), ("LF", b"\n")):
+            csv_path = Path(workspace) / f"{ending}.csv"
+            csv_path.write_bytes(newline.join([b"Id", b"001x", b""]))
+            executor = _fake_executor()
+            executor.run_json.return_value = {"jobInfo": _job_info()}
+            bulk_actions.bulk_ingest_submit(executor, {"operation": "delete", "sobject": "Account", "csv_path": str(csv_path)}, _real_import_gate([workspace]))
+            argv = executor.run_json.call_args.args[0]
+            _assert(f"a {ending} file is submitted as {ending}", argv[argv.index("--line-ending") + 1] == ending, str(argv))
+
+
+def test_submit_failed_state_read_names_the_job_id() -> None:
+    with tempfile.TemporaryDirectory(prefix="sf_bulk_smoke_") as workspace:
+        csv_path = Path(workspace) / "records.csv"
+        csv_path.write_text("Id\n001x\n", encoding="utf-8")
         executor = _fake_executor()
-        executor.run_json.return_value = _job_info()
-        bulk_actions.bulk_ingest_submit(
-            executor,
-            {
-                "operation": "upsert",
-                "sobject": "Account",
-                "csv_path": csv_path,
-                "external_id_field": "External_Id__c",
-            },
-            gate,
-        )
-        argv = executor.run_json.call_args.args[0]
-        _assert(
-            "upsert: argv carries --external-id",
-            argv
-            == [
-                "data",
-                "upsert",
-                "bulk",
-                "--sobject",
-                "Account",
-                "--file",
-                resolved_csv_path,
-                "--async",
-                "--external-id",
-                "External_Id__c",
-            ],
-            str(argv),
-        )
+        executor.run_json.return_value = {"jobId": "750xx000001AAAA"}
+        executor.run_rest.side_effect = SalesforceCliCallError("REQUEST_LIMIT_EXCEEDED", "limit")
+        raised = None
+        try:
+            bulk_actions.bulk_ingest_submit(executor, {"operation": "insert", "sobject": "Account", "csv_path": str(csv_path)}, _real_import_gate([workspace]))
+        except SalesforceServiceError as exc:
+            raised = exc
+        message = str(raised)
+        _assert("a failed state read names the job id", "750xx000001AAAA" in message, message)
+        _assert("and says not to submit the file again", "do not submit the file again" in message, message)
 
 
 def test_upsert_external_id_field_pairing() -> None:
@@ -215,7 +217,7 @@ def test_hard_delete_is_first_class_and_unknown_operation_excluded() -> None:
         csv_path = str(Path(workspace) / "ids.csv")
         Path(csv_path).write_text("Id\n001x\n", encoding="utf-8")
         executor = _fake_executor()
-        executor.run_json.return_value = _job_info(operation="hardDelete")
+        executor.run_json.return_value = {"jobInfo": _job_info(operation="hardDelete")}
         result = bulk_actions.bulk_ingest_submit(
             executor,
             {"operation": "hardDelete", "sobject": "Account", "csv_path": csv_path},
@@ -224,7 +226,7 @@ def test_hard_delete_is_first_class_and_unknown_operation_excluded() -> None:
         argv = executor.run_json.call_args.args[0]
         _assert("hardDelete runs the CLI's bulk delete command", argv[:3] == ["data", "delete", "bulk"], str(argv))
         _assert("hardDelete passes --hard-delete", "--hard-delete" in argv, str(argv))
-        _assert("hardDelete is never waited on inline", "--async" in argv and "--wait" not in argv, str(argv))
+        _assert("hardDelete is never waited on inline", "--wait" not in argv, str(argv))
         _assert("hardDelete returns the job summary", result["job_id"] == _job_info()["id"], str(result))
 
     gate = _real_import_gate(["/nonexistent"])
@@ -300,7 +302,8 @@ def test_submit_csv_path_containment_admits() -> None:
         Path(csv_path).write_text("Id,Name\n001x,Acme\n", encoding="utf-8")
         gate = _real_import_gate([workspace])
         executor = _fake_executor()
-        executor.run_json.return_value = _job_info()
+        executor.run_json.return_value = {"jobId": _job_info()["id"]}
+        executor.run_rest.return_value = _job_info()
         result = bulk_actions.bulk_ingest_submit(
             executor,
             {"operation": "insert", "sobject": "Account", "csv_path": csv_path},
@@ -365,7 +368,7 @@ def test_bulk_job_status_non_terminal_branch_emits_every_schema_key() -> None:
     with tempfile.TemporaryDirectory(prefix="sf_bulk_smoke_") as workspace:
         csv_path = str(Path(workspace) / "records.csv")
         Path(csv_path).write_text("Id\n001x\n", encoding="utf-8")
-        executor.run_json.return_value = {"id": "750xx000001AAAA", "state": "Open"}  # no counts/error yet
+        executor.run_json.return_value = {"jobInfo": {"id": "750xx000001AAAA", "state": "Open"}}  # no counts/error yet
         submit_result = bulk_actions.bulk_ingest_submit(
             executor,
             {"operation": "insert", "sobject": "Account", "csv_path": csv_path},
@@ -459,6 +462,25 @@ def test_bulk_job_results_containment_refusal() -> None:
         _assert("no file written on refusal", not Path(outside_path).exists())
 
 
+def test_bulk_job_results_refused_fetch() -> None:
+    with tempfile.TemporaryDirectory(prefix="sf_bulk_smoke_") as workspace:
+        params = {"job_id": "750xx000001AAAA", **{f"{name}_results_path": str(Path(workspace) / f"{name}.csv") for name in ("successful", "failed", "unprocessed")}}
+        refusal = SalesforceCliCallError("UNKNOWN_EXCEPTION", "refused")
+        for state, reason in (("Failed", "InvalidBatch: malformed CSV"), ("JobComplete", "")):
+            executor = _fake_executor()
+            executor.run_rest.side_effect = [refusal, _job_info(state=state, errorMessage=reason)]
+            raised: Exception | None = None
+            try:
+                bulk_actions.bulk_job_results(executor, params, _real_export_gate([workspace]))
+            except (SalesforceServiceError, SalesforceCliCallError) as exc:
+                raised = exc
+            if state == "Failed":
+                message = str(raised)
+                _assert("results of a Failed job give its state and errorMessage", isinstance(raised, SalesforceServiceError) and state in message and reason in message, message)
+            else:
+                _assert("a refusal on a complete job stays the error it was", raised is refusal, repr(raised))
+
+
 def test_classify_topology_leak_on_malformed_bulk_response() -> None:
     executor = _fake_executor()
     executor.run_rest.return_value = {"unexpected": "shape"}
@@ -489,6 +511,8 @@ def main() -> int:
     print("\nsalesforce_plugin Bulk API v2 ingest smoke tests")
     print("=" * 51)
     test_submit_argv_shape_per_operation()
+    test_submit_line_ending_follows_the_file()
+    test_submit_failed_state_read_names_the_job_id()
     test_upsert_external_id_field_pairing()
     test_hard_delete_is_first_class_and_unknown_operation_excluded()
     test_submit_csv_path_containment_refusals()
@@ -499,6 +523,7 @@ def main() -> int:
     test_bulk_job_abort()
     test_bulk_job_results_writes_three_csvs_under_containment()
     test_bulk_job_results_containment_refusal()
+    test_bulk_job_results_refused_fetch()
     test_classify_topology_leak_on_malformed_bulk_response()
     test_edge_parity_bulk_verbs_present()
     print()

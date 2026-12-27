@@ -681,7 +681,7 @@ def scenario_policy_reversal_and_corruption() -> None:
     reversed_policy = world.writer.drain_missing_events(page_size=1)
     _check(old is not None and reversed_policy["reconcile"] and reversed_policy["events_embedded"] == 1, "[V1] A to B to A supersedes foreign checkpoint with fresh full sweep")
     _check(world.repo.get_event_embed_checkpoint() is None and world.repo.get_event_embed_chunk_policy() == policy_a, "[V1] reversal cleanly completes")
-    world.state.key_values[("session_ledger", "event_embed_sweep_checkpoint", "GLOBAL")] = {"broken": True}
+    world.state.stored_key_values[("session_ledger", "event_embed_sweep_checkpoint", "GLOBAL")] = {"broken": True}
     recovered = world.writer.drain_missing_events(page_size=1)
     _check(recovered["reconcile"] and not recovered["halted_on_error"], "[V2] corrupt disposable progress restarts safe sweep")
 

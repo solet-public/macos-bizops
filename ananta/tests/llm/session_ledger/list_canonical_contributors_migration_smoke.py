@@ -14,7 +14,7 @@ The migration retires it onto a read-then-route over ``query_state``:
 5. feed the unchanged ``_build_canonical_contributors_result``.
 
 A filter-HONORING ``_Shim`` (applies the flat-grammar filters + serializes timestamp
-cells to ISO strings, mirroring the real ``query_state``/``_serialize_for_json`` path)
+cells to ISO strings, mirroring the real ``query_state``/``statement_values.serialize_for_json`` path)
 backs every test — a filter-blind / datetime-returning stub could not discriminate the
 behaviors under test. Covers: canonical-input, sibling-input (C1 regression),
 no-siblings, orphaned-canonical (C3 contract), the INNER-JOIN source-absent drop, the
@@ -91,13 +91,8 @@ class _Shim:
 
     def query_state(self, namespace: str, query: dict[str, Any]) -> dict[str, Any]:
         flt = cast("dict[str, Any]", query.get("filters") or {})
-        rows = [
-            {k: _serialize(v) for k, v in r.items()}
-            for r in self._t.get(str(query["table"]), [])
-            if _matches(r, flt)
-        ]
-        return {"action_status": "completed", "data": {"records": rows},
-                "actions": [], "error": None}
+        rows = [{k: _serialize(v) for k, v in r.items()} for r in self._t.get(str(query["table"]), []) if _matches(r, flt)]
+        return {"action_status": "completed", "data": {"records": rows}, "actions": [], "error": None}
 
 
 _NOW = datetime(2026, 6, 14, 12, 0, 0, tzinfo=UTC)
@@ -106,22 +101,34 @@ _HISTORY_TS = datetime(2026, 6, 14, 11, 0, 0, tzinfo=UTC)
 
 
 def _session(
-    *, sid: str, source_id: str,
-    ext: str = "ext_T1", vendor: str = "claude_code", canonical: str | None = None,
-    first: datetime = _LOCAL_TS, last: datetime = _LOCAL_TS, event_count: int = 1,
+    *,
+    sid: str,
+    source_id: str,
+    ext: str = "ext_T1",
+    vendor: str = "claude_code",
+    canonical: str | None = None,
+    first: datetime = _LOCAL_TS,
+    last: datetime = _LOCAL_TS,
+    event_count: int = 1,
     is_deleted: int = 0,
 ) -> dict[str, Any]:
     return {
-        "id": sid, "source_id": source_id, "external_session_id": ext,
-        "vendor": vendor, "vendor_session_label": sid, "project_path": "/p",
-        "first_event_at": first, "last_event_at": last, "event_count": event_count,
-        "canonical_external_session_id": canonical, "is_deleted": is_deleted,
+        "id": sid,
+        "source_id": source_id,
+        "external_session_id": ext,
+        "vendor": vendor,
+        "vendor_session_label": sid,
+        "project_path": "/p",
+        "first_event_at": first,
+        "last_event_at": last,
+        "event_count": event_count,
+        "canonical_external_session_id": canonical,
+        "is_deleted": is_deleted,
     }
 
 
 def _source(*, sid: str, kind: str, is_deleted: int = 0) -> dict[str, Any]:
-    return {"id": sid, "source_kind": kind, "root_uri": f"/r/{sid}",
-            "enabled": True, "is_deleted": is_deleted}
+    return {"id": sid, "source_kind": kind, "root_uri": f"/r/{sid}", "enabled": True, "is_deleted": is_deleted}
 
 
 def _repo(tables: dict[str, list[dict[str, Any]]]) -> SessionLedgerRepository:
@@ -132,8 +139,7 @@ def _canon_plus_sibling() -> dict[str, list[dict[str, Any]]]:
     return {
         "session": [
             _session(sid="les_canonical", source_id="src_local", canonical=None),
-            _session(sid="les_sibling", source_id="src_history", canonical="ext_T1",
-                     first=_HISTORY_TS, last=_HISTORY_TS, event_count=7),
+            _session(sid="les_sibling", source_id="src_history", canonical="ext_T1", first=_HISTORY_TS, last=_HISTORY_TS, event_count=7),
         ],
         "source": [
             _source(sid="src_local", kind="claude_code_local"),
@@ -181,10 +187,8 @@ def test_orphaned_canonical_locks_c3() -> None:
     """Only a sibling lives (canonical soft-deleted) → C3 orphaned-canonical contract."""
     tables = {
         "session": [
-            _session(sid="les_sibling_only", source_id="src_history", ext="ext_orphaned",
-                     canonical="ext_orphaned", first=_HISTORY_TS, last=_HISTORY_TS),
-            _session(sid="les_dead_canon", source_id="src_local", ext="ext_orphaned",
-                     canonical=None, is_deleted=1),  # soft-deleted canonical → excluded by is_deleted:0
+            _session(sid="les_sibling_only", source_id="src_history", ext="ext_orphaned", canonical="ext_orphaned", first=_HISTORY_TS, last=_HISTORY_TS),
+            _session(sid="les_dead_canon", source_id="src_local", ext="ext_orphaned", canonical=None, is_deleted=1),  # soft-deleted canonical → excluded by is_deleted:0
         ],
         "source": [
             _source(sid="src_history", kind="claude_code_history"),
@@ -204,8 +208,7 @@ def test_inner_join_source_absent_row_dropped() -> None:
     tables = {
         "session": [
             _session(sid="les_canonical", source_id="src_local", canonical=None),
-            _session(sid="les_orphan_src", source_id="src_GONE", canonical="ext_T1",
-                     first=_HISTORY_TS, last=_HISTORY_TS),
+            _session(sid="les_orphan_src", source_id="src_GONE", canonical="ext_T1", first=_HISTORY_TS, last=_HISTORY_TS),
         ],
         "source": [_source(sid="src_local", kind="claude_code_local")],  # src_GONE absent
     }

@@ -140,8 +140,8 @@ class DefaultKnowledgePlugin(
         self._embedding_service: Any = None
         self._address_book_service: Any = None
         self._kb_root: Path | None = None
-        # Registered workers, synchronous callers and startup share the complete
-        # provider operation, including both sides of chunk/record replacement.
+        # Registered and synchronous writers hold the guard across both sides
+        # of chunk and record replacement. File readers use the same guard.
         self._activity_lock = threading.RLock()
         # Single-slot background executor for audit_retrieval_corpus_cron
         # (B-M6 fast-return-contract fix). See _search_plugin_mixin.py.
@@ -278,8 +278,8 @@ def _serialized_activity[**P, T](operation: Callable[Concatenate[DefaultKnowledg
     return run
 
 
-# Bind the shared adapter once; no per-verb worker or per-verb wrapper body.
-# list_installed and the existing audit admissions remain bounded controls.
-_SERIAL_KNOWLEDGE_ACTIVITIES = frozenset({"archive_file", "browse", "create_file", "delete_file", "edit_file", "ingest", "install", "purge_orphaned_chunks", "read_file", "refresh_plugin_process", "refresh_plugin_processes", "search", "search_planning_references", "test_retrieval", "uninstall", "update"})
+# Search reads the indexed corpus outside this guard. Retrieval tests still
+# take it around the whole test, including any nested search.
+_SERIAL_KNOWLEDGE_ACTIVITIES = frozenset({"archive_file", "browse", "create_file", "delete_file", "edit_file", "ingest", "install", "purge_orphaned_chunks", "read_file", "refresh_plugin_process", "refresh_plugin_processes", "test_retrieval", "uninstall", "update"})
 for _activity_name in _SERIAL_KNOWLEDGE_ACTIVITIES:
     setattr(DefaultKnowledgePlugin, _activity_name, _serialized_activity(cast(Callable[..., Any], getattr(DefaultKnowledgePlugin, _activity_name))))

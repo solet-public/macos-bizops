@@ -136,15 +136,13 @@ class CodexFilesystemSessionSourcePlugin(
         context_handling=ContextHandling.NONE,
         parameters={},
         output_type="object",
-        output_description=("Bounded source-local Codex filesystem retrieval proof: {source_registered, source_kind, backfill_count, sample_content_retrieved}."),
+        output_description=("Whether the Codex filesystem source is switched on: {source_registered, source_kind}."),
         return_value_schema=ReturnValueSchema(
             type=ParameterType.OBJECT,
-            description="Registration, one bounded backfill, and a non-payload retrieval proof.",
+            description="The source has a registered, enabled row.",
             properties={
                 "source_registered": ParameterMetadata(type=ParameterType.BOOLEAN),
                 "source_kind": ParameterMetadata(type=ParameterType.STRING),
-                "backfill_count": ParameterMetadata(type=ParameterType.INTEGER),
-                "sample_content_retrieved": ParameterMetadata(type=ParameterType.BOOLEAN),
             },
         ),
         processor_policy_category=ProcessorPolicyCategory.EDGE,
@@ -154,11 +152,7 @@ class CodexFilesystemSessionSourcePlugin(
         error_processor_customizations=MergeErrorProcessorCustomizations(retryable=True),
     )
     def qualify(self, params: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
-        """Prove this already-consented source can register, backfill, and retrieve.
-
-        The qualifier deliberately returns only booleans/counts and the source
-        kind. It never returns a rollout line or timeline payload.
-        """
+        """Whether this already-consented source is switched on; it imports nothing and reads no session."""
         del params, state
         try:
             proof = _qualify_source(
@@ -312,26 +306,7 @@ def _parse_optional_int(cursor_payload: dict[str, object] | None, key: str) -> i
 
 
 def _qualify_source(*, ledger: Any, source_kind: str) -> dict[str, object]:
-    """Run one source-local, bounded retrieval proof without exposing content."""
-    source_id, root_uri = _require_registered_source(ledger, source_kind)
-    if not root_uri_to_path(root_uri).exists():
-        return {
-            "source_registered": True,
-            "source_kind": source_kind,
-            "backfill_count": 0,
-            "sample_content_retrieved": False,
-        }
-    backfill_count = _run_nonempty_backfill(ledger, source_id, source_kind)
-    _require_retrievable_content(ledger, source_kind)
-    return {
-        "source_registered": True,
-        "source_kind": source_kind,
-        "backfill_count": backfill_count,
-        "sample_content_retrieved": True,
-    }
-
-
-def _require_registered_source(ledger: Any, source_kind: str) -> tuple[str, str]:
+    """Read that the source is switched on; the periodic poll imports, not this check."""
     listed = ledger.list_sources()
     sources = listed.get("sources") if isinstance(listed, dict) else None
     if not isinstance(sources, list):
@@ -339,35 +314,10 @@ def _require_registered_source(ledger: Any, source_kind: str) -> tuple[str, str]
     source = _registered_source(sources, source_kind)
     if source is None:
         raise RuntimeError(f"no enabled registered source for {source_kind!r}")
-    source_id = source.get("source_id")
-    root_uri = source.get("root_uri")
-    if not isinstance(source_id, str) or not source_id:
-        raise RuntimeError(f"registered source for {source_kind!r} has no source id")
-    if not isinstance(root_uri, str) or not root_uri:
-        raise RuntimeError(f"registered source for {source_kind!r} has no filesystem root URI")
-    return source_id, root_uri
-
-
-def _run_nonempty_backfill(ledger: Any, source_id: str, source_kind: str) -> int:
-    backfill = ledger.poll_source(source_id)
-    if not isinstance(backfill, dict):
-        raise RuntimeError("session_ledger_service.poll_source returned a malformed report")
-    backfill_count = backfill.get("events_persisted")
-    if not isinstance(backfill_count, int) or backfill_count <= 0:
-        raise RuntimeError(f"source {source_kind!r} backfill produced no persisted events")
-    return backfill_count
-
-
-def _require_retrievable_content(ledger: Any, source_kind: str) -> None:
-    sessions_result = ledger.list_sessions(source_kind=source_kind, limit=1)
-    sessions = sessions_result.get("sessions") if isinstance(sessions_result, dict) else None
-    if not isinstance(sessions, list) or not sessions:
-        raise RuntimeError(f"source {source_kind!r} yielded no retrievable sessions")
-    session_id = _session_id(sessions[0])
-    timeline = ledger.get_session_timeline(session_id=session_id, limit=1)
-    events = timeline.get("events") if isinstance(timeline, dict) else None
-    if not isinstance(events, list) or not any(_has_content(event) for event in events):
-        raise RuntimeError(f"source {source_kind!r} yielded no retrievable content")
+    for field in ("source_id", "root_uri"):
+        if not isinstance(source.get(field), str) or not source[field]:
+            raise RuntimeError(f"registered source for {source_kind!r} has no {field}")
+    return {"source_registered": True, "source_kind": source_kind}
 
 
 def _registered_source(sources: list[object], source_kind: str) -> dict[str, object] | None:
@@ -377,21 +327,6 @@ def _registered_source(sources: list[object], source_kind: str) -> dict[str, obj
         if source.get("enabled") is True:
             return source
     return None
-
-
-def _session_id(session: object) -> str:
-    if not isinstance(session, dict):
-        raise RuntimeError("session_ledger_service.list_sessions returned a malformed row")
-    session_id = session.get("session_id", session.get("id"))
-    if not isinstance(session_id, str) or not session_id:
-        raise RuntimeError("session_ledger_service.list_sessions row has no session id")
-    return session_id
-
-
-def _has_content(event: object) -> bool:
-    if not isinstance(event, dict):
-        return False
-    return bool(event.get("content_text")) or bool(event.get("content_json"))
 
 
 def _qualification_failure(exc: Exception) -> dict[str, object]:

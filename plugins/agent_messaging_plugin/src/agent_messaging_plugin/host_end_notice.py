@@ -23,6 +23,8 @@ import threading
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
+from .tmux_launch_fault import fault_text
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
@@ -56,7 +58,7 @@ def notify_on_exit(
         try:
             returncode = wait()
         except Exception as exc:  # noqa: BLE001 -- thread boundary; no caller can catch this
-            logger.warning("%s end notice for %s wait failed: %s", host, host_ref, exc)
+            logger.warning("%s end notice for %s wait failed: %s", host, host_ref, fault_text(exc))
             return
         logger.info("%s child %s exited with %s", host, host_ref, returncode)
         arguments: dict[str, object] = {"host": host, "host_ref": host_ref}
@@ -71,10 +73,10 @@ def notify_on_exit(
                 timeout=10,
             )
         except Exception as exc:  # noqa: BLE001 -- subprocess seam is also a thread boundary
-            logger.warning("%s end notice for %s failed: %s", host, host_ref, exc)
+            logger.warning("%s end notice for %s failed: %s", host, host_ref, fault_text(exc))
             return
         if result.returncode:
-            logger.warning("%s end notice for %s exited %s: %s", host, host_ref, result.returncode, result.stderr)
+            logger.warning("%s end notice for %s exited %s", host, host_ref, result.returncode)
 
     thread = threading.Thread(target=report_exit, name=f"end-notice-{host}-{host_ref}", daemon=True)
     thread.start()
@@ -113,11 +115,11 @@ def observe_tmux_session(host_ref: str, *, tmux: Sequence[str] | None = None) ->
             timeout=5,
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        return HostObservation("unknown", f"{type(exc).__name__}: {exc}")
+        return HostObservation("unknown", fault_text(exc))
     stderr = str(completed.stderr or "").strip()
     if completed.returncode == 0:
-        return HostObservation("present", stderr)
-    detail = stderr or f"has-session exited {completed.returncode}"
+        return HostObservation("present", "")
+    detail = f"has-session exited {completed.returncode}"
     if completed.returncode == 1 and (stderr.startswith(_GONE_PREFIXES) or stderr.endswith(_GONE_SUFFIX)):
         return HostObservation("gone", detail)
     return HostObservation("unknown", detail)
@@ -155,7 +157,7 @@ def arm_session_closed_notice(
     try:
         shown = run_fn([*tmux, "show-hooks", "-g", "session-closed"], capture_output=True, text=True, timeout=5)
         if shown.returncode:
-            logger.warning("session-closed notice %s failed: %s", step, shown.stderr)
+            logger.warning("session-closed notice %s failed: exit %s", step, shown.returncode)
             return False
         own_line = _own_hook_line(shown.stdout or "", solet_name)
         if own_line is not None:
@@ -163,7 +165,7 @@ def arm_session_closed_notice(
                 return True
             match = re.match(r"session-closed\[(\d+)\]", own_line)
             if match is None:
-                logger.warning("session-closed notice %s returned an unindexed own hook: %s", step, own_line)
+                logger.warning("session-closed notice %s returned an unindexed own hook", step)
                 return False
             command = [*tmux, "set-hook", "-g", f"session-closed[{match.group(1)}]", hook]
         else:
@@ -171,9 +173,9 @@ def arm_session_closed_notice(
         step = "set-hook"
         set_result = run_fn(command, capture_output=True, text=True, timeout=5)
         if set_result.returncode:
-            logger.warning("session-closed notice %s failed: %s", step, set_result.stderr)
+            logger.warning("session-closed notice %s failed: exit %s", step, set_result.returncode)
             return False
     except (OSError, subprocess.SubprocessError) as exc:
-        logger.warning("session-closed notice %s failed: %s", step, exc)
+        logger.warning("session-closed notice %s failed: %s", step, fault_text(exc))
         return False
     return True

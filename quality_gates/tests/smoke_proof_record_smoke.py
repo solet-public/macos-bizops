@@ -24,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from quality_gates import smoke_proof, smoke_reads
 from quality_gates.smoke_identity import FrozenTree, digest, recorded_key
 from quality_gates.smoke_pass_store import SmokePassStore
-from quality_gates.smoke_proof import SmokeObservations, finish_full_proofs, prepare_full_proofs, run_selected_smokes, select_smokes
+from quality_gates.smoke_proof import SmokeObservations, run_selected_smokes, select_smokes
 from quality_gates.smoke_read_store import RecordedReadStore
 from quality_gates.tests._focused_smoke_selector_fixture import FrozenProofFixture
 
@@ -205,17 +205,15 @@ class SlimRecordTests(unittest.TestCase):
                 observation = store.get(result["selection"]["selected"][0]["key"])["observation"]
                 self.assertEqual(("output" in observation["attempts"][0], observation["skipped"]), (kept_in_store, name == "zero tests"))
 
-    def test_a_full_campaign_publishes_the_same_slim_observation(self) -> None:
+    def test_a_focused_run_publishes_a_slim_observation(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             fixture = FrozenProofFixture(Path(directory))
             store = SmokePassStore(fixture.root / "proofs")
-            green = {"smoke_results": [{"smoke": _FIRST, "verdict": "passed", "attempts": [{"output": "3 passed", "verdict": "passed", "recorded_at": _RECORDED_AT}]}]}
-            with fixture.patches(), patch("quality_gates.smoke_identity.delta_entries", return_value=[]), patch("quality_gates.smoke_proof.SmokePassStore", return_value=store):
-                context = prepare_full_proofs(fixture.root, fixture.candidate.commit, principal="fixture", attribution={})
-                proofs = finish_full_proofs(fixture.root, context, green, {"state": "verified"}, principal="fixture")
+            with fixture.patches():
+                proofs = run_selected_smokes(fixture.root, fixture.request(), store=store, principal="fixture", executor=_recorded)["proofs"]
             observation = proofs[0]["proof"]["observation"]
             self.assertFalse({"inputs", "identity"} & observation.keys())
-            self.assertEqual(observation["attempts"], [{"verdict": "passed", "recorded_at": _RECORDED_AT, "output_bytes": len("3 passed")}])
+            self.assertEqual(observation["attempts"], [{"smoke": _FIRST, "verdict": "passed", "recorded_at": _RECORDED_AT, "output_bytes": len("3 passed"), "seconds": 0.01, "exit_code": 0}])
             self.assertEqual(set(store.history(proofs[0]["proof"]["key"])[0]["payload"]), {"smoke", "key_scope", "inputs_sha256", "profile_sha256"})
             self.assertEqual(_attempt_files(store), [])
 
@@ -259,15 +257,14 @@ class EndOfProofTests(unittest.TestCase):
             self.assertFalse(expired.exists())
             self.assertIn("ADVISORY proof store: open candidates unreadable", stderr.getvalue())
 
-    def test_a_full_campaign_prunes_the_default_store(self) -> None:
+    def test_a_focused_run_prunes_the_default_store(self) -> None:
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"RUN_SMOKES_BATTERY_RECEIPT_DIR": directory}):
             fixture = FrozenProofFixture(Path(directory))
             store = SmokePassStore()
             expired = self._plant(store, 1, 8)
-            green = {"smoke_results": [{"smoke": _FIRST, "verdict": "passed", "attempts": [{"output": "3 passed", "verdict": "passed", "recorded_at": _RECORDED_AT}]}]}
-            with fixture.patches(), patch("quality_gates.smoke_identity.delta_entries", return_value=[]), patch("quality_gates.smoke_proof._open_trees", return_value={fixture.candidate.tree}):
-                context = prepare_full_proofs(fixture.root, fixture.candidate.commit, principal="fixture", attribution={})
-                finish_full_proofs(fixture.root, context, green, {"state": "verified"}, principal="fixture")
+            with fixture.patches(), patch("quality_gates.smoke_proof._open_trees", return_value={fixture.candidate.tree}):
+                result = run_selected_smokes(fixture.root, fixture.request(), principal="fixture", executor=_passing)
+            self.assertEqual(result["status"], "completed")
             self.assertFalse(expired.exists())
 
     def test_open_trees_are_the_head_trees_of_every_worktree(self) -> None:
@@ -316,7 +313,7 @@ def _certificate(fixture: FrozenProofFixture, smoke: str, profile: dict[str, Any
 
 @contextmanager
 def _plain_directory(_record: bool) -> Generator[Path]:
-    """A directory for traces without work-folder custody: this case's runner is an executor that records nothing."""
+    """A directory for traces from an executor that records nothing."""
     with tempfile.TemporaryDirectory() as directory:
         yield Path(directory)
 

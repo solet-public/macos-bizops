@@ -13,7 +13,7 @@ _key_value_round_trip_cases.py`` run on each:
 * ``check_with_dict_provider`` needs no database: the real ``kv_set``/``kv_get``/
   ``kv_list`` over a small in-file provider stub backed by a dict.
 * ``check_real_postgres`` runs the same table against the real
-  ``PostgresStatePlugin`` and against ``StateService`` (the object callers use)
+  ``PostgresStatePlugin`` and against ``StateService.key_values`` (the object callers use)
   over a private PostgreSQL, then reads a legacy raw-text row. A missing fixture
   exits 77 (UNMEASURED), never a pass::
 
@@ -31,7 +31,7 @@ ROOT = Path(__file__).resolve().parents[3]
 for _source in (ROOT, ROOT / "ananta/src", ROOT / "plugins/postgres_state_management_plugin/src", ROOT / "ananta/tests/services/state_service"):
     sys.path.insert(0, str(_source))
 
-from _key_value_round_trip_cases import run_cases  # noqa: E402
+from _key_value_round_trip_cases import run_cases  # noqa: E402  # pyright: ignore[reportMissingImports]
 from postgres_state_management_plugin.key_value_ops import kv_get, kv_list, kv_set  # noqa: E402
 
 _passed = 0
@@ -108,7 +108,7 @@ def check_real_postgres() -> int:
             plugin = cast(PostgresStatePlugin, pg.plugin)
             SchemaManager(pg.state, pg.plugin).initialize_schemas([CoreSchemaDefinitions.get_key_value_store_schema()])
             run_cases(cast(Any, plugin), lambda condition, label: _check(condition, f"real postgres plugin: {label}"), "kv_round_trip_plugin")
-            run_cases(cast(Any, pg.state), lambda condition, label: _check(condition, f"real postgres StateService: {label}"), "kv_round_trip_state")
+            run_cases(cast(Any, pg.state.key_values), lambda condition, label: _check(condition, f"real postgres StateService: {label}"), "kv_round_trip_state")
 
             provider = plugin._get_provider()  # pyright: ignore[reportPrivateUsage]
             provider.upsert(
@@ -117,7 +117,7 @@ def check_real_postgres() -> int:
                 data={"id": provider.generate_id("core__key_value_store"), "namespace": "kv_round_trip_legacy", "key": "legacy", "value": "ok", "scope": "GLOBAL"},
                 conflict_columns=["namespace", "key", "scope"],
             )
-            for label, store in (("plugin", cast(Any, plugin)), ("StateService", cast(Any, pg.state))):
+            for label, store in (("plugin", cast(Any, plugin)), ("StateService", cast(Any, pg.state.key_values))):
                 got = cast(dict[str, Any], store.get_key_value("kv_round_trip_legacy", "legacy"))
                 _check(got["data"]["found"] is True and got["data"]["value"] == "ok", f"real postgres {label}: the raw legacy text 'ok' reads back 'ok' through get")
                 listed = cast(dict[str, Any], store.list_key_values("kv_round_trip_legacy"))

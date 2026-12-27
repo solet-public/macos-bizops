@@ -33,13 +33,11 @@ Checks (a/b/c/d):
   (d) For every ``@service_interface_process(parameters={...})``-decorated
       method, every parameter the FUNCTION requires with no default
       (excluding ``self`` and ``state`` — ``state`` is auto-injected by
-      the queued-action dispatch path, ``ActionExecutionEngine.
-      _prepare_action_execution``) must be a key of the decorator's own
+      the queued-action dispatch path, ``ServiceCalls.execute_service_interface_action``) must be a key of the decorator's own
       ``parameters`` dict. A required parameter absent from the schema
       can never be supplied by either live call path — the bare
-      ``execute_service`` dispatch (``ActionExecutionEngine.
-      execute_service`` -> ``_execute_service_function``, which calls
-      ``function(**filtered_params)`` with exactly the caller's
+      ``ServiceCalls.execute_standard_service_method`` dispatch (which calls
+      ``method(**filtered_args)`` with exactly the caller's
       schema-declared arguments and nothing else) or the queued
       ``execute_action`` path — so the verb is permanently broken by
       construction (``inference_service::qualify``, iss_64999dbe: a

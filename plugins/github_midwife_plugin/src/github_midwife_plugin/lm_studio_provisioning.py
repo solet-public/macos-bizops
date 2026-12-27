@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import re
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Literal
 
 from .lm_studio_deadline import WAIT_PURPOSES, ServedDeadline, run_with_deadline
@@ -14,14 +14,17 @@ from .lm_studio_index import (
     index_failure,
     inference_index,
     inference_observation,
+    load_step_action,
     loaded_result,
     local_artifact_result,
     local_mode_requested,
+    model_action,
     run_terminal_inference,
     same_index,
     terminal_loaded_result,
     wait_inference,
 )
+from .lm_studio_index_readback import LoadedReadback
 from .lm_studio_login_agent import (
     install_login_agent,
     login_classification,
@@ -42,13 +45,12 @@ from .lm_studio_models import (
 )
 from .lm_studio_pull import PullContext as _PullContext
 from .lm_studio_pull import command_failure as _failure
-from .lm_studio_pull import command_failure_reason as _command_failure_reason
 from .lm_studio_pull import command_outcome_evidence as _command_outcome_evidence
 from .lm_studio_pull import pull_model as _pull
 from .lm_studio_pull import repair_hint as _repair
 from .lm_studio_settings import disable_jit, jit_disabled
 from .setup_adapter_contract import AdapterRequest, JsonObject, evidence, planned_action, result
-from .setup_adapter_runtime import CommandOutcome, Runtime
+from .setup_adapter_runtime import Runtime
 
 PUBLIC_INPUT_KEYS = frozenset({"embeddings_implementation", "inference_implementation", "lm_studio_base_url"})
 _OPERATIONS = {
@@ -61,8 +63,6 @@ _OPERATIONS = {
     "load_inference": "inference_model_served",
     "install_login_agent": "login_agent_valid",
 }
-INSTALLER_URL = "https://lmstudio.ai/install.sh"
-INSTALLER_VERSION = "0.0.23-1"
 type Handler = Callable[[AdapterRequest, Runtime], JsonObject]
 type Observation = bool | None | Literal["gui_session_absent"]
 
@@ -81,6 +81,25 @@ def _inputs_valid(request: AdapterRequest) -> bool:
 
 def _role(suffix: str) -> str:
     return "embeddings" if "embedding" in suffix else "inference"
+
+
+def _models(request: AdapterRequest) -> dict[str, ModelArtifact]:
+    """A preview compares a model file's size; apply and its checks hash it."""
+
+    models = reviewed_models(request.target)
+    if request.probe_purpose != "preview":
+        return models
+    return {role: replace(model, verify_digest=False) for role, model in models.items()}
+
+
+def _waits_for_earlier_step(request: AdapterRequest, runtime: Runtime, model: ModelArtifact, local_source: VerifiedLocalSource | None) -> str | None:
+    """Name what an earlier planned step still has to make before a preview can read the index."""
+
+    if request.probe_purpose != "preview" or local_mode_requested(request, local_source):
+        return None
+    if artifact_present(model, runtime.home) and served_models(runtime) is not None:
+        return None
+    return f"Waits for an earlier step: the model {model.api_identifier} ({model.size_bytes} bytes) in {model.path(runtime.home)} and a running LM Studio server."
 
 
 def _observation(suffix: str, runtime: Runtime, models: dict[str, ModelArtifact]) -> bool | None:
@@ -115,7 +134,10 @@ def probe(request: AdapterRequest, runtime: Runtime, *, local_source: VerifiedLo
     if not _inputs_valid(request):
         return result(request, status="blocked", error_kind="lm_studio_inputs_invalid", repair=_repair(request))
     suffix = request.operation_ref.rsplit(".", 1)[1]
-    models = reviewed_models(request.target)
+    models = _models(request)
+    if suffix in {"inference_model_indexed", "inference_model_served"}:
+        if waits := _waits_for_earlier_step(request, runtime, models["inference"], local_source):
+            return result(request, status="pending", repair=waits)
     if suffix == "inference_artifact_present" and local_mode_requested(request, local_source):
         return local_artifact_result(request, runtime, models["inference"], local_source, _repair(request))
     if suffix == "inference_model_indexed":
@@ -131,7 +153,10 @@ def provision(request: AdapterRequest, runtime: Runtime, *, local_source: Verifi
     if not _inputs_valid(request):
         return result(request, status="blocked", error_kind="lm_studio_inputs_invalid", repair=_repair(request))
     suffix = request.operation_ref.rsplit(".", 1)[1]
-    models = reviewed_models(request.target)
+    models = _models(request)
+    if suffix in {"ensure_index_inference", "load_inference"}:
+        if waits := _waits_for_earlier_step(request, runtime, models["inference"], local_source):
+            return result(request, status="pending", actions=[_action(request, runtime, suffix, models)], repair=waits)
     # The Qwen branch binds a verified artifact to an index key and then to
     # the configured API identifier. Generic model load would skip both reads.
     special = _special_inference_operation(request, runtime, suffix, models["inference"], local_source)
@@ -139,6 +164,12 @@ def provision(request: AdapterRequest, runtime: Runtime, *, local_source: Verifi
         return special
     if suffix == "load_embedding":
         return _served_operation(request, runtime, models["embeddings"], local_source)
+    return _observed_operation(request, runtime, suffix, models)
+
+
+def _observed_operation(request: AdapterRequest, runtime: Runtime, suffix: str, models: dict[str, ModelArtifact]) -> JsonObject:
+    """Do a step with no source identity: leave what is there, make what is missing."""
+
     observed = _operation_satisfied(suffix, runtime, models)
     if observed == "gui_session_absent":
         return _gui_session_required(request)
@@ -171,10 +202,10 @@ def _special_inference_operation(
 
 
 def _provision_missing(request: AdapterRequest, runtime: Runtime, suffix: str, models: dict[str, ModelArtifact]) -> JsonObject:
+    if suffix == "install":
+        return _not_installed(request)
     if request.phase == "probe":
         return result(request, status="pending", actions=[_action(request, runtime, suffix, models)], repair=_repair(request))
-    if suffix == "install":
-        return _install(request, runtime)
     if not cli_available(runtime.home):
         return result(request, status="blocked", error_kind="lm_studio_cli_unavailable", repair=_repair(request))
     return _apply(request, runtime, suffix, models)
@@ -185,11 +216,17 @@ def _gui_session_required(request: AdapterRequest) -> JsonObject:
         request,
         status="blocked",
         error_kind="lm_studio_login_agent_gui_session_required",
-        repair=(
-            "Log into the macOS graphical desktop as the account running setup, "
-            f"then run solet create {request.name} --dry-run --json and review "
-            "the new fingerprint before resuming."
-        ),
+        repair=(f"Log into the macOS graphical desktop as the account running setup, then run solet create {request.name} --dry-run --json and review the new fingerprint before resuming."),
+    )
+
+
+def _not_installed(request: AdapterRequest) -> JsonObject:
+    return result(
+        request,
+        status="blocked",
+        error_kind="lm_studio_not_installed",
+        retry_safe=False,
+        repair=(f"LM Studio is not installed on this Mac and setup does not install it. Install it yourself (https://lmstudio.ai) with its lms command, or choose another implementation, then run solet create {request.name} --dry-run --json and review the new fingerprint."),
     )
 
 
@@ -206,11 +243,11 @@ def _operation_satisfied(suffix: str, runtime: Runtime, models: dict[str, ModelA
 
 
 def _action(request: AdapterRequest, runtime: Runtime, suffix: str, models: dict[str, ModelArtifact]) -> JsonObject:
-    targets = {"install": f"{INSTALLER_URL} (llmster {INSTALLER_VERSION}) -> {cli_path(runtime.home)}", "start_server": BASE_URL, "install_login_agent": str(login_paths(runtime.home)[0])}
+    targets = {"start_server": BASE_URL, "install_login_agent": str(login_paths(runtime.home)[0])}
     target = targets.get(suffix)
     if target is None:
         model = models[_role(suffix)]
-        target = str(model.path(runtime.home)) if suffix.startswith("pull_") else f"{BASE_URL}: {model.api_identifier}; GPU off" + ("; context 8192" if model.role == "inference" else "")
+        return model_action(suffix, _OPERATIONS[suffix], model, model.path(runtime.home))
     return planned_action(action_id=f"lm_studio.{suffix}", title=f"LM Studio: {suffix.replace('_', ' ')}", mutation_kind="host_provisioning", target=target, evidence_ref=f"lm_studio_{_OPERATIONS[suffix]}")
 
 
@@ -223,7 +260,35 @@ def _served_operation(request: AdapterRequest, runtime: Runtime, model: ModelArt
 def _inference_load(request: AdapterRequest, runtime: Runtime, model: ModelArtifact, local_source: VerifiedLocalSource | None, deadline: ServedDeadline | None) -> JsonObject:
     source, indexed, loaded = inference_observation(request, runtime, model, local_source, deadline)
     if source is None or indexed.status != "indexed":
-        return index_failure(request, indexed, _repair(request))
+        return _inference_unindexed(request, model, source, indexed)
+    answer = _inference_answer_without_load(request, runtime, model, local_source, source, indexed, loaded, deadline)
+    if answer is not None:
+        return answer
+    assert deadline is not None
+    return _load_absent_inference(request, runtime, model, local_source, indexed, deadline)
+
+
+def _inference_unindexed(request: AdapterRequest, model: ModelArtifact, source: VerifiedLocalSource | None, indexed: IndexReadback) -> JsonObject:
+    """Answer while the index does not yet hold the reviewed file."""
+
+    if source is not None and indexed.status == "missing" and request.probe_purpose == "preview" and source.origin == "vendor_verified":
+        # The index step runs first; the load it leads to is already known.
+        return result(request, status="pending", actions=[load_step_action(model, source, indexed)], repair=_repair(request))
+    return index_failure(request, indexed, _repair(request))
+
+
+def _inference_answer_without_load(
+    request: AdapterRequest,
+    runtime: Runtime,
+    model: ModelArtifact,
+    local_source: VerifiedLocalSource | None,
+    source: VerifiedLocalSource,
+    indexed: IndexReadback,
+    loaded: LoadedReadback,
+    deadline: ServedDeadline | None,
+) -> JsonObject | None:
+    """Answer every case that runs no load command; ``None`` means load now."""
+
     if (terminal := terminal_loaded_result(request, model, indexed, loaded, _repair(request))) is not None:
         return terminal
     if not cli_available(runtime.home):
@@ -231,11 +296,7 @@ def _inference_load(request: AdapterRequest, runtime: Runtime, model: ModelArtif
     if request.phase == "probe" and request.probe_purpose in WAIT_PURPOSES:
         assert deadline is not None
         return wait_inference(request, runtime, model, local_source, indexed, loaded, deadline, _repair(request))
-    observed = loaded_result(request, model, source, indexed, loaded, _repair(request))
-    if observed is not None:
-        return observed
-    assert deadline is not None
-    return _load_absent_inference(request, runtime, model, local_source, indexed, deadline)
+    return loaded_result(request, model, source, indexed, loaded, _repair(request))
 
 
 def _load_absent_inference(request: AdapterRequest, runtime: Runtime, model: ModelArtifact, local_source: VerifiedLocalSource | None, indexed: IndexReadback, deadline: ServedDeadline) -> JsonObject:
@@ -276,6 +337,9 @@ def _embedding_load(request: AdapterRequest, runtime: Runtime, model: ModelArtif
 
 
 def _embedding_result(request: AdapterRequest, runtime: Runtime, model: ModelArtifact, observed: str) -> JsonObject:
+    # A server that does not answer yet is what the earlier start step is for.
+    if observed == "transport_unknown" and request.probe_purpose == "preview":
+        observed = "absent"
     if observed in {"protocol_error", "transport_unknown"}:
         return result(request, status="blocked", error_kind=f"lm_studio_served_{observed}", retry_safe=False, repair=_repair(request))
     if observed == "absent":
@@ -295,35 +359,6 @@ def _load_absent_embedding(request: AdapterRequest, runtime: Runtime, model: Mod
     deadline.load_succeeded = True
     deadline.check()
     return None
-
-
-def _install(request: AdapterRequest, runtime: Runtime) -> JsonObject:
-    download_argv = ("/usr/bin/curl", "-fsSL", "--max-time", "30", INSTALLER_URL)
-    downloaded = runtime.run(download_argv, timeout_seconds=35, output_limit=1024 * 1024)
-    if not downloaded.ok or downloaded.stdout_truncated:
-        return _failure(request, downloaded, "lm_studio_installer_download_failed", download_argv)
-    script, count = re.subn(r'^APP_VERSION="[^"\r\n]+"$', f'APP_VERSION="{INSTALLER_VERSION}"', downloaded.stdout, flags=re.MULTILINE)
-    if count != 1:
-        return result(request, status="blocked", error_kind="lm_studio_installer_pin_shape_unknown", repair=_repair(request))
-    install_argv = ("/bin/sh", "-s", "--", "--quiet", "--no-modify-path")
-    installed = runtime.run(install_argv, timeout_seconds=max(1, request.timeout_seconds - 45), input_text=script)
-    if not installed.ok:
-        return _failure(request, installed, "lm_studio_install_failed", install_argv)
-    if installed.stdout_bytes == 0 and installed.stderr_bytes == 0:
-        return _installer_never_ran(request, installed, install_argv)
-    if not cli_available(runtime.home):
-        return result(
-            request,
-            status="blocked",
-            error_kind="lm_studio_cli_unavailable",
-            exit_code=installed.returncode,
-            timed_out=installed.timed_out,
-            duration_ms=installed.duration_ms,
-            evidence_items=[_command_outcome_evidence(installed, install_argv)],
-            reason=_command_failure_reason(installed),
-            repair=_repair(request),
-        )
-    return result(request, status="applied")
 
 
 def _apply(request: AdapterRequest, runtime: Runtime, suffix: str, models: dict[str, ModelArtifact]) -> JsonObject:
@@ -385,22 +420,3 @@ def _reload_server_settings(request: AdapterRequest, runtime: Runtime, lms: str)
     if not jit_disabled(runtime.home):
         return result(request, status="blocked", error_kind="lm_studio_jit_readback_failed", repair=_repair(request))
     return None
-
-
-def _installer_never_ran(
-    request: AdapterRequest, outcome: CommandOutcome, argv: tuple[str, ...]
-) -> JsonObject:
-    return result(
-        request,
-        status="blocked",
-        error_kind="lm_studio_installer_did_not_run",
-        retry_safe=False,
-        exit_code=outcome.returncode,
-        timed_out=outcome.timed_out,
-        duration_ms=outcome.duration_ms,
-        evidence_items=[_command_outcome_evidence(outcome, argv, evidence_id="lm_studio_installer_outcome")],
-        reason=_command_failure_reason(outcome),
-        repair=_repair(request),
-    )
-
-

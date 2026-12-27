@@ -2,7 +2,7 @@ name: engine_client_plugin
 description: |
   Engine client: this solet's outbound REACH developer registration to its
   configured engine (reach.v1). The solet opens one websocket to the engine and
-  answers the engine's reverse calls locally. Hosts the two read processes that
+  answers the engine's reverse calls locally. Hosts the read processes that
   report the registration state and a local worker's start ownership. The policy
   selection the engine calls is served by agent_messaging_plugin's published
   processes, reached through the plugin manager; this plugin never imports that

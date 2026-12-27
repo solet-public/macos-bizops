@@ -25,8 +25,8 @@ sys.path.insert(0, str(REPO_ROOT / "plugins" / "agent_messaging_plugin" / "src")
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from ananta.llm.agent_messaging.models import PeerInboxRequest  # noqa: E402
+from ananta.llm.agent_messaging.role_reading import RoleReading  # noqa: E402
 from ananta.llm.agent_messaging.schema import NAMESPACE as ROLE_NAMESPACE  # noqa: E402
-from ananta.llm.agent_messaging.service import AgentMessagingService  # noqa: E402
 from codex_eventual_pickup_smoke import BUSY, IDLE, NAMESPACE, _PickupFixture  # noqa: E402
 
 import agent_messaging_plugin.delivery_drive as drives  # noqa: E402
@@ -61,7 +61,7 @@ class StaleRolePickupTests(_PickupFixture):
         self.fake.update_state(ROLE_NAMESPACE, {"table": "agent_role_message", "filters": {"message_id": message}}, {"created_at": created_at})
 
     def _cover(self, message: str) -> None:
-        self._service([]).mark_role_covered(recipient_key="R", message_id=message, attested_by_agent_instance_id="agi-a", attested_by_agent_session_id="ases-a", attested_by_session_label="R")
+        self._service([]).role_reading.mark_role_covered(recipient_key="R", message_id=message, attested_by_agent_instance_id="agi-a", attested_by_agent_session_id="ases-a", attested_by_session_label="R")
 
     def _consume(self, message: str) -> None:
         self.fake.update_state(ROLE_NAMESPACE, {"table": "agent_role_message", "filters": {"message_id": message}}, {"consumed": True, "consumed_at": datetime.now(UTC).isoformat()})
@@ -71,7 +71,7 @@ class StaleRolePickupTests(_PickupFixture):
         service = self._service([])
         page = service.peer_inbox(PeerInboxRequest(recipient_agent_id="codex", recipient_agent_instance_id=instance, recipient_agent_session_id=session))
         if page.role_read_page_token:
-            service.acknowledge_role_read_page(agent_session_id=session, agent_instance_id=instance, token=page.role_read_page_token)
+            service.page_acks.acknowledge_role_read_page(agent_session_id=session, agent_instance_id=instance, token=page.role_read_page_token)
         return [entry.message.id for entry in page.role_entries]
 
     def _tick(self, ticks: int = 1) -> None:
@@ -138,15 +138,15 @@ class StaleRolePickupTests(_PickupFixture):
 
     def test_t1_settlement_cas_and_idempotence(self) -> None:
         self._retained("arm-raced")
-        original = AgentMessagingService.role_message_visibility
+        original = RoleReading.role_message_visibility
 
-        def concurrent_writer(service: AgentMessagingService, **kwargs: str) -> Any:
-            verdict = original(service, **kwargs)
+        def concurrent_writer(reading: RoleReading, **kwargs: str) -> Any:
+            verdict = original(reading, **kwargs)
             if kwargs["message_id"] == "arm-raced" and self._read("arm-raced")["version"] == 2:
                 self.assertIsNotNone(self.store.change(self._read("arm-raced"), reason="concurrent writer"))
             return verdict
 
-        with patch.object(AgentMessagingService, "role_message_visibility", autospec=True, side_effect=concurrent_writer):
+        with patch.object(RoleReading, "role_message_visibility", autospec=True, side_effect=concurrent_writer):
             self._tick()
         row = self._read("arm-raced")
         self.assertEqual((row["pending"], row["reason"], row["version"]), (True, "concurrent writer", 3), "a lost CAS writes nothing")
@@ -163,7 +163,7 @@ class StaleRolePickupTests(_PickupFixture):
 
     def test_t1_lookup_failure_and_vacant_binding_stay_pending(self) -> None:
         self._retained("arm-lookup")
-        with patch.object(AgentMessagingService, "role_message_visibility", side_effect=RuntimeError("visibility read failed")), self.assertLogs(drives.logger, level="ERROR"):
+        with patch.object(RoleReading, "role_message_visibility", side_effect=RuntimeError("visibility read failed")), self.assertLogs(drives.logger, level="ERROR"):
             self._tick()
         row = self._read("arm-lookup")
         self.assertEqual((row["pending"], row["phase"], row["attempts"]), (True, "pending_resolution", 1), "unknown visibility is actionable pending, never terminal")

@@ -1,0 +1,2 @@
+# A direct message the session has read is not named again at its turn end.
+plugins/agent_messaging_plugin/tests/direct_read_wake_smoke.py

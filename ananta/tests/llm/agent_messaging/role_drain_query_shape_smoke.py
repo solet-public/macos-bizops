@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The role-message poll sends one query shaped like its index.
 
-Pins three facts that together let the poll stop at its limit whatever plan
+Pins the query and index shapes that let the poll stop at its limit whatever plan
 Postgres picks:
 
 * The page query ``list_undelivered_for`` hands to ``query_ordered`` filters on
@@ -15,6 +15,7 @@ Postgres picks:
 * The fleet-status owed read filters on a subset of the poll's equality
   columns, with the same values and the same order, so it reads through the
   same index columns without a code change of its own.
+* The newest-first role inbox has an index ordered across importance buckets.
 
 Run:
     .venv/bin/python3 ananta/tests/llm/agent_messaging/role_drain_query_shape_smoke.py
@@ -37,12 +38,14 @@ from ananta.llm.agent_messaging.role_binding import (  # noqa: E402
     TABLE_ROLE_BINDING,
     role_binding_external_id,
 )
+from ananta.llm.agent_messaging.role_delivery import (  # noqa: E402
+    DEFAULT_RE_EMIT_CAP,
+)
 from ananta.llm.agent_messaging.schema import (  # noqa: E402
     TABLE_AGENT_ROLE_MESSAGE,
     get_agent_role_message_schema,
 )
 from ananta.llm.agent_messaging.service import (  # noqa: E402
-    DEFAULT_RE_EMIT_CAP,
     AgentMessagingConfig,
     AgentMessagingService,
 )
@@ -103,9 +106,9 @@ def _poll_query(cap: int | None) -> dict[str, object]:
     state = _RecordingState()
     service = _service(state)
     if cap is None:
-        service.list_undelivered_for_instance(agent_instance_id=_INSTANCE, limit=_LIMIT)
+        service.role_delivery.list_undelivered_for_instance(agent_instance_id=_INSTANCE, limit=_LIMIT)
     else:
-        service.list_undelivered_for_instance(agent_instance_id=_INSTANCE, limit=_LIMIT, cap=cap)
+        service.role_delivery.list_undelivered_for_instance(agent_instance_id=_INSTANCE, limit=_LIMIT, cap=cap)
     if len(state.ordered_queries) != 1:
         raise AssertionError(f"expected one page query, got {len(state.ordered_queries)}")
     return state.ordered_queries[0][1]
@@ -172,6 +175,15 @@ def test_schema_declares_the_owed_index() -> None:
     )
 
 
+def test_schema_declares_the_role_page_index() -> None:
+    table = get_agent_role_message_schema().tables[TABLE_AGENT_ROLE_MESSAGE]
+    index = next((index for index in table.indexes if index.name == "idx_agent_role_message_page"), None)
+    _check(
+        index is not None and list(index.columns) == ["recipient_kind", "recipient_key", "created_at", "id"] and index.where is None and not index.unique and index.using in (None, "btree"),
+        "schema declares a plain btree index on exactly (recipient_kind, recipient_key, created_at, id)",
+    )
+
+
 def test_fleet_status_reads_through_the_same_columns() -> None:
     state = _RecordingState()
     _owed_role_messages(cast(StateManagementInterface, state))
@@ -201,6 +213,7 @@ def main() -> int:
     for test in (
         test_poll_query_carries_the_cap,
         test_schema_declares_the_owed_index,
+        test_schema_declares_the_role_page_index,
         test_fleet_status_reads_through_the_same_columns,
     ):
         try:

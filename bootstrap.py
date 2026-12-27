@@ -69,9 +69,26 @@ _REPOSITORY_ROOT = Path(__file__).resolve().parent
 if str(_REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPOSITORY_ROOT))
 
-from bootstrap_adapter.models import AdapterError, AdapterRuntime  # noqa: E402
-from bootstrap_adapter.postgres import atomic_write_scram_hba, postgres_binaries  # noqa: E402
-from bootstrap_adapter.postgres_install import install_pgvector_from_source, pgvector_build_commands  # noqa: E402
+from bootstrap_adapter.models import AdapterError, AdapterRuntime, PostgresObservation  # noqa: E402
+from bootstrap_adapter.postgres import (  # noqa: E402
+    ADMIN_PROBE_ARGUMENTS,
+    _resolve_pg_hba,
+    apply_postgres_configuration,
+    atomic_write_scram_hba,
+    client_env,
+    independent,
+    postgres_binaries,
+    postgres_configure_actions,
+    postgres_observation,
+    resolve_admin_role,
+    reusable,
+    role_policy_observation,
+    scram_lines,
+    unsafe_policy_error,
+)
+from bootstrap_adapter.postgres_compatibility import incompatibility_repair, install_where  # noqa: E402
+from bootstrap_adapter.postgres_install import homebrew_carries_vector, install_pgvector_from_source, pgvector_build_commands, prepare_second_server, write_server_port  # noqa: E402
+from bootstrap_adapter.postgres_server_port import second_record  # noqa: E402
 from bootstrap_adapter.protocol import resolve_brew_executable  # noqa: E402
 
 __all__ = ["execute_adapter_request"]
@@ -238,6 +255,7 @@ class PostgresState(enum.Enum):
 class PgvectorState(enum.Enum):
     AVAILABLE = "available"
     NOT_INSTALLED = "not_installed"
+    CONNECTION_FAILED = "connection_failed"
 
 
 class RoleDbState(enum.Enum):
@@ -354,7 +372,8 @@ def _run_host_command(
     timeout: int,
 ) -> subprocess.CompletedProcess[str]:
     try:
-        return ctx.run(command, capture_output=True, text=True, timeout=timeout)
+        options = {"env": client_env(_DATABASE)} if Path(command[0]).name in ("psql", "createuser", "createdb", "pg_isready") else {}
+        return ctx.run(command, capture_output=True, text=True, timeout=timeout, **options)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise BootstrapError(f"host executable `{command[0]}` could not run: {exc}") from exc
 
@@ -368,6 +387,8 @@ def _run_confirmed_brew_step(
     message_prefix: str,
     declined_detail: str,
     completed_state: str,
+    on_confirmed: Callable[[], None] | None = None,
+    before_last: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     brew = _brew_executable(ctx)
     if brew is None:
@@ -386,7 +407,11 @@ def _run_confirmed_brew_step(
             "state": state,
             "detail": declined_detail,
         }
+    if on_confirmed:
+        on_confirmed()
     for command in commands:
+        if before_last and command is commands[-1]:
+            before_last()
         _print_command(command)
         result = _run_host_command(ctx, command, timeout=_INSTALL_TIMEOUT_S)
         if result.returncode != 0:
@@ -416,104 +441,183 @@ def ensure_homebrew(ctx: BootstrapContext) -> dict[str, Any]:
 # ── Postgres + pgvector ─────────────────────────────────────────────
 
 
-def _psql_version_major(ctx: BootstrapContext) -> int | None:
-    psql = _postgres_executables(ctx)["psql"]
-    if psql is None:
-        return None
-    try:
-        result = _run_host_command(ctx, [psql, "--version"], timeout=_PROBE_TIMEOUT_S)
-    except BootstrapError:
-        return None
-    match = re.search(r"(\d+)(?:\.\d+)*", result.stdout)
-    return int(match.group(1)) if match else None
-
-
-def _postgres_accepting_connections(ctx: BootstrapContext) -> bool:
-    pg_isready = _postgres_executables(ctx)["pg_isready"]
-    if pg_isready is None:
-        return False
-    try:
-        result = _run_host_command(
-            ctx,
-            [pg_isready, "-h", "localhost", "-p", "5432"],
-            timeout=_PROBE_TIMEOUT_S,
-        )
-    except BootstrapError:
-        return False
-    return result.returncode == 0
-
-
-def _postgres_is_homebrew_managed(ctx: BootstrapContext) -> bool:
-    brew = _brew_executable(ctx)
-    if brew is None:
-        return False
-    try:
-        result = _run_host_command(ctx, [brew, "list", "--formula"], timeout=_PROBE_TIMEOUT_S)
-    except BootstrapError:
-        return False
-    return any(line.startswith("postgresql") for line in result.stdout.splitlines())
-
-
 def probe_postgres(ctx: BootstrapContext) -> tuple[PostgresState, str]:
-    major = _psql_version_major(ctx)
+    observed = postgres_observation(_resolution_runtime(ctx))
+    if reusable(observed):
+        return PostgresState.RUNNING_HEALTHY_COMPATIBLE, observed.formula
+    if observed.repair:
+        return PostgresState.RUNNING_WRONG_VERSION, observed.repair
+    return _postgres_probe_detail(ctx, observed)
+
+
+def _decided_early(ctx: BootstrapContext, observed: PostgresObservation) -> tuple[PostgresState, str] | None:
+    """A ready server that did not let the administrator in, or a second server still to be installed."""
+    from bootstrap_adapter.postgres_choice import agent_text
+    from bootstrap_adapter.postgres_compatibility import postgres_incompatibility, refused_second
+
+    if postgres_incompatibility(observed) == "postgres_admin_connection_failed":
+        return PostgresState.RUNNING_WRONG_VERSION, agent_text(ctx.target, _DATABASE, refusal=refused_second(_resolution_runtime(ctx)))
+    if observed.port != 5432 and not observed.ready and not observed.homebrew_managed:
+        return PostgresState.ABSENT, f"a PostgreSQL on port {observed.port} is not installed yet"
+    return None
+
+
+def _postgres_probe_detail(ctx: BootstrapContext, observed: PostgresObservation) -> tuple[PostgresState, str]:
+    early = _decided_early(ctx, observed)
+    if early:
+        return early
+    if not observed.brew_present:
+        return PostgresState.ABSENT, "Homebrew executable unavailable"
+    if observed.port_taken:
+        return PostgresState.NON_HOMEBREW_INSTALL, incompatibility_repair("postgres_port_in_use", "")
+    major = observed.major
+    formula = observed.formula if observed.homebrew_managed else None
     if major is None:
         return PostgresState.ABSENT, "no resolved `psql` executable"
-    if not _postgres_is_homebrew_managed(ctx):
-        return PostgresState.NON_HOMEBREW_INSTALL, (f"psql {major}.x found but not Homebrew-managed (Postgres.app / EDB / other install channel) -- adaptive handling for that channel is out of scope for the golden path.")
-    if not _postgres_accepting_connections(ctx):
+    if formula is None:
+        server_formula = observed.formula if observed.formula.startswith("postgresql") else "postgresql"
+        return PostgresState.NON_HOMEBREW_INSTALL, (
+            f"psql {major}.x found but not Homebrew-managed (Postgres.app, EDB installer or another channel). "
+            "If you have existing databases, move them to Homebrew PostgreSQL before continuing. "
+            "For a fresh setup, stop any other server on port 5432, run "
+            f"brew install {server_formula} && brew services start {server_formula}, then rerun setup."
+        )
+    if major < _SUPPORTED_POSTGRES_MAJOR:
+        return PostgresState.RUNNING_WRONG_VERSION, (f"running major version {major}; carry the data to {_SUPPORTED_POSTGRES_MAJOR} or newer. Installing beside it starts empty")
+    if not observed.ready:
         return PostgresState.PRESENT_NOT_RUNNING, "Homebrew postgresql installed but not accepting connections"
-    if major != _SUPPORTED_POSTGRES_MAJOR:
-        return PostgresState.RUNNING_WRONG_VERSION, (f"running major version {major}; supported major is {_SUPPORTED_POSTGRES_MAJOR}")
     return PostgresState.RUNNING_HEALTHY_COMPATIBLE, f"running Homebrew postgresql {major}.x"
 
 
 def ensure_postgres(ctx: BootstrapContext) -> dict[str, Any]:
     state, detail = probe_postgres(ctx)
+    from bootstrap_adapter.postgres_choice import ask, is_question
+
+    if is_question(detail) and sys.stdin.isatty() and ctx.confirm is confirm_interactive:
+        if ask(_DATABASE) == 0:
+            state, detail = probe_postgres(ctx)
     if state is PostgresState.RUNNING_HEALTHY_COMPATIBLE:
         return {"step_name": "postgres", "status": "skipped", "state": state.value, "detail": detail}
-    if state in (PostgresState.NON_HOMEBREW_INSTALL, PostgresState.RUNNING_WRONG_VERSION):
+    if state is PostgresState.NON_HOMEBREW_INSTALL:
         return {
             "step_name": "postgres",
             "status": "needs_user_action",
             "state": state.value,
-            "detail": (f"{detail}. Reuse a healthy compatible install rather than force a parallel one -- present the upgrade-vs-parallel-install decision to the user; bootstrap.py never uninstalls or overwrites an existing install."),
+            "detail": detail,
+        }
+    if state is PostgresState.RUNNING_WRONG_VERSION:
+        return {
+            "step_name": "postgres",
+            "status": "needs_user_action",
+            "state": state.value,
+            "detail": detail,
         }
     if state is PostgresState.PRESENT_NOT_RUNNING:
         return _run_confirmed_brew_step(
             ctx,
             step_name="postgres",
             state=state.value,
-            command_arguments=(("services", "start", "postgresql"),),
+            command_arguments=(("services", "start", postgres_observation(_resolution_runtime(ctx)).formula),),
             message_prefix="Homebrew postgresql is installed but not running. Will run:",
             declined_detail="user declined to start postgresql",
             completed_state="started",
+            before_last=_port_writer(ctx),
         )
 
     # ABSENT: install via Homebrew.
+    return _install_fresh_postgres(ctx, state)
+
+
+def _port_writer(ctx: BootstrapContext) -> Callable[[], None]:
+    """An install that stopped before the port was written must not start on 5432."""
+
+    def write() -> None:
+        runtime = _resolution_runtime(ctx)
+        if second_record(runtime.name) is None:
+            return
+        observed = postgres_observation(runtime)
+        if observed.brew_path is None:
+            return
+        try:
+            write_server_port(runtime, observed.brew_path, observed.formula)
+        except AdapterError as exc:
+            raise BootstrapError(str(exc)) from exc
+
+    return write
+
+
+def _install_fresh_postgres(ctx: BootstrapContext, state: PostgresState) -> dict[str, Any]:
+    runtime = _resolution_runtime(ctx)
+    observed = postgres_observation(runtime)
+    port = install_where(observed)
+
     return _run_confirmed_brew_step(
         ctx,
         step_name="postgres",
         state=state.value,
-        command_arguments=(
-            ("install", "postgresql"),
-            ("services", "start", "postgresql"),
-        ),
-        message_prefix="Postgres not found. Will run:",
+        command_arguments=(("install", observed.formula), ("services", "start", observed.formula)),
+        message_prefix=f"Postgres not found. Will run{port}:",
         declined_detail="user declined to install postgresql",
         completed_state="installed_and_started",
+        on_confirmed=lambda: prepare_second_server(runtime, observed),
+        before_last=_port_writer(ctx),
     )
+
+
+def _admin_role(ctx: BootstrapContext) -> str:
+    def connects(role: str) -> bool:
+        try:
+            result = _run_host_command(ctx, _postgres_command(ctx, "psql", "-U", role, *ADMIN_PROBE_ARGUMENTS), timeout=_PROBE_TIMEOUT_S)
+        except BootstrapError:
+            return False
+        return result.returncode == 0 and result.stdout.strip() == "t"
+
+    from bootstrap_adapter.postgres_choice import read_choice
+
+    choice = read_choice(_DATABASE)
+    return str(choice["admin"]) if choice and choice["kind"] == "existing" else resolve_admin_role(_ADMIN_ROLE, connects)
 
 
 def probe_pgvector(ctx: BootstrapContext) -> PgvectorState:
     try:
         result = _run_host_command(
             ctx,
-            _postgres_command(ctx, "psql", "-U", _ADMIN_ROLE, "-d", "postgres", "-tAc", "SELECT 1 FROM pg_available_extensions WHERE name='vector'"),
+            _postgres_command(ctx, "psql", "-U", _admin_role(ctx), "-d", "postgres", "-tAc", "SELECT 1 FROM pg_available_extensions WHERE name='vector'"),
             timeout=_PROBE_TIMEOUT_S,
         )
     except BootstrapError:
         return PgvectorState.NOT_INSTALLED
+    if result.returncode != 0:
+        return PgvectorState.CONNECTION_FAILED
     return PgvectorState.AVAILABLE if result.stdout.strip() == "1" else PgvectorState.NOT_INSTALLED
+
+
+def _try_vector_package(ctx: BootstrapContext, brew: str, formula: str, state: PgvectorState) -> dict[str, Any] | None:
+    if homebrew_carries_vector(_resolution_runtime(ctx), brew, formula):
+        if not ctx.confirm(f"Install pgvector for {formula} with {brew} install pgvector?"):
+            return {"step_name": "pgvector", "status": "needs_user_action", "state": state.value, "detail": "user declined pgvector"}
+        _run_host_command(ctx, [brew, "install", "pgvector"], timeout=_INSTALL_TIMEOUT_S)
+        after = probe_pgvector(ctx)
+        if after is PgvectorState.AVAILABLE:
+            return {"step_name": "pgvector", "status": "completed", "state": "installed"}
+        if after is PgvectorState.CONNECTION_FAILED:
+            raise BootstrapError("Reconnect to PostgreSQL before building pgvector.")
+    return None
+
+
+def _ensure_independent_vector(ctx: BootstrapContext, observed: PostgresObservation, brew: str) -> dict[str, Any]:
+    if observed.repair:
+        raise BootstrapError(observed.repair)
+    if not observed.pgvector_available:
+        if not ctx.confirm(f"Use PostgreSQL {observed.major} as it is. Run brew install pgvector and set extension_control_path and dynamic_library_path only on {_DATABASE}?"):
+            return {"step_name": "pgvector", "status": "needs_user_action", "detail": "user declined pgvector"}
+        result = _run_host_command(ctx, [brew, "install", "pgvector"], timeout=_INSTALL_TIMEOUT_S)
+        if result.returncode:
+            raise BootstrapError(f"brew install pgvector failed: {result.stderr.strip()}")
+        observed = postgres_observation(_resolution_runtime(ctx))
+        if observed.repair or not observed.pgvector_available:
+            raise BootstrapError(observed.repair or "Homebrew pgvector is unavailable after install.")
+    return {"step_name": "pgvector", "status": "completed", "state": "installed"}
 
 
 def ensure_pgvector(ctx: BootstrapContext) -> dict[str, Any]:
@@ -522,14 +626,24 @@ def ensure_pgvector(ctx: BootstrapContext) -> dict[str, Any]:
     state = probe_pgvector(ctx)
     if state is PgvectorState.AVAILABLE:
         return {"step_name": "pgvector", "status": "skipped", "state": state.value}
+    if state is PgvectorState.CONNECTION_FAILED:
+        detail = f"the PostgreSQL connection as {_admin_role(ctx)!r} failed, so pgvector was not probed and nothing is built. Connect as the cluster's superuser, create a superuser role named like your login, and re-run."
+        return {"step_name": "pgvector", "status": "needs_user_action", "state": state.value, "detail": detail}
     brew = _brew_executable(ctx)
     if brew is None:
         return {"step_name": "pgvector", "status": "needs_user_action", "state": state.value, "detail": "Homebrew executable is unavailable"}
-    message = "pgvector extension not available for PostgreSQL 17. Will check the Xcode Command Line Tools, then build the pinned, checksummed source with:\n  " + "\n  ".join(pgvector_build_commands())
+    observed = postgres_observation(_resolution_runtime(ctx))
+    if independent(observed):
+        return _ensure_independent_vector(ctx, observed, brew)
+    formula = observed.formula
+    package_result = _try_vector_package(ctx, brew, formula, state)
+    if package_result is not None:
+        return package_result
+    message = f"pgvector extension not available for {formula}. Will check the Xcode Command Line Tools, then build the pinned, checksummed source with:\n  " + "\n  ".join(pgvector_build_commands(formula))
     if not ctx.confirm(message):
         return {"step_name": "pgvector", "status": "needs_user_action", "state": state.value, "detail": "user declined to build pgvector"}
     try:
-        install_pgvector_from_source(_resolution_runtime(ctx), brew)
+        install_pgvector_from_source(_resolution_runtime(ctx), brew, formula)
     except AdapterError as exc:
         raise BootstrapError(str(exc)) from exc
     state_after = probe_pgvector(ctx)
@@ -545,7 +659,7 @@ def probe_role_and_db(ctx: BootstrapContext) -> RoleDbState:
     role_exists = (
         _run_host_command(
             ctx,
-            _postgres_command(ctx, "psql", "-U", _ADMIN_ROLE, "-d", "postgres", "-tAc", f"SELECT 1 FROM pg_roles WHERE rolname='{_ROLE_NAME}'"),
+            _postgres_command(ctx, "psql", "-U", _admin_role(ctx), "-d", "postgres", "-tAc", f"SELECT 1 FROM pg_roles WHERE rolname='{_ROLE_NAME}'"),
             timeout=_PROBE_TIMEOUT_S,
         ).stdout.strip()
         == "1"
@@ -553,7 +667,7 @@ def probe_role_and_db(ctx: BootstrapContext) -> RoleDbState:
     db_exists = (
         _run_host_command(
             ctx,
-            _postgres_command(ctx, "psql", "-U", _ADMIN_ROLE, "-d", "postgres", "-tAc", f"SELECT 1 FROM pg_database WHERE datname='{_DATABASE}'"),
+            _postgres_command(ctx, "psql", "-U", _admin_role(ctx), "-d", "postgres", "-tAc", f"SELECT 1 FROM pg_database WHERE datname='{_DATABASE}'"),
             timeout=_PROBE_TIMEOUT_S,
         ).stdout.strip()
         == "1"
@@ -573,19 +687,7 @@ def probe_role_and_db(ctx: BootstrapContext) -> RoleDbState:
 
 
 def _pg_hba_path(ctx: BootstrapContext) -> Path | None:
-    brew = _brew_executable(ctx)
-    if brew is None:
-        return None
-    try:
-        prefix = _run_host_command(ctx, [brew, "--prefix"], timeout=_PROBE_TIMEOUT_S).stdout.strip()
-    except BootstrapError:
-        return None
-    if not prefix:
-        return None
-    candidates = sorted(Path(prefix, "var").glob("postgresql@*"))
-    if not candidates:
-        return None
-    return candidates[-1] / "pg_hba.conf"
+    return _resolve_pg_hba(_resolution_runtime(ctx))
 
 
 def _public_connect_revoked(ctx: BootstrapContext) -> bool:
@@ -600,7 +702,7 @@ def _public_connect_revoked(ctx: BootstrapContext) -> bool:
     """
     out = _run_host_command(
         ctx,
-        _postgres_command(ctx, "psql", "-U", _ADMIN_ROLE, "-d", "postgres", "-tAc", f"SELECT COALESCE(datacl::text, '') FROM pg_database WHERE datname='{_DATABASE}'"),
+        _postgres_command(ctx, "psql", "-U", _admin_role(ctx), "-d", "postgres", "-tAc", f"SELECT COALESCE(datacl::text, '') FROM pg_database WHERE datname='{_DATABASE}'"),
         timeout=_PROBE_TIMEOUT_S,
     ).stdout.strip()
     if not out:
@@ -609,11 +711,12 @@ def _public_connect_revoked(ctx: BootstrapContext) -> bool:
     return all(not entry.lstrip('"').startswith("=") for entry in entries if entry)
 
 
-def _scram_lines_present(pg_hba_path: Path) -> bool:
+def _scram_lines_present(pg_hba_path: Path, admin_role: str | None = None) -> bool:
     if not pg_hba_path.is_file():
         return False
     content = pg_hba_path.read_text()
-    return all(line in content for line in _DEFAULT_SCRAM_LINES)
+    required = _DEFAULT_SCRAM_LINES if admin_role in (None, _ADMIN_ROLE) else scram_lines(admin_role)
+    return all(line in content for line in required)
 
 
 def _inconsistent_role_db_report(state: RoleDbState) -> dict[str, Any]:
@@ -640,12 +743,13 @@ def _role_db_action_plan(
     revoke_ok: bool,
     vector_ok: bool,
     pg_hba_path: Path,
+    admin_role: str,
 ) -> list[str]:
     """The stop-and-present-facts action list for ensure_role_and_db's confirm."""
     actions: list[str] = []
     if state is RoleDbState.ABSENT:
-        actions.append(f"createuser -U {_ADMIN_ROLE} {_ROLE_NAME}  (non-superuser)")
-        actions.append(f"createdb -U {_ADMIN_ROLE} -O {_ROLE_NAME} {_DATABASE}")
+        actions.append(f"createuser -U {admin_role} {_ROLE_NAME}  (non-superuser)")
+        actions.append(f"createdb -U {admin_role} -O {_ROLE_NAME} {_DATABASE}")
         actions.append("CREATE EXTENSION IF NOT EXISTS vector  (per-db activation, D12)")
         actions.append(f'REVOKE CONNECT, TEMP ON DATABASE "{_DATABASE}" FROM PUBLIC  (per-solet isolation, R4)')
     else:
@@ -685,7 +789,32 @@ def _apply_role_db_actions(
         _write_default_scram_block(ctx, pg_hba_path)
 
 
+def _configure_existing_server(ctx: BootstrapContext, runtime: AdapterRuntime, observed: PostgresObservation) -> dict[str, Any]:
+    policy = role_policy_observation(runtime, observed)
+    error = unsafe_policy_error(policy)
+    if error:
+        raise BootstrapError(error)
+    actions = postgres_configure_actions(observed, policy, runtime.name)
+    if actions and not ctx.confirm("Will perform:\n" + "\n".join(f"{item['title']} on {item['target']}" for item in actions)):
+        return {"step_name": "role_and_db", "status": "needs_user_action", "detail": "user declined setup"}
+    try:
+        apply_postgres_configuration(runtime, policy, actions, observed)
+    except AdapterError as exc:
+        raise BootstrapError(str(exc)) from exc
+    return {"step_name": "role_and_db", "status": "completed", "state": "ready"}
+
+
 def ensure_role_and_db(ctx: BootstrapContext) -> dict[str, Any]:
+    runtime = _resolution_runtime(ctx)
+    observed = postgres_observation(runtime)
+    if observed.repair:
+        raise BootstrapError(observed.repair)
+    if independent(observed):
+        return _configure_existing_server(ctx, runtime, observed)
+    return _configure_managed_server(ctx)
+
+
+def _configure_managed_server(ctx: BootstrapContext) -> dict[str, Any]:
     state = probe_role_and_db(ctx)
     if state is RoleDbState.ROLE_EXISTS_UNKNOWN_PASSWORD:
         return _inconsistent_role_db_report(state)
@@ -694,7 +823,7 @@ def ensure_role_and_db(ctx: BootstrapContext) -> dict[str, Any]:
     if pg_hba_path is None:
         raise BootstrapError("could not resolve pg_hba.conf path via `brew --prefix`")
 
-    scram_ok = _scram_lines_present(pg_hba_path)
+    scram_ok = _scram_lines_present(pg_hba_path, _admin_role(ctx))
     # The revoke/vector-extension checks are only probeable (and only
     # meaningful) once the db exists -- the ABSENT create path bundles both
     # into _create_role_db_and_revoke.
@@ -704,7 +833,7 @@ def ensure_role_and_db(ctx: BootstrapContext) -> dict[str, Any]:
     if state is RoleDbState.PRESENT_HEALTHY and scram_ok and revoke_ok and vector_ok:
         return {"step_name": "role_and_db", "status": "skipped", "state": "present_healthy_scram_revoke_and_vector_configured"}
 
-    actions = _role_db_action_plan(state, scram_ok=scram_ok, revoke_ok=revoke_ok, vector_ok=vector_ok, pg_hba_path=pg_hba_path)
+    actions = _role_db_action_plan(state, scram_ok=scram_ok, revoke_ok=revoke_ok, vector_ok=vector_ok, pg_hba_path=pg_hba_path, admin_role=_admin_role(ctx))
     if not ctx.confirm("Will perform:\n  " + "\n  ".join(actions)):
         return {"step_name": "role_and_db", "status": "needs_user_action", "state": state.value, "detail": "user declined role/db/scram setup"}
 
@@ -720,8 +849,8 @@ def _create_role_db_and_revoke(ctx: BootstrapContext) -> None:
     connect to it.
     """
     for cmd in (
-        _postgres_command(ctx, "createuser", "-U", _ADMIN_ROLE, _ROLE_NAME),
-        _postgres_command(ctx, "createdb", "-U", _ADMIN_ROLE, "-O", _ROLE_NAME, _DATABASE),
+        _postgres_command(ctx, "createuser", "-U", _admin_role(ctx), _ROLE_NAME),
+        _postgres_command(ctx, "createdb", "-U", _admin_role(ctx), "-O", _ROLE_NAME, _DATABASE),
     ):
         _print_command(cmd)
         result = _run_host_command(ctx, cmd, timeout=_PROBE_TIMEOUT_S)
@@ -729,8 +858,8 @@ def _create_role_db_and_revoke(ctx: BootstrapContext) -> None:
             raise BootstrapError(
                 f"`{' '.join(cmd)}` failed (exit {result.returncode}). "
                 f"bootstrap.py assumes the Homebrew Postgres convention that the "
-                f"superuser is your OS login user (resolved here as {_ADMIN_ROLE!r} "
-                f"via getpass.getuser()); if that role cannot create the "
+                f"superuser is your OS login user (resolved here as {_admin_role(ctx)!r} "
+                f"from the login and account names); if that role cannot create the "
                 f"role/database, initialize Homebrew Postgres under your login "
                 f"user or grant it superuser."
             )
@@ -754,7 +883,7 @@ def _revoke_public_connect(ctx: BootstrapContext) -> None:
         ctx,
         "psql",
         "-U",
-        _ADMIN_ROLE,
+        _admin_role(ctx),
         "-d",
         "postgres",
         "-v",
@@ -777,7 +906,7 @@ def _vector_extension_installed(ctx: BootstrapContext) -> bool:
     """
     out = _run_host_command(
         ctx,
-        _postgres_command(ctx, "psql", "-U", _ADMIN_ROLE, "-d", _DATABASE, "-tAc", "SELECT 1 FROM pg_extension WHERE extname='vector'"),
+        _postgres_command(ctx, "psql", "-U", _admin_role(ctx), "-d", _DATABASE, "-tAc", "SELECT 1 FROM pg_extension WHERE extname='vector'"),
         timeout=_PROBE_TIMEOUT_S,
     ).stdout.strip()
     return out == "1"
@@ -795,7 +924,7 @@ def _create_vector_extension(ctx: BootstrapContext) -> None:
         ctx,
         "psql",
         "-U",
-        _ADMIN_ROLE,
+        _admin_role(ctx),
         "-d",
         _DATABASE,
         "-v",
@@ -806,7 +935,7 @@ def _create_vector_extension(ctx: BootstrapContext) -> None:
     _print_command(cmd)
     result = _run_host_command(ctx, cmd, timeout=_PROBE_TIMEOUT_S)
     if result.returncode != 0:
-        raise BootstrapError(f"`CREATE EXTENSION IF NOT EXISTS vector` on database {_DATABASE!r} failed (exit {result.returncode}). Requires the pgvector extension files to be installed machine-wide first (see the pgvector step above) and {_ADMIN_ROLE!r} to have CREATE privilege on the database.")
+        raise BootstrapError(f"`CREATE EXTENSION IF NOT EXISTS vector` on database {_DATABASE!r} failed (exit {result.returncode}). Requires the pgvector extension files to be installed machine-wide first (see the pgvector step above) and {_admin_role(ctx)!r} to have CREATE privilege on the database.")
 
 
 def _write_default_scram_block(ctx: BootstrapContext, pg_hba_path: Path) -> None:
@@ -816,14 +945,14 @@ def _write_default_scram_block(ctx: BootstrapContext, pg_hba_path: Path) -> None
     """
     print(f"inserting the default-scram block above the trust block in {pg_hba_path}")
     try:
-        atomic_write_scram_hba(pg_hba_path)
+        atomic_write_scram_hba(pg_hba_path, _admin_role(ctx))
     except AdapterError as exc:
         if "safety or layout changed" in str(exc):
             raise BootstrapError("pg_hba.conf layout is unrecognized or unsafe; inspect the file, extend the recognizer or edit it manually, and re-run bootstrap. bootstrap will not auto-write an unrecognized authentication file") from exc
         raise BootstrapError(f"could not safely apply pg_hba.conf SCRAM policy: {exc}") from exc
     except OSError as exc:
         raise BootstrapError(f"could not safely apply pg_hba.conf SCRAM policy: {exc}") from exc
-    reload_cmd = _postgres_command(ctx, "psql", "-U", _ADMIN_ROLE, "-d", "postgres", "-c", "SELECT pg_reload_conf();")
+    reload_cmd = _postgres_command(ctx, "psql", "-U", _admin_role(ctx), "-d", "postgres", "-c", "SELECT pg_reload_conf();")
     _print_command(reload_cmd)
     result = _run_host_command(ctx, reload_cmd, timeout=_PROBE_TIMEOUT_S)
     if result.returncode != 0:

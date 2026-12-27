@@ -24,8 +24,13 @@ ROOT = Path(__file__).resolve().parents[3]
 for source in (ROOT, ROOT / "ananta/src", ROOT / "ananta/tests/core/actions", ROOT / "plugins/agent_messaging_plugin/src", Path(__file__).resolve().parent):
     sys.path.insert(0, str(source))
 
+from ananta.core.actions.action_attachments import ActionAttachments  # noqa: E402
+from ananta.core.actions.action_completion import ActionCompletion  # noqa: E402
+from ananta.core.actions.action_execution import ActionExecution  # noqa: E402
 from ananta.core.actions.action_factory import ActionFactory  # noqa: E402
+from ananta.core.actions.action_failure import ActionFailure  # noqa: E402
 from ananta.core.actions.action_queue_poller import ActionQueuePoller  # noqa: E402
+from ananta.core.actions.flow_error_routing import FlowErrorRouting  # noqa: E402
 from ananta.core.plugins.plugin_manager import PluginManager  # noqa: E402
 from ananta.core.process_registry.invocation_schema_generator import InvocationSchemaGenerator  # noqa: E402
 from ananta.core.process_registry.plugin_process_scanner import PluginProcessScanner  # noqa: E402
@@ -66,11 +71,11 @@ class Harness:
         scanner._process_individual_plugin(self.plugin.name, self.plugin, self.registry)
         patterns = json.loads((ROOT / "ananta/src/ananta/platform/metadata/schemas/template_patterns.json").read_text())
         templates = NewTemplateEngine(cast(Any, SimpleNamespace(get_template_patterns=lambda: patterns)))
-        self.factory = ActionFactory(process_registry=self.registry, template_engine=templates, state_service=self.state._id_service)
+        self.factory = ActionFactory(process_registry=self.registry, template_engine=templates, state_service=cast(Any, SimpleNamespace(fields=self.state._id_service)))
         self.processor = owner_fixture.ordinary_plugin_processor(plugins, self.state, "plugin::agent_messaging_plugin::deliver_result")
-        self.processor.process_registry = self.registry
-        self.processor.discovery_service.processes = self.registry["processes"]
-        self.processor.orchestrator = cast(Any, self.plugin.orchestrator_ref)
+        self.processor.services.process_registry = self.registry
+        self.processor.services.discovery_service.processes = self.registry["processes"]
+        self.processor.services.orchestrator = cast(Any, self.plugin.orchestrator_ref)
         self.callbacks: list[tuple[Any, ...]] = []
         self.manager.set_registered_completion_handler(lambda *values: self.callbacks.append(values))
         self.submitted: list[dict[str, Any]] = []
@@ -85,7 +90,15 @@ class Harness:
     async def poll(self, action: Any) -> dict[str, Any]:
         """Replace storage/context ports, retaining the actual poller dispatch."""
         poller: Any = ActionQueuePoller.__new__(ActionQueuePoller)
-        poller.action_processor = self.processor
+        poller.execution = object.__new__(ActionExecution)
+        poller.execution.attachments = object.__new__(ActionAttachments)
+        poller.execution.completion = object.__new__(ActionCompletion)
+        poller.execution.flow_errors = object.__new__(FlowErrorRouting)
+        poller.failure = object.__new__(ActionFailure)
+        poller.execution.failure = poller.failure
+        poller.execution.completion.attachments = poller.execution.attachments
+        poller.execution.completion.failure = poller.failure
+        poller.execution.action_processor = self.processor
         results: list[dict[str, Any]] = []
         failures: list[tuple[Any, ...]] = []
 
@@ -94,11 +107,12 @@ class Harness:
             on_status_written()
 
         with ExitStack() as stack:
-            for name, value in (("_is_terminated_flow_sibling", False), ("_prepare_action_for_execution", True), ("_resolve_io_context", None)):
-                stack.enter_context(patch.object(poller, name, return_value=value))
-            stack.enter_context(patch.object(poller, "_mark_action_completed", side_effect=recorded))
-            stack.enter_context(patch.object(poller, "_mark_action_failed", side_effect=lambda *args, **_kwargs: failures.append(args)))
-            await poller._process_action(action)
+            stack.enter_context(patch.object(poller.execution.attachments, "resolve_io_context", return_value=None))
+            stack.enter_context(patch.object(poller.execution.flow_errors, "is_terminated_flow_sibling", return_value=False))
+            stack.enter_context(patch.object(poller.execution, "_prepare_action_for_execution", return_value=True))
+            stack.enter_context(patch.object(poller.execution.completion, "mark_action_completed", side_effect=recorded))
+            stack.enter_context(patch.object(poller.failure, "mark_action_failed", side_effect=lambda *args, **_kwargs: failures.append(args)))
+            await poller.execution.process_action(action)
         assert not failures and len(results) == 1, (failures, results)
         return results[0]
 
@@ -356,7 +370,7 @@ def private_job_persistence() -> None:
         with ledger_fixture("messaging_write") as fixture:
             schemas = SchemaManager(fixture.state, fixture.plugin)
             schemas.initialize_schemas([CoreSchemaDefinitions.get_job_schema(), CoreSchemaDefinitions.get_job_payload_schema()])
-            fixture.state.set_schema_manager(schemas)
+            fixture.state.fields.set_schema_manager(schemas)
             harness = Harness()
             harness.manager = AsyncJobManager(fixture.state, FlowRuntimeGraph(fixture.state))
             harness.plugin.orchestrator_ref.async_job_manager = harness.manager

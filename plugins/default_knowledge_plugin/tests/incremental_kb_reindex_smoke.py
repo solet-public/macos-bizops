@@ -14,7 +14,7 @@ for the state and memory services that count ``remember`` calls. It checks:
 * an unchanged KB is still skipped (no remember, no delete);
 * a one-file change embeds only that file's chunks and deletes its old ones;
 * an added file embeds only its own chunks;
-* a removed file's chunks are deleted when the KB is next refreshed;
+* a removed file's chunks are deleted when the KB is next refreshed or updated;
 * a KB installed before digests existed re-indexes in full once, then
   becomes incremental;
 * a KB whose embeddings were purged still takes the full install.
@@ -28,6 +28,7 @@ Run:
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 import tempfile
 import time
@@ -131,6 +132,9 @@ class _FakeTxn:
         assert namespace == PLUGIN_NAME
         self._state.records.append(dict(data["record"]))
 
+    def update_state(self, namespace: str, query: dict[str, Any], updates: dict[str, Any]) -> None:
+        self._state.update_state(namespace, query, updates)
+
 
 class FakeStateService:
     """Install records in a list, matching the read/transaction calls kb_lifecycle makes."""
@@ -138,6 +142,7 @@ class FakeStateService:
     def __init__(self) -> None:
         self.records: list[dict[str, Any]] = []
         self._next = 0
+        self.fields = self
 
     def read_state(self, namespace: str, query: dict[str, Any]) -> dict[str, Any]:
         assert namespace == PLUGIN_NAME
@@ -355,6 +360,37 @@ def _step_direct_api(kb_dir: Path) -> None:
     _check(result.chunk_count == len(result.memory_ids) == len(memory.memories), "refresh memory ids cover every stored chunk")
 
 
+def _step_update_after_delete(kb_dir: Path) -> None:
+    print("[9] update deletes a removed file's chunks and embeds nothing else")
+    state, memory = FakeStateService(), FakeMemoryService()
+    _auto_install(kb_dir.parent, state, memory)
+    _settle_install_time(state, kb_dir)
+    beta_ids = memory.ids_for_file("beta.md")
+    (kb_dir / "beta.md").unlink()
+    memory.reset_counts()
+    result = kb.update_kb(_KB, state, memory, None, budget=None)
+    _check(beta_ids and set(memory.deleted) == beta_ids, "update deleted exactly the removed file's chunks")
+    _check(memory.remembered == [], "update embedded no other file again")
+    _check(_record_matches_store(state, memory), "install record holds only the ids that are left")
+    _check(result["files_changed"] == 0 and result.get("chunks_deleted") == len(beta_ids), "the answer reports the deleted chunks")
+
+
+def _step_update_missing_folder(kb_dir: Path) -> None:
+    print("[10] update of a base whose folder is missing raises and changes nothing")
+    state, memory = FakeStateService(), FakeMemoryService()
+    _auto_install(kb_dir.parent, state, memory)
+    stored, record = dict(memory.memories), dict(state.record())
+    shutil.rmtree(kb_dir)
+    memory.reset_counts()
+    try:
+        kb.update_kb(_KB, state, memory, None, budget=None)
+        raised = False
+    except FileNotFoundError:
+        raised = True
+    _check(raised, "update raises FileNotFoundError")
+    _check(memory.memories == stored and state.record() == record, "chunks and install record are unchanged")
+
+
 def run() -> None:
     with tempfile.TemporaryDirectory(prefix="incremental_kb_smoke_") as tmp:
         root = Path(tmp)
@@ -371,6 +407,10 @@ def run() -> None:
             step(kb)
     with tempfile.TemporaryDirectory(prefix="incremental_kb_smoke_api_") as tmp:
         _step_direct_api(_make_kb(Path(tmp)))
+    with tempfile.TemporaryDirectory(prefix="incremental_kb_smoke_update_") as tmp:
+        _step_update_after_delete(_make_kb(Path(tmp)))
+    with tempfile.TemporaryDirectory(prefix="incremental_kb_smoke_gone_") as tmp:
+        _step_update_missing_folder(_make_kb(Path(tmp)))
 
 
 def main() -> int:

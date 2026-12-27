@@ -7,7 +7,7 @@ This utility centralizes common patterns for:
 - Looking up process information
 - Writing registry records
 
-Eliminates duplicate code across ActionManager, EventOrchestrator, ActionValidator, etc.
+Eliminates duplicate code across EventOrchestrator, ActionValidator, etc.
 """
 
 import logging
@@ -78,9 +78,7 @@ class ProcessRegistryUtil:
         first = records[0]
         return first if isinstance(first, dict) else None
 
-    def _extract_external_id_from_result(
-        self, result: ActionResult | dict[str, object]
-    ) -> str | None:
+    def _extract_external_id_from_result(self, result: ActionResult | dict[str, object]) -> str | None:
         """Extract external_id from a state service query result."""
         process_record = self._first_record(result)
         if process_record is None:
@@ -193,18 +191,10 @@ class ProcessRegistryUtil:
                 else:
                     error_count += 1
                     error_info = result.get("error")
-                    error_msg = (
-                        error_info.get("message", "unknown error")
-                        if isinstance(error_info, dict)
-                        else "unknown error"
-                    )
-                    logger.warning(
-                        f"Failed to upsert process: {record.get('process_key')}: {error_msg}"
-                    )
+                    error_msg = error_info.get("message", "unknown error") if isinstance(error_info, dict) else "unknown error"
+                    logger.warning(f"Failed to upsert process: {record.get('process_key')}: {error_msg}")
 
-            logger.debug(
-                f"Process registry sync: {success_count} succeeded, {error_count} failed"
-            )
+            logger.debug(f"Process registry sync: {success_count} succeeded, {error_count} failed")
             return error_count == 0
 
         except Exception as e:

@@ -168,14 +168,9 @@ class PollDiscoveryProgress:
 
 @dataclass(frozen=True, slots=True)
 class OversizedSelection:
-    """One authoritative recheck: regular work, one candidate, or neither."""
+    """One authoritative recheck for a deferred candidate."""
 
-    regular_pending: bool = False
     candidate: PollSessionRef | None = None
-
-    def __post_init__(self) -> None:
-        if self.regular_pending and self.candidate is not None:
-            raise ValueError("regular_pending and oversized candidate are mutually exclusive")
 
 
 @dataclass(frozen=True, slots=True)

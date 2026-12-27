@@ -25,6 +25,7 @@ from ananta.services.session_ledger_service.selected_sources import (  # noqa: E
 from ananta.services.session_ledger_service.service import SessionLedgerService  # noqa: E402
 from solet_manager.contracts import ContractBundle, target_contract_directory  # noqa: E402
 from solet_manager.journal_migrations import CURRENT_JOURNAL_VERSION  # noqa: E402
+from solet_manager.models import JsonValue  # noqa: E402
 from solet_manager.paths import ManagerPaths  # noqa: E402
 from solet_manager.release_lock import SeedLock  # noqa: E402
 from solet_manager.transaction import Transaction, canonical_sha256, write_transaction  # noqa: E402
@@ -45,7 +46,7 @@ def _raises(error: type[BaseException], callback: object, message: str) -> None:
 
 
 def _record(*, target: Path) -> SelectedSourceRecord:
-    answers = {
+    answers: dict[str, JsonValue] = {
         "decisions": {"session_sources": ["codex_local"]},
         "consents": {
             "codex_session_ingestion_consent": True,
@@ -62,21 +63,15 @@ def _record(*, target: Path) -> SelectedSourceRecord:
 
 
 class _ClaudeCodeLocalLedger:
-    """Minimal ledger double for the persisted selected-source round trip."""
-
-    def __init__(self) -> None:
-        self.queried_source_kinds: list[str] = []
+    """Only the source rows: a census or an event read by the qualification fails on the missing method."""
 
     def list_sources(self) -> dict[str, object]:
-        return {"sources": [{"source_id": "src_claude", "source_kind": "claude_code_local"}]}
-
-    def census(self) -> dict[str, object]:
-        return {"sources": [{"source_kind": "claude_code_local", "session_count": 1}]}
-
-    def list_events_by_source_window(self, *, source_kind: str, limit: int) -> dict[str, object]:
-        self.queried_source_kinds.append(source_kind)
-        _check(limit == 1, "qualification uses one bounded registry retrieval")
-        return {"events": [{"id": "evt_claude"}]}
+        return {
+            "sources": [
+                {"source_id": "src_claude", "source_kind": "claude_code_local", "enabled": True},
+                {"source_id": "src_codex", "source_kind": "codex_local", "enabled": False},
+            ]
+        }
 
 
 def _manager_transaction_load_failure(
@@ -87,7 +82,7 @@ def _manager_transaction_load_failure(
 ) -> str:
     """Assert public qualification retains a named loader-contract failure."""
 
-    service = cast(SessionLedgerService, object.__new__(SessionLedgerService))
+    service = object.__new__(SessionLedgerService)
     outcome = service.qualify_selected_sources(
         target=str(target),
         name=name,
@@ -105,7 +100,7 @@ def _manager_transaction_load_failure(
 def test_selected_and_declined_sources_are_separate() -> None:
     with tempfile.TemporaryDirectory(prefix="selected-sources-") as temporary:
         target = Path(temporary).resolve()
-        answers = {
+        answers: dict[str, JsonValue] = {
             "decisions": {"session_sources": ["codex_local"]},
             "consents": {
                 "codex_session_ingestion_consent": True,
@@ -119,8 +114,6 @@ def test_selected_and_declined_sources_are_separate() -> None:
             requested_answers_fingerprint=fingerprint,
             record=_record(target=target),
             registered_source_kinds={"codex_local"},
-            backfill_counts={"codex_local": 3, "claude_code_local": 0},
-            retrieval_by_kind={"codex_local": True, "claude_code_local": False},
         )
     _check(outcome["target_identity_matched"] is True, "target identity matches")
     _check(outcome["answers_fingerprint_matched"] is True, "fingerprint matches")
@@ -134,16 +127,12 @@ def test_selected_and_declined_sources_are_separate() -> None:
                 "selected": True,
                 "consented": True,
                 "registered": True,
-                "backfill_count": 3,
-                "retrieval_ok": True,
             },
             {
                 "source": "claude_code_local",
                 "selected": False,
                 "consented": False,
                 "registered": False,
-                "backfill_count": 0,
-                "retrieval_ok": False,
             },
         ],
         f"unexpected source qualification rows: {rows!r}",
@@ -159,8 +148,6 @@ def test_fingerprint_mismatch_withholds_selection_claims() -> None:
             requested_answers_fingerprint="sha256:" + "0" * 64,
             record=_record(target=target),
             registered_source_kinds={"codex_local"},
-            backfill_counts={"codex_local": 3},
-            retrieval_by_kind={"codex_local": True},
         )
     _check(outcome["answers_fingerprint_matched"] is False, "mismatch is visible")
     _check(outcome["qualification_reason"] == "answers_fingerprint_mismatch", "typed mismatch")
@@ -215,7 +202,7 @@ def test_manager_transaction_loader_is_schema_validated() -> None:
         contracts = target_contract_directory(target)
         shutil.copytree(_REPO / "plugins/github_midwife_plugin/knowledge_base", contracts)
         bundle = ContractBundle.load(source_revision="a" * 40, directory=contracts)
-        answers = {
+        answers: dict[str, JsonValue] = {
             "schema_version": 1,
             "flow_id": "macos.repository_setup",
             "flow_source_revision": "a" * 40,
@@ -265,29 +252,22 @@ def test_manager_transaction_loader_is_schema_validated() -> None:
                 answers_fingerprint=transaction.answers_fingerprint,
             )
             _check(
-                ledger.queried_source_kinds == ["claude_code_local"],
-                "persisted Claude decision probes the registered Claude Code source kind",
-            )
-            _check(
-                qualified["sources"] == [
+                qualified["sources"]
+                == [
                     {
                         "source": "codex_local",
                         "selected": False,
                         "consented": False,
                         "registered": False,
-                        "backfill_count": 0,
-                        "retrieval_ok": False,
                     },
                     {
                         "source": "claude_code_local",
                         "selected": True,
                         "consented": True,
                         "registered": True,
-                        "backfill_count": 1,
-                        "retrieval_ok": True,
                     },
                 ],
-                "persisted Claude decision round-trips through the registered source lookup",
+                "the persisted Claude decision is on without imported sessions, and a disabled row does not count as registered",
             )
             legacy = _legacy_v1_transaction_document(transaction)
             _check(
@@ -306,8 +286,7 @@ def test_manager_transaction_loader_is_schema_validated() -> None:
                 answers_fingerprint=transaction.answers_fingerprint,
             )
             _check(
-                future_reason == "manager_transaction_load_error: "
-                "transaction does not match a closed supported journal schema",
+                future_reason == "manager_transaction_load_error: transaction does not match a closed supported journal schema",
                 "unsupported journals remain a named b15 qualification failure",
             )
 
@@ -319,8 +298,7 @@ def test_manager_transaction_loader_is_schema_validated() -> None:
                 answers_fingerprint=transaction.answers_fingerprint,
             )
             _check(
-                corrupt_reason
-                == "manager_transaction_load_error: transaction state file is unreadable or corrupt",
+                corrupt_reason == "manager_transaction_load_error: transaction state file is unreadable or corrupt",
                 "corrupt state is distinct from an unsupported journal",
             )
 
@@ -332,8 +310,7 @@ def test_manager_transaction_loader_is_schema_validated() -> None:
                 answers_fingerprint=transaction.answers_fingerprint,
             )
             _check(
-                private_file_reason == "manager_transaction_load_error: "
-                "transaction state file is not a private regular 0600 file",
+                private_file_reason == "manager_transaction_load_error: transaction state file is not a private regular 0600 file",
                 "insecure state file is distinct from corrupt and schema failures",
             )
 
@@ -346,8 +323,7 @@ def test_manager_transaction_loader_is_schema_validated() -> None:
                 answers_fingerprint=transaction.answers_fingerprint,
             )
             _check(
-                fingerprint_reason == "manager_transaction_load_error: "
-                "transaction answers_fingerprint does not match its answers",
+                fingerprint_reason == "manager_transaction_load_error: transaction answers_fingerprint does not match its answers",
                 "loader fingerprint failure remains distinct from record identity mismatch",
             )
             _check(
@@ -360,8 +336,7 @@ def test_manager_transaction_loader_is_schema_validated() -> None:
                 answers_fingerprint=transaction.answers_fingerprint,
             )
             _check(
-                invalid_name_reason
-                == "manager_transaction_load_error: transaction name is invalid",
+                invalid_name_reason == "manager_transaction_load_error: transaction name is invalid",
                 "path-resolution failures remain named qualification failures",
             )
             _raises(

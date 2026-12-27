@@ -15,13 +15,15 @@ Hermetic, on the same fake ``Runtime`` and Git target ``existing_install_operati
   whole-word names such as ``KEYBOARD`` and ``PATH`` stay readable; the diff is of the parsed values, so key order and layout are no change; and no
   diff at all goes out when a plist cannot be parsed; every diff line passes the Manager's real ``public_string`` (a Homebrew keg path, a
   secret-shaped plain argument and the byte bound, each refused raw as a control);
-- only a ``launchd_plist`` artifact is adopted: plist-shaped bytes in the ``/feedback`` skill are reported and left.
+- only a ``launchd_plist`` artifact is adopted: plist-shaped bytes in the ``/feedback`` skill are reported and left;
+- a start file without ``StandardOutPath`` and ``StandardErrorPath``, stamped or not, is planned for replacement and has both after the apply.
 """
 
 from __future__ import annotations
 
 import base64
 import plistlib
+import re
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -39,13 +41,13 @@ from github_midwife_plugin.setup_adapter import dispatch_request  # noqa: E402
 from solet_manager.adapter_validation import public_string, public_value  # noqa: E402
 
 _NAME = base._NAME  # noqa: SLF001 -- the fixture's solet name
-_CHECKS = 0
+_checks_run = 0
 _ARTIFACT = "instance_launchagent_plist"
 
 
 def _check(condition: object, label: str) -> None:
-    global _CHECKS
-    _CHECKS += 1
+    global _checks_run
+    _checks_run += 1
     if not condition:
         raise AssertionError(label)
 
@@ -105,6 +107,20 @@ def _check_plist_adopt(root: Path) -> None:
     _check(applied["checkpoint_status"] == "applied" and plist.read_bytes() == candidate, "the apply replaces Dax's plist with the stamped render")
     after = _probe(target, runtime, _ADOPT_REF, "instance_launchagent_plist", purpose="post_apply")
     _check(after["checkpoint_status"] == "verified" and _state(after, "instance_launchagent_plist")["state"] == "stamped_current" and not _diff_lines(after), "after the apply the plist is stamped_current with no diff")
+
+
+def _check_plist_gains_output_paths(root: Path) -> None:
+    target, runtime, plist = _adopt_fixture(root)
+    template = (base._TEMPLATES / "launchagent.plist.template").read_text(encoding="utf-8")  # noqa: SLF001
+    without = re.sub(r" *<key>Standard(?:Out|Error)Path</key>\n.*\n", "", template)
+    expected = str(runtime.home / ".ananta" / "logs" / f"{_NAME}_autostart.log")
+    for stamped in (True, False):
+        plist.write_bytes(render_launchagent_plist(_NAME, target, runtime.home, template_text=without, stamp=None, stamped=stamped))
+        planned = _probe(target, runtime, _ADOPT_REF, _ARTIFACT)
+        _check((planned["checkpoint_status"], _state(planned, _ARTIFACT)["action"]) == ("pending", "render_whole"), f"a start file without the output paths is planned for replacement (stamped={stamped})")
+        _apply(target, runtime, _ADOPT_REF, _ARTIFACT)
+        parsed = plistlib.loads(plist.read_bytes())
+        _check((parsed.get("StandardOutPath"), parsed.get("StandardErrorPath")) == (expected, expected), f"the update puts both output paths in (stamped={stamped})")
 
 
 def _check_plist_adopt_refusals(root: Path) -> None:
@@ -193,6 +209,7 @@ _READABLE_LAYOUT = "<key>KEYBOARD_LAYOUT</key><string>us-layout-visible</string>
 
 def _check_plist_adopt_redaction(root: Path) -> None:
     """The diff lands in the preview and the journal, so the value under a secret-named key never reaches it, in any layout a plist can be written in."""
+    probe: dict[str, Any] = {}
     for index, (label, layout, leaks) in enumerate(_LEAK_LAYOUTS):
         target, runtime, plist = _adopt_fixture(root / f"layout-{index}")
         plist.write_bytes(_dax_xml(target, f"{layout}\n        <key>LOG_LEVEL</key><string>debug-visible</string>"))
@@ -333,6 +350,7 @@ def main() -> int:
     with TemporaryDirectory() as temporary:
         root = Path(temporary).resolve()
         _check_plist_adopt(root / "adopt")
+        _check_plist_gains_output_paths(root / "outputs")
         _check_plist_adopt_refusals(root / "adopt-refusals")
         _check_plist_adopt_redaction(root / "adopt-redaction")
         _check_plist_adopt_readable_names(root / "adopt-readable")
@@ -342,7 +360,7 @@ def main() -> int:
         _check_plist_adopt_unparseable(root / "adopt-unparseable")
         _check_plist_adopt_bounds(root / "adopt-bounds")
         _check_plist_adopt_kind_guard(root / "adopt-kind")
-    print(f"existing_install_plist_adopt_smoke OK: {_CHECKS} checks passed")
+    print(f"existing_install_plist_adopt_smoke OK: {_checks_run} checks passed")
     return 0
 
 

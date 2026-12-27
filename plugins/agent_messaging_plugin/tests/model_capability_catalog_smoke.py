@@ -39,7 +39,6 @@ from ananta.llm.agent_messaging.role_binding import AGENT_ROLE_BINDING_NAMESPACE
 from dispatch_pin_smoke import objective_contract, selector_policy_contract  # noqa: E402
 
 from agent_messaging_plugin import model_capability_verbs as verbs  # noqa: E402
-from agent_messaging_plugin import model_catalog_policy as policy  # noqa: E402
 from agent_messaging_plugin.dispatch_tier_selection import TierSelectionError  # noqa: E402
 from agent_messaging_plugin.model_capability_fetch import (  # noqa: E402
     SOURCE_LEADERBOARD_HTML,
@@ -107,27 +106,6 @@ def _typed(fake: RealShapeState) -> StateManagementInterface:
     return cast("StateManagementInterface", fake)
 
 
-def _empty_policy_state() -> RealShapeState:
-    """Explicitly unconfigured state for unknown-window acceptance tests."""
-    return RealShapeState()
-
-
-def _policy_change(state: RealShapeState, action: str, expected: int | None, **params: Any) -> dict[str, Any]:
-    return policy.set_catalog_configuration(
-        _typed(state),
-        {"stable_id": "catalog", "action": action, "expected_revision": expected, "reason": "explicit catalog smoke data", **params},
-        actor="catalog-smoke-operator",
-        source=False,
-    )["current"]
-
-
-def _policy_state() -> RealShapeState:
-    """Catalog-local fixture; the generic fake has no production defaults."""
-    state = _empty_policy_state()
-    _policy_change(state, "set", None, values={"staleness_window_hours": 72})
-    return state
-
-
 def _accept_all(state: RealShapeState, *, measured_at: datetime) -> None:
     """Stand in for a real cross-checked refresh run: flip every cell to accepted."""
     for row in state.rows(AGENT_ROLE_BINDING_NAMESPACE, TABLE_MODEL_CAPABILITY_CELL):
@@ -138,7 +116,7 @@ def _accept_all(state: RealShapeState, *, measured_at: datetime) -> None:
 
 
 def test_seed_writes_pending_never_accepted() -> None:
-    state = _policy_state()
+    state = RealShapeState()
     seed = load_seed_table()
     result = seed_catalog(_typed(state), seed=seed)
     cells = read_cells(_typed(state))
@@ -157,7 +135,7 @@ def _cell(rows: list[dict[str, object]], model: str, effort: str) -> dict[str, o
 
 
 def test_seed_derives_relative_multipliers() -> None:
-    state = _policy_state()
+    state = RealShapeState()
     seed_catalog(_typed(state), seed=load_seed_table())
     cells = read_cells(_typed(state))
     luna = _cell(cells, "gpt-5.6-luna", "low")
@@ -169,7 +147,7 @@ def test_seed_derives_relative_multipliers() -> None:
 
 
 def test_seeded_records_name_only_declared_columns() -> None:
-    state = _policy_state()
+    state = RealShapeState()
     seed_catalog(_typed(state), seed=load_seed_table())
     declared = {
         TABLE_MODEL_CAPABILITY_CELL: set(get_model_capability_cell_schema().columns),
@@ -183,7 +161,7 @@ def test_seeded_records_name_only_declared_columns() -> None:
 
 
 def test_selector_refuses_until_accepted_then_serves() -> None:
-    state = _policy_state()
+    state = RealShapeState()
     seed_catalog(_typed(state), seed=load_seed_table())
     params = {"required_score": 38}
     _check(_code(lambda: verbs.select_dispatch_tier(_typed(state), params, now=_NOW)) == "catalog_unaccepted", "pending cells are never served: catalog_unaccepted")
@@ -247,8 +225,8 @@ def test_aged_readings_still_select_and_a_tighter_window_changes_only_the_adviso
 
 
 def _accepted_state(*, measured_hours_ago: int) -> RealShapeState:
-    state = _policy_state()
-    seed_catalog(_typed(state), seed=load_seed_table())
+    state = RealShapeState()
+    seed_catalog(_typed(state), seed=load_seed_table(), staleness_window_hours=72)
     _accept_all(state, measured_at=_NOW - timedelta(hours=measured_hours_ago))
     return state
 
@@ -296,7 +274,7 @@ def test_refresh_request_is_deduplicated_against_recent_runs() -> None:
 
 
 def test_reseed_preserves_accepted_cells() -> None:
-    state = _policy_state()
+    state = RealShapeState()
     seed = load_seed_table()
     seed_catalog(_typed(state), seed=seed)
     _accept_all(state, measured_at=_NOW)
@@ -311,7 +289,7 @@ def test_reseed_preserves_accepted_cells() -> None:
 
 
 def test_read_verb_and_refusals() -> None:
-    state = _policy_state()
+    state = RealShapeState()
     seed_catalog(_typed(state), seed=load_seed_table())
     hidden = verbs.read_model_capability_catalog(_typed(state), runtime=None, model=None, include_unaccepted=False, now=_NOW)
     _check(hidden["cells"] == [] and hidden["total_cells"] > 0 and hidden["servable_cells"] == 0, "read hides pending cells unless asked")
@@ -319,7 +297,7 @@ def test_read_verb_and_refusals() -> None:
     _check(len(shown["cells"]) == 5 and all(not row["servable"] for row in shown["cells"]), "read filters by runtime/model and marks pending cells unservable")
     _check(_code(lambda: verbs.select_dispatch_tier(_typed(state), {}, now=_NOW)) == "parameter_invalid", "missing required_score refuses")
     _check(_code(lambda: verbs.select_dispatch_tier(_typed(state), {"required_score": 1, "max_staleness_hours": 0}, now=_NOW)) == "parameter_invalid", "non-positive window refuses")
-    _check(_code(lambda: verbs.select_dispatch_tier(_typed(_policy_state()), {"required_score": 1}, now=_NOW)) == "catalog_empty", "an unseeded catalog refuses as empty")
+    _check(_code(lambda: verbs.select_dispatch_tier(_typed(RealShapeState()), {"required_score": 1}, now=_NOW)) == "catalog_empty", "an unseeded catalog refuses as empty")
 
 
 def test_billing_objective_is_derived() -> None:
@@ -340,7 +318,7 @@ def test_selector_objective_is_plan_owned() -> None:
 def test_provider_fault_is_loud() -> None:
     from ananta.llm.agent_messaging.state_results import StateOperationError
 
-    state = _policy_state()
+    state = RealShapeState()
     state.fail_next("write")
     try:
         seed_catalog(_typed(state), seed=load_seed_table())
@@ -362,7 +340,7 @@ _GPT6_SOL_HIGH = {
 
 
 def test_record_verb_accepts_and_serves_a_new_model() -> None:
-    state = _policy_state()
+    state = RealShapeState()
     result = verbs.record_model_capability_cell(_typed(state), dict(_GPT6_SOL_HIGH))
     _check(result["acceptance"] == CELL_ACCEPTANCE_ACCEPTED and result["previous"] is None, "a recorded reading for a new model is accepted, with no previous cell")
     cell = _cell(read_cells(_typed(state)), "gpt-6-sol", "high")
@@ -384,7 +362,7 @@ def _check_record_evidence_and_selection(state: RealShapeState) -> None:
 
 
 def test_manual_relative_costs_follow_the_whole_table() -> None:
-    state = _policy_state()
+    state = RealShapeState()
     for model, score, cost in (("gpt-6-sol", 50, 10.0), ("gpt-6-luna", 40, 1.0)):
         verbs.record_model_capability_cell(
             _typed(state),
@@ -452,7 +430,7 @@ def test_manual_reading_that_disagrees_with_live_readings_is_an_advisory() -> No
     Pass condition for the exclusion that is gone: none is needed. The cell stays accepted with its manual values;
     the advisory lasts until an operator re-records it or the live sources agree with it within tolerance
     (`test_a_manual_cell_renewed_by_live_sources_takes_the_default_window` in the discovery smoke is that path)."""
-    state = _policy_state()
+    state = RealShapeState()
     verbs.record_model_capability_cell(_typed(state), {**_GPT6_SOL_HIGH, "capability_score": 90, "cost_per_task_usd": 1.0})
     cell = DiscoveredCell("codex", "openai", "gpt-6-sol", "high", LeaderboardRow("GPT-6 Sol (high)", "GPT-6 Sol", "high", "openai", "40", "$1.00", "gpt-6-sol-high", "fixture"), None)
     report = reconcile_discovery(_typed(state), open_refresh_run(_typed(state), trigger="manual"), _live_run(cell, score=40.0, cost=1.0))
@@ -476,7 +454,7 @@ def test_manual_reading_survives_a_crosscheck_conflict_but_a_live_cell_does_not(
 
     Pass condition for the exclusion that is gone: none is needed (rul_becb4bed). The control is the other half of the
     contract: a conflict on a cell no operator recorded is real signal and still overwrites it."""
-    state = _policy_state()
+    state = RealShapeState()
     verbs.record_model_capability_cell(_typed(state), {**_GPT6_SOL_HIGH, "capability_score": 42, "cost_per_task_usd": 1.64})
     manual = DiscoveredCell("codex", "openai", "gpt-6-sol", "high", LeaderboardRow("GPT-6 Sol (high)", "GPT-6 Sol", "high", "openai", "42", "$1.64", "gpt-6-sol-high", "fixture"), None)
     live = DiscoveredCell("codex", "openai", "gpt-6-luna", "high", LeaderboardRow("GPT-6 Luna (high)", "GPT-6 Luna", "high", "openai", "33", "$0.03", "gpt-6-luna-high", "fixture"), None)
@@ -506,7 +484,7 @@ def test_manual_reading_survives_a_crosscheck_conflict_but_a_live_cell_does_not(
 
 
 def test_record_overwrites_and_reports_previous() -> None:
-    state = _policy_state()
+    state = RealShapeState()
     seed_catalog(_typed(state), seed=load_seed_table())
     before = _cell(read_cells(_typed(state)), "gpt-5.6-sol", "high")
     result = verbs.record_model_capability_cell(
@@ -529,7 +507,7 @@ def test_record_overwrites_and_reports_previous() -> None:
 
 
 def test_record_refusals() -> None:
-    state = _policy_state()
+    state = RealShapeState()
     bad = {
         "unknown runtime": {**_GPT6_SOL_HIGH, "runtime": "gemini"},
         "effort outside the selector's ladder": {**_GPT6_SOL_HIGH, "effort": "ultra"},
@@ -548,7 +526,7 @@ def test_record_refusals() -> None:
 
 
 def test_recorded_rows_name_only_declared_columns() -> None:
-    state = _policy_state()
+    state = RealShapeState()
     verbs.record_model_capability_cell(_typed(state), dict(_GPT6_SOL_HIGH))
     declared = {
         TABLE_MODEL_CAPABILITY_CELL: set(get_model_capability_cell_schema().columns),
@@ -615,7 +593,7 @@ def _seed_catalog_rows(state: RealShapeState, count: int) -> None:
 
 
 def test_read_pages_past_the_old_wall_in_full() -> None:
-    state = _policy_state()
+    state = RealShapeState()
     _seed_catalog_rows(state, CATALOG_PAGE_SIZE + 30)
     read = read_cells_page(_typed(state))
     models = [row["model"] for row in read.rows]
@@ -625,7 +603,7 @@ def test_read_pages_past_the_old_wall_in_full() -> None:
 
 
 def test_read_truncates_at_the_ceiling_and_never_raises() -> None:
-    state = _policy_state()
+    state = RealShapeState()
     _seed_catalog_rows(state, CATALOG_READ_CEILING + 5)
     read = read_cells_page(_typed(state))
     _check(len(read.rows) == CATALOG_READ_CEILING, "the read returns exactly the ceiling's rows, first in order")
@@ -633,80 +611,53 @@ def test_read_truncates_at_the_ceiling_and_never_raises() -> None:
     _check(len(read_cells(_typed(state))) == CATALOG_READ_CEILING, "the plain read returns the same truncated rows and does not raise")
     answer = verbs.read_model_capability_catalog(_typed(state), runtime=None, model=None, include_unaccepted=True, now=_NOW)
     _check(answer["total_cells"] == CATALOG_READ_CEILING and any("m-1000" in warning for warning in answer.get("warnings", [])), "the catalog answer carries a named truncation warning")
-    complete = verbs.read_model_capability_catalog(_typed(_policy_state()), runtime=None, model=None, include_unaccepted=True, now=_NOW)
-    _check("warnings" not in complete, "a complete catalog answer carries no truncation warning")
+    complete = verbs.read_model_capability_catalog(_typed(RealShapeState()), runtime=None, model=None, include_unaccepted=True, now=_NOW)
+    _check(not any("truncated" in warning for warning in complete.get("warnings", [])), "a complete catalog answer carries no truncation warning")
 
 
 def _catalog_view(state: RealShapeState) -> dict[str, Any]:
     return verbs.read_model_capability_catalog(_typed(state), runtime=None, model=None, include_unaccepted=True, now=_NOW)
 
 
-def test_live_window_lifecycle_and_fractional_storage() -> None:
-    state = _empty_policy_state()
-    created = _policy_change(state, "set", None, values={"staleness_window_hours": 0.5})
-    seeded = seed_catalog(_typed(state), seed=load_seed_table())
-    _check(all(row["staleness_window_hours"] is None for row in read_cells(_typed(state))), "fractional policy stores null, never a rounded cell window")
-    _check(any("0.5 h" in text and "null" in text for text in seeded["freshness_window"]["advisories"]), "fractional storage advisory names exact policy value")
+def test_requested_window_is_used_and_a_fractional_one_stores_null() -> None:
+    state = RealShapeState()
+    seeded = seed_catalog(_typed(state), seed=load_seed_table(), staleness_window_hours=0.5)
+    _check(all(row["staleness_window_hours"] is None for row in read_cells(_typed(state))), "a fractional window stores null, never a rounded cell window")
+    _check(any("0.5 h" in text and "null" in text for text in seeded["freshness_window"]["advisories"]), "fractional storage advisory names the exact value")
     _accept_all(state, measured_at=_NOW - timedelta(hours=1))
-    first = _catalog_view(state)
-    _check(first["freshness_window"]["hours"] == 0.5 and all(row["is_fresh"] is False for row in first["cells"]), "live catalog uses fractional window exactly")
-    _check(first["freshness_window"]["policy_revision_id"] == created["provenance"]["revision_id"], "window provenance names exact policy revision")
-    _check_correct_clear_retire_reopen(state)
-
-
-def _check_correct_clear_retire_reopen(state: RealShapeState) -> None:
-    corrected = _policy_change(state, "correct", 1, values={"staleness_window_hours": 2})
-    second = _catalog_view(state)
-    _check(all(row["is_fresh"] is True for row in second["cells"]) and second["freshness_window"]["hours"] == 2, "policy correction changes next catalog read without rewriting cells")
-    picked = verbs.select_dispatch_tier(_typed(state), {"required_score": 38}, now=_NOW)
-    _check(picked["freshness_window"]["hours"] == 2 and picked["advisories"]["stale_reading_used"] == 0, "next selection reads corrected policy")
     explicit = verbs.select_dispatch_tier(_typed(state), {"required_score": 38, "max_staleness_hours": 0.25}, now=_NOW)
-    _check(explicit["freshness_window"]["source"] == "request" and explicit["freshness_window"]["hours"] == 0.25 and explicit["advisories"]["stale_reading_used"] > 0, "explicit request wins without a cached policy ceiling")
-    _policy_change(state, "clear", corrected["provenance"]["revision"], clear_fields=["staleness_window_hours"])
-    cleared = verbs.select_dispatch_tier(_typed(state), {"required_score": 38}, now=_NOW)
-    _check(cleared["freshness_window"]["hours"] is None and cleared["advisories"]["unknown_freshness_window"] > 0, "clear changes next selection to unknown with accepted result")
-    _check(any("cleared" in text for text in cleared["warnings"]), "cleared policy is an explicit advisory")
-    _check_integral_and_retired(state)
+    _check(explicit["freshness_window"]["source"] == "request" and explicit["freshness_window"]["hours"] == 0.25 and explicit["advisories"]["stale_reading_used"] > 0, "an explicit request sets the window")
+    manual = verbs.record_model_capability_cell(_typed(state), {**_GPT6_SOL_HIGH, "staleness_window_hours": 4})
+    _check(manual["freshness_window"]["cell_hours"] == 4 and _cell(read_cells(_typed(state)), "gpt-6-sol", "high")["staleness_window_hours"] == 4, "an integral requested window persists exactly on manual write")
+    observed = _catalog_view(state)["freshness_window"]
+    _check(observed["source"] == "observed_catalog" and observed["hours"] == 4, "with no request the window is the observed catalog value")
 
 
-def _check_integral_and_retired(state: RealShapeState) -> None:
-    _policy_change(state, "correct", 3, values={"staleness_window_hours": 4})
-    manual = verbs.record_model_capability_cell(_typed(state), _GPT6_SOL_HIGH)
-    _check(manual["freshness_window"]["cell_hours"] == 4 and _cell(read_cells(_typed(state)), "gpt-6-sol", "high")["staleness_window_hours"] == 4, "integral policy persists exactly on manual write")
-    _policy_change(state, "retire", 4)
-    retired = _catalog_view(state)
-    _check(retired["freshness_window"]["source"] == "observed_catalog" and retired["freshness_window"]["hours"] == 4 and any("retired" in text for text in retired["warnings"]), "retired policy falls through to observed value with advisory")
-    _policy_change(state, "reopen", 5)
-    _check(_catalog_view(state)["freshness_window"]["source"] == "policy", "reopened policy is used on next call")
-
-
-def test_absent_policy_empty_catalog_and_other_identity() -> None:
-    state = _empty_policy_state()
-    policy.set_catalog_configuration(_typed(state), {"stable_id": "another-policy", "action": "set", "expected_revision": None, "reason": "not governing", "values": {"staleness_window_hours": 123}}, actor="catalog-smoke-operator", source=False)
+def test_empty_catalog_has_an_unknown_window() -> None:
+    state = RealShapeState()
     empty = _catalog_view(state)
-    _check(empty["freshness_window"]["hours"] is None and empty["freshness_window"]["source"] == "unknown", "empty catalog and unrelated policy never invent a window")
+    _check(empty["freshness_window"]["hours"] is None and empty["freshness_window"]["source"] == "unknown", "an empty catalog never invents a window")
     manual = verbs.record_model_capability_cell(_typed(state), _GPT6_SOL_HIGH)
     picked = verbs.select_dispatch_tier(_typed(state), {"required_score": 40}, now=datetime.now(UTC))
-    _check(manual["freshness_window"]["hours"] is None and picked["selected"]["model"] == "gpt-6-sol" and picked["freshness_window"]["hours"] is None, "unconfigured policy still records and selects accepted facts")
+    _check(manual["freshness_window"]["hours"] is None and picked["selected"]["model"] == "gpt-6-sol" and picked["freshness_window"]["hours"] is None, "with no window it still records and selects accepted facts")
     _check(_catalog_view(state)["cells"][0]["is_fresh"] is None and any("unknown" in text for text in picked["warnings"]), "unknown freshness stays null with advisory")
-    _policy_change(state, "set", None, values={"staleness_window_hours": 0.5})
     cell = DiscoveredCell("codex", "openai", "gpt-6-sol", "high", LeaderboardRow("GPT-6 Sol (high)", "GPT-6 Sol", "high", "openai", "50", "$1.00", "gpt-6-sol-high", "fixture"), None)
-    report = reconcile_discovery(_typed(state), open_refresh_run(_typed(state), trigger="manual"), _live_run(cell, score=50, cost=1))
-    _check(report.result_fields["freshness_window"]["hours"] == 0.5 and _cell(read_cells(_typed(state)), "gpt-6-sol", "high")["staleness_window_hours"] is None, "reconcile retains exact fractional provenance with null cell storage")
+    report = reconcile_discovery(_typed(state), open_refresh_run(_typed(state), trigger="manual"), _live_run(cell, score=50, cost=1), staleness_window_hours=0.5)
+    _check(report.result_fields["freshness_window"]["hours"] == 0.5 and _cell(read_cells(_typed(state)), "gpt-6-sol", "high")["staleness_window_hours"] is None, "reconcile retains the exact fractional window with null cell storage")
     state.fail_next("query")
     try:
         _catalog_view(state)
     except Exception:
-        _check(True, "provider read error remains loud rather than an absent policy")
+        _check(True, "provider read error remains loud")
     else:
-        _check(False, "provider read error remains loud rather than an absent policy")
+        _check(False, "provider read error remains loud")
 
 
 if __name__ == "__main__":
     test_selector_has_no_dispatch_policy()
     test_selector_has_no_replay_receipt()
-    test_live_window_lifecycle_and_fractional_storage()
-    test_absent_policy_empty_catalog_and_other_identity()
+    test_requested_window_is_used_and_a_fractional_one_stores_null()
+    test_empty_catalog_has_an_unknown_window()
     test_seed_writes_pending_never_accepted()
     test_seed_derives_relative_multipliers()
     test_seeded_records_name_only_declared_columns()

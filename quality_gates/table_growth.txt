@@ -32,5 +32,3 @@ core.usage_stats bounded 0 2026-12-01
 vetting_runs.vetting_runs bounded 50 2026-12-01
 voice_embeddings_plugin.voice_profile bounded 0 2026-12-01
 voice_embeddings_plugin.voice_sample bounded 0 2026-12-01
-core.work_folder bounded 1552 2026-12-01
-core.work_folder_event bounded 4928 2026-12-01

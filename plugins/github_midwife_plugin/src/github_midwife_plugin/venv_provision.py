@@ -29,6 +29,7 @@ module contributes to the verb-mode flow.
 
 from __future__ import annotations
 
+import logging
 import os
 import subprocess
 import sys
@@ -36,10 +37,11 @@ from collections.abc import Callable
 from pathlib import Path
 
 from .constants import BUILD_BACKEND_PACKAGES, is_valid_solet_name
-from .credential_seed import _ISOLATION_FLAG, _SEED_FLAG, _resolve_psql_binary
+from .credential_seed import _ISOLATION_FLAG, _SEED_FLAG, _admin_role, _postgres_env, _resolve_psql_binary, profile_identity, recorded_port
 
 _INSTALL_TIMEOUT_S = 300
 _SEED_TIMEOUT_S = 30
+logger = logging.getLogger(__name__)
 # A deliberately-WRONG password for the scram-coverage negative auth probe: if a
 # wrong password is ACCEPTED, the connection fell through to `trust` (not
 # scram-gated). Not a secret -- it must never equal a real password (real ones
@@ -68,12 +70,7 @@ def _require_valid_newborn_name(name: str, *, role: str = "newborn") -> None:
     that removes the single-conninfo-string sink structurally.
     """
     if not is_valid_solet_name(name):
-        raise VerbModeProvisionError(
-            f"{role} name {name!r} is not a valid solet name -- it must be a "
-            "lowercase letter followed by 1-62 chars from [a-z0-9_-]. Names with "
-            "spaces (a libpq conninfo keyword-injection vector), quotes, or "
-            "semicolons are refused before any psql connection."
-        )
+        raise VerbModeProvisionError(f"{role} name {name!r} is not a valid solet name -- it must be a lowercase letter followed by 1-62 chars from [a-z0-9_-]. Names with spaces (a libpq conninfo keyword-injection vector), quotes, or semicolons are refused before any psql connection.")
 
 
 def probe_target_absent_or_empty(target: Path) -> bool:
@@ -125,10 +122,7 @@ def create_venv_and_install_seed(target: Path, *, run: Runner) -> Path:
     backend_cmd = [str(venv_python), "-m", "pip", "install", "--upgrade", *BUILD_BACKEND_PACKAGES]
     result = run(backend_cmd, capture_output=True, text=True, timeout=_INSTALL_TIMEOUT_S)
     if result.returncode != 0:
-        raise VerbModeProvisionError(
-            f"build-backend install (pip/setuptools/wheel) failed in {venv_dir} "
-            f"(exit {result.returncode}): {(result.stderr or '').strip()[:500]}"
-        )
+        raise VerbModeProvisionError(f"build-backend install (pip/setuptools/wheel) failed in {venv_dir} (exit {result.returncode}): {(result.stderr or '').strip()[:500]}")
 
     # born-clone-gates fix (2026-08-10, Dax Part 38): `ananta/setup.py`
     # declares the commit-gate toolchain (ruff/pyright/radon) in
@@ -147,19 +141,34 @@ def create_venv_and_install_seed(target: Path, *, run: Runner) -> Path:
         (target / "plugins" / "github_midwife_plugin", ""),
     ):
         install_cmd = [
-            str(venv_python), "-m", "pip", "install", "--no-build-isolation", "-e",
+            str(venv_python),
+            "-m",
+            "pip",
+            "install",
+            "--no-build-isolation",
+            "-e",
             f"{package_dir}{extras}",
         ]
         result = run(install_cmd, capture_output=True, text=True, timeout=_INSTALL_TIMEOUT_S)
         if result.returncode != 0:
-            raise VerbModeProvisionError(
-                f"seed install failed for {package_dir} (exit {result.returncode}): "
-                f"{(result.stderr or '').strip()[:500]}"
-            )
+            raise VerbModeProvisionError(f"seed install failed for {package_dir} (exit {result.returncode}): {(result.stderr or '').strip()[:500]}")
     return venv_dir
 
 
-def verify_newborn_db_scram_gated(newborn_name: str, *, run: Runner) -> None:
+def _uses_brew_cluster(run: Runner, port: str) -> bool:
+    """Limit cluster-wide repair advice to a measured Homebrew data directory."""
+    client = _resolve_psql_binary()
+    probe = run(
+        [client, "-X", "-w", "-U", _admin_role(client), "-d", "postgres", "-Atc", "SHOW data_directory"],
+        env={**_postgres_env(), "PGPORT": port},
+        capture_output=True,
+        text=True,
+        timeout=_SEED_TIMEOUT_S,
+    )
+    return probe.returncode == 0 and probe.stdout.strip().startswith(("/opt/homebrew/var/postgresql@", "/usr/local/var/postgresql@"))
+
+
+def verify_newborn_db_scram_gated(newborn_name: str, *, run: Runner, clone_root: Path | None = None) -> None:
     """Assumes-and-verifies (Architect acceptance criterion; per-role isolation
     2026-07-12). PRE-seed check.
 
@@ -176,7 +185,10 @@ def verify_newborn_db_scram_gated(newborn_name: str, *, run: Runner) -> None:
     -- refuse LOUD, naming the R3 default-scram lines wizard step 1 must add.
     """
     _require_valid_newborn_name(newborn_name)
-    env = os.environ.copy()
+    database, login = profile_identity(clone_root, newborn_name) if clone_root else (newborn_name, newborn_name)
+    env = _postgres_env()
+    # This runs in the parent's process: the port is the newborn's, not the parent's.
+    env["PGPORT"] = str(recorded_port(newborn_name) or 5432)
     env["PGPASSWORD"] = _WRONG_PW_PROBE
     # Discrete argv (`-h`/`-d`/`-U`), NOT a single `host=... dbname=... user=...`
     # libpq conninfo string (F3, 2026-07-19): a name with a space could inject a
@@ -184,12 +196,19 @@ def verify_newborn_db_scram_gated(newborn_name: str, *, run: Runner) -> None:
     # would subvert THIS scram-gate self-check. As separate argv tokens a space is
     # inert -- it can only ever be part of the dbname/role value.
     result = run(
-        [_resolve_psql_binary(), "-h", "127.0.0.1", "-d", newborn_name, "-U", newborn_name, "-tAc", "SELECT 1"],
-        capture_output=True, text=True, timeout=_SEED_TIMEOUT_S, env=env,
+        [_resolve_psql_binary(), "-h", env["PGHOST"], "-p", env["PGPORT"], "-d", database, "-U", login, "-tAc", "SELECT 1"],
+        capture_output=True,
+        text=True,
+        timeout=_SEED_TIMEOUT_S,
+        env=env,
     )
     if result.returncode == 0:
+        if not _uses_brew_cluster(run, env["PGPORT"]):
+            raise VerbModeProvisionError(
+                f"Database {database!r} is passwordless-accessible with a WRONG password. Run SHOW hba_file, place these lines above trust entries and run SELECT pg_reload_conf():\nhost {database} {login} 127.0.0.1/32 scram-sha-256\nhost {database} {login} ::1/128 scram-sha-256\nlocal {database} {login} scram-sha-256"
+            )
         raise VerbModeProvisionError(
-            f"database {newborn_name!r} accepts role {newborn_name!r} with a WRONG "
+            f"database {database!r} accepts role {login!r} with a WRONG "
             "password -- it is passwordless-accessible (localhost scram is not "
             "gating it). Wizard step 1 must insert the R3 default-scram lines "
             "immediately ABOVE the blanket trust block and reload "
@@ -219,7 +238,8 @@ def seed_newborn_credential(
     SystemKeychain resolves the newborn's namespace by construction and the
     freshly-generated password never leaves that subprocess. The subprocess:
       1. generates + stores (both keys) + `ALTER ROLE "<newborn>"` its OWN role.
-      2. post-seed, proves that role CANNOT reach `sibling_db` (the parent's db)
+      2. post-seed, when both databases are recorded on one port, proves that
+         role CANNOT reach `sibling_db` (the parent's db)
          -- a real-password connect must be refused with a CONNECT-privilege
          denial (R4 revoke), not an auth failure.
 
@@ -235,15 +255,17 @@ def seed_newborn_credential(
     env["SOLET_NAME"] = newborn_name
     newborn_python = newborn_venv / "bin" / "python3"
     result = run(
-        [str(newborn_python), "-m", "github_midwife_plugin.credential_seed",
-         _SEED_FLAG, _ISOLATION_FLAG, sibling_db],
-        capture_output=True, text=True, timeout=_SEED_TIMEOUT_S, env=env,
+        [str(newborn_python), "-m", "github_midwife_plugin.credential_seed", _SEED_FLAG, _ISOLATION_FLAG, sibling_db],
+        capture_output=True,
+        text=True,
+        timeout=_SEED_TIMEOUT_S,
+        env=env,
     )
     if result.returncode != 0:
-        raise VerbModeProvisionError(
-            f"newborn credential self-seed subprocess exited {result.returncode}: "
-            f"{(result.stderr or '').strip()[:500]}"
-        )
+        raise VerbModeProvisionError(f"newborn credential self-seed subprocess exited {result.returncode}: {(result.stderr or '').strip()[:500]}")
+    for line in (result.stderr or "").splitlines():
+        if line.startswith("ADVISORY:"):
+            logger.warning("%s", line)
 
 
 __all__ = [

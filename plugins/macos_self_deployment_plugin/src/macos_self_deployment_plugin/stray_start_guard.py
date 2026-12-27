@@ -7,16 +7,23 @@ registered as an inactive colour that never drained, and -- before it ever looke
 at the router -- its cold-start scrub deleted the live active instance's socket
 and port files.
 
-This guard runs first in ``prepare_for_readiness``, before any scrub, and decides
-from the router's own status whether the active colour is really live:
+This guard runs in the startup step ``check_start_before_database``, before the
+database is touched and before any scrub, and decides from the router's own status
+whether the active colour is really live:
 
 * an explicit ``SOLET_COLOR`` is a swap candidate the orchestrator spawned on
   purpose -- it always proceeds;
 * no router answering is a genuine cold boot -- it proceeds (the readiness wait
   that follows fails loudly if the router never comes up);
 * no active colour is a cold boot or a crash relaunch -- it proceeds;
-* an active colour whose heartbeat keeps advancing is live -- the caller exits 0,
-  so ``KeepAlive.SuccessfulExit=false`` does not relaunch it.
+* an active colour whose heartbeat keeps advancing is live -- launchd's own
+  process for the solet stands by under the installed release (see
+  ``stand_by``); any other caller, and launchd's when no installed release can
+  stand by, exits 0, so ``KeepAlive.SuccessfulExit=false`` does not relaunch it.
+
+When the start may go on for want of a router or an active colour, launchd's
+process runs the installed release instead, if the working folder is at that
+release's commit.
 
 A crash relaunch can see the dead instance's binding for up to the router's
 heartbeat-GC timeout, so "an active colour exists" alone is not evidence of a live
@@ -35,7 +42,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Final, NoReturn
 
-from macos_self_deployment_plugin import stale_runtime_cleanup
+from macos_self_deployment_plugin import stale_runtime_cleanup, stand_by
 from macos_self_deployment_plugin.blue_green_router.router_state import (
     DEFAULT_HEARTBEAT_TIMEOUT_SECONDS,
 )
@@ -69,10 +76,7 @@ def _active_heartbeat(snapshot: Mapping[str, Any], instance_id: str) -> float:
     for entry in snapshot["colors"]:
         if entry["instance_id"] == instance_id:
             return float(entry["last_heartbeat"])
-    msg = (
-        f"{_LOG_TAG}: router status names active_instance_id={instance_id!r} "
-        f"but lists no colour entry for it: {sorted(snapshot)}"
-    )
+    msg = f"{_LOG_TAG}: router status names active_instance_id={instance_id!r} but lists no colour entry for it: {sorted(snapshot)}"
     raise StrayGuardIndeterminateError(msg)
 
 
@@ -84,7 +88,8 @@ def _active_instance_id(snapshot: Mapping[str, Any]) -> str | None:
 
 
 def _observe(
-    snapshot: Mapping[str, Any], baseline: tuple[str, float] | None,
+    snapshot: Mapping[str, Any],
+    baseline: tuple[str, float] | None,
 ) -> tuple[StartVerdict | None, tuple[str, float] | None]:
     """One router observation: a verdict once it is decisive, and the next baseline.
 
@@ -104,11 +109,7 @@ def _observe(
 
 
 def _raise_indeterminate(snapshot: Mapping[str, Any], window: float) -> NoReturn:
-    msg = (
-        f"{_LOG_TAG}: active instance {_active_instance_id(snapshot)!r} kept its binding "
-        f"for {window:.0f}s without a heartbeat advance or a router GC clear; "
-        "cannot tell a live colour from a dead one"
-    )
+    msg = f"{_LOG_TAG}: active instance {_active_instance_id(snapshot)!r} kept its binding for {window:.0f}s without a heartbeat advance or a router GC clear; cannot tell a live colour from a dead one"
     raise StrayGuardIndeterminateError(msg)
 
 
@@ -146,43 +147,34 @@ def evaluate_cold_start(
         sleep(poll)
 
 
-def _roster_is_serving(orchestrator_ref: object | None) -> bool:
-    """True once the platform is dispatching actions -- i.e. this is not a boot.
-
-    ``prepare_for_readiness`` also runs for a staged plugin re-install inside a
-    live platform, where the active colour IS this process.  The guard is a boot
-    check and must never fire there.
-    """
-    plugin_manager = getattr(orchestrator_ref, "plugin_manager", None)
-    return bool(getattr(plugin_manager, "_is_serving", False))
-
-
 def decline_if_stray_start(
     *,
     solet_name: str,
     socket_path: Path,
     explicit_color: bool,
-    orchestrator_ref: object | None,
     logger: logging.Logger,
 ) -> None:
-    """Exit 0 when this boot would be a second process beside a live active colour.
+    """End or replace a boot that must not go on in the code it runs.
+
+    Beside a live active colour it stands by or exits 0; launchd's own boot with
+    no active colour may be replaced by the installed release.
 
     ``SystemExit`` derives from ``BaseException``, so the startup sequence's
     ``except Exception`` does not convert it into a failed boot: it reaches
     ``sys.exit`` in the CLI with code 0 and launchd's ``SuccessfulExit=false``
-    leaves it stopped.  No lifecycle service has started yet -- every plugin's
-    ``prepare_for_readiness`` runs before any ``start_services`` -- so there is
-    no worker thread to strand.
+    leaves it stopped.  The step runs before any plugin's ``start_services``, so
+    there is no worker thread to strand.
     """
-    if _roster_is_serving(orchestrator_ref):
-        return
     verdict = evaluate_cold_start(
         explicit_color=explicit_color,
         status_probe=lambda: stale_runtime_cleanup.router_mgmt_status(socket_path),
     )
     if verdict is not StartVerdict.DECLINE_LIVE_ACTIVE_COLOR:
+        if verdict is not StartVerdict.PROCEED_EXPLICIT_COLOR:
+            stand_by.run_installed_if_same_commit(solet_name, logger)
         logger.debug("%s: solet=%s verdict=%s", _LOG_TAG, solet_name, verdict.value)
         return
+    stand_by.stand_by_if_launchd(solet_name)
     logger.warning(
         "%s: refusing to start a second instance of solet %r: the router already has "
         "a live active colour (its heartbeat is advancing) and SOLET_COLOR is unset, "

@@ -9,7 +9,6 @@ are still exercised and seeded without replacing their state service.
 
 from __future__ import annotations
 
-import os
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -34,7 +33,6 @@ _BRIDGE_VERBS = (
     "peer_send_by_name",
     "post_message",
     "retire_role",
-    "set_autonomic_slot",
     "start_interface",
 )
 _ITERM_VERBS = ("promote_primary", "restart_session", "retire_session", "terminate_session")
@@ -118,10 +116,6 @@ def seed(plugin: str, context: CensusContextView) -> dict[str, str]:
 
 def _managed_rows(context: CensusContextView) -> dict[str, str]:
     """Create ledger-only synthetic identities; no host or bridge is started."""
-    from agent_messaging_plugin.accepted_authorization_verbs import record_accepted_authorization
-    from agent_messaging_plugin.gauge_canary_store import register_canary
-    from agent_messaging_plugin.held_authorization_store import record_held_authorization
-    from agent_messaging_plugin.memory_curation_verbs import slug_to_slot_tag
     from agent_messaging_plugin.model_capability_verbs import record_model_capability_cell, record_pool_reading, withdraw_model_capability_cell
     from agent_messaging_plugin.retired_role_registry import seed_retired_role_registry
     from agent_messaging_plugin.session_lifecycle_store import ManagedSessionSpec, insert_managed_session, transition_lifecycle_state
@@ -137,21 +131,11 @@ def _managed_rows(context: CensusContextView) -> dict[str, str]:
         insert_managed_session(state, ManagedSessionSpec(agent_instance_id=instance_id, host="synthetic", session_origin="synthetic", agent_runtime="codex"))
         transition_lifecycle_state(state, agent_instance_id=instance_id, from_state="spawning", to_state="live", directed_by="census", reason="owned no-process target")
         seeded[verb] = instance_id
-    authorization = record_accepted_authorization(state, {"requesting_peer": "census", "owed_by_role": "census", "branch_or_request_ref": "census", "authorizing_message_id": "census-owned-message", "act": "inspect scratch", "predicate": "owned fixture", "actor": "census", "reason": "fixture setup"})
-    seeded["authorization_id"] = str(authorization["entry_id"])
-    seeded["held_authorization_id"] = record_held_authorization(state, requesting_peer="census", owed_by_role="census", branch_or_request_ref="census", reason="owned lifecycle fixture")
-    for index, verb in enumerate(("arrest_gauge_canary", "register_synthetic_session", "retire_gauge_canary")):
-        instance_id = f"agi-26be87e10bcb4aa09ea0a17b6c5da8a{index}"
-        register_canary(state, agent_instance_id=instance_id, purpose="owned census row only", registered_by="census")
-        seeded[verb] = instance_id
     record_pool_reading(state, {"profile_id": "anthropic-max-20x-2026-08-22", "pool_id": "rolling-five-hour", "consumed": 10.0, "remaining": 90.0, "as_of": seeded["since"], "expires_at": (datetime.now(UTC) + timedelta(hours=1)).isoformat(), "source": "owned synthetic reading", "recorded_by": "census"})
-    job = cast(Any, context.get_service("async_job_manager")).create_job(plugin_name="agent_messaging_plugin", action_name="rotate_session", request_data={"notes": "status fixture only; worker parked"})
+    job = cast(Any, context.get_service("async_job_manager")).create_job(plugin_name="agent_messaging_plugin", action_name="compact_session", request_data={"notes": "status fixture only; worker parked"})
     if job.get("action_status") != "completed":
         raise RuntimeError(f"real choreography job seed failed: {job}")
     seeded["job_id"] = str(job["data"]["job_id"])
-    seeded["memory_slug"] = "census-memory"
-    memory = cast(Any, context.get_service("memory_service"))
-    memory.remember(content="owned census reinforcement target", tags=[slug_to_slot_tag(os.environ["SOLET_NAME"], seeded["memory_slug"])], embed=False)
     seed_retired_role_registry(state)
     for model in ("census-select", "census-withdraw", "census-reinstate"):
         record_model_capability_cell(state, {"runtime": "codex", "model": model, "effort": "medium", "capability_score": 90.0, "cost_per_task_usd": 0.01, "source_ref": "https://census.invalid/owned-reading", "note": "synthetic isolated census cell"})
@@ -161,7 +145,7 @@ def _managed_rows(context: CensusContextView) -> dict[str, str]:
 
 def handler_state(plugin: str, verb: str, state: dict[str, object], seeded: Mapping[str, str]) -> dict[str, object]:
     """Use the platform's public server-side identity constructors, not args."""
-    authenticated = {"resolve_caller_provenance", "qualify_fleet", "set_model_catalog_policy", "set_model_catalog_source", "set_model_cells_enabled", "spawn_session"}
+    authenticated = {"resolve_caller_provenance", "qualify_fleet", "set_model_cells_enabled", "spawn_session"}
     if plugin != "agent_messaging_plugin" or verb not in authenticated:
         return state
     from ananta.core.services.call_context import CallContext
@@ -209,20 +193,12 @@ def _managed_parameters(verb: str, params: dict[str, object], seeded: Mapping[st
         "record_model_capability_cell": {"capability_score": 90.0, "cost_per_task_usd": 0.01, "source_ref": "https://census.invalid/owned-reading"},
         "reinstate_model_capability_cell": {"model": "census-reinstate", "expected_acceptance": "withdrawn"},
         "withdraw_model_capability_cell": {"model": "census-withdraw", "expected_acceptance": "accepted"},
-        "get_authorization_history": {"authorizing_message_id": "census-owned-message"},
-        "change_accepted_authorization": {"entry_id": seeded["authorization_id"], "expected_version": 1, "operation": "correct", "notes": "corrected owned fixture"},
         "check_choreography_job_status": {"job_id": seeded["job_id"]},
-        "reinforce_by_slug": {"slug": seeded["memory_slug"]},
-        "retire_held_authorization": {"entry_id": seeded["held_authorization_id"]},
         "read_label_usage": {"agent_instance_id": seeded["agent_instance_id"]},
         "record_allowance_pool_reading": {"profile_id": "anthropic-max-20x-2026-08-22", "pool_id": "rolling-five-hour", "consumed": 10.0, "remaining": 90.0, "as_of": seeded["since"], "expires_at": (datetime.now(UTC) + timedelta(hours=1)).isoformat()},
         "retract_allowance_pool_reading": {"profile_id": "anthropic-max-20x-2026-08-22", "pool_id": "rolling-five-hour"},
-        "arrest_gauge_canary": {"arrest_from": seeded["since"], "arrest_until": (datetime.now(UTC) + timedelta(hours=1)).isoformat(), "expected_notice_type": "gauge_stale_notice"},
-        "register_synthetic_session": {"report_by_seconds": 300},
         "spawn_session": {"agent_runtime": "codex", "workspace": str(home), "first_message": "census probe"},
     }
-    if verb == "get_authorization_history":
-        result.pop("entry_id", None)
     if verb == "read_label_usage":
         result.pop("label", None)
     result.update(additions.get(verb, {}))

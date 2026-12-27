@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import TypeVar
 
+from . import state_io
 from .models import CommandResult
 from .paths import ManagerPaths
 from .state_io import instance_lock
@@ -33,7 +34,7 @@ def run_reconciliation_ceremony(
     reconciliation state.
     """
 
-    with instance_lock(paths.lock_path(name), create=True):
+    with instance_lock(paths.lock_path(name), create=True), state_io.instance_lock(paths.registry_lock_path):
         recovered = recover()
         prepared = prepare()
         preview = preview_result(prepared, recovered)

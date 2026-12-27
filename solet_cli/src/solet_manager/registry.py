@@ -53,9 +53,7 @@ def require_unique_identity(
         value = requested[key_name]
         incumbent = indexes.get(key_name, {}).get(value)
         if incumbent is not None:
-            error = RegistryUniquenessError(
-                f"registry uniqueness collision on {key_name}: {value!r} (held by {incumbent})"
-            )
+            error = RegistryUniquenessError(f"registry uniqueness collision on {key_name}: {value!r} (held by {incumbent})")
             error.key_name = key_name
             error.requested_value = value
             error.incumbent_identity = incumbent
@@ -88,9 +86,7 @@ class MaintenanceInventoryRegistry:
         return read_maintenance_inventory_v2(self.path)
 
 
-def build_combined_registry_snapshot(
-    v1_records: tuple[InstanceRecord, ...], v2_records: tuple[InstanceInventoryRecordV2, ...]
-) -> CombinedRegistrySnapshot:
+def build_combined_registry_snapshot(v1_records: tuple[InstanceRecord, ...], v2_records: tuple[InstanceInventoryRecordV2, ...]) -> CombinedRegistrySnapshot:
     indexes: dict[str, dict[object, str]] = {key: {} for key in ("name", "target", "filesystem_identity", "launchagent_label", "named_launcher_path")}
     for record in v1_records:
         _insert_identity(indexes, _v1_identity_keys(record), record.name)
@@ -110,9 +106,11 @@ def build_combined_registry_snapshot(
 def _v2_identity_keys(record: InstanceInventoryRecordV2) -> RegistryIdentityKeys:
     target = record.target
     return RegistryIdentityKeys(
-        record.name, target.canonical_path,
+        record.name,
+        target.canonical_path,
         (target.filesystem_identity.device, target.filesystem_identity.inode),
-        record.service_identity.launchagent_label, str(Path(record.service_identity.named_launcher_path).resolve(strict=False)),
+        record.service_identity.launchagent_label,
+        str(Path(record.service_identity.named_launcher_path).resolve(strict=False)),
     )
 
 
@@ -122,13 +120,7 @@ def is_create_origin_alias(legacy: InstanceRecord, record: InstanceInventoryReco
     recorded = _v2_identity_keys(record)
     # The v1 row's identity is stat-ed live; the v2 row's ``device`` was pinned at enrollment and st_dev is renumbered
     # across boots, so the inode alone joins the two (iss_2ea57f17).
-    return (
-        record.management_origin is ManagementOrigin.CREATE
-        and keys.filesystem_identity is not None
-        and recorded.filesystem_identity is not None
-        and keys.filesystem_identity[1] == recorded.filesystem_identity[1]
-        and replace(keys, filesystem_identity=None) == replace(recorded, filesystem_identity=None)
-    )
+    return record.management_origin is ManagementOrigin.CREATE and keys.filesystem_identity is not None and recorded.filesystem_identity is not None and keys.filesystem_identity[1] == recorded.filesystem_identity[1] and replace(keys, filesystem_identity=None) == replace(recorded, filesystem_identity=None)
 
 
 def find_managed_instance(snapshot: CombinedRegistrySnapshot, name: str) -> object | None:
@@ -225,9 +217,7 @@ class InstanceRegistry:
         if existing == record:
             return
         if self.maintenance_inventory_path is not None:
-            snapshot = build_combined_registry_snapshot(
-                tuple(records.values()), MaintenanceInventoryRegistry(self.maintenance_inventory_path).list()
-            )
+            snapshot = build_combined_registry_snapshot(tuple(records.values()), MaintenanceInventoryRegistry(self.maintenance_inventory_path).list())
             require_unique_identity(snapshot.indexes, requested={"name": record.name, "target": record.target, "filesystem_identity": None, "launchagent_label": f"local.solet.{record.name}", "named_launcher_path": record.launcher})
         records[record.name] = record
         self._write(records)
@@ -235,11 +225,15 @@ class InstanceRegistry:
     def discard_orphan(self, expected: InstanceRecord) -> None:
         """Remove a record only when the caller proved its journal is absent."""
 
+        if self.registry_lock_path is None:
+            raise StateConflictError("orphan removal requires the registry lock path")
+        with instance_lock(self.registry_lock_path):
+            self._discard_orphan(expected)
+
+    def _discard_orphan(self, expected: InstanceRecord) -> None:
         records = self._read()
         if records.get(expected.name) != expected:
-            raise StateConflictError(
-                f"registry changed before orphan reconciliation for {expected.name!r}"
-            )
+            raise StateConflictError(f"registry changed before orphan reconciliation for {expected.name!r}")
         del records[expected.name]
         self._write(records)
 

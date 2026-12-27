@@ -189,7 +189,6 @@ extraPaths = [
     "plugins/schwab_market_data_plugin/src",
     "plugins/secrets_manager_vault_plugin/src",
     "plugins/seed_factory_plugin/src",
-    "plugins/session_bridge_plugin/src",
     "plugins/session_shipper_bootstrap_plugin/src",
     "plugins/signal_plugin/src",
     "plugins/snowflake_plugin/src",

@@ -1,7 +1,7 @@
 """System-slot declarations + the §6.1 reserved-keyspace claim gate.
 
-A SYSTEM slot is a capability slot the *platform* declares (first + only today:
-the ``sys:autonomic`` inference-of-last-resort, INF-01). Its identity is a
+A system slot is a capability slot the platform declares. The reserved
+``sys:autonomic`` name still has a declaration. Its identity is a
 platform CODE CONSTANT living behind the reserved ``sys:`` prefix — the
 no-role-name-literal rule scopes to USER names only (§6/§D.2). User and system
 identities occupy DISJOINT ``external_id`` keyspaces, so collision is
@@ -13,14 +13,9 @@ Two fill kinds, discriminated by the declaration's ``owner_plugin`` + ``holder_k
   claim it, verified against the SERVER-BUILT :class:`CallContext` principal
   (never caller-supplied). No production plugin-owned slot exists yet; the gate
   machinery is exercised via a fixture owned-slot in the §6.1 smokes.
-* **session-filled** (``owner_plugin=None``, e.g. ``sys:autonomic``) — ungated,
-  assigned by the §D.9 auto-assignment policy (INF-01 lane: vacancy-fill +
-  succession over the live bridge set), NEVER the general ``peer_claim_role``.
-
-This module is the SUBSTRATE INF-01 consumes (per the seam agreement
-``workbench/2026-07-03_inf01_slicec_seam_boundary.md``): it imports
-``SYS_AUTONOMIC_SLOT`` + calls the slice-B ``claim_role_binding_v4`` primitive
-from its §D.9 hooks. The gate here governs the general ``peer_claim_role`` path.
+* **session-filled** (``owner_plugin=None``, e.g. ``sys:autonomic``) —
+  reserved for session holders. The general claim verb rejects these names.
+  The messaging plugin has no assignment path for ``sys:autonomic``.
 """
 
 from __future__ import annotations
@@ -93,8 +88,7 @@ def validate_system_slot_declarations(
             )
         if not is_system_role(slot.slot_name):
             raise SystemSlotDeclarationError(
-                f"system slot {slot.slot_name!r} is not in the reserved "
-                f"{SYSTEM_ROLE_PREFIX!r} keyspace",
+                f"system slot {slot.slot_name!r} is not in the reserved {SYSTEM_ROLE_PREFIX!r} keyspace",
             )
         if slot.holder_kind not in _VALID_HOLDER_KINDS:
             raise SystemSlotDeclarationError(
@@ -113,9 +107,9 @@ def get_system_slot(
 class SystemSlotClaimDecision(Enum):
     """Outcome of the §6.1 reserved-keyspace claim gate for ``peer_claim_role``."""
 
-    NOT_SYSTEM = "not_system"   # a normal user role → proceed with the ordinary claim
-    ALLOW = "allow"             # plugin-owned slot, verified declared owner → proceed
-    REJECT = "reject"           # denied (see reason)
+    NOT_SYSTEM = "not_system"  # a normal user role → proceed with the ordinary claim
+    ALLOW = "allow"  # plugin-owned slot, verified declared owner → proceed
+    REJECT = "reject"  # denied (see reason)
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,7 +130,7 @@ def evaluate_system_slot_claim(
     * not a ``sys:`` name → ``NOT_SYSTEM`` (the caller proceeds with the normal claim).
     * ``sys:`` name not declared → ``REJECT`` (unknown slot in the reserved keyspace).
     * SESSION-FILLED (``owner_plugin`` None, e.g. ``sys:autonomic``) → ``REJECT``:
-      assigned by the §D.9 auto-assignment policy, NOT this user-facing verb.
+      the general claim verb cannot assign session-filled slots.
     * PLUGIN-OWNED → ``ALLOW`` iff the principal is the declared owner
       (``principal_kind=='plugin'`` AND ``calling_plugin==owner_plugin``); else ``REJECT``.
 
@@ -150,24 +144,17 @@ def evaluate_system_slot_claim(
     if slot is None:
         return SystemSlotClaimVerdict(
             SystemSlotClaimDecision.REJECT,
-            f"{name!r} is in the reserved {SYSTEM_ROLE_PREFIX!r} keyspace but is "
-            f"not a declared system slot",
+            f"{name!r} is in the reserved {SYSTEM_ROLE_PREFIX!r} keyspace but is not a declared system slot",
         )
     if slot.owner_plugin is None:
         return SystemSlotClaimVerdict(
             SystemSlotClaimDecision.REJECT,
-            f"system slot {name!r} is session-filled (auto-assigned per INF-01 "
-            f"§D.9); it is not claimable via peer_claim_role",
+            f"system slot {name!r} is reserved; peer_claim_role cannot assign session-filled slots",
         )
-    if (
-        call_context is None
-        or call_context.principal_kind != _PRINCIPAL_KIND_PLUGIN
-        or call_context.calling_plugin != slot.owner_plugin
-    ):
+    if call_context is None or call_context.principal_kind != _PRINCIPAL_KIND_PLUGIN or call_context.calling_plugin != slot.owner_plugin:
         return SystemSlotClaimVerdict(
             SystemSlotClaimDecision.REJECT,
-            f"system slot {name!r} is owned by plugin {slot.owner_plugin!r}; only "
-            f"that plugin (server-verified principal) may claim it",
+            f"system slot {name!r} is owned by plugin {slot.owner_plugin!r}; only that plugin (server-verified principal) may claim it",
         )
     return SystemSlotClaimVerdict(SystemSlotClaimDecision.ALLOW)
 

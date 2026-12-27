@@ -92,16 +92,10 @@ class VaultKeyManager:
         """
         keychain = get_keychain()
         if getattr(keychain, "direct_master_key", False):
-            raise RuntimeError(
-                f"{get_backend_name()} is a direct-master-key, read-only "
-                "backend. Provisioning owns secret creation; the plugin must "
-                "not call initialize() in this mode."
-            )
+            raise RuntimeError(f"{get_backend_name()} is a direct-master-key, read-only backend. Provisioning owns secret creation; the plugin must not call initialize() in this mode.")
 
         if self.is_initialized():
-            raise VaultAlreadyInitializedError(
-                f"Vault already initialized. Using {get_backend_name()}"
-            )
+            raise VaultAlreadyInitializedError(f"Vault already initialized. Using {get_backend_name()}")
 
         # Generate random 256-bit Master Key (maximum entropy)
         master_key = os.urandom(KEY_SIZE)
@@ -146,21 +140,15 @@ class VaultKeyManager:
             # key. No KEK unwrap, no passphrase required.
             master_key = keychain.retrieve(MASTER_KEY_ACCOUNT)
             if master_key is None:
-                raise VaultNotInitializedError(
-                    f"Direct-master-key backend ({get_backend_name()}) returned "
-                    "no master key — provisioning must pre-create the secret."
-                )
+                raise VaultNotInitializedError(f"Direct-master-key backend ({get_backend_name()}) returned no master key — provisioning must pre-create the secret.")
             if len(master_key) != KEY_SIZE:
-                raise VaultNotInitializedError(
-                    f"Direct-master-key backend returned {len(master_key)}-byte "
-                    f"payload; expected exactly {KEY_SIZE}."
-                )
+                raise VaultNotInitializedError(f"Direct-master-key backend returned {len(master_key)}-byte payload; expected exactly {KEY_SIZE}.")
             self._master_key = master_key
             logger.debug("Vault unlocked (direct-master-key)")
             return
 
         if not self.is_initialized():
-            raise VaultNotInitializedError("Vault not initialized. Run 'vaultctl init' first.")
+            raise VaultNotInitializedError("Vault not initialized. Configure the passphrase and start the solet.")
 
         # Get passphrase from argument, environment, or file
         env_var = passphrase_env_var()
@@ -172,9 +160,7 @@ class VaultKeyManager:
             passphrase = self._read_passphrase_file()
 
         if not passphrase:
-            raise InvalidPassphraseError(
-                f"No passphrase provided. Set {env_var} or create passphrase file."
-            )
+            raise InvalidPassphraseError(f"No passphrase provided. Set {env_var} or create passphrase file.")
 
         # Read and unwrap master key
         self._master_key = self._retrieve_wrapped_key(MASTER_KEY_ACCOUNT, passphrase)
@@ -297,9 +283,7 @@ class VaultKeyManager:
         if not app_home:
             return None
 
-        passphrase_file = (
-            Path(app_home) / "config" / "plugins" / "macos_vault_plugin" / "passphrase"
-        )
+        passphrase_file = Path(app_home) / "config" / "plugins" / "macos_vault_plugin" / "passphrase"
         if not passphrase_file.exists():
             return None
 

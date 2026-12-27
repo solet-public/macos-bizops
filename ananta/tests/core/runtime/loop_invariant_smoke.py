@@ -14,7 +14,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 from unittest.mock import call, patch
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -22,9 +22,8 @@ sys.path.insert(0, str(REPO_ROOT / "ananta/src"))
 sys.path.insert(0, str(REPO_ROOT / "plugins/agent_messaging_plugin/src"))
 
 import httpx  # noqa: E402
-from ananta.core.actions.action_execution_engine import ActionExecutionEngine  # noqa: E402
 from ananta.core.actions.action_processor import ActionProcessor  # noqa: E402
-from ananta.core.actions.action_queue_poller import QueuedAction  # noqa: E402
+from ananta.core.actions.action_queue_types import QueuedAction  # noqa: E402
 from ananta.core.plugins.action_execution import _execute_action_method  # noqa: E402
 from ananta.core.plugins.plugin_base import PluginBase  # noqa: E402
 from ananta.core.runtime import loop_invariant, loop_lag  # noqa: E402
@@ -57,14 +56,13 @@ class _BlockingService:
 
 
 def _invoke(service: _BlockingService) -> dict[str, object]:
-    dispatcher = ActionProcessor.__new__(ActionProcessor)
-    dispatcher.process_registry = {"processes": {PROCESS_KEY: {"function_name": "block"}}}
+    dispatcher = ActionProcessor(cast(Any, SimpleNamespace()), process_registry={"processes": {PROCESS_KEY: {"function_name": "block"}}})
     action = _Action(id="invariant-probe", process_key=PROCESS_KEY, parameters="{}", notes="", created_at="")
     with (
-        patch.object(dispatcher, "_resolve_service", return_value=service),
-        patch.object(dispatcher, "_filter_and_inject_arguments", return_value={}),
+        patch.object(dispatcher.service_calls, "resolve_service", return_value=service),
+        patch.object(dispatcher.call_context, "filter_and_inject_arguments", return_value={}),
     ):
-        return dispatcher._execute_service_interface_action("knowledge_service", "search", {}, action)
+        return dispatcher.service_calls.execute_service_interface_action("knowledge_service", "search", {}, action)
 
 
 def _health_app(bridge_manager: object | None = None) -> FastAPI:
@@ -114,7 +112,7 @@ class LoopInvariantSmoke(unittest.TestCase):
         )
         violation = response.json()["violations"]
         self.assertEqual(violation["last_process_key"], PROCESS_KEY)
-        self.assertIn("_execute_standard_service_method", violation["last_stack"])
+        self.assertIn("execute_standard_service_method", violation["last_stack"])
         self.assertEqual(violation["recent"][-1]["thread_id"], threading.get_ident())
         print(f"VIOLATION_COUNT={violation['count']} process_key={violation['last_process_key']}")
 
@@ -171,18 +169,6 @@ class LoopInvariantSmoke(unittest.TestCase):
         asyncio.run(self._other_boundaries())
 
     async def _other_boundaries(self) -> None:
-        service = _BlockingService()
-        engine = ActionExecutionEngine.__new__(ActionExecutionEngine)
-        result = await engine._execute_service_function(service, service.block, "search", {}, "knowledge_service")
-        self.assertEqual(result, {"reached": True})
-
-        async def async_body() -> dict[str, object]:
-            return {"async_reached": True}
-
-        self.assertEqual(
-            await engine._execute_service_function(service, async_body, "search", {}, "knowledge_service"),
-            {"async_reached": True},
-        )
         plugin = SimpleNamespace(name="agent_messaging_plugin", report_alive=lambda _params: {"plugin_reached": True})
         self.assertEqual(await _execute_action_method(cast(PluginBase, plugin), "report_alive", {}), {"plugin_reached": True})
 
@@ -192,19 +178,19 @@ class LoopInvariantSmoke(unittest.TestCase):
         plugin.report_alive = async_plugin
         self.assertEqual(await _execute_action_method(cast(PluginBase, plugin), "report_alive", {}), {"plugin_async_reached": True})
 
-        dispatcher = ActionProcessor.__new__(ActionProcessor)
+        dispatcher = ActionProcessor(cast(Any, SimpleNamespace()))
         action = _Action(id="entry-probe", process_key="plugin::agent_messaging_plugin::report_alive", parameters="{}", notes="", created_at="")
         plugin.report_alive = lambda **_kwargs: {"plugin_dispatch_reached": True}
         with (
-            patch.object(dispatcher, "_setup_plugin_context"),
-            patch.object(dispatcher, "_build_call_context", return_value=None),
-            patch.object(dispatcher, "_lift_inference_vertex_identity"),
+            patch.object(dispatcher.plugin_calls, "setup_plugin_context"),
+            patch.object(dispatcher.call_context, "build_call_context", return_value=None),
+            patch.object(dispatcher.call_context, "lift_inference_vertex_identity"),
         ):
-            self.assertEqual(dispatcher._execute_plugin_method(plugin, "report_alive", {}, action), {"plugin_dispatch_reached": True})
+            self.assertEqual(dispatcher.plugin_calls.execute_plugin_method(plugin, "report_alive", {}, action), {"plugin_dispatch_reached": True})
         vertex = SimpleNamespace(process_results=lambda **_kwargs: {"vertex_reached": True})
         action.process_key = "service_interface::inference_service::process_results"
-        self.assertEqual(dispatcher._execute_vertex_inference(vertex, "process_results", {}, action), {"vertex_reached": True})
-        self.assertEqual(self.recorder.snapshot()["violations"]["count"], 6)
+        self.assertEqual(dispatcher.service_calls.execute_vertex_inference(vertex, "process_results", {}, action), {"vertex_reached": True})
+        self.assertEqual(self.recorder.snapshot()["violations"]["count"], 4)
 
     def test_exceptions_are_exact_reasoned_and_empty_by_default(self) -> None:
         asyncio.run(self._declarations_probe())

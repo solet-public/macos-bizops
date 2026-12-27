@@ -127,16 +127,27 @@ managed Claude Code policy listing `hooks` in `strictPluginOnlyCustomization`
 strips hooks from every non-plugin source, including the `--settings` blob both
 drivers inject worker hooks through.
 
-Without the flag, such a spawn is refused (`host_cannot_spawn`) naming the
-policy file and the offending key. With it, the spawn proceeds, the choice is
+The flag is not needed where Claude loads the `coordination-hooks` plugin, which
+carries the same hooks: the solet's own copy, or a copy from an allowed
+marketplace that the ownership receipt records. The driver reads
+`claude plugin list --json`, enables that plugin in the worker's own settings
+(a worker reads project settings only, so it does not see a plugin the person
+installed for themselves), and points the gauge path at the copy that runs. One
+hook has no plugin twin: `ends_when_done` does not end the worker under such a
+policy, and the start logs that.
+
+Without the plugin and without the flag, such a spawn is refused
+(`host_cannot_spawn`) naming the policy file, the offending key and the plugin
+to install. With it, the spawn proceeds, the choice is
 recorded on the ledger row, and it is logged loudly — so "running degraded" is
 a stated decision rather than something discovered later from the silence.
 
 Note the two gates in this path fail in OPPOSITE directions, which is correct
 and worth understanding rather than "fixing":
 
-- The spawn refusal fails **closed**: a policy we can read and understand
-  proves the worker will be deaf, so we refuse by name.
+- The spawn refusal fails **closed**: a policy we can read and understand,
+  with no loaded plugin that carries the hooks, proves the worker will be deaf, so
+  we refuse by name.
 - The policy READER fails **open**: an unreadable or malformed policy file is
   not evidence that hooks are stripped, so refusing on it would be a refusal we
   cannot justify.

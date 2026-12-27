@@ -113,6 +113,7 @@ def _index_to_json(idx: IndexDefinition) -> dict[str, Any]:
         # BRIN pages_per_range; etc.) round-trip with the schema
         # snapshot so blue-green adoption + RDS mirroring preserve them.
         "index_with_options": idx.index_with_options,
+        "expression_columns": idx.expression_columns,
     }
 
 
@@ -129,4 +130,6 @@ def _index_from_json(data: dict[str, Any]) -> IndexDefinition:
         # ``index_with_options=None`` (= no reloptions) so older
         # snapshots stay valid through the round-trip.
         index_with_options=data.get("index_with_options"),
+        # A snapshot written before expression keys existed reads None.
+        expression_columns=data.get("expression_columns"),
     )

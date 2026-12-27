@@ -69,6 +69,7 @@ from .session_supply_store import (
     refused_fact,
     sha256_digest,
 )
+from .tmux_launch_fault import fault_site, fault_text
 
 if TYPE_CHECKING:
     from ananta.core.state.async_job_manager import AsyncJobManager
@@ -94,12 +95,12 @@ class SupplyFailure(Exception):  # noqa: N818 -- the reply kind is a failure env
 
 
 def fault_message(exc: BaseException) -> str:
-    """The reply text for an unexpected fault: its type only, never its own text.
+    """The reply text for an unexpected fault: its class and number, never its own text.
 
-    An exception's text can hold a local path or a turn's text, so a reply names only the
-    type; ``logger.exception`` keeps the detail in the solet's own log.
+    An exception's text can hold a local path or a turn's text, so neither a reply nor a log
+    line repeats it.
     """
-    return f"{type(exc).__name__}; the detail is in the solet log."
+    return f"{fault_text(exc)}; the fault's text is not recorded."
 
 
 def _optional_text(value: object) -> bool:
@@ -187,7 +188,10 @@ class _Replies:
         return {**self.base("pending", req.requested()), "reason": reason, "detail": dict(detail)}
 
     def from_claim(self, claim: Mapping[str, Any], req: SupplyRequest, *, already_started: bool) -> dict[str, object]:
-        """Answer from a stored claim: a conflict when either digest differs, else its decision."""
+        """Answer from a stored claim: a conflict when either digest differs, else its decision.
+
+        A refusal stored before this change is replayed as it was stored.
+        """
         committed = committed_block(claim)
         for field in ("invocation_digest", "request_digest"):
             observed = getattr(req, field)
@@ -276,7 +280,7 @@ def ensure_session(port: SupplyPort, raw: Mapping[str, Any], call_state: Mapping
         owner = {name: exc.owner.get(name) for name in ("operation_id", "job_id", "owner_pid")}
         return replies.pending(req, "launch_busy", {"owner": owner})
     except Exception as exc:
-        logger.exception("ensure_session %r/%r failed", req.asker, req.label)
+        logger.error("ensure_session %r/%r failed: %s at %s", req.asker, req.label, fault_text(exc), fault_site(exc))
         if isinstance(exc, VerbError):
             raise SupplyFailure(exc.code, exc.message, replies.base("failure", req.requested())) from exc
         raise SupplyFailure("session_supply_failed", fault_message(exc), replies.base("failure", req.requested())) from exc
@@ -389,9 +393,9 @@ def _reserved_launch(state: StateManagementInterface, req: SupplyRequest, spawn_
 def _clean_up(not_run: Callable[[], None], claim_id: str) -> None:
     try:
         not_run()
-    except Exception:
+    except Exception as exc:
         # The claim stays unfenced; the bound job's terminal outcome or self-idle proof settles it later.
-        logger.exception("Session supply claim %s: not-run cleanup failed", claim_id)
+        logger.error("Session supply claim %s: not-run cleanup failed: %s at %s", claim_id, fault_text(exc), fault_site(exc))
 
 
 def _launch(state: StateManagementInterface, spawn_req: SpawnSessionRequest, started: _Started, not_run: Callable[[], None]) -> dict[str, object]:
@@ -422,8 +426,8 @@ def _keep_uncertain_host(state: StateManagementInterface, started: _Started) -> 
     """
     try:
         host_ref = reconcile_lost_host_ref(state, started.admission)
-    except Exception:
-        logger.exception("Session supply claim %s: host reference reconcile failed", started.claim["id"])
+    except Exception as exc:
+        logger.error("Session supply claim %s: host reference reconcile failed: %s at %s", started.claim["id"], fault_text(exc), fault_site(exc))
         return
     if host_ref:
         logger.warning("Session supply claim %s: launch raised; kept host reference %s from the same host", started.claim["id"], host_ref)

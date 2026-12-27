@@ -150,7 +150,7 @@ def _create_schema_tables(provider: PostgresProvider) -> None:
         ):
             std = SchemaStandardizer().standardize_schema(schema_def)
             ops = [op for table in std.tables.values() for op in emit_create_table_ops(ns, table, schema_name)]
-            provider.apply_schema_change_ops(cur, std, ops)
+            provider.tables.apply_schema_change_ops(cur, std, ops)
 
 
 def _null_external_ids(provider: PostgresProvider, schema_name: str, session_id: str) -> None:

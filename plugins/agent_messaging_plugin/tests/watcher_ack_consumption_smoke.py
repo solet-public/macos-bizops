@@ -62,6 +62,9 @@ from ananta.llm.agent_messaging.models import (  # noqa: E402
     TextPart,
 )
 from ananta.llm.agent_messaging.repository import AgentMessagingRepository  # noqa: E402
+from ananta.llm.agent_messaging.role_rows import (  # noqa: E402
+    role_message_external_id,
+)
 from ananta.llm.agent_messaging.schema import (  # noqa: E402
     META_KEY_DELIVERY_EXTERNAL_ID,
     NAMESPACE,
@@ -73,7 +76,6 @@ from ananta.llm.agent_messaging.schema import (  # noqa: E402
 )
 from ananta.llm.agent_messaging.service import (  # noqa: E402
     AgentMessagingService,
-    role_message_external_id,
 )
 from ananta.services.state_service.ordered_query import (  # noqa: E402
     normalize_sort_value,
@@ -206,6 +208,9 @@ class _FakeWakeAdapter:
 class _FakeDispatchService:
     """Minimal peer_send/persist collaborator for labelling-only dispatches."""
 
+    def __init__(self) -> None:
+        self.role_delivery = self
+
     def peer_send(self, request: Any) -> Any:  # noqa: ANN401 — mirrors the real facade
         class _R:
             thread_id = "agt-x"
@@ -331,30 +336,28 @@ def test_labelling() -> None:
             # One adapter per agent_id; point it at each recipient's bridge
             # right before dispatch (the real adapter resolves by parent_pid).
             reg.register_native_wake_adapter(
-                "claude_code", _FakeWakeAdapter(mgr, watcher_bridge),
+                "claude_code",
+                _FakeWakeAdapter(mgr, watcher_bridge),
             )
         _check(
-            _dispatch_direct(mgr, reg, recipient_agi=WATCHER_AGI, state=RealShapeState())
-            == watcher_expect,
+            _dispatch_direct(mgr, reg, recipient_agi=WATCHER_AGI, state=RealShapeState()) == watcher_expect,
             f"L1: direct IMPORTANT to a watcher ({transport}) → {watcher_expect}",
         )
         _check(
-            _dispatch_role(mgr, reg, recipient_agi=WATCHER_AGI, state=RealShapeState())
-            == watcher_expect,
+            _dispatch_role(mgr, reg, recipient_agi=WATCHER_AGI, state=RealShapeState()) == watcher_expect,
             f"L2: role IMPORTANT to a watcher holder ({transport}) → {watcher_expect}",
         )
         if adapter_registered:
             reg.register_native_wake_adapter(
-                "claude_code", _FakeWakeAdapter(mgr, live_bridge),
+                "claude_code",
+                _FakeWakeAdapter(mgr, live_bridge),
             )
         _check(
-            _dispatch_direct(mgr, reg, recipient_agi=LIVE_AGI, state=RealShapeState())
-            == live_expect,
+            _dispatch_direct(mgr, reg, recipient_agi=LIVE_AGI, state=RealShapeState()) == live_expect,
             f"L1: direct IMPORTANT to a non-watcher ({transport}) → {live_expect}",
         )
         _check(
-            _dispatch_role(mgr, reg, recipient_agi=LIVE_AGI, state=RealShapeState())
-            == live_expect,
+            _dispatch_role(mgr, reg, recipient_agi=LIVE_AGI, state=RealShapeState()) == live_expect,
             f"L2: role IMPORTANT to a non-watcher holder ({transport}) → {live_expect}",
         )
 
@@ -384,11 +387,7 @@ def _routes_client(
 
 
 def _row(state: RealShapeState, table: str, message_id: str) -> dict[str, Any]:
-    return next(
-        r
-        for r in state.rows(NAMESPACE, table)
-        if r["message_id"] == message_id
-    )
+    return next(r for r in state.rows(NAMESPACE, table) if r["message_id"] == message_id)
 
 
 def test_events_ack_consumption() -> None:
@@ -407,7 +406,7 @@ def test_events_ack_consumption() -> None:
     )
     # An owed role row, with its wake event queued on the watcher's bridge
     # exactly as the dispatch transport appends it.
-    persisted_role = svc.persist_role_message(
+    persisted_role = svc.role_delivery.persist_role_message(
         recipient_kind=RECIPIENT_KIND_ROLE,
         recipient_key="R",
         message_id="agm-r1",
@@ -432,14 +431,15 @@ def test_events_ack_consumption() -> None:
     )
     role_external = role_message_external_id(RECIPIENT_KIND_ROLE, "R", "agm-r1")
     mgr.append_event(
-        watcher_bridge, EVENT_POST_MESSAGE, "role ping",
+        watcher_bridge,
+        EVENT_POST_MESSAGE,
+        "role ping",
         {"message_id": "agm-r1", META_KEY_DELIVERY_EXTERNAL_ID: role_external},
     )
     client = _routes_client(mgr, reg, svc, state)
     first = client.get(f"/api/v1/bridge/{watcher_bridge}/events?after=-1").json()
     _check(
-        len(first["events"]) == 1
-        and _row(state, TABLE_AGENT_ROLE_MESSAGE, "agm-r1")["consumed"] is False,
+        len(first["events"]) == 1 and _row(state, TABLE_AGENT_ROLE_MESSAGE, "agm-r1")["consumed"] is False,
         "A1: returning events does NOT consume (in-flight, not yet surfaced)",
     )
     ack_cursor = first["next_cursor"]
@@ -466,7 +466,7 @@ def test_events_ack_is_watcher_only() -> None:
         parent_pid=88,
     )
     _seed_role_binding(state, role="R", agi=LIVE_AGI)
-    svc.persist_role_message(
+    svc.role_delivery.persist_role_message(
         recipient_kind=RECIPIENT_KIND_ROLE,
         recipient_key="R",
         message_id="agm-r-nonwatcher",
@@ -478,7 +478,9 @@ def test_events_ack_is_watcher_only() -> None:
     )
     role_external = role_message_external_id(RECIPIENT_KIND_ROLE, "R", "agm-r-nonwatcher")
     mgr.append_event(
-        live_bridge, EVENT_POST_MESSAGE, "role ping",
+        live_bridge,
+        EVENT_POST_MESSAGE,
+        "role ping",
         {"message_id": "agm-r-nonwatcher", META_KEY_DELIVERY_EXTERNAL_ID: role_external},
     )
     client = _routes_client(mgr, reg, svc, state)
@@ -488,8 +490,7 @@ def test_events_ack_is_watcher_only() -> None:
     )
     _check(
         _row(state, TABLE_AGENT_ROLE_MESSAGE, "agm-r-nonwatcher")["consumed"] is False,
-        "A2: a NON-watcher bridge's events ack consumes nothing (forwarder"
-        " drains are not reads)",
+        "A2: a NON-watcher bridge's events ack consumes nothing (forwarder drains are not reads)",
     )
 
 
@@ -532,7 +533,7 @@ def test_inbox_catchup_consumption() -> None:
         parent_pid=77,
     )
     _seed_role_binding(state, role="R", agi=WATCHER_AGI)
-    svc.persist_role_message(
+    svc.role_delivery.persist_role_message(
         recipient_kind=RECIPIENT_KIND_ROLE,
         recipient_key="R",
         message_id="agm-r2",
@@ -544,12 +545,10 @@ def test_inbox_catchup_consumption() -> None:
     )
     client = _routes_client(mgr, reg, svc, state)
     silent_read = client.get(
-        f"/api/v1/bridge/{watcher_bridge}/peer/inbox"
-        "?include_important=false&limit=50",
+        f"/api/v1/bridge/{watcher_bridge}/peer/inbox?include_important=false&limit=50",
     )
     _check(
-        silent_read.status_code == 200
-        and _row(state, TABLE_AGENT_ROLE_MESSAGE, "agm-r2")["consumed"] is False,
+        silent_read.status_code == 200 and _row(state, TABLE_AGENT_ROLE_MESSAGE, "agm-r2")["consumed"] is False,
         "A3: a silent-bucket inbox read does NOT consume (catch-up only)",
     )
     default_catchup = client.get(
@@ -557,25 +556,16 @@ def test_inbox_catchup_consumption() -> None:
     ).json()
     row = _row(state, TABLE_AGENT_ROLE_MESSAGE, "agm-r2")
     _check(
-        len(default_catchup["role_entries"]) == 1
-        and default_catchup["role_read_page_token"] is None
-        and row["consumed"] is False
-        and row["delivered"] is False,
-        "A3: the watcher's omitted include_important default is observer-only"
-        " and does not consume the surfaced role row",
+        len(default_catchup["role_entries"]) == 1 and default_catchup["role_read_page_token"] is None and row["consumed"] is False and row["delivered"] is False,
+        "A3: the watcher's omitted include_important default is observer-only and does not consume the surfaced role row",
     )
     catchup = client.get(
-        f"/api/v1/bridge/{watcher_bridge}/peer/inbox"
-        "?include_important=true&limit=50",
+        f"/api/v1/bridge/{watcher_bridge}/peer/inbox?include_important=true&limit=50",
     ).json()
     row = _row(state, TABLE_AGENT_ROLE_MESSAGE, "agm-r2")
     _check(
-        len(catchup["role_entries"]) == 1
-        and catchup["role_read_page_token"] is None
-        and row["consumed"] is False
-        and row["delivered"] is False,
-        "A3: the watcher's include_important catch-up read remains unconsumed"
-        " until a rendered page is acknowledged",
+        len(catchup["role_entries"]) == 1 and catchup["role_read_page_token"] is None and row["consumed"] is False and row["delivered"] is False,
+        "A3: the watcher's include_important catch-up read remains unconsumed until a rendered page is acknowledged",
     )
 
 
@@ -648,8 +638,7 @@ def test_inbox_default_catchup_returns_direct_important() -> None:
     )
     client = _routes_client(mgr, reg, svc, state)
     silent_read = client.get(
-        f"/api/v1/bridge/{watcher_bridge}/peer/inbox"
-        "?include_important=false&limit=50",
+        f"/api/v1/bridge/{watcher_bridge}/peer/inbox?include_important=false&limit=50",
     ).json()
     _check(
         silent_read["entries"] == [],
@@ -660,9 +649,7 @@ def test_inbox_default_catchup_returns_direct_important() -> None:
     ).json()
     entries = default_catchup["entries"]
     _check(
-        len(entries) == 1
-        and entries[0]["sender_agent_instance_id"] == "agi-sender"
-        and entries[0]["message"]["metadata"]["important"] is True,
+        len(entries) == 1 and entries[0]["sender_agent_instance_id"] == "agi-sender" and entries[0]["message"]["metadata"]["important"] is True,
         "A3: omitted include_important default returns direct IMPORTANT rows",
     )
 
@@ -675,7 +662,7 @@ def test_inbox_helper_consumes_role_entries() -> None:
     state = RealShapeState()
     clock = _Clock(T0)
     svc = _service(state, clock)
-    svc.persist_role_message(
+    svc.role_delivery.persist_role_message(
         recipient_kind=RECIPIENT_KIND_ROLE,
         recipient_key="R",
         message_id="agm-r4",
@@ -710,8 +697,7 @@ def test_inbox_helper_consumes_role_entries() -> None:
     _consume_watcher_inbox_page(svc, _Page())
     _check(
         _row(state, TABLE_AGENT_ROLE_MESSAGE, "agm-r4")["consumed"] is True,
-        "A3: the inbox helper consumes role_entries (proves the external_id "
-        "re-derivation from the thread_id/message_id also worked)",
+        "A3: the inbox helper consumes role_entries (proves the external_id re-derivation from the thread_id/message_id also worked)",
     )
 
 
@@ -730,7 +716,7 @@ def test_inbox_is_watcher_only() -> None:
         parent_pid=88,
     )
     _seed_role_binding(state, role="R", agi=LIVE_AGI)
-    svc.persist_role_message(
+    svc.role_delivery.persist_role_message(
         recipient_kind=RECIPIENT_KIND_ROLE,
         recipient_key="R",
         message_id="agm-r3",
@@ -742,13 +728,11 @@ def test_inbox_is_watcher_only() -> None:
     )
     client = _routes_client(mgr, reg, svc, state)
     client.get(
-        f"/api/v1/bridge/{live_bridge}/peer/inbox"
-        "?include_important=true&limit=50",
+        f"/api/v1/bridge/{live_bridge}/peer/inbox?include_important=true&limit=50",
     )
     _check(
         _row(state, TABLE_AGENT_ROLE_MESSAGE, "agm-r3")["consumed"] is False,
-        "A3: a NON-watcher inbox read consumes nothing (drain reconcile stays"
-        " the MCP authority)",
+        "A3: a NON-watcher inbox read consumes nothing (drain reconcile stays the MCP authority)",
     )
 
 
@@ -783,15 +767,11 @@ def test_peer_send_by_name_route_dispatches_from_bridge_identity() -> None:
     payload = response.json()
     row = state.rows(NAMESPACE, TABLE_AGENT_ROLE_MESSAGE)[0]
     _check(
-        response.status_code == 200
-        and payload["delivery"] == DELIVERY_QUEUED_WATCHER
-        and payload["resolved_agent_instance_id"] == WATCHER_AGI,
+        response.status_code == 200 and payload["delivery"] == DELIVERY_QUEUED_WATCHER and payload["resolved_agent_instance_id"] == WATCHER_AGI,
         "A4: peer_send_by_name HTTP route resolves the role holder",
     )
     _check(
-        row["sender_agent_instance_id"] == "agi-route-sender"
-        and row["sender_session_label"] == "Sender"
-        and row["important"] is True,
+        row["sender_agent_instance_id"] == "agi-route-sender" and row["sender_session_label"] == "Sender" and row["important"] is True,
         "A4: peer_send_by_name HTTP route stamps sender bridge identity",
     )
     _check(

@@ -33,12 +33,14 @@ from pathlib import Path
 
 from .existing_solet_diagnostics import DiagnosticCheck, DiagnosticStatus
 from .models import JsonValue
+from .postgres_tools import ToolHost, find_serving_psql
 from .update_runtime_plan import RuntimeSeams
 
 __all__ = ["HOST_REQUIREMENT_CHECKS", "UPDATE_PREREQUISITE_CHECKS", "HostCheck", "base_python_or_none", "claude_search_directories", "host_checks", "host_requirement_reason", "host_section", "update_prerequisite_checks"]
 
 _HOMEBREW_CANDIDATES = (Path("/opt/homebrew/bin/brew"), Path("/usr/local/bin/brew"))
-_PSQL_GLOB = "/opt/homebrew/opt/postgresql@*/bin/psql"
+#: Where the client tools are looked for; presence needs no server and no login.
+_TOOLS = ToolHost()
 #: The checks the source preview refuses on when they are not ``verified`` (section 7.2, D3).
 HOST_REQUIREMENT_CHECKS = ("host_python_313",)
 #: Update-only prerequisites the source preview refuses on by their own reason (iss_646b54b6); the doctor omits them.
@@ -86,7 +88,7 @@ def host_checks(seams: RuntimeSeams, target: Path) -> tuple[HostCheck, ...]:
         _instance_bridge_cli(target),
         _which("homebrew_present", seams, "brew", _HOMEBREW_CANDIDATES, "Homebrew is not a Manager requirement on the existing-install path."),
         _which("tmux_present", seams, "tmux", (), "tmux is not a Manager requirement; fleet features depend on it."),
-        _which("postgresql_client_present", seams, "psql", tuple(sorted(Path("/").glob(_PSQL_GLOB.lstrip("/")))), "psql is not a Manager requirement; presence is not database policy."),
+        _postgresql_client(seams),
     )
 
 
@@ -172,6 +174,21 @@ def _instance_bridge_cli(target: Path) -> HostCheck:
     if not stat.S_ISREG(info.st_mode) or not info.st_mode & stat.S_IXUSR:
         return HostCheck("instance_bridge_cli", DiagnosticStatus.MISSING, "instance_bridge_cli_absent", source, str(path), "The instance bridge CLI is not a regular executable file.")
     return HostCheck("instance_bridge_cli", DiagnosticStatus.VERIFIED, None, source, str(path), "The instance bridge CLI is present.")
+
+
+def _postgresql_client(seams: RuntimeSeams) -> HostCheck:
+    check_id, source, summary = "postgresql_client_present", "manager_host:which psql", "psql is not a Manager requirement; presence is not database policy."
+    # Both lookups go through the seam, as in ``_which``, so a fixture can measure "absent" on a host that has one.
+    # What the seam found on PATH is executable already; only the fixed locations are asked about by path.
+    try:
+        on_path = seams.which("psql")
+        tools = replace(_TOOLS, which=lambda _name: on_path, executable=lambda path: str(path) == on_path or seams.which(str(path)) is not None)
+        found = find_serving_psql("localhost", 5432, tools=tools, authenticate=False).client
+    except (OSError, TimeoutError) as exc:
+        return HostCheck(check_id, DiagnosticStatus.UNKNOWN, "host_probe_unqueryable", source, str(exc), summary)
+    if found is None:
+        return HostCheck(check_id, DiagnosticStatus.MISSING, "psql_absent", source, None, summary)
+    return HostCheck(check_id, DiagnosticStatus.VERIFIED, None, source, str(found), summary)
 
 
 def _which(check_id: str, seams: RuntimeSeams, binary: str, candidates: tuple[Path, ...], summary: str) -> HostCheck:

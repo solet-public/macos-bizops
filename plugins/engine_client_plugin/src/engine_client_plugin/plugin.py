@@ -1,4 +1,4 @@
-"""EngineClientPlugin: this solet's outbound REACH developer registration and its two read processes."""
+"""EngineClientPlugin: this solet's outbound REACH developer registration, its reads, and lane processes."""
 
 from __future__ import annotations
 
@@ -460,13 +460,13 @@ def _now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
 
-def _error_detail(code: str, message: str) -> ErrorDetail:
-    return {"type": "agent_messaging_error", "code": code, "message": message, "details": {}, "severity": "error", "timestamp": _now_iso()}
+def _error_detail(code: str, message: str, details: Mapping[str, Any] | None = None) -> ErrorDetail:
+    return {"type": "agent_messaging_error", "code": code, "message": message, "details": dict(details or {}), "severity": "error", "timestamp": _now_iso()}
 
 
 def _success_result(*, data: Mapping[str, object]) -> dict[str, Any]:
     return {"action_status": "completed", "data": dict(data), "actions": [], "error": None, "timestamp": _now_iso()}
 
 
-def _failure_result(*, code: str, message: str, data: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    return {"action_status": "failed", "data": dict(data or {}), "actions": [], "error": _error_detail(code, message), "timestamp": _now_iso()}
+def _failure_result(*, code: str, message: str, data: Mapping[str, Any] | None = None, details: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    return {"action_status": "failed", "data": dict(data or {}), "actions": [], "error": _error_detail(code, message, details), "timestamp": _now_iso()}

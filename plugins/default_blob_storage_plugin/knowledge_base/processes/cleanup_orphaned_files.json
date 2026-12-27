@@ -1,0 +1,7 @@
+{
+  "process_key": "plugin::default_blob_storage_plugin::cleanup_orphaned_files",
+  "display_name": "Preview or remove orphaned blob files",
+  "description": "Preview by default. Pass apply=true to remove single-link generated files at least 24 hours old with no matching metadata id or blob_id, including deleted records. Read the queued job result for totals and errors.",
+  "embedding_description": "Preview by default. Pass apply=true to remove single-link generated files at least 24 hours old with no matching metadata id or blob_id, including deleted records. Read the queued job result for totals and errors.",
+  "is_async": true
+}

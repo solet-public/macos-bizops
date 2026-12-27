@@ -23,6 +23,8 @@ Exits 0 on success, 1 on first failure.
 
 from __future__ import annotations
 
+import json
+import os
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -32,7 +34,10 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "plugins" / "g_suite_plugin" / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import requests  # noqa: E402
 from g_suite_plugin.constants import (  # noqa: E402
+    GMAIL_FULL_MAILBOX_SCOPE,
+    OAUTH_SCOPES,
     VAULT_KEY_ACCESS_TOKEN,
     VAULT_KEY_REFRESH_TOKEN,
 )
@@ -40,6 +45,7 @@ from g_suite_plugin.oauth.app_config import AppConfigLoader, OAuthAppConfig  # n
 from g_suite_plugin.oauth.oauth_client import (  # noqa: E402
     GoogleTokens,
     build_authorization_request,
+    exchange_code,
 )
 from g_suite_plugin.oauth.oauth_routes import _html_result, _redact  # noqa: E402
 from g_suite_plugin.oauth.token_store import (  # noqa: E402
@@ -103,6 +109,54 @@ def test_authorization_request_pkce() -> None:
     _assert("prompt=consent (forces refresh token)", qs.get("prompt") == ["consent"])
     _assert("state round-trips", qs.get("state") == [request.state])
     _assert("code_verifier populated", len(request.code_verifier) > 0)
+
+
+def _exchange_with_response(requested: tuple[str, ...], granted: set[str]) -> GoogleTokens:
+    """Run the real Flow and oauthlib; only the HTTP token response is faked."""
+    response = requests.Response()
+    response.status_code = 200
+    response.headers["Content-Type"] = "application/json"
+    response._content = json.dumps(  # noqa: SLF001
+        {
+            "access_token": "at",
+            "refresh_token": "rt",
+            "expires_in": 3600,
+            "token_type": "Bearer",
+            "scope": " ".join(sorted(granted)),
+        }
+    ).encode()
+    response.request = requests.Request("POST", "https://oauth2.example.invalid/token").prepare()
+    with patch.dict(os.environ), patch.object(requests.Session, "request", return_value=response):
+        os.environ.pop("OAUTHLIB_RELAX_TOKEN_SCOPE", None)
+        return exchange_code(_APP, code="code", state="state", code_verifier="verifier", scopes=requested)
+
+
+def _exchange_accepts_added_openid(label: str, requested: tuple[str, ...]) -> None:
+    granted = {*requested, "openid"}
+    try:
+        tokens = _exchange_with_response(requested, granted)
+    except Warning as exc:
+        _assert(label, False, str(exc)[:40])
+        return
+    _assert(label, set(tokens.granted_scopes) == granted, "tokens do not carry the granted scopes")
+
+
+def test_exchange_accepts_openid() -> None:
+    _exchange_accepts_added_openid("exchange succeeds when Google adds openid", OAUTH_SCOPES)
+
+
+def test_exchange_refuses_narrowed_consent() -> None:
+    granted = {*OAUTH_SCOPES, "openid"} - {"https://www.googleapis.com/auth/drive"}
+    refusal = ""
+    try:
+        _exchange_with_response(OAUTH_SCOPES, granted)
+    except Warning as exc:
+        refusal = str(exc)
+    _assert("narrowed consent is still refused", refusal.startswith("Scope has changed"), "not refused")
+
+
+def test_exchange_accepts_openid_full_mailbox() -> None:
+    _exchange_accepts_added_openid("full-mailbox exchange succeeds when Google adds openid", (GMAIL_FULL_MAILBOX_SCOPE, *OAUTH_SCOPES))
 
 
 def test_store_initial_tokens_order() -> None:
@@ -297,6 +351,9 @@ def main() -> int:
     print("\ng_suite_plugin OAuth smoke tests")
     print("=" * 40)
     test_authorization_request_pkce()
+    test_exchange_accepts_openid()
+    test_exchange_refuses_narrowed_consent()
+    test_exchange_accepts_openid_full_mailbox()
     test_store_initial_tokens_order()
     test_cache_hit()
     test_not_connected()

@@ -33,7 +33,7 @@ description: >
   FULL R/W INCLUDING DELETE (operator-ratified RATIFY-2; USER ruling
   rul_4c99a30d): Salesforce's permissions on each bound user are the only
   boundary. Bulk API v2 ingest (insert/update/upsert/delete/hardDelete,
-  submitted --async and polled), composite and sObject Collections deletes,
+  submitted without waiting and polled), composite and sObject Collections deletes,
   Tooling record deletes, anonymous Apex, report and dashboard deletes,
   external-id deletes and invocable-action invocation, relationship deletes,
   report instance deletes, metadata deployments with destructive changes,

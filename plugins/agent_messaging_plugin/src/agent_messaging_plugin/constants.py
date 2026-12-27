@@ -10,15 +10,17 @@ PLUGIN_NAME: str = "agent_messaging_plugin"
 # them without importing ``plugin`` (which imports ``http_routes``, so the
 # reverse direction would be an import cycle).
 SYSTEM_AGENT_ID: Final[str] = "system"
+# Every instance id the platform sends under begins with this. Nobody holds such
+# an address, so ``peer_dispatch`` puts no reply instruction on its messages.
+SYSTEM_SENDER_PREFIX: Final[str] = "system:"
 SYSTEM_ROLE_HANDOVER_ID: Final[str] = "system:role-handover"
 SYSTEM_ROLE_HANDOVER_LABEL: Final[str] = "System (role handover)"
 
 # The sender stamp of a send that carries no caller identity at all (scheduler /
-# heartbeat originated: the last rung of ``plugin._resolve_role_send_sender``).
-# It is a provenance label, NOT an address anyone holds, so ``peer_dispatch``
-# leaves the reply instruction off a message stamped with it. Lives here so
-# ``peer_dispatch`` can read it without importing ``plugin`` (an import cycle).
+# heartbeat originated: the last rung of ``role_send_sender._resolve_role_send_sender``).
+# It is a provenance label, NOT an address anyone holds.
 SYSTEM_SCHEDULER_ID: Final[str] = "system:scheduler"
+SYSTEM_SCHEDULER_LABEL: Final[str] = "System (Scheduler)"
 
 # GAU-06 (G2), 2026-08-19. The sender identity for a rotation SELF-notice's
 # durable half. Its OWN sentinel rather than SYSTEM_SCHEDULER_ID, for the

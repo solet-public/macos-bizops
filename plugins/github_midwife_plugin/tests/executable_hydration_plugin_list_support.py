@@ -364,7 +364,7 @@ def run_genesis_profile_projection(
         "launchagent adapter apply succeeds",
     )
     check(
-        runtime.command_environments[-1].get("SOLET_OPERATION_REF") == "genesis::autostart.install",
+        any(environment.get("SOLET_OPERATION_REF") == "genesis::autostart.install" for environment in runtime.command_environments),
         "launchagent apply transports its operation scope to genesis",
     )
 
@@ -464,8 +464,6 @@ def run_session_retrieval_envelope(
                 "selected": True,
                 "consented": True,
                 "registered": True,
-                "backfill_count": 1,
-                "retrieval_ok": True,
             }
         ],
     }
@@ -501,7 +499,7 @@ def run_session_retrieval_envelope(
     )
     check(
         runtime.commands[commands_before:] == [qualification_vector],
-        "verified session-source probe qualifies state without register or backfill",
+        "verified session-source probe qualifies state without registering or importing",
     )
     nested_postcondition = qualification_result(nested=True)
     check(

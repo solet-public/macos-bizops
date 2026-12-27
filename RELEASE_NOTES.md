@@ -2,6 +2,137 @@
 
 Newest release first. Earlier releases follow below the divider.
 
+## 2026-12-27 — r77: Old records are cleaned up, and setup works with the PostgreSQL you have
+
+**Solet Manager manager-v0.1.0-r77.**
+
+On a fresh installation of r75 or r76, Claude Code workers could not start in the working folder that the solet makes. That works now.
+
+### Before updating from r75 or r76
+
+The update removes the database's list of temporary work folders and its event history (`core__work_folder` and `core__work_folder_event`). The folders themselves remain on disk. If you need the records, read and save them before updating, for example with `<name> call service_interface::state_service::read_state '{"namespace":"core","query":{"table":"work_folder","unbounded":true}}'` and the same call with `work_folder_event` as the table. Save the output and check that it contains all records before proceeding. The update preview reports the affected tables and row counts when it can read them; it says when the count is unknown.
+
+After the update, the solet also cleans up old records and read messages. To keep them until you have looked at them, open or create `ananta.json` in `config/plugins` of your solet's profile **before** updating. For a new file, use `{"cleanup_schedules_off": ["old_records"]}` as its whole content. In an existing file, add `"cleanup_schedules_off": ["old_records"]` inside the braces, keeping the other keys and valid JSON commas. This setting does not preserve the work-folder records. Add `"blob_cleanup"` to that list to keep unused stored files, and `"log_compaction"` to stop scheduled log compaction. Clear each already existing schedule once, using `<name> call service_interface::scheduling_service::clear_scheduled_actions_by_tag '{"tag":"old_records"}'` and the tags `log_compaction` and `default_blob_storage_plugin.blob_cleanup` for the others. Old log files are still deleted at startup; to retain logs longer, add `"log_retention_days": 90` inside the same braces and restart. The [Old Records and Their Deletion](ananta/knowledge_base/old_records_and_their_deletion.md) guide explains how to inspect records and make a later schedule.
+
+An invalid JSON file, an unknown clean-up name or an invalid number of days holds the clean-ups of old records, log files and stored files until the file is repaired and the solet restarted. Health reports the reason. An explicit confirmed request to delete old conversations can still delete them.
+
+Start your solet and wait for `<name> health` to report healthy before updating. If it is stopped, load its missing router LaunchAgent first, then its missing service LaunchAgent. Upgrade the Manager with `brew update && brew tab --installed-on-request python@3.13 && brew upgrade solet`. Run `solet-manager update <name> --dry-run`, review the preview, then run `solet-manager update <name> --yes --approval-fingerprint <code>` using the code it printed. Repeat the preview and approval for the runtime round, using its new code. If an update stops after a server switch, start the solet, wait for health, and retry the same update command.
+
+An unfinished installation can be reviewed with `solet abandon <name> --dry-run`; the preview says what goes and stays. To proceed, use `solet abandon <name> --yes --approval-fingerprint <code>` with the preview's code.
+
+### PostgreSQL
+
+Setup can use PostgreSQL 17 or newer already on your Mac, including Homebrew, EDB or Postgres.app. If it cannot log in, it asks for a login; Postgres.app may ask you to click OK in its window. If setup cannot supply pgvector for your server, it asks you to install it and retry, or offers a second server when one is available. You can instead choose a second server just for the solet, on its own port; your existing server and its data stay as they are. On a Mac without PostgreSQL, setup installs the newest version Homebrew's pgvector supports (19 today); an existing solet keeps its server.
+
+A solet's own server remains after you abandon the solet and starts at login. First make sure nothing else uses it; `brew services stop postgresql@<version>` stops it and `brew uninstall postgresql@<version>` removes it. If that solet does not answer, start its server with `brew services start postgresql@<version>`; the solet recovers by itself. Find the version with `brew services list`.
+
+Installing a newer server does not move your data. If the running server is empty while another folder holds your data, the update stops before changing anything and identifies possible data folders. Follow its server-switching advice, wait for health, and retry. Custom database names are respected. The [moving guide](plugins/github_midwife_plugin/knowledge_base/10_moving_to_a_newer_postgresql_runbook.md) explains how to move the data. Doctor, update and abandon use the running server's tools even when they are not on your PATH.
+
+### What a solet now cleans up
+
+- Once a week, finished actions and results, finished jobs and flows, expired idle sessions no other record names, and read messages older than 30 days are deleted. Results older than 30 days can go even when their action is unfinished, as can an unfinished token of that age whose flow has no queued or running action of that age. Conversations, unread messages, queued and running work stay. If action history is already archived, its records are left to the archive after a restart.
+- Once a week, stored files made by the blob store that no record names and that are at least a day old are deleted. S3 needs no blob clean-up.
+- Log files, including compressed logs, are kept for 30 days rather than seven. Each day's main log is compressed; service logs are packed weekly. Compaction can also remove LM Studio logs older than 30 days, keeping open and most recently written logs. `log_retention_days` does not change that limit.
+- The solet creates these schedules at startup. Deleted records are gone for good. Startup output is kept in `~/.ananta/logs/`. Saved copies of uncommitted work are cleaned up in small steps only after their content is proven delivered.
+- To retain old records longer than 30 days, keep `old_records` off, inspect the records after updating, and use the guide to make your own schedule.
+
+- The update removes one retired plugin from your plugin list and backs up the list first.
+- The update connects the service that finishes a deploy if your profile lacks it.
+- If the Claude plugin is installed twice, the update stops before changing anything and says which entry to remove.
+- If company policy blocks the marketplace of the solet's Claude plugin, the update can go on, and `solet-manager doctor <name>` names the load error in an advisory finding. Until the plugin's hooks are installed from an allowed marketplace, sessions are not woken by messages.
+- Claude and Codex launchers that you have not edited are written again, and the new Claude launcher starts the message watcher itself.
+- If you edited a launcher, run step 2 of the hydration guide again; a session from an old launcher can be refused when it claims its role.
+- The `/rename` and `/feedback` skills are refreshed when you have not edited them.
+
+### What works again
+
+- A new Google sign-in no longer fails with "Scope has changed".
+- Salesforce bulk loads work with the current `sf` tool and say why a load failed.
+- On a new installation, setup handles newer Homebrew output when checking PostgreSQL and pgvector. This fix is for creation, not updates.
+- Setup finds the PostgreSQL admin role, reads a long health answer, waits for the started solet and names the session step that ran out of time.
+- Setup waits for a first solet start and reports a model that is still downloading instead of treating it as a failed plugin.
+- An install step that finds its program already there now counts as done.
+- A solet whose first setup was interrupted can be updated: `solet create --finish-recorded-create` finishes it first.
+- An idle Claude session is woken again when an old copy of the wake line is still on screen.
+- Claude sessions that run the hooks from your clone's own plugin folder are accepted when their start names no copy.
+- Claude workers can start where company policy allows only plugin hooks, when the coordination hooks plugin is installed and loaded.
+- A session is no longer woken for a direct message it has already read.
+- A session is not woken when all its pending messages have already been read.
+- Finishing a watcher heartbeat no longer wakes a session.
+- The `/rename` skill works in a session you opened yourself, and `/feedback` works from any project folder.
+- Messages that the system sends no longer ask for a reply.
+- A new solet's router can hold many more open sessions: it no longer runs out of file handles at about 125 connections. Its status shows how many are left.
+- An existing router keeps the old limit after an update. If your solet has a router, renew it once, from your clone: `.venv/bin/python3 plugins/macos_self_deployment_plugin/src/macos_self_deployment_plugin/blue_green_router/install_router.py <name> --public-port "$(cat ~/.ananta/runtime/<name>.router.port)"`. Open connections drop for a moment.
+- Every function stays findable while a starting solet builds its search index, and only changed entries are built again.
+- Knowledge search keeps answering while articles are indexed, and a removed article leaves the search.
+- Very large session transcripts are read in parts, and past sessions are not imported twice when disks are renumbered.
+- A failed action now keeps the data it returned beside its error.
+- A plugin that fails to start now says why.
+
+### Running your solet
+
+- `<name> health` also says when the search index of past messages has stood still for a day while messages waited, or when a session file could not be read.
+- A stopped solet ends within ten seconds, also when work is stuck.
+- A start that hangs names the step, records where it stands and, after an hour in one step, exits so that it is started again.
+- After a deploy swaps processes, the solet is still watched and started again from the installed release.
+- When no process answers, the router says so and names `solet doctor <name>`.
+- Installing the router no longer fails when macOS refuses to restart a router it already runs.
+- A deploy checks the database changes against the tables of the process that is serving.
+- `list`, `status`, `start` and `doctor` also serve solets you imported.
+- If you deleted a solet folder and made it again, `solet-manager rebind` accepts it.
+- If your clone has commits of its own, the update guide now has a hand-merge step.
+- `apply_manifest` can build with your local changes when you pass `allow_dirty`; the default is still to refuse.
+- Claude Code in VS Code can carry your solet's identity in any folder, with one setting you agree to.
+
+### New abilities
+
+- You can delete old conversations with `delete_old_conversations`; without `confirm` it only counts, and by default every conversation is kept.
+- Google and Jira downloads are saved as files in your folders; pass `as_blob` to get the old kind of result.
+- Jira: issue properties, user search and formatted descriptions.
+- An older Jira sign-in without the scope `read:jira-user` needs new consent before it can search users.
+- A search of past messages says how recent it is.
+- Setup only switches session sources on; past sessions are imported afterwards in the background.
+- A Claude session can be started so that it ends itself once its work is done and nothing waits for it.
+- `<name> call --no-wait --no-completion-message` sends no message when the job ends.
+- Command results are returned as soon as they are ready, not after a half second.
+
+### Secrets
+
+- Secret values are no longer written into the action records; they are held only until the action runs.
+- The vault functions that took a secret as an argument (`store`, `rotate`, `vault_init`) are gone; store secrets from a file, the environment or the keychain.
+- The secret of a new sign-in client is kept in the vault.
+- When a session or a lane fails to start, the solet no longer stores, answers or logs the outside error text or folder paths.
+
+### Models on a Mac
+
+- Setup no longer installs LM Studio and never recommends it; if you already have it, you may still choose it.
+- The guide names the model route for each kind of Mac, including macOS 27 without Apple Intelligence.
+
+### Gone, and changed for plugin writers
+
+- Claude Code's to-do list is no longer copied into the solet.
+- Many unused functions are gone: 17 messaging functions, session rotate and restart, the session-dependency wake, fleet check records, the memory curation report, the autonomic slot, temporary-folder records and the automatic full test campaign.
+- Nine planning functions and the playbook lines in plans are gone, as is `propose_name` of the inference plugin.
+- The planning plugin contract names 15 more functions, which the platform already called; your own planning plugin must offer them.
+- The switched-off `post_message` and `deliver_artifact` of the delivery service are gone; send to the interface plugin.
+- The data service is split: key-value calls are on `state_service.key_values`, schema calls on `state_service.schemas`, id and record helpers on `state_service.fields`; job and mark-as-read calls are gone from it.
+- Unused template functions and patterns are gone; a template of yours that uses one no longer resolves it.
+- Each plugin is created once at start, not twice, and eleven environment switches that did nothing are gone.
+- Plugins can add their own session runtimes, and a session without a stated runtime is refused by name.
+
+### Inner work
+
+- Large parts of the platform and its plugins were split into smaller modules, without new behaviour for you.
+
+### Known limits
+
+- On a slow connection, setup can stop while downloading Claude Code (332 MB; at most five minutes for each installation). Run the same command again; the download continues where it stopped.
+
+- An installation from a git clone with `bootstrap.py` does not end with a running solet; the way with Homebrew and `solet create` is not affected.
+- On a solet that is busy around the clock, the search of past messages lags behind.
+- If you choose the managed fleet and have no tmux, setup still refuses to install it; run `brew install tmux` first.
+- When a deploy swaps processes, code in your working folder that differs from the running release can change the live database, with no check and no backup, and can drop columns. Keep the working folder as you deployed it until the swap is done.
+
 ## 2026-12-22 — r76: a fresh install works again with Homebrew 7.0.22
 
 **Solet Manager manager-v0.1.0-r76.**

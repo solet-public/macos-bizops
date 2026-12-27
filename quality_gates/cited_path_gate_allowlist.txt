@@ -74,8 +74,6 @@ DEAD plugins/agent_messaging_plugin/knowledge_base/02_platform_call_surface.md::
 DEAD plugins/agent_messaging_plugin/knowledge_base/03_inter_agent_messaging.md::mcp_streamable/dispatch.py  # legacy: 2026-09-03 W2-1
 DEAD plugins/agent_messaging_plugin/knowledge_base/03_inter_agent_messaging.md::mcp_streamable/tools.py  # legacy: 2026-09-03 W2-1
 DEAD plugins/agent_messaging_plugin/knowledge_base/05_http_reference.md::processes/post_message.json  # legacy: 2026-09-03 W2-1
-DEAD plugins/agent_messaging_plugin/knowledge_base/06_codex_homunculus_wake_runbook.md::mcp_bridge/forwarder.py  # legacy: 2026-09-03 W2-1
-DEAD plugins/agent_messaging_plugin/knowledge_base/10_system_slots_and_claim_gate.md::mcp_bridge/__main__.py  # legacy: 2026-09-03 W2-1
 DEAD plugins/agent_messaging_plugin/knowledge_base/11_tmux_host_driver_presentation_iterm2_cc.md::tmux_support/emit_role_tag.sh  # legacy: 2026-09-03 W2-1
 DEAD plugins/github_midwife_plugin/claude_plugin/coordination-hooks/README.md::hooks/hooks.json  # legacy: 2026-09-03 W2-1
 DEAD plugins/github_midwife_plugin/claude_plugin/coordination-hooks/README.md::tests/reminder_hooks_smoke.py  # legacy: 2026-09-03 W2-1
@@ -161,8 +159,6 @@ DEAD plugins/agent_messaging_plugin/knowledge_base/01_bridge_overview.md::workbe
 DEAD plugins/agent_messaging_plugin/knowledge_base/05_http_reference.md::workbench/2026-07-13_d11_bridge_port_discovery_routerless_ruling.md  # legacy: 2026-09-03 W2-1
 DEAD plugins/agent_messaging_plugin/knowledge_base/05_http_reference.md::workbench/2026-07-15_result_error_processing_architecture_deep_dive.md  # legacy: 2026-09-03 W2-1
 DEAD plugins/agent_messaging_plugin/knowledge_base/09_role_model_act_time_recheck.md::workbench/2026-07-02_first_class_role_model_design.md  # legacy: 2026-09-03 W2-1
-DEAD plugins/agent_messaging_plugin/knowledge_base/10_system_slots_and_claim_gate.md::workbench/2026-07-02_inf01_autonomic_inference_spec.md  # legacy: 2026-09-03 W2-1
-DEAD plugins/agent_messaging_plugin/knowledge_base/10_system_slots_and_claim_gate.md::workbench/2026-07-03_inf01_slicec_seam_boundary.md  # legacy: 2026-09-03 W2-1
 DEAD plugins/code_vetting_plugin/knowledge_base/report_format_convention.md::workbench/archive/2026-07-21_vetting_report_format_spec.md  # legacy: 2026-09-03 W2-1
 DEAD plugins/external_postgres_plugin/knowledge_base/01_external_postgres_overview.md::workbench/2026-07-15_result_error_processing_architecture_deep_dive.md  # legacy: 2026-09-03 W2-1
 DEAD plugins/external_postgres_plugin/knowledge_base/01_external_postgres_overview.md::workbench/2026-08-09_sync_verb_d03_deferred_completion_doctrine_syncverb-doctrine.md  # legacy: 2026-09-03 W2-1
@@ -212,7 +208,6 @@ DEAD ananta/knowledge_base/coordinator_dispatch_discipline.md::knowledge_bases/a
 # unrelated-scope sweep this lane does not take on. Burn-down is per-file:
 # rewrite the docstring to drop the workbench/ citation (prose without a
 # backtick-quoted path, matching the fixed instance), then remove its line here.
-DEAD ananta/src/ananta/core/actions/action_queue_poller.py::workbench/2026-06-13_coding_agent_inference_interface_design_v3.md  # legacy: 2026-09-03 W2-1
 DEAD ananta/src/ananta/core/config/config_manager.py::workbench/2026-05-30_plugin_config_defaults_unification.md  # legacy: 2026-09-03 W2-1
 DEAD ananta/src/ananta/core/config/plugin_yaml_loader.py::workbench/2026-05-30_plugin_config_defaults_unification.md  # legacy: 2026-09-03 W2-1
 DEAD ananta/src/ananta/core/process_registry/builder.py::workbench/2026-05-25_plugin_god_class_remediation.md  # legacy: 2026-09-03 W2-1
@@ -282,14 +277,12 @@ DEAD plugins/agent_messaging_plugin/src/agent_messaging_plugin/http_routes.py::w
 DEAD plugins/agent_messaging_plugin/src/agent_messaging_plugin/local_cli/__init__.py::workbench/2026-07-18_mcp_free_local_invocation_cli_design.md  # legacy: 2026-09-03 W2-1
 DEAD plugins/agent_messaging_plugin/src/agent_messaging_plugin/local_cli/__init__.py::workbench/2026-07-21_homunculus_cli_no_mcp_first_interaction_design.md  # legacy: 2026-09-03 W2-1
 DEAD plugins/agent_messaging_plugin/src/agent_messaging_plugin/mcp_streamable/auth.py::workbench/2026-05-24_hmac_bearer_tokens_design.md  # legacy: 2026-09-03 W2-1
-DEAD plugins/agent_messaging_plugin/src/agent_messaging_plugin/memory_curation_verbs.py::workbench/2026-08-10_m2_memory_curation_design_questions_mverbs-impl.md  # legacy: 2026-09-03 W2-1
 DEAD plugins/agent_messaging_plugin/src/agent_messaging_plugin/models.py::workbench/2026-05-16_codex_mcp_channel_and_inter_agent_outstanding_work.md  # legacy: 2026-09-03 W2-1
 DEAD plugins/agent_messaging_plugin/src/agent_messaging_plugin/peer_dispatch.py::workbench/2026-08-04_marker_retirement_architect_memo_architect.md  # legacy: 2026-09-03 W2-1
 DEAD plugins/agent_messaging_plugin/src/agent_messaging_plugin/peer_registry.py::workbench/2026-05-16_codex_mcp_channel_and_inter_agent_outstanding_work.md  # legacy: 2026-09-03 W2-1
 DEAD plugins/agent_messaging_plugin/src/agent_messaging_plugin/peer_registry.py::workbench/2026-05-19_unified_store_abstraction.md  # legacy: 2026-09-03 W2-1
 DEAD plugins/agent_messaging_plugin/src/agent_messaging_plugin/peer_registry.py::workbench/2026-06-01_local_reconnect_ux_design.md  # legacy: 2026-09-03 W2-1
 DEAD plugins/agent_messaging_plugin/src/agent_messaging_plugin/peer_role_management.py::workbench/2026-05-29_address_book_driven_peer_addressing.md  # legacy: 2026-09-03 W2-1
-DEAD plugins/agent_messaging_plugin/src/agent_messaging_plugin/platform_surface.py::workbench/2026-05-16_codex_mcp_channel_and_inter_agent_outstanding_work.md  # legacy: 2026-09-03 W2-1
 DEAD plugins/agent_messaging_plugin/src/agent_messaging_plugin/process_exposure.py::workbench/2026-05-16_codex_mcp_channel_and_inter_agent_outstanding_work.md  # legacy: 2026-09-03 W2-1
 DEAD plugins/agent_messaging_plugin/src/agent_messaging_plugin/role_claim.py::workbench/2026-07-29_role_claim_route_classification_architect_ruling.md  # legacy: 2026-09-03 W2-1
 DEAD plugins/agent_messaging_plugin/src/agent_messaging_plugin/role_claim.py::workbench/2026-08-07_rotation_systematization_findings_rotation-impl.md  # legacy: 2026-09-03 W2-1
@@ -297,7 +290,6 @@ DEAD plugins/agent_messaging_plugin/src/agent_messaging_plugin/rotation_threshol
 DEAD plugins/agent_messaging_plugin/src/agent_messaging_plugin/schema.py::workbench/2026-06-01_local_reconnect_ux_design.md  # legacy: 2026-09-03 W2-1
 DEAD plugins/agent_messaging_plugin/src/agent_messaging_plugin/session_inference_provider.py::workbench/2026-06-13_coding_agent_inference_interface_design_v4.md  # legacy: 2026-09-03 W2-1
 DEAD plugins/agent_messaging_plugin/src/agent_messaging_plugin/solet_cli.py::workbench/2026-08-13_registration_loss_rca_lane_r_report.md  # legacy: 2026-09-03 W2-1
-DEAD plugins/agent_messaging_plugin/src/agent_messaging_plugin/system_slots.py::workbench/2026-07-03_inf01_slicec_seam_boundary.md  # legacy: 2026-09-03 W2-1
 DEAD plugins/agent_messaging_plugin/src/agent_messaging_plugin/tmux_adapter.py::workbench/2026-08-03_r1_tmux_single_substrate_spike/FINDINGS.md  # legacy: 2026-09-03 W2-1
 DEAD plugins/agent_messaging_plugin/src/agent_messaging_plugin/tmux_adapter.py::workbench/2026-08-09_choreography_live_verify_mverbs-impl.md  # legacy: 2026-09-03 W2-1
 DEAD plugins/agent_messaging_plugin/tests/bridge_health_readiness_probe_smoke.py::workbench/2026-06-12_aws_swap_smoke_run_report.md  # legacy: 2026-09-03 W2-1
@@ -342,7 +334,6 @@ DEAD plugins/macos_self_deployment_plugin/src/macos_self_deployment_plugin/schem
 DEAD plugins/macos_self_deployment_plugin/src/macos_self_deployment_plugin/stale_runtime_cleanup.py::workbench/2026-06-05_bridge_port_routing_and_session_lifecycle_design.md  # legacy: 2026-09-03 W2-1
 DEAD plugins/macos_self_deployment_plugin/src/macos_self_deployment_plugin/stop_self_runner.py::workbench/2026-06-05_bridge_port_routing_and_session_lifecycle_design.md  # legacy: 2026-09-03 W2-1
 DEAD plugins/macos_self_deployment_plugin/src/macos_self_deployment_plugin/stop_self_watchdog.py::workbench/2026-06-05_bridge_port_routing_and_session_lifecycle_design.md  # legacy: 2026-09-03 W2-1
-DEAD plugins/macos_vault_plugin/src/macos_vault_plugin/plugin.py::workbench/2026-06-09_p0a_overnight_progress.md  # legacy: 2026-09-03 W2-1
-DEAD plugins/session_bridge_plugin/src/session_bridge_plugin/plugin.py::workbench/2026-05-27_w4_hook_bridge_design.md  # legacy: 2026-09-03 W2-1
+DEAD plugins/macos_vault_plugin/src/macos_vault_plugin/keychain_secrets.py::workbench/2026-06-09_p0a_overnight_progress.md  # legacy: 2026-09-03 W2-1
 
 # B2 retires connector copies; iss_801b489e / chg_ca856d3e, build C updates adopter KB; review must assess this temporary citation debt.

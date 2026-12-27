@@ -71,6 +71,7 @@ def get_deployment_record_schema() -> SchemaDefinition:
     """Declarative schema for ``core__deployment_record`` and its event table."""
     return SchemaDefinition(
         namespace=DEPLOYMENT_RECORD_NAMESPACE,
+        retired_tables=("work_folder_event", "work_folder"),
         tables={
             TABLE_DEPLOYMENT_RECORD: TableSchema(
                 table_name=TABLE_DEPLOYMENT_RECORD,

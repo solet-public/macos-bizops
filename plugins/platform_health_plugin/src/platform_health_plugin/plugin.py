@@ -20,6 +20,7 @@ Verbs:
 * ``plugin::platform_health_plugin::ensure_model_capability_guard_schedule`` — the
   idempotent install primitive for that cron (``is_discoverable=False``). It needs
   no configuration, so the cron installs on any deployment.
+* ``compact_logs`` and ``ensure_log_compaction_schedule`` — see ``log_archive``.
 
 ``scheduling_service`` is resolved at call time, never at readiness: it lives
 on the orchestrator's ``service_manager``, which startup creates only at its
@@ -38,8 +39,10 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, cast
 
 from ananta.core.actions.action_metadata import (
@@ -51,17 +54,22 @@ from ananta.core.actions.action_metadata import (
     ReturnValueSchema,
     platform_process,
 )
+from ananta.core.config.config_manager import deletion_hold_reason, get_config
+from ananta.core.config.environment_config import EnvironmentConfig
 from ananta.core.domain.enums import ActionStatus, ProcessorPolicyCategory
 from ananta.core.plugins.plugin_base import PluginBase
 from ananta.interfaces.edge_process_provider import (
     EdgeProcessDefinition,
     EdgeProcessProvider,
 )
+from ananta.logging_setup import configured_log_retention_days
 
+from platform_health_plugin import log_archive, old_records, service_logs
 from platform_health_plugin.constants import (
     PLUGIN_NAME,
     SWEEP_PROCESS_NAME,
 )
+from platform_health_plugin.guard_support import _get_state_service
 from platform_health_plugin.model_capability_guard import (
     CHECK_PROCESS_NAME as MODEL_CAPABILITY_CHECK_PROCESS_NAME,
 )
@@ -194,6 +202,16 @@ class PlatformHealthPlugin(PluginBase, EdgeProcessProvider):
                 error_processor_template_customizations=MergeErrorProcessorCustomizations(
                     retryable=True,
                 ),
+            ),
+            log_archive.ENSURE_SCHEDULE_PROCESS_NAME: EdgeProcessDefinition(
+                name=log_archive.ENSURE_SCHEDULE_PROCESS_NAME,
+                result_processor_template_customizations=MergeResultProcessorCustomizations(result_type="log_compaction_schedule_ensure_result"),
+                error_processor_template_customizations=MergeErrorProcessorCustomizations(retryable=True),
+            ),
+            old_records.ENSURE_SCHEDULE_PROCESS_NAME: EdgeProcessDefinition(
+                name=old_records.ENSURE_SCHEDULE_PROCESS_NAME,
+                result_processor_template_customizations=MergeResultProcessorCustomizations(result_type="old_records_schedule_ensure_result"),
+                error_processor_template_customizations=MergeErrorProcessorCustomizations(retryable=True),
             ),
         }
 
@@ -386,6 +404,94 @@ class PlatformHealthPlugin(PluginBase, EdgeProcessProvider):
     def ensure_model_capability_guard_schedule_action(self, params: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
         return cast(dict[str, Any], self.admit_registered_operation("ensure_model_capability_guard_schedule", params, state))
 
+    # EDGE_SINK: the cron targets this verb, so a fire stays terminal.
+    @platform_process(
+        is_async=True,
+        name="compact_logs",
+        context_handling=ContextHandling.NONE,
+        parameters={},
+        output_type="object",
+        output_description="Queued job compressing dated main logs and deleting old files; job.result has files_archived, bytes_before, bytes_after, files_deleted, service_logs_packed, service_packs_deleted, lm_files_deleted, lm_files_open and lm_errors.",
+        return_value_schema=JOB_RETURN_SCHEMA,
+        processor_policy_category=ProcessorPolicyCategory.EDGE_SINK,
+    )
+    def compact_logs(self, params: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+        # The inactive blue-green colour shares the log file; only the active one rolls it over.
+        log_dir = Path(get_config().APP_HOME) / "data" / "logs"
+
+        def compact(_values: dict[str, Any]) -> dict[str, Any]:
+            if not self._active:
+                return _envelope({"skipped": "inactive"})
+            held = deletion_hold_reason()
+            if held is not None:
+                return _envelope({"skipped": held})
+            days = configured_log_retention_days()
+            report = log_archive.compact_logs(log_dir, days)
+            report.update(service_logs.compact_service_logs(service_logs.SERVICE_LOG_DIR, EnvironmentConfig.solet_name(), days))
+            report.update(log_archive.purge_lm_server_logs(Path.home(), time.time()))
+            return _envelope(dict(report))
+
+        return self._operation_jobs.submit(self, "compact_logs", dict(params), state, compact)
+
+    @platform_process(
+        is_async=True,
+        name="ensure_log_compaction_schedule",
+        context_handling=ContextHandling.NONE,
+        is_discoverable=False,
+        parameters={},
+        output_type="object",
+        output_description="Queued cron installation job; read its outcome in job.result.",
+        return_value_schema=JOB_RETURN_SCHEMA,
+        processor_policy_category=ProcessorPolicyCategory.EDGE,
+        result_processor_customizations=MergeResultProcessorCustomizations(action_label="Ensure log compaction schedule", result_type="log_compaction_schedule_ensure_result", result_description="Whether the log compaction cron was just created or was already present."),
+        error_processor_customizations=MergeErrorProcessorCustomizations(retryable=True),
+    )
+    def ensure_log_compaction_schedule(self, params: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+        return self._operation_jobs.submit(self, "ensure_log_compaction_schedule", dict(params), state, lambda _values: _envelope(log_archive.ensure_log_compaction_schedule(self._require_scheduling_service())))
+
+    @platform_process(
+        is_async=True,
+        name="delete_old_records",
+        context_handling=ContextHandling.NONE,
+        is_discoverable=False,
+        parameters={
+            "confirm": ParameterMetadata(type=ParameterType.BOOLEAN, required=False, description="False (default) counts what would go. True deletes it for good."),
+            "days": ParameterMetadata(type=ParameterType.INTEGER, required=False, description="Age in days from which finished records and read messages go: 30 (default) or more."),
+        },
+        output_type="object",
+        output_description="Queued job deleting finished actions with their results and flow tokens, finished jobs with their payloads, finished flows, idle sessions, messages proved read with their delivery records and role read pages older than the given days; job.result has status, cutoff and the rows per table.",
+        return_value_schema=JOB_RETURN_SCHEMA,
+        processor_policy_category=ProcessorPolicyCategory.EDGE_SINK,
+    )
+    def delete_old_records(self, params: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+        def delete(values: dict[str, Any]) -> dict[str, Any]:
+            if not self._active:
+                return _envelope({"status": "inactive"})
+            held = deletion_hold_reason()
+            if held is not None and values.get("confirm") is True:
+                return _envelope({"status": "held", "reason": held})
+            service: Any = _get_state_service(self.orchestrator_ref)
+            keep = old_records.Keep(sessions=_held(self.orchestrator_ref, "current_session_id"), flows=_held(self.orchestrator_ref, "current_flow_id"))
+            return _envelope(old_records.delete_old_records(service, get_config().APP_HOME, fleet_config=get_config().get_plugin_config("fleet_maintenance_plugin", {}), days=values.get("days", old_records.KEEP_DAYS), confirm=values.get("confirm") is True, keep=keep))
+
+        return self._operation_jobs.submit(self, "delete_old_records", dict(params), state, delete)
+
+    @platform_process(
+        is_async=True,
+        name="ensure_old_records_schedule",
+        context_handling=ContextHandling.NONE,
+        is_discoverable=False,
+        parameters={},
+        output_type="object",
+        output_description="Queued cron installation job; read its outcome in job.result.",
+        return_value_schema=JOB_RETURN_SCHEMA,
+        processor_policy_category=ProcessorPolicyCategory.EDGE,
+        result_processor_customizations=MergeResultProcessorCustomizations(action_label="Ensure old records schedule", result_type="old_records_schedule_ensure_result", result_description="Whether the cron that deletes old records was just created or was already present."),
+        error_processor_customizations=MergeErrorProcessorCustomizations(retryable=True),
+    )
+    def ensure_old_records_schedule(self, params: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+        return self._operation_jobs.submit(self, "ensure_old_records_schedule", dict(params), state, lambda _values: _envelope(old_records.ensure_old_records_schedule(self._require_scheduling_service())))
+
     def admit_registered_operation(self, action_name: str, parameters: dict[str, Any], state: dict[str, Any]) -> dict[str, Any] | None:
         """Admit the whole guard installer; its scheduler dependency stays synchronous."""
         if action_name != "ensure_model_capability_guard_schedule":
@@ -420,6 +526,12 @@ class PlatformHealthPlugin(PluginBase, EdgeProcessProvider):
             tag=str(params.get("tag") or MODEL_CAPABILITY_DEFAULT_SCHEDULE_TAG),
         )
         return _envelope(report)
+
+
+def _held(orchestrator: object, name: str) -> frozenset[str]:
+    """The id the orchestrator keeps in memory under ``name``, when it has one."""
+    value = getattr(orchestrator, name, None)
+    return frozenset({value}) if isinstance(value, str) and value else frozenset()
 
 
 def _envelope(data: dict[str, Any]) -> dict[str, Any]:

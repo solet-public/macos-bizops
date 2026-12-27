@@ -11,7 +11,7 @@ from .contract_reconciliation import (
     recover_contract_reconciliation,
 )
 from .create_enrollment import enroll_created_instance
-from .create_execution import execute_create
+from .create_execution import execute_create, recorded_seed_finish
 from .models import CommandResult, JsonValue
 from .operation_records import normalize_apply_result as _normalize_apply_result
 from .paths import ManagerPaths
@@ -33,12 +33,15 @@ class CreateManager:
         contract_directory: Path | None,
         seed_lock_path: Path,
         sealed_seed_bundle: SealedSeedBundle | None = None,
+        finish_recorded_create: bool = False,
     ) -> None:
         self.paths = paths
         self.contract_directory = contract_directory
         self.seed_lock_path = seed_lock_path
         # Set only by a release's guest-validation ladder (see SealedSeedBundle).
         self.sealed_seed_bundle = sealed_seed_bundle
+        # ``create --finish-recorded-create`` (iss_bc6b6825).
+        self.finish_recorded_create = finish_recorded_create
         self.registry = InstanceRegistry(
             paths.registry_path,
             maintenance_inventory_path=paths.maintenance_inventory_path,
@@ -58,7 +61,8 @@ class CreateManager:
         if reconciliation_recovery_pending(self.paths, config.name):
             with instance_lock(self.paths.lock_path(config.name), create=True):
                 recover_contract_reconciliation(self.paths, config.name)
-        return preview_create(
+        finish = recorded_seed_finish(paths=self.paths, config=config, seed_lock_path=self.seed_lock_path, requested=self.finish_recorded_create)
+        preview = preview_create(
             paths=self.paths,
             contract_directory=self.contract_directory,
             seed_lock_path=self.seed_lock_path,
@@ -68,6 +72,7 @@ class CreateManager:
             decision_source=decision_source,
             decision_sources=decision_sources,
         )
+        return preview if finish is None else finish.disclose(preview)
 
     def create(
         self,
@@ -84,6 +89,7 @@ class CreateManager:
         A verified create is then enrolled for ``solet-manager update`` (iss_836499b3).
         """
 
+        finish = recorded_seed_finish(paths=self.paths, config=config, seed_lock_path=self.seed_lock_path, requested=self.finish_recorded_create)
         result = execute_create(
             paths=self.paths,
             contract_directory=self.contract_directory,
@@ -97,6 +103,7 @@ class CreateManager:
             decision_sources=decision_sources,
             stage_limit=stop_after_stage,
             sealed_seed_bundle=self.sealed_seed_bundle,
+            finish=finish,
         )
         if result.kind != "create" or result.status != "verified":
             return result

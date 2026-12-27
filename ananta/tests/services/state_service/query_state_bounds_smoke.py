@@ -32,7 +32,7 @@ from __future__ import annotations
 import sys
 from collections import defaultdict
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 # parents[4], not [3]: this file sits four directories below the repo root
 # (ananta/tests/services/state_service/). The sibling smokes in this directory
@@ -42,9 +42,7 @@ from typing import Any
 # succeeds via site-packages and the dead path is never noticed.
 REPO_ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
-sys.path.insert(
-    0, str(REPO_ROOT / "plugins" / "postgres_state_management_plugin" / "src")
-)
+sys.path.insert(0, str(REPO_ROOT / "plugins" / "postgres_state_management_plugin" / "src"))
 
 from ananta.error_handling import FrameworkError  # noqa: E402
 from ananta.services.database_operations.bootstrap_database_storage import (  # noqa: E402
@@ -91,6 +89,7 @@ class _RecordingTxnProvider:
     def __init__(self, rows: list[dict[str, Any]] | None = None) -> None:
         self.calls: list[dict[str, Any]] = []
         self.rows = rows if rows is not None else [{"id": 1}]
+        self.statements = self
 
     def build_select_sql(
         self,
@@ -143,9 +142,7 @@ def _autocommit_plugin(provider: _RecordingProvider) -> PostgresStatePlugin:
     return plugin
 
 
-def _txn(rows: list[dict[str, Any]]) -> tuple[
-    _PostgresStateTransaction, _RecordingTxnProvider
-]:
+def _txn(rows: list[dict[str, Any]]) -> tuple[_PostgresStateTransaction, _RecordingTxnProvider]:
     provider = _RecordingTxnProvider(rows)
     return (
         _PostgresStateTransaction(_FakeConn(rows), provider),  # type: ignore[arg-type]
@@ -161,28 +158,22 @@ def section_autocommit_alias() -> None:
     print("\n§1 autocommit query_state — the limit slot works")
 
     provider = _RecordingProvider()
-    _autocommit_plugin(provider).query_state(
-        "core", {"table": "sessions", "filters": {"a": 1}, "limit": 7}
-    )
+    _autocommit_plugin(provider).query_state("core", {"table": "sessions", "filters": {"a": 1}, "limit": 7})
     _check(
         provider.calls and provider.calls[0]["limit"] == 7,
         "explicit limit reaches the SQL (query_state CAN express a bound)",
     )
 
     provider = _RecordingProvider()
-    _autocommit_plugin(provider).query_state(
-        "core", {"table": "sessions", "filters": {"a": 1}}
-    )
+    _autocommit_plugin(provider).query_state("core", {"table": "sessions", "filters": {"a": 1}})
     _check(
         provider.calls and provider.calls[0]["limit"] == MAX_READ_ROWS + 1,
         "no limit fetches cap+1 so overflow can be PROVED, not truncated",
     )
 
     provider = _RecordingProvider()
-    result = _autocommit_plugin(provider).query_state(
-        "core", {"table": "sessions", "filters": {"a": 1}, "limit": MAX_READ_ROWS + 1}
-    )
-    _check(result["action_status"] == "error", "over-cap limit is refused")
+    result = _autocommit_plugin(provider).query_state("core", {"table": "sessions", "filters": {"a": 1}, "limit": MAX_READ_ROWS + 1})
+    _check(cast("dict[str, object]", result)["action_status"] == "error", "over-cap limit is refused")
     _check(not provider.calls, "over-cap limit refused BEFORE any SQL ran")
 
     # Consent path still available — the guard must not be unescapable.
@@ -216,11 +207,11 @@ def section_bootstrap() -> None:
     q = storage.query_state("core", {"table": "small", "filters": {"id": 3}})
     r = storage.read_state("core", {"table": "small", "filters": {"id": 3}})
     _check(
-        q["data"]["records"] == r["data"]["records"],
+        cast("dict[str, dict[str, list[dict[str, Any]]]]", q)["data"]["records"] == cast("dict[str, dict[str, list[dict[str, Any]]]]", r)["data"]["records"],
         "under the cap: query_state and read_state agree (no result change)",
     )
     _check(
-        len(q["data"]["records"]) == 5,
+        len(cast("dict[str, dict[str, list[dict[str, Any]]]]", q)["data"]["records"]) == 5,
         "bootstrap still does not filter — unchanged, deliberately out of scope",
     )
 
@@ -234,7 +225,7 @@ def section_bootstrap() -> None:
 
     rows = storage.query_state("core", {"table": "big", "filters": {}, "unbounded": True})
     _check(
-        len(rows["data"]["records"]) == MAX_READ_ROWS + 1,
+        len(cast("dict[str, dict[str, list[dict[str, Any]]]]", rows)["data"]["records"]) == MAX_READ_ROWS + 1,
         "bootstrap unbounded=True still consents to the full scan",
     )
 
@@ -301,9 +292,7 @@ def section_transaction_never_truncates() -> None:
     )
 
     txn, _ = _txn(over)
-    rows = txn.query_state(
-        "core", {"table": "sessions", "filters": {}, "unbounded": True}
-    )
+    rows = txn.query_state("core", {"table": "sessions", "filters": {}, "unbounded": True})
     _check(
         len(rows) == MAX_READ_ROWS + 1,
         "txn unbounded=True consents to the full scan",

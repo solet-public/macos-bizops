@@ -9,6 +9,7 @@ from ananta.core.actions.action_metadata import (
     ParameterType,
     ReturnValueSchema,
 )
+from ananta.core.domain.enums import ProcessorPolicyCategory
 from ananta.core.domain.types import ActionResult
 from ananta.core.services.service_interface_decorator import service_interface_process
 from ananta.core.state.registered_job_operations import registered_job_return_schema
@@ -350,4 +351,45 @@ class BlobStorageAPI(ABC):
     @abstractmethod
     def file_command(self, command: str) -> ActionResult:
         """Execute Unix-style file commands on blob storage."""
+        ...
+
+    @service_interface_process(
+        name="cleanup_orphaned_files",
+        provider="blob_storage_service",
+        is_discoverable=True,
+        is_async=True,
+        processor_policy_category=ProcessorPolicyCategory.EDGE_SINK,
+        parameters={
+            "state": ParameterMetadata(type=ParameterType.OBJECT, required=False, description="Framework action context."),
+            "apply": ParameterMetadata(
+                type=ParameterType.BOOLEAN,
+                required=False,
+                description="Apply removal instead of preview.",
+            ),
+        },
+        return_value_schema=registered_job_return_schema(
+            ReturnValueSchema(
+                type=ParameterType.OBJECT,
+                description="Local cleanup totals or remote storage skip.",
+            )
+        ),
+    )
+    @abstractmethod
+    def cleanup_orphaned_files(self, state: dict[str, object], apply: bool = False) -> ActionResult:
+        """Preview or remove unreferenced local files."""
+        ...
+
+    @service_interface_process(
+        name="ensure_blob_cleanup_schedule",
+        provider="blob_storage_service",
+        is_discoverable=True,
+        processor_policy_category=ProcessorPolicyCategory.EDGE,
+        parameters={"state": ParameterMetadata(type=ParameterType.OBJECT, required=False, description="Framework action context.")},
+        return_value_schema=ReturnValueSchema(type=ParameterType.OBJECT, description="Weekly cleanup schedule status."),
+        result_processor_customizations=MergeResultProcessorCustomizations(),
+        error_processor_customizations=MergeErrorProcessorCustomizations(),
+    )
+    @abstractmethod
+    def ensure_blob_cleanup_schedule(self, state: dict[str, object]) -> ActionResult:
+        """Reconcile weekly local cleanup."""
         ...

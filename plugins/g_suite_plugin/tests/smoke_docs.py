@@ -27,6 +27,7 @@ from unittest.mock import MagicMock
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "plugins" / "g_suite_plugin" / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from g_suite_plugin.docs_actions import (  # noqa: E402
     batch_update,
@@ -34,6 +35,7 @@ from g_suite_plugin.docs_actions import (  # noqa: E402
     export_document,
     get_document,
 )
+from gsuite_fakes import blob_saver  # noqa: E402
 
 _passed = 0
 _failed: list[str] = []
@@ -140,7 +142,7 @@ def test_export_document_default_pdf() -> None:
         captured["mime"] = mime_type
         return "bl-doc-1"
 
-    result = export_document(drive, {"id": "d1"}, writer)
+    result = export_document(drive, {"id": "d1"}, writer, blob_saver)
     _assert("returns doc_blob_key", result["doc_blob_key"] == "bl-doc-1")
     _assert("default mime is application/pdf", captured.get("mime") == "application/pdf")
 
@@ -154,11 +156,10 @@ def test_export_document_docx() -> None:
         captured["mime"] = mime_type
         return "bl-doc-2"
 
-    export_document(drive, {"id": "d1", "format": "docx"}, writer)
+    export_document(drive, {"id": "d1", "format": "docx"}, writer, blob_saver)
     _assert(
         "docx mime resolved",
-        captured.get("mime")
-        == "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        captured.get("mime") == "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     )
 
 
@@ -167,7 +168,7 @@ def test_export_document_rejects_non_bytes() -> None:
     drive.files.return_value.export_media.return_value.execute.return_value = None
     raised = False
     try:
-        export_document(drive, {"id": "d1"}, _unused_writer)
+        export_document(drive, {"id": "d1"}, _unused_writer, blob_saver)
     except ValueError:
         raised = True
     _assert("non-bytes export content raises ValueError", raised)

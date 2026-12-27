@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Start-time managed-session record check: C0-C8."""
+"""Start-time managed-session record check: C0-C9."""
 
 from __future__ import annotations
 
+import asyncio
+import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import unittest
 from pathlib import Path
@@ -23,11 +26,18 @@ if TYPE_CHECKING:
     from ananta.interfaces.state_management_interface import StateManagementInterface
 
 from _real_state_fake import RealShapeState  # noqa: E402
+from ananta.core.runtime.port_manager import get_runtime_dir  # noqa: E402
 from ananta.llm.agent_messaging.role_binding import AGENT_ROLE_BINDING_NAMESPACE  # noqa: E402
 from ananta.llm.agent_messaging.state_results import require_records  # noqa: E402
 from small_plugin_job_support import Ledger  # noqa: E402
 
-from agent_messaging_plugin import host_end_notice, session_end  # noqa: E402
+from agent_messaging_plugin import (  # noqa: E402
+    choreography_jobs,
+    host_end_notice,
+    plugin_startup,  # noqa: E402
+    session_end,
+)
+from agent_messaging_plugin.local_cli.spool import watch_marks_path  # noqa: E402
 from agent_messaging_plugin.plugin import AgentMessagingPlugin  # noqa: E402
 from agent_messaging_plugin.schema import (  # noqa: E402
     LIFECYCLE_IDLE,
@@ -46,6 +56,15 @@ from agent_messaging_plugin.session_lifecycle_store import (  # noqa: E402
 )
 
 DENIED = "error connecting to /tmp/tmux-501/default (Permission denied)"
+
+
+def setUpModule() -> None:
+    """Give every test its own runtime folder: the start check deletes from it."""
+    own = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(own.cleanup)
+    for patcher in (mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": own.name}),):
+        patcher.start()
+        unittest.addModuleCleanup(patcher.stop)
 
 
 def _state() -> StateManagementInterface:
@@ -67,6 +86,7 @@ def _insert(
             label="record-check-fixture",
             session_origin="registered" if host == "operator" else "spawned",
             host=host,
+            agent_runtime="claude_code",
         ),
     )
     if ref is not None:
@@ -131,9 +151,20 @@ class _Headless:
         return False
 
 
+class _NoHarnessProviders:
+    """A plugin manager with no loaded plugin, so service start collects only the built-in drivers."""
+
+    def get_all_plugin_names(self) -> list[str]:
+        return []
+
+    def get_plugin(self, name: str) -> object:
+        raise KeyError(name)
+
+
 class _Orchestrator:
     def __init__(self, state: StateManagementInterface) -> None:
         self.state = state
+        self.plugin_manager = _NoHarnessProviders()
 
     def get_service(self, name: str) -> StateManagementInterface | None:
         return self.state if name == "state_service" else None
@@ -170,7 +201,7 @@ class SessionRecordCheckSmoke(unittest.TestCase):
     def test_c1_counts_and_unknown_details(self) -> None:
         result = self._check(_fixture(), _FakeRun())
         self.assertEqual(result["counts"], {"checked": 7, "ended": 3, "present": 1, "unknown": 3, "changed_meanwhile": 0})
-        self.assertEqual(result["unknown_by_detail"], {"no host reference recorded": 2, DENIED: 1})
+        self.assertEqual(result["unknown_by_detail"], {"no host reference recorded": 2, "has-session exited 1": 1})
         self.assertNotIn("already-ended", result["ended"])
 
     def test_c2_state_and_reason(self) -> None:
@@ -203,11 +234,11 @@ class SessionRecordCheckSmoke(unittest.TestCase):
         plugin = AgentMessagingPlugin()
         plugin.orchestrator_ref = _Orchestrator(_fixture())
         plugin._service_started_at = "fixture-start"  # noqa: SLF001
-        plugin._start_record_check_pending = True  # noqa: SLF001
+        plugin._start_state.start_record_check_pending = True  # noqa: SLF001
         jobs = _Jobs()
         plugin._operation_jobs = cast("Any", jobs)  # noqa: SLF001
         with mock.patch.object(host_end_notice, "_run", _FakeRun()), mock.patch.object(session_end, "resolve_host_driver", return_value=(_Headless(), "headless")):
-            plugin._submit_start_record_check()  # noqa: SLF001
+            plugin_startup._submit_start_record_check(plugin)  # noqa: SLF001
         self.assertEqual(len(jobs.calls), 1)
         self.assertEqual(jobs.calls[0][1:3], ("check_session_records_at_start", {}))
         self.assertEqual(jobs.calls[0][3], {"session_id": "solet-start", "flow_id": "solet-start-fixture-start"})
@@ -218,14 +249,30 @@ class SessionRecordCheckSmoke(unittest.TestCase):
         plugin = AgentMessagingPlugin()
         for jobs in (_Jobs(error=True), _Jobs(raises=True)):
             plugin._operation_jobs = cast("Any", jobs)  # noqa: SLF001
-            plugin._start_record_check_pending = True  # noqa: SLF001
-            with self.assertLogs("agent_messaging_plugin.plugin", level="ERROR") as logged:
-                plugin._submit_start_record_check()  # noqa: SLF001
+            plugin._start_state.start_record_check_pending = True  # noqa: SLF001
+            with self.assertLogs("agent_messaging_plugin.plugin_startup", level="ERROR") as logged:
+                plugin_startup._submit_start_record_check(plugin)  # noqa: SLF001
             self.assertEqual(len(logged.records), 1)
-        with mock.patch.object(plugin._launch_jobs, "start"), mock.patch.object(plugin, "_start_choreography_worker"), mock.patch.object(plugin, "_submit_start_record_check") as submit:
-            result = plugin._f5_start_services()  # noqa: SLF001
-        submit.assert_not_called()
-        self.assertEqual(result.get("action_status"), "completed")
+        plugin.orchestrator_ref = cast("Any", SimpleNamespace(plugin_manager=_NoHarnessProviders()))
+        with (
+            mock.patch.object(plugin._launch_jobs, "start"),
+            mock.patch.object(plugin._launch_jobs, "stop"),
+            mock.patch.object(plugin._choreography, "_start_choreography_worker"),
+            mock.patch.object(plugin._choreography, "_stop_choreography_worker"),
+            mock.patch("agent_messaging_plugin.session_hosts.shutdown_all_drivers"),
+            mock.patch.object(plugin_startup, "_submit_start_record_check") as submit,
+        ):
+            result = asyncio.run(plugin.start_services())
+            try:
+                submit.assert_not_called()
+                self.assertEqual(result.get("action_status"), "completed")
+                self.assertIs(plugin.is_running(), True)
+                self.assertIsNotNone(plugin.get_service_status()["started_at"])
+            finally:
+                stopped = asyncio.run(plugin.stop_services())
+        self.assertEqual(stopped.get("action_status"), "completed")
+        self.assertIs(plugin.is_running(), False)
+        self.assertIsNone(plugin.get_service_status()["started_at"])
 
     @staticmethod
     def _counting_acquire(real_acquire: Any, calls: list[Any]) -> Any:
@@ -270,22 +317,31 @@ class SessionRecordCheckSmoke(unittest.TestCase):
         with (
             mock.patch.object(plugin._launch_jobs, "start"),
             mock.patch.object(plugin, "_try_acquire_async_job_manager", side_effect=counting_acquire),
-            mock.patch.object(plugin, "_poll_and_process_one_choreography_job"),
-            mock.patch.object(AgentMessagingPlugin, "_CHOREOGRAPHY_POLL_INTERVAL_SECONDS", 0.01),
+            mock.patch.object(choreography_jobs.ChoreographyWorker, "_CHOREOGRAPHY_POLL_INTERVAL_SECONDS", 0.01),
             mock.patch.object(host_end_notice, "_run", _FakeRun()),
             mock.patch.object(session_end, "resolve_host_driver", return_value=(_Headless(), "headless")),
             self.assertNoLogs("agent_messaging_plugin.plugin", level="ERROR"),
+            self.assertNoLogs("agent_messaging_plugin.choreography_jobs", level="ERROR"),
         ):
-            self.assertEqual(plugin._f5_start_services().get("action_status"), "completed")  # noqa: SLF001
+            self.assertEqual(plugin_startup._f5_start_services(plugin).get("action_status"), "completed")  # noqa: SLF001
             try:
                 self._let_manager_appear(plugin, orchestrator, ledger, calls)
             finally:
-                plugin._stop_choreography_worker()  # noqa: SLF001
+                plugin._choreography._stop_choreography_worker()  # noqa: SLF001
         self.assertEqual(list(ledger.rows), ["job-1"])
         row = ledger.rows["job-1"]
         self.assertEqual(row["provider_name"], f"{plugin.name}.check_session_records_at_start")
         self.assertEqual(row["status"], "completed")
         self.assertIn("counts", row["result"]["data"])
+
+    def test_c9_start_sweep_stays_in_own_runtime_folder(self) -> None:
+        own = Path(os.environ["XDG_RUNTIME_DIR"]).resolve()
+        self.assertTrue(get_runtime_dir().resolve().is_relative_to(own))
+        marks = watch_marks_path("record-check-smoke", "agi-" + "f" * 32)
+        self.assertTrue(marks.resolve().is_relative_to(own))
+        marks.write_text("x\n", encoding="utf-8")
+        session_end.check_session_records(_state(), directed_by="fixture", sweep_session_files=True)
+        self.assertFalse(marks.exists())
 
     def test_c7_real_private_tmux_server(self) -> None:
         tmux = shutil.which("tmux")

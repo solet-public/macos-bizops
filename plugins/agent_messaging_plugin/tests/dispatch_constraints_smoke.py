@@ -23,10 +23,11 @@ from ananta.llm.agent_messaging.role_binding import AGENT_ROLE_BINDING_NAMESPACE
 from dispatch_pin_smoke import metered_profile  # noqa: E402
 
 from agent_messaging_plugin import model_capability_verbs as verbs  # noqa: E402
+from agent_messaging_plugin.bridge_failures import BridgeError  # noqa: E402
 from agent_messaging_plugin.dispatch_tier_selection import TierSelectionError  # noqa: E402
 from agent_messaging_plugin.model_capability_store import CatalogError, ManualCell, record_manual_cell  # noqa: E402
 from agent_messaging_plugin.models import BridgeSessionState  # noqa: E402
-from agent_messaging_plugin.platform_surface import BridgeError, PlatformSurface  # noqa: E402
+from agent_messaging_plugin.platform_surface import PlatformSurface  # noqa: E402
 from agent_messaging_plugin.plugin import AgentMessagingPlugin  # noqa: E402
 from agent_messaging_plugin.process_exposure import ProcessExportPolicy  # noqa: E402
 from agent_messaging_plugin.schema import TABLE_MODEL_CAPABILITY_CELL  # noqa: E402
@@ -104,6 +105,9 @@ class Template:
 
 
 class StateService:
+    def __init__(self) -> None:
+        self.fields = self
+
     def generate_unique_string(self, length: int, encoding: str) -> dict[str, Any]:
         del encoding
         return {"action_status": "completed", "data": {"random_string": "smoke"[:length]}}

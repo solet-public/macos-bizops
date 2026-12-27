@@ -4,7 +4,7 @@ Shared core-domain helper for any code that migrated a raw ``ORDER BY
 created_at`` / ``(created_at, id)`` cursor / ``created_at < X`` range off SQL
 onto the state primitives and now compares timestamps in Python. Such
 comparisons MUST compare timestamp VALUES, never ISO-8601 SPELLINGS: the state
-primitives surface ``created_at`` as an ISO string (``provider._serialize_for_json``
+primitives surface ``created_at`` as an ISO string (``statement_values.serialize_for_json``
 → ``isoformat``), and two equal instants can carry different spellings —
 ``'…T00:00:00'`` vs ``'…T00:00:00.000000'``, or a tz-aware cursor value vs a naive
 cell. A lexical string compare treats those as unequal and silently drops
@@ -32,7 +32,6 @@ def to_naive_utc(value: object) -> datetime:
         dt = datetime.fromisoformat(value)
     else:
         raise TypeError(
-            "expected a datetime or ISO-8601 string timestamp, got "
-            f"{type(value).__name__!r}",
+            f"expected a datetime or ISO-8601 string timestamp, got {type(value).__name__!r}",
         )
     return dt.astimezone(UTC).replace(tzinfo=None) if dt.tzinfo is not None else dt

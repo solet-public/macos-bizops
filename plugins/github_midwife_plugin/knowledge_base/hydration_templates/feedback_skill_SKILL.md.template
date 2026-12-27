@@ -40,9 +40,12 @@ one.
 ## Step 2 — find the channel
 
 The repository this clone was born from is the channel. Resolve it, never
-hardcode it:
+hardcode it. You may be working in another project's folder, so every command
+block below first goes to the solet's own folder; keep that line in each one,
+because the next command may start in the project's folder again:
 
 ```bash
+CLONE="$({{SOLET_NAME}} clone-root)" && cd "$CLONE" || exit 1
 git remote get-url origin
 ```
 
@@ -71,8 +74,9 @@ number goes at the front of the issue title.
 
 ## Step 4 — draft to a file first
 
-Draft each item into a working file under `workbench/` in the clone (create the
-directory if it does not exist). Draft first, publish second: an issue is
+Draft each item into a working file under `workbench/` in the solet's own folder
+(`{{SOLET_NAME}} clone-root` prints it; create the directory if it does not
+exist), never in the project's folder you happen to work in. Draft first, publish second: an issue is
 published the moment it is submitted, and editing it afterwards does not
 unpublish what was there.
 
@@ -92,6 +96,7 @@ title and final body. It has no network, Git, state, secret or roster discovery.
 Resolve facts from the installed source, outside the producer:
 
 ```bash
+CLONE="$({{SOLET_NAME}} clone-root)" && cd "$CLONE" || exit 1
 git remote get-url origin
 git rev-parse HEAD
 git tag --points-at HEAD
@@ -151,15 +156,17 @@ the privacy checklist. No automatic audit or attestation is provided.
 ```
 <!-- feedback-draft-request:end -->
 
-In an environment with this plugin installed, run:
+In the solet's own folder, with its own Python, run:
 
 ```bash
-python -m github_midwife_plugin.feedback_draft < workbench/feedback-request.json > workbench/feedback-result.json
+CLONE="$({{SOLET_NAME}} clone-root)" && cd "$CLONE" || exit 1
+.venv/bin/python -m github_midwife_plugin.feedback_draft < workbench/feedback-request.json > workbench/feedback-result.json
 ```
 
 For an uninstalled source checkout, run the same module from its source root:
 
 ```bash
+CLONE="$({{SOLET_NAME}} clone-root)" && cd "$CLONE" || exit 1
 (cd plugins/github_midwife_plugin/src && ../../../.venv/bin/python -m github_midwife_plugin.feedback_draft) < workbench/feedback-request.json > workbench/feedback-result.json
 ```
 
@@ -171,7 +178,8 @@ and correct the request, then run again. Output contains `valid`, `diagnostics`,
 Extract `body` as literal UTF-8, without adding a leading heading or a newline:
 
 ```bash
-python - <<'PYBODY'
+CLONE="$({{SOLET_NAME}} clone-root)" && cd "$CLONE" || exit 1
+.venv/bin/python - <<'PYBODY'
 import json
 from pathlib import Path
 result = json.loads(Path("workbench/feedback-result.json").read_text())
@@ -299,6 +307,7 @@ rather than installing anything mid-round.
 ```bash
 gh --version
 gh auth status
+CLONE="$({{SOLET_NAME}} clone-root)" && cd "$CLONE" || exit 1
 REPOSITORY="$(gh repo view "$(git remote get-url origin)" --json nameWithOwner --jq .nameWithOwner)"
 gh issue create --repo "$REPOSITORY" --title "§N.M — concise summary" \
   --body-file workbench/part-N-item-M.md
@@ -318,6 +327,8 @@ prints, set each item request's `round` to the real parent number and regenerate
 then link them by editing your own parent issue:
 
 ```bash
+CLONE="$({{SOLET_NAME}} clone-root)" && cd "$CLONE" || exit 1
+REPOSITORY="$(gh repo view "$(git remote get-url origin)" --json nameWithOwner --jq .nameWithOwner)"
 PARENT_URL="$(gh issue create --repo "$REPOSITORY" --title "Part N — feedback round from <solet-name>" \
   --body-file workbench/part-N-round.md)"
 PARENT_NUMBER="${PARENT_URL##*/}"
@@ -347,7 +358,7 @@ do not install `gh` mid-round. Save each validated title/body separately under
 listing those files. Each body keeps its own leading envelope, then `Class:`
 and optional `Round: #` anchors. Tell the operator the paths and chooser URL,
 `https://github.com/<owner>/<repo>/issues/new/choose` (owner and repository from
-`git remote get-url origin`), and explain the forms/intake limitation above.
+`git remote get-url origin` in the solet's own folder), and explain the forms/intake limitation above.
 Current forms cannot preserve the leading envelope. Nothing is filed;
 publication awaits a supported path that preserves the approved bytes.
 

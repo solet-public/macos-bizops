@@ -64,10 +64,17 @@ def install_stack_dump_handler(app_home: Path) -> Path:
     return path
 
 
+def stack_dump_file() -> TextIO:
+    """The open dump file; ``install_stack_dump_handler`` must have run."""
+    if _dump_file_ref is None:
+        raise RuntimeError("install_stack_dump_handler has not run")
+    return _dump_file_ref
+
+
 def _write_marker(dump_file: TextIO, label: str) -> None:
     stamp = datetime.now(UTC).isoformat(timespec="seconds")
     dump_file.write(f"=== {label} pid={os.getpid()} at {stamp} ===\n")
     dump_file.flush()
 
 
-__all__ = ["STACK_DUMP_FILENAME", "install_stack_dump_handler"]
+__all__ = ["STACK_DUMP_FILENAME", "install_stack_dump_handler", "stack_dump_file"]

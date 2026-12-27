@@ -8,8 +8,8 @@ result dict; invalid parameters raise ``ValueError``.
 
 Two CLI surfaces, split the same way the plan measured them:
 
-- **`bulk_ingest_submit`** uses the stable `sf data <op> bulk --async --json`
-  envelope command via ``run_json`` — no field-value mini-language involved
+- **`bulk_ingest_submit`** uses the stable `sf data <command> bulk --json`
+  envelope command (``insert`` runs ``import``) via ``run_json`` — no field-value mini-language involved
   (the CSV carries the data), so the stable surface is safe here the same
   way `get_record`/`delete_record` use it.
 - **`bulk_job_status`/`bulk_job_results`/`bulk_job_abort`** use
@@ -17,9 +17,8 @@ Two CLI surfaces, split the same way the plan measured them:
   status/results/abort surface at all, only submission.
 
 **Never `--wait`** on the submit call (constraint #2 of the plan): a Bulk v2
-job can run minutes past the 30s ``SF_CLI_TIMEOUT_SECONDS`` subprocess bound.
-`bulk_ingest_submit` returns the instant the job is CREATED (state ``Open``
-or similar); the caller polls `bulk_job_status` in its own loop.
+job can run for minutes. Without it the CLI answers once the job is made and
+the file is sent; the caller polls `bulk_job_status` in its own loop.
 
 `bulk_job_results`' CSV bodies are fetched via `run_rest`'s raw-text mode
 (`client.py`) rather than the CLI's own `sf data bulk results --job-id`
@@ -38,8 +37,15 @@ from collections.abc import Callable
 from typing import Any
 
 from .client import SalesforceCliExecutor
-from .constants import BULK_INGEST_HARD_DELETE_OPERATION, BULK_INGEST_OPERATIONS, BULK_JOB_ABORT_STATE
-from .errors import SalesforceCliCallError
+from .constants import (
+    BULK_INGEST_CLI_COMMANDS,
+    BULK_INGEST_HARD_DELETE_OPERATION,
+    BULK_INGEST_OPERATIONS,
+    BULK_JOB_ABORT_STATE,
+    ERROR_API_ERROR,
+    SF_CLI_BULK_SUBMIT_TIMEOUT_SECONDS,
+)
+from .errors import SalesforceCliCallError, SalesforceServiceError, classify_salesforce_error
 
 # path_gate(path) -> realpath-resolved path, or raises a *PathRefusedError.
 # Injected by the plugin: the import gate (registered path addresses) for
@@ -71,8 +77,7 @@ def bulk_ingest_submit(
     csv_path = _require_str(params, "csv_path")
     resolved_path = path_gate(csv_path)
     external_id_field = params.get("external_id_field")
-    command = "delete" if operation == BULK_INGEST_HARD_DELETE_OPERATION else operation
-    argv = ["data", command, "bulk", "--sobject", sobject, "--file", resolved_path, "--async"]
+    argv = ["data", BULK_INGEST_CLI_COMMANDS[operation], "bulk", "--sobject", sobject, "--file", resolved_path, "--line-ending", _csv_line_ending(resolved_path)]
     if operation == BULK_INGEST_HARD_DELETE_OPERATION:
         argv.append("--hard-delete")
     if operation == "upsert":
@@ -81,8 +86,8 @@ def bulk_ingest_submit(
         argv += ["--external-id", external_id_field]
     elif external_id_field is not None:
         raise ValueError("'external_id_field' is only valid when operation is 'upsert'")
-    result = executor.run_json(argv)
-    return _job_state_summary(result)
+    reply = executor.run_json(argv, timeout=SF_CLI_BULK_SUBMIT_TIMEOUT_SECONDS)
+    return _submitted_job_summary(executor, reply)
 
 
 def bulk_job_status(executor: SalesforceCliExecutor, params: dict[str, Any]) -> dict[str, Any]:
@@ -110,6 +115,9 @@ def bulk_job_results(
 ) -> dict[str, Any]:
     """Fetch a completed Bulk v2 ingest job's three result CSVs, write each under containment.
 
+    When a fetch is refused and the job is not ``JobComplete``, the error gives
+    the job's state and Salesforce's ``errorMessage``.
+
     Each of the three caller-supplied paths is admitted independently via
     `path_gate` (the CSV-suffixed `registered path addresses` gate) before any
     network call is made — a refused path never dispatches its REST call.
@@ -119,9 +127,16 @@ def bulk_job_results(
     failed_path = path_gate(_require_str(params, "failed_results_path"))
     unprocessed_path = path_gate(_require_str(params, "unprocessed_results_path"))
     base = f"services/data/v{executor.api_version}/jobs/ingest/{job_id}"
-    _fetch_and_write_csv(executor, f"{base}/successfulResults", successful_path)
-    _fetch_and_write_csv(executor, f"{base}/failedResults", failed_path)
-    _fetch_and_write_csv(executor, f"{base}/unprocessedrecords", unprocessed_path)
+    try:
+        _fetch_and_write_csv(executor, f"{base}/successfulResults", successful_path)
+        _fetch_and_write_csv(executor, f"{base}/failedResults", failed_path)
+        _fetch_and_write_csv(executor, f"{base}/unprocessedrecords", unprocessed_path)
+    except SalesforceCliCallError as exc:
+        job = bulk_job_status(executor, {"job_id": job_id})
+        if job["state"] == "JobComplete":
+            raise
+        reason = f": {job['error_message']}" if job["error_message"] else "."
+        raise SalesforceServiceError(ERROR_API_ERROR, f"Salesforce has no result files for this bulk job; its state is {job['state']}{reason}") from exc
     return {
         "successful_results_path": successful_path,
         "failed_results_path": failed_path,
@@ -132,6 +147,28 @@ def bulk_job_results(
 # ---------------------------------------------------------------------------
 # Internals
 # ---------------------------------------------------------------------------
+
+
+def _csv_line_ending(csv_path: str) -> str:
+    """The CLI's --line-ending value for this file, read from its first line."""
+    with open(csv_path, "rb") as handle:
+        return "CRLF" if handle.readline().endswith(b"\r\n") else "LF"
+
+
+def _submitted_job_summary(executor: SalesforceCliExecutor, reply: Any) -> dict[str, Any]:
+    """Summarise a submit reply: upsert and delete carry the Job Info, import and update only the job id."""
+    if not isinstance(reply, dict):
+        raise SalesforceCliCallError("", "sf CLI returned an unexpected bulk submit response shape")
+    if "jobInfo" in reply:
+        return _job_state_summary(reply["jobInfo"])
+    job_id = reply.get("jobId")
+    if not isinstance(job_id, str) or not job_id:
+        raise SalesforceCliCallError("", "sf CLI bulk submit response names no job id")
+    try:
+        return bulk_job_status(executor, {"job_id": job_id})
+    except (SalesforceCliCallError, SalesforceServiceError) as exc:
+        code, message = (exc.code, str(exc)) if isinstance(exc, SalesforceServiceError) else classify_salesforce_error(exc)
+        raise SalesforceServiceError(code, f"Bulk job {job_id} was created, but its state could not be read; poll bulk_job_status with this id and do not submit the file again. {message}") from exc
 
 
 def _fetch_and_write_csv(executor: SalesforceCliExecutor, path: str, resolved_path: str) -> None:

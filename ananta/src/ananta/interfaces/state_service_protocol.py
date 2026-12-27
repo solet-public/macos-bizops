@@ -16,6 +16,75 @@ from ananta.interfaces.state_management_interface import StateTransaction
 
 
 @runtime_checkable
+class RecordFieldsProtocol(Protocol):
+    def prepare_record(
+        self,
+        namespace: str,
+        table_name: str,
+        record: dict[str, object],
+    ) -> dict[str, object]:
+        """Copy and populate standard fields before a transactional record insert."""
+        ...
+
+    def generate_unique_string(self, length: int = 13, encoding: str = "base36") -> ActionResult:
+        """Generate unique string with full ActionResult response."""
+        ...
+
+    def generate_id(self, length: int = 13, prefix: str = "") -> str:
+        """Generate a unique ID string.
+
+        Convenience method that returns the string directly instead of ActionResult.
+        Raises RuntimeError on failure.
+
+        Args:
+            length: Length of random portion (1-64 chars, default: 13)
+            prefix: Optional prefix for the ID (e.g., "voice-", "flow-")
+
+        Returns:
+            Generated ID string, optionally prefixed
+        """
+        ...
+
+
+@runtime_checkable
+class KeyValuesProtocol(Protocol):
+    def set_key_value(
+        self,
+        namespace: str,
+        key: str,
+        value: str | int | float | bool | dict[str, object] | list[object] | None,
+        scope: str = "GLOBAL",
+        ttl: int | None = None,
+    ) -> ActionResult:
+        """Set key-value pair: any JSON-serializable value; a value that is not serializable is refused and writes nothing."""
+        ...
+
+    def get_key_value(self, namespace: str, key: str, scope: str = "GLOBAL") -> ActionResult:
+        """Get key-value pair: the value as written; ``found`` separates an absent key from a stored None; stored text that is not valid JSON is returned as that string."""
+        ...
+
+    def delete_key_value(self, namespace: str, key: str, scope: str = "GLOBAL") -> ActionResult:
+        """Delete key-value pair."""
+        ...
+
+    def list_key_values(
+        self,
+        namespace: str | None = None,
+        scope: str | None = None,
+        pattern: str | None = None,
+    ) -> ActionResult:
+        """List key-value pairs: each row's ``value`` is decoded exactly as ``get_key_value`` returns it."""
+        ...
+
+
+@runtime_checkable
+class SchemasProtocol(Protocol):
+    def create_schema(self, namespace: str, schema: dict[str, object]) -> ActionResult:
+        """Create schema for namespace."""
+        ...
+
+
+@runtime_checkable
 class StateServiceProtocol(Protocol):
     """Protocol defining the StateService interface.
 
@@ -33,22 +102,18 @@ class StateServiceProtocol(Protocol):
                 self._state_service = state_service
     """
 
+    @property
+    def fields(self) -> RecordFieldsProtocol: ...
+
+    @property
+    def key_values(self) -> KeyValuesProtocol: ...
+
+    @property
+    def schemas(self) -> SchemasProtocol: ...
+
     # Core database operations
     def transactional(self) -> AbstractContextManager[StateTransaction]:
         """Typed state operations on one connection; failure rolls back all writes."""
-        ...
-
-    def prepare_record(
-        self,
-        namespace: str,
-        table_name: str,
-        record: dict[str, object],
-    ) -> dict[str, object]:
-        """Copy and populate standard fields before a transactional record insert."""
-        ...
-
-    def create_schema(self, namespace: str, schema: dict[str, object]) -> ActionResult:
-        """Create schema for namespace."""
         ...
 
     def read_state(self, namespace: str, query: dict[str, object]) -> ActionResult:
@@ -104,6 +169,18 @@ class StateServiceProtocol(Protocol):
         """
         ...
 
+    def max_value(self, namespace: str, data: dict[str, object]) -> ActionResult:
+        """Largest value of a column over a filtered set."""
+        ...
+
+    def min_value(self, namespace: str, data: dict[str, object]) -> ActionResult:
+        """Smallest value of a column over a filtered set."""
+        ...
+
+    def acquire_lease(self, namespace: str, data: dict[str, object]) -> ActionResult:
+        """Atomically acquire an expiry-fenced lease on a single row."""
+        ...
+
     def execute_sql(
         self,
         sql_query: str,
@@ -120,85 +197,4 @@ class StateServiceProtocol(Protocol):
 
     def describe_schema(self, namespace: str) -> ActionResult:
         """Describe schema for namespace."""
-        ...
-
-    def mark_as_read(self, namespace: str, query: dict[str, object]) -> ActionResult:
-        """Mark records as read."""
-        ...
-
-    def initialize_database(self, config: dict[str, object] | None = None) -> ActionResult:
-        """Initialize database."""
-        ...
-
-    # String generation
-    def generate_unique_string(self, length: int = 13, encoding: str = "base36") -> ActionResult:
-        """Generate unique string with full ActionResult response."""
-        ...
-
-    def generate_id(self, length: int = 13, prefix: str = "") -> str:
-        """Generate a unique ID string.
-
-        Convenience method that returns the string directly instead of ActionResult.
-        Raises RuntimeError on failure.
-
-        Args:
-            length: Length of random portion (1-64 chars, default: 13)
-            prefix: Optional prefix for the ID (e.g., "voice-", "flow-")
-
-        Returns:
-            Generated ID string, optionally prefixed
-        """
-        ...
-
-    # Key-value operations
-    def set_key_value(
-        self,
-        namespace: str,
-        key: str,
-        value: str | int | float | bool | dict[str, object] | list[object] | None,
-        scope: str = "GLOBAL",
-        ttl: int | None = None,
-    ) -> ActionResult:
-        """Set key-value pair: any JSON-serializable value; a value that is not serializable is refused and writes nothing."""
-        ...
-
-    def get_key_value(self, namespace: str, key: str, scope: str = "GLOBAL") -> ActionResult:
-        """Get key-value pair: the value as written; ``found`` separates an absent key from a stored None; stored text that is not valid JSON is returned as that string."""
-        ...
-
-    def delete_key_value(self, namespace: str, key: str, scope: str = "GLOBAL") -> ActionResult:
-        """Delete key-value pair."""
-        ...
-
-    def clear_key_values(self, namespace: str | None = None, scope: str | None = None) -> ActionResult:
-        """Clear key-value pairs."""
-        ...
-
-    def list_key_values(
-        self,
-        namespace: str | None = None,
-        scope: str | None = None,
-        pattern: str | None = None,
-    ) -> ActionResult:
-        """List key-value pairs: each row's ``value`` is decoded exactly as ``get_key_value`` returns it."""
-        ...
-
-    # Async job operations
-    def create_async_job(
-        self,
-        job_id: str,
-        provider_type: str,
-        provider: str,
-        action_name: str,
-        request_data: dict[str, object],
-    ) -> ActionResult:
-        """Create async job."""
-        ...
-
-    def get_async_job(self, job_id: str) -> ActionResult:
-        """Get async job."""
-        ...
-
-    def update_async_job(self, job_id: str, updates: dict[str, object]) -> ActionResult:
-        """Update async job."""
         ...

@@ -436,12 +436,12 @@ def test_predecessor_upgrade_on_private_postgres() -> None:
         state = cast("StateManagementInterface", service)
         before = SchemaManager(service, fixture.plugin)
         before.initialize_schemas([_predecessor_definition(current)])
-        service.set_schema_manager(before)
+        service.fields.set_schema_manager(before)
         rows_before = _seed_predecessor(state, "Zzz-Main")
 
         after = SchemaManager(service, fixture.plugin)
         after.initialize_schemas([current])
-        service.set_schema_manager(after)
+        service.fields.set_schema_manager(after)
         _check_upgraded(state, "Zzz-Main", rows_before)
     if not _failed:
         print(f"PRIVATE_PG_BODY {_PG_FIXTURE_KEY} role_authority_predecessor_upgrade")

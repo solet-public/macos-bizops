@@ -9,7 +9,7 @@ from collections.abc import Callable, Coroutine
 from types import ModuleType
 from typing import Any, cast
 
-from plugins.agent_messaging_plugin.tests.f5_loop_responsiveness_test import CLASSES, load
+from plugins.agent_messaging_plugin.tests.f5_loop_responsiveness_test import CLASSES, load_executor
 
 
 def runner(module: ModuleType) -> Callable[[Callable[[], str]], Coroutine[Any, Any, str]]:
@@ -99,14 +99,14 @@ class AdmissionOrderTest(unittest.IsolatedAsyncioTestCase):
     async def test_completion_arrival_cannot_overtake_queued_caller(self) -> None:
         for name in CLASSES:
             with self.subTest(plugin=name):
-                module, _ = load(name)
+                module = load_executor(name)
                 order = await completion_arrival_order(module)
                 self.assertEqual(order, ["A", "B", "C"], "queued caller B was overtaken by later caller C")
 
     async def test_queued_cancellation_retains_active_owner_and_next_turn(self) -> None:
         for name in CLASSES:
             with self.subTest(plugin=name):
-                module, _ = load(name)
+                module = load_executor(name)
                 self.assertEqual(await cancelled_queued_order(module), ["A", "C"])
 
 

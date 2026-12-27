@@ -7,7 +7,7 @@ import stat
 from dataclasses import dataclass
 from pathlib import Path
 
-from .enrolled_target import TARGET_RECOVERY, identity_mismatches
+from .enrolled_target import identity_mismatches, identity_repair, observe_identity_mismatches
 from .errors import StateError
 from .existing_install_inspection import (
     InspectionCheck,
@@ -73,7 +73,7 @@ def _enrolled(record: InstanceInventoryRecordV2, target: TargetFilesystemIdentit
         "enrolled_path": record.target.canonical_path,
         "target_identity_matches": None if reasons is None else not reasons,
         "identity_mismatch_reasons": None if reasons is None else list(reasons),
-        "next_step": TARGET_RECOVERY if reasons else None,
+        "next_step": identity_repair(record) if reasons and observe_identity_mismatches(record) else None,
     }
 
 

@@ -29,6 +29,7 @@ from bootstrap_adapter.homebrew import (
 from bootstrap_adapter.models import AdapterRuntime, PostgresObservation, RolePolicyObservation
 from bootstrap_adapter.routes import (
     _coding_tool_route,
+    _homebrew_install_route,
     _postgres_configure_route,
     _postgres_install_route,
     _upgraded_dependency_evidence,
@@ -103,6 +104,7 @@ class DerivedDependencyTests(unittest.TestCase):
         plan: str,
         *,
         dependencies: str = _R72_DEPENDENCIES,
+        warning: str = "",
         dependency_exit: int = 0,
         dependency_error: Exception | None = None,
         kind: str = "formula",
@@ -118,7 +120,7 @@ class DerivedDependencyTests(unittest.TestCase):
                     raise dependency_error
                 return subprocess.CompletedProcess(command, dependency_exit, dependencies, "metadata unavailable" if dependency_exit else "")
             if "--dry-run" in command:
-                return subprocess.CompletedProcess(command, 0, plan, "")
+                return subprocess.CompletedProcess(command, 0, plan, warning)
             if "list" in command:
                 return subprocess.CompletedProcess(command, 1, "", "")
             self.assertEqual(command[1:], ["install", "postgresql@17"])
@@ -139,7 +141,7 @@ class DerivedDependencyTests(unittest.TestCase):
         return commands, environments, outcome.upgraded_dependencies
 
     def test_r72_install_proceeds_with_derived_closure(self) -> None:
-        commands, environments, upgraded = self.exercise(_R72_POSTGRES_PLAN)
+        commands, environments, upgraded = self.exercise(_R72_POSTGRES_PLAN, warning="new lowercase diagnostic")
         self.assertEqual(
             commands,
             [
@@ -259,6 +261,24 @@ def _apply_failure_runtime(stdout: str, stderr: str) -> AdapterRuntime:
         name="fixture",
         target=Path("/fixture"),
     )
+
+
+def _check_apply_over_finished_work_is_applied() -> None:
+    """A retry whose tool is already there is applied; only a probe may say verified (prb_0af454dc)."""
+
+    runtime = AdapterRuntime(
+        run=lambda command, **_kwargs: subprocess.CompletedProcess(command, 0, "fixture 1.0\n", ""),
+        which=lambda name: f"/fixture/{name}",
+        now=lambda: datetime(2026, 12, 25, tzinfo=UTC),
+        name="fixture",
+        target=Path("/fixture"),
+    )
+    routes = {"install_codex_cli": _coding_tool_route, "install_claude_cli": _coding_tool_route, "install_node": _coding_tool_route, "request_homebrew_install": _homebrew_install_route}
+    for operation_id, route in routes.items():
+        applied = route(_request(operation_id), runtime)
+        _check(applied["checkpoint_status"] == "applied", f"{operation_id}: an apply over finished work reports applied")
+        probed = route({**_request(operation_id), "phase": "probe", "probe_purpose": "post_apply"}, runtime)
+        _check(probed["checkpoint_status"] == "verified", f"{operation_id}: the probe after it still verifies")
 
 
 def _check_failure_envelopes() -> None:
@@ -462,6 +482,9 @@ def _check_incomplete_and_decorated_plans_refuse_before_mutation() -> None:
         "carriage_return": (head[:-1] + "\r\n", ""),
         "line_separator": (head[:-1] + "\u2028\n", ""),
         "paragraph_separator": (head[:-1] + "\u2029\n", ""),
+        "stderr_cleanup": (head, "notice follows\n==> Cleaning up old files"),
+        "stderr_action": (head, "notice follows\nWould remove xz"),
+        "stderr_unknown": (head, "notice follows\nWould frobnicate xz"),
         "stderr_vertical_tab": (head, "metadata\x0b\n"),
         "blank_stdout_spaces": ("   ", ""),
         "blank_stderr_spaces": ("", "   "),
@@ -823,6 +846,7 @@ def _check_postgres_configuration_failure_keeps_psql_diagnostics() -> None:
 def main() -> int:
     result = unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromTestCase(DerivedDependencyTests))
     _check(result.wasSuccessful(), "derived dependency closure regressions pass")
+    _check_apply_over_finished_work_is_applied()
     _check(
         _homebrew_plan_is_exact(_RECEIPT_049_CODEX, kind="cask", package="codex"),
         "receipt-049 arrow-prefixed Codex cask plan is accepted",

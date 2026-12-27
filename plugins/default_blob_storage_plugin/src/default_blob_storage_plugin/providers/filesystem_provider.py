@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 import logging
+import os
+import re
+import stat
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -103,17 +108,64 @@ class FilesystemProvider(BlobStorageServiceInterface):
             logger.error("%s BLOB_WRITE: FAILED - Rolling back metadata", log_prefix)
             return blob_path, blob_error
 
-    def _cleanup_orphaned_files(self) -> None:
-        """Remove blob files without corresponding metadata records."""
+    def cleanup_orphaned_files(self, *, apply: bool, progress: Callable[[dict[str, int]], None]) -> dict[str, Any]:
+        """Scan one directory stream, retaining only counts and a bounded error sample."""
+        service = self.state_service
+        if service is None or getattr(service, "bootstrap_mode", False):
+            raise RuntimeError("Cleanup requires persistent metadata storage")
+        counts = {"scanned": 0, "retained": 0, "eligible": 0, "removed": 0, "failed": 0}
+        errors: list[str] = []
+        directory = os.open(self.blobs_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            if not self.blobs_dir.exists() or not self.state_service:
-                return
-            filename_to_path = {f.name: f for f in self.blobs_dir.iterdir() if f.is_file()}
-            metadata_ids = state_ops.get_metadata_blob_ids(self.state_service, self.plugin_name)
-            for blob_id in set(filename_to_path.keys()) - metadata_ids:
-                filename_to_path[blob_id].unlink(missing_ok=True)
-        except Exception:
-            pass
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    try:
+                        outcome = self._inspect_blob(directory, entry.name, service, apply=apply)
+                        counts[outcome] += 1
+                        if outcome == "removed":
+                            counts["eligible"] += 1
+                    except (
+                        OSError,
+                        RuntimeError,
+                        ValueError,
+                        TypeError,
+                        KeyError,
+                        AttributeError,
+                    ) as exc:
+                        counts["failed"] += 1
+                        if len(errors) < 10:
+                            errors.append(f"{entry.name}: {exc}")
+                    counts["scanned"] += 1
+                    if counts["scanned"] % 128 == 0:
+                        progress(counts.copy())
+        finally:
+            os.close(directory)
+        return {**counts, "errors": errors, "apply": apply}
+
+    @staticmethod
+    def _old_single_file(info: os.stat_result, cutoff: int) -> bool:
+        return stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_mtime_ns <= cutoff
+
+    def _inspect_blob(self, directory: int, name: str, service: StateServiceProtocol, *, apply: bool) -> str:
+        """Publication writes the id row before opening the file, even before blob_id is set."""
+        if not re.fullmatch(r"bmd-[0-9a-z]{12,13}", name):
+            return "retained"
+        first = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        cutoff = time.time_ns() - 86_400_000_000_000
+        if not self._old_single_file(first, cutoff):
+            return "retained"
+        if state_ops.has_metadata_reference(service, self.plugin_name, name):
+            return "retained"
+        # Recheck ownership after the initial eligibility decision, before the final stat.
+        if state_ops.has_metadata_reference(service, self.plugin_name, name):
+            return "retained"
+        current = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        if not os.path.samestat(first, current) or current.st_ctime_ns != first.st_ctime_ns or not self._old_single_file(current, cutoff):
+            return "retained"
+        if not apply:
+            return "eligible"
+        os.unlink(name, dir_fd=directory)
+        return "removed"
 
     # ------------------------------------------------------------------
     # BlobStorageServiceInterface implementation
@@ -302,15 +354,25 @@ class FilesystemProvider(BlobStorageServiceInterface):
         try:
             result = state.delete_records(
                 namespace=self.plugin_name,
-                query={"table": "metadata", "filters": {"blob_id": blob_id, "plugin_namespace": namespace}, "soft_delete": True},
+                query={
+                    "table": "metadata",
+                    "filters": {"blob_id": blob_id, "plugin_namespace": namespace},
+                    "soft_delete": True,
+                },
             )
         except Exception as exc:
-            return create_error_response(BlobStorageErrorCode.METADATA_STORAGE_ERROR.value, f"Metadata retirement failed; file preserved: {exc}")
+            return create_error_response(
+                BlobStorageErrorCode.METADATA_STORAGE_ERROR.value,
+                f"Metadata retirement failed; file preserved: {exc}",
+            )
         data = result.get("data")
         outcome = data.get("result") if isinstance(data, dict) else None
         deleted = outcome.get("deleted") if isinstance(outcome, dict) else None
         if result.get("action_status") != "completed" or type(deleted) is not int or deleted < 1:
-            return create_error_response(BlobStorageErrorCode.METADATA_STORAGE_ERROR.value, f"Metadata retirement unconfirmed; file preserved: {result}")
+            return create_error_response(
+                BlobStorageErrorCode.METADATA_STORAGE_ERROR.value,
+                f"Metadata retirement unconfirmed; file preserved: {result}",
+            )
         return None
 
     def search_blobs(self, namespace: str, metadata_filters: dict[str, Any]) -> ActionResult:

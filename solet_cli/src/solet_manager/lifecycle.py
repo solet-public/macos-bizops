@@ -8,7 +8,15 @@ from typing import cast
 from .adapters import invoke_adapter
 from .lifecycle_reconciliation import LifecycleReconciliation, reconcile_lifecycle
 from .lifecycle_start import start_instance
-from .models import CheckpointStatus, CommandResult, ExitCode, InstanceRecord, JsonValue
+from .maintenance_inventory import read_maintenance_inventory_v2
+from .models import (
+    CheckpointStatus,
+    CommandResult,
+    ExitCode,
+    InstanceInventoryRecordV2,
+    InstanceRecord,
+    JsonValue,
+)
 from .paths import ManagerPaths
 from .registry import InstanceRegistry
 from .transaction import Transaction, load_transaction
@@ -21,12 +29,17 @@ class LifecycleManager:
 
     def list_instances(self) -> CommandResult:
         records = self.registry.list()
+        created = {record.name for record in records}
+        adopted = [row for row in read_maintenance_inventory_v2(self.paths.maintenance_inventory_path) if row.name not in created]
+        message = f"{len(records)} manager-created instance(s)."
+        if adopted:
+            message = f"{len(records)} manager-created and {len(adopted)} adopted instance(s)."
         return CommandResult(
             kind="instance_list",
             status="verified",
-            message=f"{len(records)} manager-created instance(s).",
+            message=message,
             exit_code=ExitCode.OK,
-            data={"instances": [record.to_dict() for record in records]},
+            data={"instances": [*(record.to_dict() for record in records), *(adopted_entry(row) for row in adopted)]},
         )
 
     def status(self, name: str, *, candidate_target: Path | None = None) -> CommandResult:
@@ -45,7 +58,7 @@ class LifecycleManager:
         target = Path(record.target)
         transaction = load_transaction(self.paths.transaction_path(name))
         if _runtime_disagreement_is_decisive(reconciliation, transaction):
-            return _runtime_disagreement_status(
+            return runtime_disagreement_status(
                 record=record.to_dict(),
                 transaction=transaction,
                 reconciliation=reconciliation,
@@ -65,6 +78,21 @@ class LifecycleManager:
             name=name,
             invoke=invoke_adapter,
         )
+
+
+def adopted_entry(record: InstanceInventoryRecordV2) -> dict[str, JsonValue]:
+    """An adopted solet under the key names a created one has for the same facts."""
+    release = record.source_release
+    return {
+        "name": record.name,
+        "target": record.target.canonical_path,
+        "launcher": record.service_identity.named_launcher_path,
+        "seed_repository": release.repository,
+        "seed_tag": release.tag,
+        "seed_commit": release.commit,
+        "seed_tree_hash": release.tree,
+        "adopted": True,
+    }
 
 
 def _provisional_status(record: InstanceRecord, transaction: Transaction | None) -> CommandResult:
@@ -179,10 +207,7 @@ def _unregistered_status(
     return CommandResult(
         kind="instance_status",
         status="awaiting_user",
-        message=(
-            f"Instance {name!r} lifecycle is {reconciliation.classification}; "
-            f"{reconciliation.safe_next_action}"
-        ),
+        message=(f"Instance {name!r} lifecycle is {reconciliation.classification}; {reconciliation.safe_next_action}"),
         exit_code=ExitCode.HUMAN_ACTION,
         error_kind=error_kinds[reconciliation.classification],
         repair=reconciliation.safe_next_action,
@@ -194,7 +219,7 @@ def _unregistered_status(
     )
 
 
-def _runtime_disagreement_status(
+def runtime_disagreement_status(
     *,
     record: dict[str, JsonValue],
     transaction: Transaction | None,
@@ -209,10 +234,7 @@ def _runtime_disagreement_status(
     return CommandResult(
         kind="instance_status",
         status="failed" if failed else "awaiting_user",
-        message=(
-            f"Instance {record['name']!r} lifecycle is {reconciliation.classification}; "
-            f"{reconciliation.safe_next_action}"
-        ),
+        message=(f"Instance {record['name']!r} lifecycle is {reconciliation.classification}; {reconciliation.safe_next_action}"),
         exit_code=ExitCode.FAILED if failed else ExitCode.HUMAN_ACTION,
         error_kind=error_kinds[reconciliation.classification],
         repair=reconciliation.safe_next_action,
@@ -258,9 +280,7 @@ def _transaction_cause(
 
 
 def _stage_progress(transaction: Transaction) -> list[JsonValue]:
-    operations_by_stage: dict[str, list[JsonValue]] = {
-        stage_id: [] for stage_id in transaction.stages
-    }
+    operations_by_stage: dict[str, list[JsonValue]] = {stage_id: [] for stage_id in transaction.stages}
     for operation_id, stage_id in transaction.operation_stages.items():
         operations_by_stage[stage_id].append(
             {
@@ -272,15 +292,9 @@ def _stage_progress(transaction: Transaction) -> list[JsonValue]:
         {
             "stage_id": stage_id,
             "checkpoint_status": transaction.stages[stage_id].value,
-            "entry": {
-                probe_id: status.value
-                for probe_id, status in transaction.stage_probe_statuses[stage_id]["entry"].items()
-            },
+            "entry": {probe_id: status.value for probe_id, status in transaction.stage_probe_statuses[stage_id]["entry"].items()},
             "operations": operations_by_stage[stage_id],
-            "exit": {
-                probe_id: status.value
-                for probe_id, status in transaction.stage_probe_statuses[stage_id]["exit"].items()
-            },
+            "exit": {probe_id: status.value for probe_id, status in transaction.stage_probe_statuses[stage_id]["exit"].items()},
         }
         for stage_id in transaction.stages
     ]

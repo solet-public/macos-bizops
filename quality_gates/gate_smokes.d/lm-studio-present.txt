@@ -1,0 +1,2 @@
+# prb_8ee21d00 (chg_467d33f2): an LM Studio that is there can be used and setup never installs it. Stand-ins only, offline.
+plugins/github_midwife_plugin/tests/lm_studio_present_smoke.py

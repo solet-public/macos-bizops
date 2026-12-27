@@ -1,8 +1,8 @@
 {
   "process_key": "plugin::agent_messaging_plugin::retire_session",
   "display_name": "Retire a managed session",
-  "description": "Stop the session host, release its role claim, fire terminal dependencies, and transition the ledger to retired. The operation does not remove the workspace. Inspect host_action, host_liveness, registry_checked, peer_registration, teardown_complete and not_done for independent host and registration evidence. Registered asynchronous calls return a job id; retrieve that job for the final outcome.",
-  "embedding_description": "Retire a managed session by stopping its host, releasing its session role claim, firing terminal dependencies, and transitioning its ledger row to retired. Report independent host liveness and peer registration evidence; leave the workspace to its owner.",
+  "description": "Stop the session host, release its role claim, and transition the ledger to retired. The operation does not remove the workspace. Inspect host_action, host_liveness, registry_checked, peer_registration, teardown_complete and not_done for independent host and registration evidence. Registered asynchronous calls return a job id; retrieve that job for the final outcome.",
+  "embedding_description": "Retire a managed session by stopping its host, releasing its session role claim, and transitioning its ledger row to retired. Report independent host liveness and peer registration evidence; leave the workspace to its owner.",
   "processor_policy_category": "edge",
   "result_processor_customizations": {
     "result_description": "Retirement outcome and independent host and registration observations.",

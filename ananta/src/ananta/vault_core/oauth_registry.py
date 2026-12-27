@@ -21,7 +21,7 @@ Composition shape:
         @platform_process(...)
         def oauth_client_register_action(self, params, state):
             outcome = self._oauth_registry.register_client(params)
-            return self._success(outcome) if ok else self._error(...)
+            # The plugin stores the secret before projecting its public result.
 
 The registry knows nothing about ``ActionResult`` / @platform_process
 / Store internals / Bundle async — it returns plain dicts or raises
@@ -71,7 +71,8 @@ class OAuthClientStorage(Protocol):
     """
 
     def get_client(
-        self, client_id: str,
+        self,
+        client_id: str,
     ) -> Mapping[str, Any] | None:
         """Return the raw stored record or None if absent."""
         ...
@@ -89,13 +90,17 @@ class OAuthClientStorage(Protocol):
         ...
 
     def update_client_redirect_uris(
-        self, client_id: str, redirect_uris: list[str],
+        self,
+        client_id: str,
+        redirect_uris: list[str],
     ) -> bool:
         """Overwrite the redirect_uris column. Returns True iff a row matched."""
         ...
 
     def record_client_token_use(
-        self, client_id: str, fields: Mapping[str, str],
+        self,
+        client_id: str,
+        fields: Mapping[str, str],
     ) -> bool:
         """Write the last-use evidence columns. True iff a row matched.
 
@@ -114,8 +119,7 @@ class RefreshTokenStorage(Protocol):
     one-line wrapper around the underlying ``Store``.
     """
 
-    def insert_token(self, row: dict[str, Any]) -> None:
-        ...
+    def insert_token(self, row: dict[str, Any]) -> None: ...
 
     def consume_token(self, token_hash: str) -> Mapping[str, Any] | None:
         """Single-use: read the row, delete it, return the read result."""
@@ -158,19 +162,18 @@ class VaultOAuthRegistry:
     # ─── Client registry ───────────────────────────────────────────────────
 
     def register_client(
-        self, params: Mapping[str, Any],
+        self,
+        params: Mapping[str, Any],
     ) -> dict[str, Any]:
         """Mint a fresh ``(client_id, client_secret)`` and persist.
 
         Raises :class:`OauthGrantValidationError` on bad input.
-        Returns the projected success payload: ``client_id``,
-        cleartext ``client_secret`` (one-time), ``client_name``,
+        Returns the internal payload for the vault backend: ``client_id``,
+        ``client_secret``, ``client_name``,
         ``scopes``, ``redirect_uris``, ``grant_types``,
         ``operator_approved=True``.
         """
-        client_name, scopes, redirect_uris, grant_types = (
-            normalize_oauth_register_params(params)
-        )
+        client_name, scopes, redirect_uris, grant_types = normalize_oauth_register_params(params)
         client_id, client_secret, secret_hash, salt = _mint_credentials_pair()
         record = {
             "client_id": client_id,
@@ -184,9 +187,12 @@ class VaultOAuthRegistry:
         }
         self._clients.insert_client(record)
         self._logger.info(
-            "OAuth client registered: client_id=%s name=%r scopes=%s "
-            "redirect_uris=%s grant_types=%s operator_approved=True",
-            client_id, client_name, scopes, redirect_uris, grant_types,
+            "OAuth client registered: client_id=%s name=%r scopes=%s redirect_uris=%s grant_types=%s operator_approved=True",
+            client_id,
+            client_name,
+            scopes,
+            redirect_uris,
+            grant_types,
         )
         return {
             "client_id": client_id,
@@ -199,7 +205,8 @@ class VaultOAuthRegistry:
         }
 
     def lookup_client(
-        self, client_id: str,
+        self,
+        client_id: str,
     ) -> dict[str, Any] | None:
         """Return the public projection of ``client_id`` or None."""
         row = self._clients.get_client(client_id)
@@ -208,7 +215,9 @@ class VaultOAuthRegistry:
         return project_oauth_client_metadata(client_id, row)
 
     def verify_client_credentials(
-        self, client_id: str, client_secret: str,
+        self,
+        client_id: str,
+        client_secret: str,
     ) -> dict[str, Any] | None:
         """Constant-time scrypt verify; return public projection or None."""
         row = self._clients.get_client(client_id)
@@ -229,18 +238,16 @@ class VaultOAuthRegistry:
         return project_oauth_client_metadata(client_id, row)
 
     def add_redirect_uri(
-        self, client_id: str, redirect_uri: str,
+        self,
+        client_id: str,
+        redirect_uri: str,
     ) -> dict[str, Any]:
         """Idempotently append a redirect_uri. Raises if client unknown."""
         row = self._clients.get_client(client_id)
         if row is None:
             raise OauthClientNotFoundError(client_id)
         existing_raw = row.get("redirect_uris") or []
-        existing = (
-            [str(u) for u in existing_raw]
-            if isinstance(existing_raw, list)
-            else []
-        )
+        existing = [str(u) for u in existing_raw] if isinstance(existing_raw, list) else []
         if redirect_uri in existing:
             return {
                 "client_id": client_id,
@@ -251,7 +258,8 @@ class VaultOAuthRegistry:
         self._clients.update_client_redirect_uris(client_id, updated)
         self._logger.info(
             "OAuth client redirect_uri added: client_id=%s uri=%r",
-            client_id, redirect_uri,
+            client_id,
+            redirect_uri,
         )
         return {
             "client_id": client_id,
@@ -301,8 +309,7 @@ class VaultOAuthRegistry:
         matched = self._clients.record_client_token_use(client_id, fields)
         if not matched:
             self._logger.warning(
-                "OAuth token-use not recorded: no client row matched "
-                "client_id=%s (token was still issued)",
+                "OAuth token-use not recorded: no client row matched client_id=%s (token was still issued)",
                 client_id,
             )
         return matched
@@ -324,18 +331,14 @@ class VaultOAuthRegistry:
             projected = project_oauth_client_metadata(cid, row)
             projected["created_at"] = str(row.get("created_at") or "")
             last_used = row.get("last_used_at")
-            projected["last_used_at"] = (
-                str(last_used) if last_used is not None else ""
-            )
+            projected["last_used_at"] = str(last_used) if last_used is not None else ""
             for evidence_field in (
                 "last_use_ip",
                 "last_use_user_agent",
                 "last_use_transport",
             ):
                 raw_evidence = row.get(evidence_field)
-                projected[evidence_field] = (
-                    str(raw_evidence) if raw_evidence is not None else ""
-                )
+                projected[evidence_field] = str(raw_evidence) if raw_evidence is not None else ""
             clients.append(projected)
         clients.sort(key=lambda c: str(c.get("created_at") or ""))
         return clients
@@ -345,7 +348,8 @@ class VaultOAuthRegistry:
         removed = self._clients.delete_client(client_id)
         if removed:
             self._logger.info(
-                "OAuth client revoked: client_id=%s", client_id,
+                "OAuth client revoked: client_id=%s",
+                client_id,
             )
         return removed
 
@@ -399,9 +403,10 @@ class VaultOAuthRegistry:
         }
         self._clients.insert_client(record)
         self._logger.info(
-            "OAuth machine client minted: client_id=%s label=%r scopes=%s "
-            "machine_grant_enabled=True",
-            client_id, client_label, list(scopes),
+            "OAuth machine client minted: client_id=%s label=%r scopes=%s machine_grant_enabled=True",
+            client_id,
+            client_label,
+            list(scopes),
         )
         return {
             "client_id": client_id,
@@ -423,7 +428,8 @@ class VaultOAuthRegistry:
     # ─── Refresh-token rotation ───────────────────────────────────────────
 
     def issue_refresh_token(
-        self, *,
+        self,
+        *,
         client_id: str,
         scopes: list[str],
         audience: str,
@@ -445,7 +451,8 @@ class VaultOAuthRegistry:
         return cleartext
 
     def consume_refresh_token(
-        self, cleartext: str,
+        self,
+        cleartext: str,
     ) -> dict[str, Any] | None:
         """Single-use consume; returns claims or None on miss/expiry/bad-row."""
         token_hash = _hash_refresh_token(cleartext)
@@ -460,11 +467,7 @@ class VaultOAuthRegistry:
         scopes_raw = row.get("scopes") or []
         return {
             "client_id": str(row.get("client_id") or ""),
-            "scopes": (
-                [str(s) for s in scopes_raw]
-                if isinstance(scopes_raw, list)
-                else []
-            ),
+            "scopes": ([str(s) for s in scopes_raw] if isinstance(scopes_raw, list) else []),
             "audience": str(row.get("audience") or ""),
         }
 
@@ -502,6 +505,7 @@ def _scrypt_secret_hash(secret: str, salt: bytes) -> bytes:
 
 def _constant_time_eq(left: bytes, right: bytes) -> bool:
     import hmac as _hmac
+
     return _hmac.compare_digest(left, right)
 
 
@@ -512,12 +516,7 @@ def _hash_refresh_token(cleartext: str) -> str:
 
 
 def _iso_utc_at(*, seconds_from_now: int) -> str:
-    return (
-        (datetime.now(UTC).replace(microsecond=0)
-         + timedelta(seconds=seconds_from_now))
-        .isoformat()
-        .replace("+00:00", "Z")
-    )
+    return (datetime.now(UTC).replace(microsecond=0) + timedelta(seconds=seconds_from_now)).isoformat().replace("+00:00", "Z")
 
 
 def _expired(expires_at_iso: str) -> bool:

@@ -36,11 +36,12 @@ importlib.import_module("ananta.core.config")
 import authored_by_value_conversion_smoke as authored  # noqa: E402
 import joseki_run_driver_smoke as runs  # noqa: E402
 import plan_template_lifecycle_smoke as templates  # noqa: E402
-import planning_completion_resume_smoke as completion  # noqa: E402
 import pull_execution_smoke as pull  # noqa: E402
-from ananta.core.actions.action_factory import ActionFactory, validate_process_arguments  # noqa: E402
+from ananta.core.actions.action_factory import ActionFactory  # noqa: E402
 from ananta.core.actions.action_processor import ActionProcessor, QueuedActionProtocol  # noqa: E402
 from ananta.core.actions.action_queue_poller import ActionQueuePoller  # noqa: E402
+from ananta.core.actions.action_queue_types import ActionFactoryProtocol, ActionProcessorProtocol, QueuedAction  # noqa: E402
+from ananta.core.actions.process_arguments import validate_process_arguments  # noqa: E402
 from ananta.core.orchestration.execution_context import ExecutionContextManager  # noqa: E402
 from ananta.core.plugins.plugin_manager import PluginManager  # noqa: E402
 from ananta.core.process_registry.invocation_schema_generator import InvocationSchemaGenerator  # noqa: E402
@@ -51,14 +52,18 @@ from ananta.core.state.registered_job_operations import THINKING_REGISTERED_OPER
 from ananta.error_handling import FrameworkError  # noqa: E402
 from ananta.platform.new_template_engine import NewTemplateEngine  # noqa: E402
 from ananta.platform.unified_metadata_registry import UnifiedMetadataRegistry  # noqa: E402
+from ananta.services.blob_storage_service import BlobStorageService  # noqa: E402
 from ananta.services.discovery_service.service import DiscoveryService  # noqa: E402
 from ananta.services.job_service import JobService  # noqa: E402
 from ananta.services.job_service.interfaces import public as job_public  # noqa: E402
 from ananta.services.knowledge_service.interfaces import search as knowledge_search  # noqa: E402
 from ananta.services.thinking_service import ThinkingService  # noqa: E402
 from ananta.services.thinking_service.interfaces import public  # noqa: E402
+from default_thinking_plugin.plan_cursors import PlanCursors  # noqa: E402
 from default_thinking_plugin.plan_store import PlanStore  # noqa: E402
-from default_thinking_plugin.plugin import DefaultThinkingPlugin, _PluginProcessSchemaLookup  # noqa: E402
+from default_thinking_plugin.platform_adapters import PluginProcessSchemaLookup  # noqa: E402
+from default_thinking_plugin.plugin import DefaultThinkingPlugin  # noqa: E402
+from default_thinking_plugin.thinking_parts import build_thinking_parts  # noqa: E402
 from default_thinking_plugin.wbs_authoring import WbsAuthoringService  # noqa: E402
 
 _job_fixture: Any = importlib.import_module("async_job_atomic_completion_smoke")
@@ -110,19 +115,37 @@ None — failed searches return to the caller.
 """
 
 
+def with_parts(plugin: Any, state_service: Any = None) -> Any:
+    """The plugin with its parts built, as ``prepare_for_readiness`` builds them."""
+    plugin._parts = build_thinking_parts(
+        get_orchestrator=lambda: plugin.orchestrator_ref,
+        logger=logging.getLogger("thinking-admission-fixture"),
+        state_service=state_service,
+        system_prompt="",
+        identity_text="",
+        cursors=PlanCursors(),
+        register_authored_work_breakdown_structure=plugin.register_authored_work_breakdown_structure,
+        upsert_plan=plugin.upsert_plan,
+    )
+    return plugin
+
+
+def platform_of(plugin: Any) -> Any:
+    return plugin._parts.tasks._platform
+
+
 def authored_plugin() -> tuple[Any, Any]:
     """Real registrar/lifecycle and WBS service over shipped owned doubles."""
-    plugin: Any = DefaultThinkingPlugin()
+    plugin: Any = with_parts(DefaultThinkingPlugin(), runs._MemState())
     _service, writer, state, focus = authored.build_service()
-    plugin._state_service = runs._MemState()
     kb = templates.InMemoryKb()
-    plugin._read_from_authored_joseki_kb = kb.read
-    plugin._write_to_authored_joseki_kb = kb.write
+    platform_of(plugin).read_from_authored_joseki_kb = kb.read
+    platform_of(plugin).write_to_authored_joseki_kb = kb.write
     discovery: Any = DiscoveryService.__new__(DiscoveryService)
     discovery.processes = registered_processes()
     plugin.orchestrator_ref = SimpleNamespace(get_service=lambda name: discovery if name == "discovery_service" else None)
-    service = WbsAuthoringService(writer, state, focus, process_schema_lookup=_PluginProcessSchemaLookup(plugin))
-    plugin._wbs_authoring_service = lambda _session: service
+    service = WbsAuthoringService(writer, state, focus, process_schema_lookup=PluginProcessSchemaLookup(platform_of(plugin)))
+    plugin._parts.breakdowns._wbs_authoring_service = lambda _session: service
     return plugin, writer
 
 
@@ -162,12 +185,12 @@ class Harness:
         engine = NewTemplateEngine(metadata)
         engine.template_patterns = json.loads((metadata_root / "schemas" / "template_patterns.json").read_text())
         engine._initialized = True
-        self.factory = ActionFactory(process_registry={"processes": self.processes}, state_service=self.state._id_service, template_engine=engine)
+        self.factory = ActionFactory(process_registry={"processes": self.processes}, state_service=cast(Any, SimpleNamespace(fields=self.state._id_service)), template_engine=engine)
 
     def action(self, name: str, arguments: dict[str, object], *, identity: str = "action", provider: str = "thinking_service") -> QueuedActionProtocol:
         key = f"service_interface::{provider}::{name}"
         validate_process_arguments(key, self.processes[key]["parameters"], arguments)
-        built = self.factory.create_action({"process_key": key, "arguments": arguments, "notes": "owned Thinking fixture", "session_id": "s", "flow_id": "flow", "error_processor_kind": "bridge_delivery"})
+        built = self.factory.builder.create_action({"process_key": key, "arguments": arguments, "notes": "owned Thinking fixture", "session_id": "s", "flow_id": "flow", "error_processor_kind": "bridge_delivery"})
         serialized = json.dumps(built["parameters"])
         self.state.rows.setdefault("action_events", []).append({"id": identity, "status": "processing", "process_key": key, "parameters": serialized, "flow_token_id": self.token, "core__sessions_id": "s", "core__flows_id": "flow"})
         return cast(QueuedActionProtocol, _job_fixture.FixtureAction(identity, key, serialized, str(built["notes"]), str(built["timestamp"]), session_id="s", flow_id="flow", flow_token_id=self.token, source_plugin="thinking-fixture"))
@@ -188,17 +211,17 @@ class Harness:
                 assert not thread.is_alive(), "owned fixture worker must drain"
 
 
-def _real_poller(harness: Harness, action: QueuedActionProtocol) -> Any:
+def _real_poller(harness: Harness) -> ActionQueuePoller:
     """Keep preflight, dispatch and receipt storage on the real poller route."""
-    poller: Any = ActionQueuePoller.__new__(ActionQueuePoller)
-    poller.action_processor = harness.processor
-    poller.state_service = harness.state
-    poller._flow_runtime_graph = harness.manager._flow_runtime_graph
-    poller.execution_context_manager = harness.processor.execution_context_manager
-    poller._discovery_service = harness.processor.discovery_service
-    poller._io_post_message_keys = frozenset()
-    assert poller._get_canonical_arguments_schema(action.process_key), "real registry must expose the canonical transport schema"
-    return poller
+    return ActionQueuePoller(
+        state_service=harness.state,
+        action_processor=cast(ActionProcessorProtocol, harness.processor),
+        flow_runtime_graph=harness.manager.tokens.flow_runtime_graph,
+        action_factory=cast(ActionFactoryProtocol, harness.factory),
+        execution_context_manager=harness.processor.services.execution_context_manager,
+        discovery_service=cast("DiscoveryService | None", harness.processor.services.discovery_service),
+        blob_storage_service=BlobStorageService(),
+    )
 
 
 def _stored_poller_receipt(harness: Harness, action: QueuedActionProtocol, release: threading.Event, callers: list[int]) -> dict[str, object]:
@@ -217,8 +240,9 @@ def template_admission() -> None:
     plugin, kb = templates.build_plugin()
     harness = Harness(plugin)
     action = harness.action("get_plan_template", {"template_key": "plan_template::fixture::missing"})
-    poller = _real_poller(harness, action)
-    validate = poller._validate_action_arguments
+    poller = _real_poller(harness)
+    assert poller.execution.arguments.get_canonical_arguments_schema(action.process_key), "real registry must expose the canonical transport schema"
+    validate = poller.execution.arguments.validate_action_arguments
     validated: list[str] = []
     entered, release, returned = threading.Event(), threading.Event(), threading.Event()
     callers: list[int] = []
@@ -239,10 +263,10 @@ def template_admission() -> None:
         return kb.read(path)
 
     def dispatch() -> None:
-        asyncio.run(poller._process_action(action))
+        asyncio.run(poller.execution.process_action(cast(QueuedAction, action)))
         returned.set()
 
-    with patch.object(poller, "_validate_action_arguments", side_effect=transport_preflight), patch.object(plugin, "_read_from_plan_templates_kb", side_effect=read), ThreadPoolExecutor(max_workers=1) as executor:
+    with patch.object(poller.execution.arguments, "validate_action_arguments", side_effect=transport_preflight), patch.object(platform_of(plugin), "read_from_plan_templates_kb", side_effect=read), ThreadPoolExecutor(max_workers=1) as executor:
         start = time.perf_counter()
         future = executor.submit(dispatch)
         try:
@@ -267,14 +291,14 @@ def template_admission() -> None:
 
 def poller_receipt_decode() -> None:
     """An admitted job skips body decode; its terminal completion retains it."""
-    state, manager, token, _completed = manager_fixture()
+    harness = Harness(with_parts(DefaultThinkingPlugin()))
+    state, manager, token = harness.state, harness.manager, harness.token
     original_parameters = json.dumps({"content": "owned body " * 1024})
     state.rows["action_events"] = [{"id": "action", "status": "processing", "flow_token_id": token, "process_key": "service_interface::thinking_service::upsert_plan", "parameters": original_parameters, "core__sessions_id": "s", "core__flows_id": "flow"}]
     with action_execution_context(token), registered_action_context("action", "flow", "s"):
         receipt = manager.create_job("thinking_service", "upsert_plan", {"notes": "bounded receipt", "parameters": {"input_custody": "volatile_action"}})
     assert receipt["action_status"] == "completed", receipt
-    poller: Any = ActionQueuePoller.__new__(ActionQueuePoller)
-    poller.state_service, poller._flow_runtime_graph = state, manager._flow_runtime_graph
+    poller = _real_poller(harness)
     original = json.loads
     decoded: list[str] = []
 
@@ -283,11 +307,11 @@ def poller_receipt_decode() -> None:
             decoded.append("body")
         return original(value, *args, **kwargs)
 
-    with patch("ananta.core.actions.action_queue_poller.json.loads", side_effect=loads):
-        poller._mark_action_completed("action", receipt, token)
+    with patch("ananta.core.actions.action_records.json.loads", side_effect=loads):
+        poller.execution.completion.mark_action_completed("action", receipt, token)
         assert decoded == [], "owned receipt must bypass original action-body JSON decoding"
         assert len(state.rows["action_results"]) == 1
-        poller._retrieve_action_details("action")
+        poller.status_writes.records.retrieve_action_details("action")
         assert decoded == ["body"], "terminal completion must retain original parameter decoding"
     print("PASS common_poller_owned_receipt_without_body_decode, terminal_decode_retained")
 
@@ -312,13 +336,12 @@ def artifact_cases() -> list[Case]:
         "create_work_manifest": {"content": authored.AUTHORED_MANIFEST},
         "patch_work_manifest": {"manifest_id": "wmf-fixture-001", "content": authored.AUTHORED_MANIFEST},
         "create_authored_artifact": {"artifact_type": "brief", "content": authored.AUTHORED_BRIEF},
-        "patch_authored_artifact": {"artifact_type": "brief", "artifact_id": "brf-fixture", "content": authored.AUTHORED_BRIEF},
         "create_movement_design": {"manifest_id": "wmf-fixture-001", "movement_type": "toccata", "packet_content": authored.AUTHORED_PACKET, "ledger_content": authored.AUTHORED_LEDGER},
     }
     for name, values in arguments.items():
         service, writer, _state, _focus = authored.build_service(authored.FOCUSED_BRIEF)
-        plugin: Any = DefaultThinkingPlugin()
-        plugin._artifact_authoring_service = lambda _session, bound=service: bound
+        plugin: Any = with_parts(DefaultThinkingPlugin())
+        plugin._parts.storage.artifact_authoring_service = lambda _session, bound=service: bound
         cases.append(Case(name, plugin, values, writer, "write"))
     return cases
 
@@ -328,8 +351,8 @@ def wbs_cases() -> list[Case]:
     for name in ("start_wbs_execution", "get_next_wbs_step", "advance_wbs_execution", "record_wbs_step_observation"):
         kb, state = pull.fresh_stores()
         service = pull.build_session(kb, state)
-        plugin: Any = DefaultThinkingPlugin()
-        plugin._pull_execution_service = lambda _session, bound=service: bound
+        plugin: Any = with_parts(DefaultThinkingPlugin())
+        plugin._parts.breakdowns._pull_execution_service = lambda _session, bound=service: bound
         arguments: dict[str, object] = {"wbs_id": pull.WBS_ID}
         if name == "record_wbs_step_observation":
             arguments.update(step_number=1, process_key=pull.SEARCH_KEY, result={"action_status": "completed", "data": {"query": "release guidance"}})
@@ -337,24 +360,23 @@ def wbs_cases() -> list[Case]:
     plugin, writer = authored_plugin()
     cases.append(Case("register_authored_work_breakdown_structure", plugin, {"content": pull.WBS_DOC, "wbs_id": pull.WBS_ID, "manifest_id": "wmf-fixture", "phase_number": 2, "phase_name": "Fixture"}, writer, "write"))
     for name in ("patch_work_breakdown_structure", "record_work_breakdown_structure_step_state", "record_work_manifest_phase_state"):
-        plugin = DefaultThinkingPlugin()
         _kb, state = pull.fresh_stores()
-        plugin._state_service = state
+        plugin = with_parts(DefaultThinkingPlugin(), state)
         arguments = {"wbs_id": pull.WBS_ID, "content": pull.WBS_DOC}
-        attribute = "_write_to_thinking_plans_kb"
+        attribute = "write_to_thinking_plans_kb"
         if name == "record_work_breakdown_structure_step_state":
             arguments = {"wbs_id": pull.WBS_ID, "step_number": 1, "status": "completed"}
-            attribute = "_read_from_thinking_plans_kb"
+            attribute = "read_from_thinking_plans_kb"
         elif name == "record_work_manifest_phase_state":
             arguments = {"manifest_id": "wmf-fixture", "phase_number": 2, "status": "completed", "outcome_summary": "owned fixture"}
-            attribute = "_read_from_thinking_plans_kb"
-        cases.append(Case(name, plugin, arguments, plugin, attribute, {"memory_service": SimpleNamespace()}))
+            attribute = "read_from_thinking_plans_kb"
+        cases.append(Case(name, plugin, arguments, platform_of(plugin), attribute, {"memory_service": SimpleNamespace()}))
     temporary = TemporaryDirectory(prefix="thinking-schema-fixture-")
     root = Path(temporary.name)
     (root / "03_templates").mkdir()
     (root / "03_templates" / "pipeline_schema.json").write_text("{}")
-    plugin = DefaultThinkingPlugin()
-    plugin._get_knowledge_base_roots = lambda: [("fixture", root)]
+    plugin = with_parts(DefaultThinkingPlugin())
+    platform_of(plugin).get_knowledge_base_roots = lambda: [("fixture", root)]
     cases.append(Case("generate_section_stem_wbs", plugin, {"wbs_id": "wbs-fixture-phase2", "manifest_id": "wmf-fixture", "phase_number": 2, "phase_name": "Fixture", "style_family": "fixture", "artifact_prefix": "fixture", "pipeline_spec": {}}, Path, "read_text", temporary=temporary))
     return cases
 
@@ -362,20 +384,21 @@ def wbs_cases() -> list[Case]:
 def plan_cases() -> list[Case]:
     cases: list[Case] = []
     for name in ("upsert_plan", "graft_work_breakdown_structure_segment"):
-        plugin: Any = DefaultThinkingPlugin()
+        plugin: Any = with_parts(DefaultThinkingPlugin())
         memory = SimpleNamespace(get_focused=lambda **_kwargs: {"memories": []})
-        plugin._plan_store = PlanStore(get_memory_service=lambda bound=memory: bound, get_knowledge_service=lambda: None, state_service=authored.RecordingStateStore(), cursor_holder=plugin)
+        plan_store = PlanStore(get_memory_service=lambda bound=memory: bound, get_knowledge_service=lambda: None, state_service=cast(Any, SimpleNamespace(fields=authored.RecordingStateStore())), cursor_holder=plugin._parts.progress._cursors)
+        plugin._parts.progress._plan_store = plan_store
+        plugin._parts.grafting._plan_store = plan_store
         values: dict[str, object] = {"content": "[ ] 1. Owned fixture plan"} if name == "upsert_plan" else {"wbs_id": pull.WBS_ID, "anchor_step_number": 1}
         cases.append(Case(name, plugin, values, memory, "get_focused", {"memory_service": memory}))
     for name in ("create_extended_plan", "update_plan"):
-        plugin = DefaultThinkingPlugin()
+        plugin = with_parts(DefaultThinkingPlugin(), SimpleNamespace(read_state=lambda **_kwargs: {"data": {"records": [{"id": "thk-fixture", "task_type": "plan", "context_id": "ctx", "memory_id": ""}]}}))
         memory = SimpleNamespace()
         inference = SimpleNamespace(generate_completion=lambda _request: {"action_status": "completed", "data": {"completion": "owned plan"}})
-        plugin._assemble_plan_prompt = lambda *_args, **_kwargs: [{"role": "user", "content": "owned goal"}]
-        plugin._require_context_services = lambda: (SimpleNamespace(registry=SimpleNamespace(create_context=lambda **_kwargs: "ctx")), None)
-        plugin._append_context_event = lambda *_args, **_kwargs: None
-        plugin._load_context_messages = lambda _context: []
-        plugin._state_service = SimpleNamespace(read_state=lambda **_kwargs: {"data": {"records": [{"id": "thk-fixture", "task_type": "plan", "context_id": "ctx", "memory_id": ""}]}})
+        plugin._parts.prompt.assemble_plan_prompt = lambda *_args, **_kwargs: [{"role": "user", "content": "owned goal"}]
+        plugin._parts.tasks._require_context_services = lambda: (SimpleNamespace(registry=SimpleNamespace(create_context=lambda **_kwargs: "ctx")), None)
+        plugin._parts.tasks._append_context_event = lambda *_args, **_kwargs: None
+        plugin._parts.tasks._load_context_messages = lambda _context: []
         values = {"goal": "owned goal"} if name == "create_extended_plan" else {"task_id": "thk-fixture", "status_update": "continue owned plan"}
         cases.append(Case(name, plugin, values, inference, "generate_completion", {"memory_service": memory, "inference_service": inference}))
     return cases
@@ -384,10 +407,10 @@ def plan_cases() -> list[Case]:
 def lifecycle_cases() -> list[Case]:
     cases: list[Case] = []
     plugin, _writer = authored_plugin()
-    cases.append(Case("register_authored_joseki", plugin, {"content": authored_card("owned_registration")}, plugin, "_write_to_authored_joseki_kb"))
+    cases.append(Case("register_authored_joseki", plugin, {"content": authored_card("owned_registration")}, platform_of(plugin), "write_to_authored_joseki_kb"))
     plugin, _writer = authored_plugin()
     plugin.register_authored_joseki(authored_card("alpha_pattern"))
-    cases.append(Case("transition_authored_joseki", plugin, {"joseki_key": "alpha_pattern", "target_state": "candidate"}, plugin, "_read_from_authored_joseki_kb"))
+    cases.append(Case("transition_authored_joseki", plugin, {"joseki_key": "alpha_pattern", "target_state": "candidate"}, platform_of(plugin), "read_from_authored_joseki_kb"))
     for name in ("get_plan_template", "transition_plan_template"):
         plugin, kb = templates.build_plugin()
         card = templates._template("plan_template::fixture::owned")
@@ -395,43 +418,15 @@ def lifecycle_cases() -> list[Case]:
         values: dict[str, object] = {"template_key": card.template_key}
         if name == "transition_plan_template":
             values["target_state"] = "active"
-        cases.append(Case(name, plugin, values, plugin, "_read_from_plan_templates_kb"))
+        cases.append(Case(name, plugin, values, platform_of(plugin), "read_from_plan_templates_kb"))
     for name in ("run_joseki", "reconcile_joseki_runs"):
         rig = runs._Rig()
-        plugin = DefaultThinkingPlugin()
-        plugin._joseki_run_engine = lambda bound=rig.engine: bound
+        plugin = with_parts(DefaultThinkingPlugin())
+        plugin._parts.joseki._joseki_run_engine = lambda bound=rig.engine: bound
         values = {"joseki_key": "smoke_gate_run", "bindings": {"g": "ruff"}} if name == "run_joseki" else {}
         leaf, attribute = (rig.engine.plugin.cards, "read") if name == "run_joseki" else (rig.engine.plugin.run_store._state, "read_state")
         cases.append(Case(name, plugin, values, leaf, attribute))
     return cases
-
-
-def completion_cases() -> list[Case]:
-    cases: list[Case] = []
-    for name in ("process_planning_results", "resume_thinking_completion"):
-        inference = completion._RecordingCompletionService({"routing": "deferred", "request_id": "request"})
-        plugin: Any = completion._build_plugin(inference)
-        plugin._state_service = SimpleNamespace(read_state=lambda **_kwargs: {"data": {"records": [{"id": "pb-1"}]}})
-        plugin._assemble_planning_prompt = lambda _context: completion.MESSAGES
-        values: dict[str, object] = {"request_id": "request"} if name == "resume_thinking_completion" else {"params": {"prompt": {"observation": {"action_result": {"data": {"planning_context_id": "ctx-1"}}}}}}
-        attribute = "get_completion_request" if name == "resume_thinking_completion" else "submit_completion_request"
-        cases.append(Case(name, plugin, values, inference, attribute, {"inference_service": inference}))
-    return cases
-
-
-def playbook_cases() -> list[Case]:
-    """Allocate a playbook over owned state, context and content-store doubles."""
-    plugin: Any = DefaultThinkingPlugin()
-    plugin._state_service = SimpleNamespace(
-        generate_id=lambda prefix: f"{prefix}owned",
-        write_state=lambda **_kwargs: {"action_status": "completed", "data": {}},
-    )
-    plugin._context_management_service = SimpleNamespace(
-        registry=SimpleNamespace(create_context=lambda **_kwargs: "ctx-owned"),
-        events=SimpleNamespace(append_event=lambda **_kwargs: {"action_status": "completed"}),
-    )
-    plugin._content_storage = SimpleNamespace(store_event=lambda _context_id, content: ("owned-path", len(content)))
-    return [Case("create_playbook", plugin, {"goal": "owned goal"}, plugin._content_storage, "store_event")]
 
 
 def assert_owned_receipt(harness: Harness, action: QueuedActionProtocol, response: dict[str, object], release: threading.Event, entries: list[int]) -> str:
@@ -467,7 +462,7 @@ def matrix_case(case: Case) -> None:
     entries: list[int] = []
     terminal: list[tuple[str, str]] = []
     harness.manager.set_registered_completion_handler(lambda action_id, status, _result, _error: terminal.append((action_id, status)))
-    parser = harness.processor._parse_action_parameters
+    parser = harness.processor.arguments.parse_action_parameters
 
     def owned_parse(queued: Any) -> dict[str, object]:
         if queued.id == action.id:
@@ -482,7 +477,7 @@ def matrix_case(case: Case) -> None:
         raise FrameworkError("owned collaborator failure", error_code="thinking.fixture_leaf_failure")
 
     try:
-        with patch.object(case.leaf, case.attribute, side_effect=leaf), patch.object(harness.processor, "_parse_action_parameters", side_effect=owned_parse):
+        with patch.object(case.leaf, case.attribute, side_effect=leaf), patch.object(harness.processor.arguments, "parse_action_parameters", side_effect=owned_parse):
             start = time.perf_counter()
             response = harness.processor.execute_action(action)
             elapsed = time.perf_counter() - start
@@ -500,8 +495,8 @@ def matrix_case(case: Case) -> None:
 
 
 def all_selected_entries() -> None:
-    cases = artifact_cases() + wbs_cases() + plan_cases() + lifecycle_cases() + completion_cases() + playbook_cases()
-    assert len(cases) == 28 and {case.name for case in cases} == THINKING_REGISTERED_OPERATIONS
+    cases = artifact_cases() + wbs_cases() + plan_cases() + lifecycle_cases()
+    assert len(cases) == 24 and {case.name for case in cases} == THINKING_REGISTERED_OPERATIONS
     failures: list[str] = []
     for case in cases:
         try:
@@ -533,7 +528,7 @@ def synchronous_fifo_and_reentrancy() -> None:
             order.append("inner")
         return kb.read(path)
 
-    with patch.object(plugin, "_read_from_plan_templates_kb", side_effect=read), ThreadPoolExecutor(max_workers=1) as executor:
+    with patch.object(platform_of(plugin), "read_from_plan_templates_kb", side_effect=read), ThreadPoolExecutor(max_workers=1) as executor:
         receipt = harness.processor.execute_action(harness.action("get_plan_template", {"template_key": "plan_template::fixture::outer"}))
         assert receipt["success"] is True and entered.wait(PARK_SECONDS)
         direct = executor.submit(harness.service.get_plan_template, "plan_template::fixture::direct")
@@ -549,11 +544,11 @@ def synchronous_fifo_and_reentrancy() -> None:
     print("PASS direct_synchronous_FIFO, nested_reentrant_full_results, exactly_one_outer_job")
 
 
-def first_action_and_completion_resume() -> None:
-    """Keep complete run kickoff and served continuation envelopes in job.result."""
+def first_action() -> None:
+    """Keep the complete run kickoff envelope in job.result."""
     rig = runs._Rig()
-    plugin: Any = DefaultThinkingPlugin()
-    plugin._joseki_run_engine = lambda: rig.engine
+    plugin: Any = with_parts(DefaultThinkingPlugin())
+    plugin._parts.joseki._joseki_run_engine = lambda: rig.engine
     harness = Harness(plugin)
     response: Any = harness.processor.execute_action(harness.action("run_joseki", {"joseki_key": "smoke_gate_run", "bindings": {"g": "ruff"}}))
     harness.join()
@@ -563,20 +558,7 @@ def first_action_and_completion_resume() -> None:
     assert len(outcome["actions"]) == 1 and outcome["actions"][0]["session_id"] == "sess-run"
     assert outcome["run_id"] and outcome["wbs_id"] and harness.completed == ["flow"]
 
-    inference = completion._RecordingCompletionService({})
-    text = '```json\n{"actions":[{"process":{"provider_type":"service_interface","provider":"thinking_service","function_name":"get_plan_template"},"arguments":{"template_key":"plan_template::fixture::owned"},"notes":"owned continuation"}]}\n```'
-    inference.rows["served"] = completion._served_row("served", completion=text)
-    plugin = completion._build_plugin(inference)
-    harness = Harness(plugin)
-    harness.services["inference_service"] = inference
-    response = harness.processor.execute_action(harness.action("resume_thinking_completion", {"request_id": "served"}))
-    harness.join()
-    job = harness.job(response["data"]["job_id"])
-    assert job["status"] == "completed", job
-    assert job["result"]["data"]["planning_context_id"] == "ctx-1"
-    assert job["result"]["actions"][0]["result_processor_target"] == "service_interface::thinking_service::process_planning_results"
-    assert len(harness.state.rows["job"]) == 1 and harness.completed == ["flow"]
-    print("PASS complete_first_action_run_envelope, trusted_served_resume_and_exact_continuation")
+    print("PASS complete_first_action_run_envelope")
 
 
 def private_pg_persistence() -> None:
@@ -594,13 +576,13 @@ def private_pg_persistence() -> None:
             core.tables.update(CoreSchemaDefinitions.get_flows_schema().tables)
             schemas = SchemaManager(fixture.state, fixture.plugin)
             schemas.initialize_schemas([core, get_thinking_schema()])
-            fixture.state.set_schema_manager(schemas)
+            fixture.state.fields.set_schema_manager(schemas)
             service, _writer, _state, _focus = authored.build_service()
             service._state_store = fixture.state
-            plugin: Any = DefaultThinkingPlugin()
-            plugin._artifact_authoring_service = lambda _session: service
+            plugin: Any = with_parts(DefaultThinkingPlugin())
+            plugin._parts.storage.artifact_authoring_service = lambda _session: service
             harness = Harness(plugin)
-            harness.manager = AsyncJobManager(fixture.state, harness.manager._flow_runtime_graph)
+            harness.manager = AsyncJobManager(fixture.state, harness.manager.tokens.flow_runtime_graph)
             harness.orchestrator.async_job_manager = harness.manager
             response: Any = harness.processor.execute_action(harness.action("create_resolved_intake_state", {"intake_id": "intk-private-admission", "content": authored.AUTHORED_RIS}))
             harness.join()
@@ -620,7 +602,7 @@ def private_pg_persistence() -> None:
 
 def main() -> None:
     failures: list[str] = []
-    for check in (template_admission, poller_receipt_decode, all_selected_entries, synchronous_fifo_and_reentrancy, first_action_and_completion_resume, private_pg_persistence):
+    for check in (template_admission, poller_receipt_decode, all_selected_entries, synchronous_fifo_and_reentrancy, first_action, private_pg_persistence):
         try:
             check()
         except Exception:

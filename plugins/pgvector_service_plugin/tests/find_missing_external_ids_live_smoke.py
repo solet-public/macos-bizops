@@ -13,7 +13,7 @@ raw SQL), then a Python set-difference: candidates − present.
 
 WHY a real ``PostgresProvider`` (not a stub state service): the dimension under
 test is the Postgres ``= ANY`` translation of a LIST-valued ``read_state``
-filter (``provider.select`` -> ``build_select_sql`` -> ``_build_filter_clauses``
+filter (``provider.select`` -> ``build_select_sql`` -> ``build_filter_clauses``
 -> ``col = ANY(%s)``). A hand-built stub that reimplements ``=ANY`` could not
 discriminate "the real grammar translates the list" from "my stub happens to
 match" — so the ``_LiveStateAdapter`` here does envelope-shaping ONLY and
@@ -51,13 +51,16 @@ import psycopg
 REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 sys.path.insert(
-    0, str(REPO_ROOT / "plugins" / "postgres_state_management_plugin" / "src"),
+    0,
+    str(REPO_ROOT / "plugins" / "postgres_state_management_plugin" / "src"),
 )
 sys.path.insert(
-    0, str(REPO_ROOT / "plugins" / "pgvector_service_plugin" / "src"),
+    0,
+    str(REPO_ROOT / "plugins" / "pgvector_service_plugin" / "src"),
 )
 sys.path.insert(
-    0, str(REPO_ROOT / "plugins" / "rds_pgvector_service_plugin" / "src"),
+    0,
+    str(REPO_ROOT / "plugins" / "rds_pgvector_service_plugin" / "src"),
 )
 
 # Pre-load config_manager (via importlib so the import sorter can't reorder it
@@ -101,11 +104,7 @@ _SEED_AT = "2026-06-01T00:00:00"
 # verb touches (external_id, is_deleted) plus the standardized fields. The
 # ``embedding`` vector column is intentionally omitted: find_missing never reads
 # it, and omitting it keeps the smoke free of the pgvector extension.
-_DDL = (
-    "id text PRIMARY KEY, external_id text, "
-    "is_deleted integer NOT NULL DEFAULT 0, "
-    "created_at timestamp NOT NULL, updated_at timestamp NOT NULL"
-)
+_DDL = "id text PRIMARY KEY, external_id text, is_deleted integer NOT NULL DEFAULT 0, created_at timestamp NOT NULL, updated_at timestamp NOT NULL"
 _TABLE = f"{_NAMESPACE}__embeddings"
 
 
@@ -119,10 +118,7 @@ def _check(condition: object, label: str) -> None:
         print(f"  FAIL  {label}")
 
 
-_PROFILE_PG_CONFIG = (
-    REPO_ROOT / "profile" / "config" / "plugins"
-    / "postgres_state_management_plugin.json"
-)
+_PROFILE_PG_CONFIG = REPO_ROOT / "profile" / "config" / "plugins" / "postgres_state_management_plugin.json"
 
 
 def _load_pg_config(schema_name: str) -> PostgresConfig:
@@ -133,7 +129,7 @@ def _load_pg_config(schema_name: str) -> PostgresConfig:
 
 class _LiveStateAdapter:
     """Envelope-shaping ONLY: delegates ``read_state`` to the genuine
-    ``PostgresProvider.select`` so the real ``_build_filter_clauses`` ``= ANY``
+    ``PostgresProvider.select`` so the real ``build_filter_clauses`` ``= ANY``
     grammar compiles the list-valued ``external_id`` filter. No filter logic
     lives here — that is the whole point of using the real provider."""
 
@@ -180,15 +176,18 @@ def _create_table(provider: PostgresProvider, schema: str) -> None:
 
 
 def _seed(
-    provider: PostgresProvider, schema: str, *, eid: str, external_id: str, is_deleted: int,
+    provider: PostgresProvider,
+    schema: str,
+    *,
+    eid: str,
+    external_id: str,
+    is_deleted: int,
 ) -> None:
     with provider.get_transactional_connection() as conn, conn.cursor() as cur:
         cur.execute(
             cast(
                 LiteralString,
-                f'INSERT INTO "{schema}"."{_TABLE}" '
-                "(id, external_id, is_deleted, created_at, updated_at) "
-                "VALUES (%s, %s, %s, %s, %s)",
+                f'INSERT INTO "{schema}"."{_TABLE}" (id, external_id, is_deleted, created_at, updated_at) VALUES (%s, %s, %s, %s, %s)',
             ),
             (eid, external_id, is_deleted, _SEED_AT, _SEED_AT),
         )
@@ -198,7 +197,8 @@ def _missing(plugin: Any, candidates: list[str]) -> Any:
     """Drive the plugin verb and extract data.result.missing (the exact nested
     envelope the actr orphan-reconcile consumer will read)."""
     result = plugin.find_missing_external_ids(
-        namespace=_NAMESPACE, candidate_external_ids=candidates,
+        namespace=_NAMESPACE,
+        candidate_external_ids=candidates,
     )
     if result.get("action_status") != "completed":
         return result  # surfaced as a non-list -> the asserting test fails loudly
@@ -240,10 +240,7 @@ def test_twins_and_parity(provider: PostgresProvider, schema: str) -> None:
     _seed(provider, schema, eid="r9", external_id="e9", is_deleted=1)
 
     adapter = _LiveStateAdapter(provider)
-    plugins = {
-        label: _make_plugin(provider_cls, plugin_cls, adapter)
-        for label, provider_cls, plugin_cls in _TWINS
-    }
+    plugins = {label: _make_plugin(provider_cls, plugin_cls, adapter) for label, provider_cls, plugin_cls in _TWINS}
     for label, plugin in plugins.items():
         _run_for_twin(label, plugin)
 

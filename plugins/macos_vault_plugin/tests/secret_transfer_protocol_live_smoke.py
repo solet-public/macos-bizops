@@ -37,6 +37,7 @@ import re
 import secrets
 import socket
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -59,7 +60,7 @@ PROCESS_KEY_GET_PUB = "service_interface::vault_service::get_public_key"
 PROCESS_KEY_EXPORT = "service_interface::vault_service::export_encrypted"
 PROCESS_KEY_IMPORT = "service_interface::vault_service::import_encrypted"
 PROCESS_KEY_DELETE = "service_interface::vault_service::delete"
-PROCESS_KEY_STORE = "service_interface::vault_service::store"
+PROCESS_KEY_STORE_FROM_FILE = "service_interface::vault_service::store_from_file"
 
 SECRET_NAME = "sealed_box_smoke_test_secret"
 RESULT_POLL_TIMEOUT_SECONDS = 30.0
@@ -169,7 +170,7 @@ def _process_call(
 
     deadline = time.monotonic() + RESULT_POLL_TIMEOUT_SECONDS
     while time.monotonic() < deadline:
-        result = _get(f"{base}/{bridge_id}/process/result/{action_id}", transcript)
+        result = _get(f"{base}/{bridge_id}/process/result/{action_id}?follow_job=true", transcript)
         if result.get("status") in {"completed", "error", "failed"}:
             return result
         time.sleep(RESULT_POLL_INTERVAL_SECONDS)
@@ -229,15 +230,12 @@ def _ensure_secret_absent(base: str, bridge_id: str, name: str, transcript: list
 
 
 def _store_test_secret(base: str, bridge_id: str, name: str, value: str, transcript: list[str]) -> None:
-    result = _process_call(
-        base,
-        bridge_id,
-        PROCESS_KEY_STORE,
-        {"key": name, "value": value},
-        transcript,
-    )
+    with tempfile.TemporaryDirectory(prefix="vault_transfer_fixture_") as directory:
+        with tempfile.NamedTemporaryFile(mode="w", dir=directory, encoding="utf-8", delete=False) as stream:
+            stream.write(value)
+        result = _process_call(base, bridge_id, PROCESS_KEY_STORE_FROM_FILE, {"key": name, "file_path": stream.name}, transcript)
     if _result_status(result) != "completed":
-        raise SmokeError(f"store({name}) did not complete: {result!r}")
+        raise SmokeError(f"store_from_file({name}) did not complete: {result!r}")
 
 
 def _assert_eq(label: str, actual: Any, expected: Any) -> None:

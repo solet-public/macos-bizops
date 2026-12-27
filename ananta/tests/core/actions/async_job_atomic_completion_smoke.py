@@ -17,9 +17,17 @@ sys.path.insert(0, str(ROOT))
 for plugin_name in ("postgres_state_management_plugin", "agent_messaging_plugin"):
     sys.path.insert(0, str(ROOT / "plugins" / plugin_name / "src"))
 
+from ananta.core.actions.action_attachments import ActionAttachments  # noqa: E402
+from ananta.core.actions.action_completion import ActionCompletion  # noqa: E402
+from ananta.core.actions.action_execution import ActionExecution  # noqa: E402
 from ananta.core.actions.action_metadata import ParameterMetadata, ParameterType, ReturnValueSchema  # noqa: E402
 from ananta.core.actions.action_processor import ActionProcessor  # noqa: E402
-from ananta.core.actions.action_queue_poller import ActionQueuePoller, QueuedAction  # noqa: E402
+from ananta.core.actions.action_queue_poller import ActionQueuePoller  # noqa: E402
+from ananta.core.actions.action_queue_types import QueuedAction  # noqa: E402
+from ananta.core.actions.action_records import ActionRecords  # noqa: E402
+from ananta.core.actions.action_status_writes import ActionStatusWrites  # noqa: E402
+from ananta.core.actions.action_work_products import ActionWorkProducts  # noqa: E402
+from ananta.core.actions.returned_actions import ReturnedActions  # noqa: E402
 from ananta.core.orchestration.managers.flow_manager import FlowManager  # noqa: E402
 from ananta.core.plugins.plugin_manager import PluginManager  # noqa: E402
 from ananta.core.process_registry.invocation_schema_generator import InvocationSchemaGenerator  # noqa: E402
@@ -49,7 +57,7 @@ def joined_job_routes() -> None:
                 assert resume.wait(5)
             return False
 
-        manager._route_completion_to_role = route
+        manager.completion.route_completion_to_role = route
         with ThreadPoolExecutor(max_workers=1) as executor:
             future = executor.submit(manager.update_job, first_id, {"status": first_status})
             try:
@@ -112,13 +120,13 @@ def service_adapter() -> None:
     process = metadata.to_process_dict()
     queued = FixtureAction("a", "service_interface::fixture_service::rebuild", "{}", "fixture", "now", session_id="s", flow_id="f", flow_token_id="token-fixture")  # wint:negative-fixture
     processor = ActionProcessor(PluginManager())
-    receipt = processor._execute_standard_service_method(service, "fixture_service", "rebuild", process, {"state": {"flow_id": "spoof"}}, queued)
+    receipt = processor.service_calls.execute_standard_service_method(service, "fixture_service", "rebuild", process, {"state": {"flow_id": "spoof"}}, queued)
     assert receipt["action_status"] == "completed" and service.rebuild() == {"count": 23}
     assert service.captured["flow_id"] == "f" and state.rows["job"][0]["flow_token_id"] == "token-fixture"
     assert get_current_flow_token_id() is None
     for target in (None, "missing_method", "captured"):
         try:
-            processor._execute_standard_service_method(service, "fixture_service", "rebuild", {**process, "function_name": target}, {}, queued)
+            processor.service_calls.execute_standard_service_method(service, "fixture_service", "rebuild", {**process, "function_name": target}, {}, queued)
         except FrameworkError:
             pass
         else:
@@ -165,7 +173,7 @@ def failures() -> None:
 def races() -> None:
     for worker_first in (True, False):
         state, manager, token, completed = manager_fixture()
-        graph = manager._flow_runtime_graph
+        graph = manager.tokens.flow_runtime_graph
         assert graph is not None
         job_id = create(manager, token)
         if not worker_first:
@@ -185,26 +193,42 @@ def commit_before_resolution() -> None:
         state, manager, token, completed = manager_fixture()
         job_id = create(manager, token)
         poller: Any = ActionQueuePoller.__new__(ActionQueuePoller)
+        poller.execution = object.__new__(ActionExecution)
+        poller.execution.attachments = object.__new__(ActionAttachments)
+        poller.execution.completion = object.__new__(ActionCompletion)
+        poller.execution.completion.returned_actions = object.__new__(ReturnedActions)
+        poller.execution.completion.work_products = object.__new__(ActionWorkProducts)
+        poller.status_writes = object.__new__(ActionStatusWrites)
+        poller.status_writes.records = object.__new__(ActionRecords)
+        poller.execution.completion.status_writes = poller.status_writes
+        poller.execution.completion.records = poller.status_writes.records
+        poller.execution.completion.attachments = poller.execution.attachments
         poller.state_service = state
-        poller._flow_runtime_graph = manager._flow_runtime_graph
-        poller._retrieve_action_details = lambda _id, **_kwargs: ("plugin::fixture::call", "notes", None, None, "s", "flow", None, {}, None, None, None)  # wint:negative-fixture
-        for name in ("_update_action_status_to_completed", "_store_action_result", "_record_work_products_after_success"):
-            setattr(poller, name, lambda *_args: None)
-        poller._extract_and_store_attachments = lambda *_args: []
-        poller._submit_returned_actions = lambda *_args: True
-        poller._maybe_dispatch_result_processing = lambda **_kwargs: None
+        poller.execution.completion.state_service = poller.state_service
+        poller.status_writes.state_service = poller.state_service
+        poller.status_writes.records.state_service = poller.state_service
+        poller.execution._flow_runtime_graph = manager.tokens.flow_runtime_graph
+        poller.execution.completion._flow_runtime_graph = poller.execution._flow_runtime_graph
+        poller.status_writes._flow_runtime_graph = poller.execution._flow_runtime_graph
+        poller.status_writes.records.retrieve_action_details = lambda _id, **_kwargs: ("plugin::fixture::call", "notes", None, None, "s", "flow", None, {}, None, None, None)  # wint:negative-fixture
+        poller.execution.completion.work_products.record_work_products_after_success = lambda *_args: None
+        for name in ("update_action_status_to_completed", "store_action_result"):
+            setattr(poller.status_writes, name, lambda *_args: None)
+        poller.execution.attachments.extract_and_store_attachments = lambda *_args: []
+        poller.execution.completion.returned_actions.submit_returned_actions = lambda *_args: True
+        poller.execution.completion._maybe_dispatch_result_processing = lambda **_kwargs: None
 
         def before_routing(*_args: object, poller: Any = poller, token: str = token, completed: list[str] = completed, state: JobState = state) -> bool:
-            poller._mark_action_completed("action", {"action_status": "completed"}, token)
+            poller.execution.completion.mark_action_completed("action", {"action_status": "completed"}, token)
             assert completed == [], "poller must not resolve during worker completion routing"
             assert state.rows["flow_tokens"][0]["state"] == "waiting_job"
             return False
 
-        manager._route_completion_to_role = before_routing
+        manager.completion.route_completion_to_role = before_routing
         assert manager.update_job(job_id, {"status": status})["action_status"] == "completed"
         assert completed == ["flow"]
         assert state.rows["flow_tokens"][0]["state"] == ("completed" if status == "completed" else "failed")
-        poller._mark_action_completed("action", {"action_status": "completed"}, token)
+        poller.execution.completion.mark_action_completed("action", {"action_status": "completed"}, token)
         assert completed == ["flow"]
     print("PASS terminal_commit_before_token_resolution, real_poller_preserves_worker_outcome")
 
@@ -256,7 +280,7 @@ def record_preparation() -> None:
         "created_by": "creator",
         "updated_by": "editor",
     }
-    prepared = state.prepare_record("core", "job", supplied)
+    prepared = state.fields.prepare_record("core", "job", supplied)
     assert prepared == {**supplied, "namespace": "core"}
     assert "namespace" not in supplied and prepared is not supplied
     for field in ("namespace", "name", "created_by", "updated_by"):

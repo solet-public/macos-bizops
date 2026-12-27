@@ -12,7 +12,7 @@ Legs, all against the real plugin descriptor and the real boot function:
   does not raise, whether or not Codex exists on the host.
 * AFTER selection: an allow-list holding ``~/.codex/sessions`` registers the
   source through the trusted seam, including on a host without Codex.
-* A Codex-free host qualifies without a refusal: zero backfill, no failure.
+* A Codex-free host qualifies without a refusal and without an import.
 
 ``HOME`` points at a temporary directory for every leg, so the smoke never
 reads the operator's real ``~/.codex``.
@@ -199,11 +199,9 @@ def test_codex_free_host_qualifies_without_refusal() -> None:
         == {
             "source_registered": True,
             "source_kind": IngestSourceKind.CODEX_LOCAL.value,
-            "backfill_count": 0,
-            "sample_content_retrieved": False,
         }
         and polled == [],
-        "a registered codex_local with no ~/.codex qualifies with zero backfill, not a refusal",
+        "a registered codex_local with no ~/.codex qualifies, not a refusal",
     )
 
 

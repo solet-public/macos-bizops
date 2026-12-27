@@ -692,12 +692,12 @@ def delete_kb_chunks(memory_ids: list[str], memory_service: Any) -> None:
     memory_service.delete_memories_by_ids(list(memory_ids))
 
 
-def delete_kb_chunks_for_file(
+def get_file_chunk_ids(
     name: str,
     relative_path: str,
     memory_service: Any,
 ) -> list[str]:
-    """Deterministic per-file hard-delete — replaces ``forget_chunks_for_file``.
+    """Read the IDs of a file's chunks before replacing or removing them.
 
     Per W5.P §7.6 (C4 fix): the original `forget_chunks_for_file` used
     ``memory_service.recall(query=f"file:{path}", top_k=1000)`` which is
@@ -714,8 +714,6 @@ def delete_kb_chunks_for_file(
     (removing the prefix false-match risk). Scan is bounded by the chunks
     sharing this doc_tag.
 
-    Returns the IDs of the chunk rows that were deleted (so callers can
-    reconcile install-record `memory_ids` lists).
     """
     kb_tag = kb_id_tag(name)
     doc_tag = document_tag(relative_path)
@@ -724,9 +722,17 @@ def delete_kb_chunks_for_file(
         include_archived=True,
     )
     memories = tag_result.get("memories", [])
-    chunk_ids: list[str] = [str(memory["id"]) for memory in memories if isinstance(memory, dict) and memory.get("id") and kb_tag in (memory.get("tags") or [])]
-    if chunk_ids:
-        delete_kb_chunks(chunk_ids, memory_service)
+    return [str(memory["id"]) for memory in memories if isinstance(memory, dict) and memory.get("id") and kb_tag in (memory.get("tags") or [])]
+
+
+def delete_kb_chunks_for_file(
+    name: str,
+    relative_path: str,
+    memory_service: Any,
+) -> list[str]:
+    """Delete a removed file's chunks and return their IDs for record reconciliation."""
+    chunk_ids = get_file_chunk_ids(name, relative_path, memory_service)
+    delete_kb_chunks(chunk_ids, memory_service)
     return chunk_ids
 
 

@@ -16,6 +16,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import os
 from pathlib import Path
 from typing import Final
 
@@ -55,9 +56,7 @@ def resolve_watch_instance_id(
     Bare watches have no ledger row, so they retain the deterministic derived
     identity that lets their watch and wake halves meet without a handshake.
     """
-    return (agent_instance_id or "").strip() or (
-        f"{WATCH_AGENT_INSTANCE_PREFIX}{watch_instance_digest(agent_session_id)}"
-    )
+    return (agent_instance_id or "").strip() or (f"{WATCH_AGENT_INSTANCE_PREFIX}{watch_instance_digest(agent_session_id)}")
 
 
 def default_spool_path(solet_name: str, agent_instance_id: str) -> Path:
@@ -99,6 +98,28 @@ def watch_singleton_lock_path(solet_name: str, agent_instance_id: str) -> Path:
     """
     runtime_dir = get_runtime_dir(solet_name)
     return runtime_dir / f"{solet_name}.{agent_instance_id}.watch.lock"
+
+
+def watcher_is_running(lock_path: Path) -> bool:
+    """Whether the process whose pid the watcher wrote into its lock file is alive.
+
+    Reads the pid and never takes the lock: a probe that held the flock for an
+    instant could refuse a watcher that is starting. An empty file is a watcher
+    that is writing its pid.
+    """
+    try:
+        raw = lock_path.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        return False
+    if not raw.isdigit():
+        return True
+    try:
+        os.kill(int(raw), 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
 def watch_marks_path(solet_name: str, agent_instance_id: str) -> Path:

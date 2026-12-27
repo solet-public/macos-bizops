@@ -1,0 +1,128 @@
+[
+  {
+    "insert": [
+      "INSERT INTO \"statement fixture\".\"fixture__leases\" (\"id\", \"payload\") VALUES (%s, %s) RETURNING id",
+      "['lease-0', '[0, {\"name\": \"fixture\"}]']"
+    ],
+    "update": [
+      "UPDATE \"statement fixture\".\"fixture__leases\" SET \"payload\" = %s WHERE \"id\" = %s",
+      "['[0, {\"name\": \"fixture\"}]', 'lease-0']"
+    ],
+    "select": [
+      "SELECT * FROM \"statement fixture\".\"fixture__leases\" WHERE \"id\" = %s",
+      "['lease-0']"
+    ],
+    "increment": [
+      "UPDATE \"statement fixture\".\"fixture__leases\" SET \"sequence\" = \"sequence\" + %s WHERE \"id\" = %s RETURNING \"sequence\"",
+      "[1, 'lease-0']"
+    ],
+    "lease": [
+      "UPDATE \"statement fixture\".\"fixture__leases\" SET \"lease_until\" = %s, \"payload\" = %s WHERE \"id\" = %s AND (\"lease_until\" IS NULL OR \"lease_until\" < %s) RETURNING id",
+      "[datetime.datetime(2026, 12, 23, 6, 0), '[0, {\"name\": \"fixture\"}]', 'lease-0', datetime.datetime(2026, 12, 23, 6, 0)]"
+    ],
+    "aggregate": [
+      "SELECT COUNT(*) AS value FROM \"statement fixture\".\"fixture__leases\" WHERE \"id\" = %s",
+      "['lease-0']"
+    ],
+    "delete": [
+      "UPDATE \"statement fixture\".\"fixture__leases\" SET \"is_deleted\" = %s WHERE \"id\" = %s",
+      "[1, 'lease-0']"
+    ],
+    "select_ordered": [
+      "SELECT * FROM \"statement fixture\".\"fixture__leases\" WHERE \"id\" = %s AND \"is_deleted\" = 0 ORDER BY \"sequence\" ASC, \"id\" ASC LIMIT 7",
+      "['lease-0']"
+    ],
+    "upsert": [
+      "INSERT INTO \"statement fixture\".\"fixture__leases\" (\"id\", \"payload\") VALUES (%s, %s) ON CONFLICT (\"id\") DO UPDATE SET \"payload\" = EXCLUDED.\"payload\" RETURNING id",
+      "['lease-0', '[0, {\"name\": \"fixture\"}]']"
+    ],
+    "upsert_conditional": [
+      "INSERT INTO \"statement fixture\".\"fixture__leases\" (\"id\", \"payload\") VALUES (%s, %s) ON CONFLICT (\"id\") DO NOTHING RETURNING id",
+      "['lease-0', '[0, {\"name\": \"fixture\"}]']"
+    ]
+  },
+  {
+    "insert": [
+      "INSERT INTO \"statement fixture\".\"fixture__leases\" (\"id\", \"payload\") VALUES (%s, %s) RETURNING id",
+      "['lease-1', '[1, {\"name\": \"fixture\"}]']"
+    ],
+    "update": [
+      "UPDATE \"statement fixture\".\"fixture__leases\" SET \"payload\" = %s WHERE \"sequence\" = ANY(%s) AND \"lease_until\" = %s",
+      "['[1, {\"name\": \"fixture\"}]', [1, 2], None]"
+    ],
+    "select": [
+      "SELECT * FROM \"statement fixture\".\"fixture__leases\" WHERE \"sequence\" = ANY(%s) AND \"lease_until\" = %s LIMIT 7",
+      "[[1, 2], None]"
+    ],
+    "increment": [
+      "UPDATE \"statement fixture\".\"fixture__leases\" SET \"sequence\" = \"sequence\" + %s WHERE \"sequence\" = ANY(%s) AND \"lease_until\" = %s RETURNING \"sequence\"",
+      "[2, [1, 2], None]"
+    ],
+    "lease": [
+      "UPDATE \"statement fixture\".\"fixture__leases\" SET \"lease_until\" = %s, \"payload\" = %s WHERE \"sequence\" = ANY(%s) AND \"lease_until\" = %s AND (\"lease_until\" IS NULL OR \"lease_until\" < %s) RETURNING id",
+      "[datetime.datetime(2026, 12, 23, 6, 1), '[1, {\"name\": \"fixture\"}]', [1, 2], None, datetime.datetime(2026, 12, 23, 6, 1)]"
+    ],
+    "aggregate": [
+      "SELECT MAX(\"sequence\") AS value FROM \"statement fixture\".\"fixture__leases\" WHERE \"sequence\" = ANY(%s) AND \"lease_until\" = %s",
+      "[[1, 2], None]"
+    ],
+    "delete": [
+      "DELETE FROM \"statement fixture\".\"fixture__leases\" WHERE \"sequence\" = ANY(%s) AND \"lease_until\" = %s",
+      "[[1, 2], None]"
+    ],
+    "select_ordered": [
+      "SELECT * FROM \"statement fixture\".\"fixture__leases\" WHERE \"sequence\" = ANY(%s) AND \"lease_until\" = %s AND \"is_deleted\" = 0 AND (\"sequence\", \"id\") < (%s, %s) ORDER BY \"sequence\" DESC, \"id\" DESC LIMIT 7",
+      "[[1, 2], None, 1, 'lease-1']"
+    ],
+    "upsert": [
+      "INSERT INTO \"statement fixture\".\"fixture__leases\" (\"id\", \"payload\") VALUES (%s, %s) ON CONFLICT (\"id\", \"payload\") DO UPDATE SET \"id\" = EXCLUDED.\"id\" RETURNING id",
+      "['lease-1', '[1, {\"name\": \"fixture\"}]']"
+    ],
+    "upsert_conditional": [
+      "INSERT INTO \"statement fixture\".\"fixture__leases\" (\"id\", \"payload\") VALUES (%s, %s) ON CONFLICT (\"id\", \"payload\") WHERE \"is_deleted\" = 0 DO NOTHING RETURNING id",
+      "['lease-1', '[1, {\"name\": \"fixture\"}]']"
+    ]
+  },
+  {
+    "insert": [
+      "INSERT INTO \"statement fixture\".\"fixture__leases\" (\"id\", \"payload\") VALUES (%s, %s) RETURNING id",
+      "['lease-2', '[2, {\"name\": \"fixture\"}]']"
+    ],
+    "update": [
+      "UPDATE \"statement fixture\".\"fixture__leases\" SET \"payload\" = %s WHERE \"sequence\" >= %s AND \"lease_until\" IS NOT NULL",
+      "['[2, {\"name\": \"fixture\"}]', 2]"
+    ],
+    "select": [
+      "SELECT * FROM \"statement fixture\".\"fixture__leases\" WHERE \"sequence\" >= %s AND \"lease_until\" IS NOT NULL LIMIT 7",
+      "[2]"
+    ],
+    "increment": [
+      "UPDATE \"statement fixture\".\"fixture__leases\" SET \"sequence\" = \"sequence\" + %s WHERE \"sequence\" >= %s AND \"lease_until\" IS NOT NULL RETURNING \"sequence\"",
+      "[3, 2]"
+    ],
+    "lease": [
+      "UPDATE \"statement fixture\".\"fixture__leases\" SET \"lease_until\" = %s, \"payload\" = %s WHERE \"sequence\" >= %s AND \"lease_until\" IS NOT NULL AND (\"lease_until\" IS NULL OR \"lease_until\" < %s) RETURNING id",
+      "[datetime.datetime(2026, 12, 23, 6, 2), '[2, {\"name\": \"fixture\"}]', 2, datetime.datetime(2026, 12, 23, 6, 2)]"
+    ],
+    "aggregate": [
+      "SELECT MIN(\"lease_until\") AS value FROM \"statement fixture\".\"fixture__leases\" WHERE \"sequence\" >= %s AND \"lease_until\" IS NOT NULL",
+      "[2]"
+    ],
+    "delete": [
+      "UPDATE \"statement fixture\".\"fixture__leases\" SET \"is_deleted\" = %s WHERE \"sequence\" >= %s AND \"lease_until\" IS NOT NULL",
+      "[1, 2]"
+    ],
+    "select_ordered": [
+      "SELECT * FROM \"statement fixture\".\"fixture__leases\" WHERE \"sequence\" >= %s AND \"lease_until\" IS NOT NULL AND (\"sequence\", \"id\") > (%s, %s) ORDER BY \"sequence\" ASC, \"id\" ASC LIMIT 7",
+      "[2, 2, 'lease-2']"
+    ],
+    "upsert": [
+      "INSERT INTO \"statement fixture\".\"fixture__leases\" (\"id\", \"payload\") VALUES (%s, %s) ON CONFLICT (\"id\", \"payload\") DO UPDATE SET \"id\" = EXCLUDED.\"id\" RETURNING id",
+      "['lease-2', '[2, {\"name\": \"fixture\"}]']"
+    ],
+    "upsert_conditional": [
+      "INSERT INTO \"statement fixture\".\"fixture__leases\" (\"id\", \"payload\") VALUES (%s, %s) ON CONFLICT (\"id\", \"payload\") WHERE \"lease_until\" IS NOT NULL DO NOTHING RETURNING id",
+      "['lease-2', '[2, {\"name\": \"fixture\"}]']"
+    ]
+  }
+]

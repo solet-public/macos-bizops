@@ -11,10 +11,19 @@ from dataclasses import replace
 from typing import cast
 
 from .colour_census import COLOUR_OUTSIDE_LAUNCHAGENT, colour_outside_guidance
-from .errors import HostRequirementError, SourceTransitionIncompleteError, UpdateBlockedError
+from .errors import HostRequirementError, ManagerError, SourceTransitionIncompleteError, UpdateBlockedError
 from .launch_topology import SUPERVISOR_LAUNCH_NEEDS_HAND_ROUTE, supervisor_hand_route_guidance
-from .models import ActiveOperation, CommandResult, ExitCode, InstanceInventoryRecordV2, JsonValue
+from .models import (
+    ActiveOperation,
+    CommandResult,
+    ExitCode,
+    InstanceInventoryRecordV2,
+    JsonValue,
+    RuntimePlan,
+)
 from .paths import ManagerPaths, update_candidate_cache
+from .update_dropped_tables import disclose as disclose_dropped_tables
+from .update_dropped_tables import dropped_tables
 from .update_enrollment import PendingEnrollment, plan_create_origin_enrollment
 from .update_execution import (
     NON_TOUCH_SURFACES,
@@ -32,10 +41,18 @@ from .update_execution import (
 )
 from .update_hook_pin_carry import pin_rows, pin_untouched
 from .update_hydration_carry import UNCARRIABLE_REASON, uncarriable_repair
-from .update_journal import DOCTOR_STATUSES, RUNTIME_STATUSES, TERMINAL_UPDATE_STATUSES, read_update_journal
+from .update_journal import (
+    DOCTOR_STATUSES,
+    RUNTIME_STATUSES,
+    TERMINAL_UPDATE_STATUSES,
+    read_update_journal,
+)
+from .update_postgres import check_postgres, disclose
 from .update_preview import VERIFY_PREVIEW_MESSAGE, VERIFY_PREVIEW_STATUS
-from .update_runtime_plan import build_runtime_plan
+from .update_runtime_plan import PlanContext, RuntimeSeams, build_runtime_plan
 from .update_runtime_plan_codec import plan_preview_data
+from .update_runtime_probe import RELEASE_REMOVAL_ACTION
+from .update_service_offline import disclose_offline, effective_router_label, offline_guidance
 from .update_topology import shape_changed_rows
 
 __all__ = ["preview_instance"]
@@ -45,18 +62,23 @@ def preview_instance(request: UpdateRequest) -> CommandResult:
     """Render the closed update preview; may write only the Manager candidate cache."""
     try:
         pending = plan_create_origin_enrollment(request)
+        record = pending.record if pending is not None else load_update_record(request)
+        warning = check_postgres(record)
     except UpdateBlockedError as exc:
         return _blocked_preview(exc)
     if pending is not None:
-        return _enrollment_preview(request, pending)
-    record = load_update_record(request)
+        return disclose(_enrollment_preview(request, pending), warning)
     if record.active_operation is not None:
-        return _resume_preview(request, record)
+        return disclose(_resume_preview(request, record), warning)
     try:
         probe = probe_update(request, record)
     except UpdateBlockedError as exc:
-        return _blocked_preview(exc)
-    return _preview_result(probe, request.manager_paths)
+        return disclose(_blocked_preview(exc), warning)
+    result = _preview_result(probe, request.manager_paths)
+    if result.status in {"preview_ready", VERIFY_PREVIEW_STATUS}:
+        result = disclose_dropped_tables(result, dropped_tables(request.runtime_seams or RuntimeSeams(), record))
+        result = disclose_offline(result, request.runtime_seams or RuntimeSeams(), record)
+    return disclose(result, warning)
 
 
 def _enrollment_preview(request: UpdateRequest, pending: PendingEnrollment) -> CommandResult:
@@ -67,6 +89,9 @@ def _enrollment_preview(request: UpdateRequest, pending: PendingEnrollment) -> C
         result = _blocked_preview(exc)
     else:
         result = _preview_result(probe, request.manager_paths)
+        if result.status in {"preview_ready", VERIFY_PREVIEW_STATUS}:
+            result = disclose_dropped_tables(result, dropped_tables(request.runtime_seams or RuntimeSeams(), pending.record))
+            result = disclose_offline(result, request.runtime_seams or RuntimeSeams(), pending.record)
     data = {**result.data, "enrollment": pending.disclosure()}
     if result.status in {"preview_ready", VERIFY_PREVIEW_STATUS}:
         if pending.preview.superseded_operation_id is not None:
@@ -287,6 +312,7 @@ def _runtime_preview(request: UpdateRequest, record: InstanceInventoryRecordV2, 
     except SourceTransitionIncompleteError as exc:
         return _blocked_runtime_preview(UpdateBlockedError(exc.error_kind, str(exc), repair=exc.repair), journal)
     context = execution.plan_context("preview")
+    offline_repair = offline_guidance(context.registry, context.seams, record)
     try:
         plan = build_runtime_plan(context)
     except UpdateBlockedError as exc:
@@ -297,7 +323,8 @@ def _runtime_preview(request: UpdateRequest, record: InstanceInventoryRecordV2, 
     approval = journal["runtime_approval"]
     if approval is not None:
         data["recorded_runtime_approval_fingerprint"] = cast(dict[str, JsonValue], approval)["fingerprint"]
-        return CommandResult(PREVIEW_KIND, "runtime_resume_pending", "A runtime plan is approved and in flight; re-run --yes with its recorded runtime fingerprint to resume.", ExitCode.HUMAN_ACTION, "update_in_progress", "Resume with `--yes --approval-fingerprint <recorded runtime fingerprint>`.", data=data)
+        result = CommandResult(PREVIEW_KIND, "runtime_resume_pending", "A runtime plan is approved and in flight; re-run --yes with its recorded runtime fingerprint to resume.", ExitCode.HUMAN_ACTION, "update_in_progress", "Resume with `--yes --approval-fingerprint <recorded runtime fingerprint>`.", data=data)
+        return disclose_dropped_tables(result, dropped_tables(context.seams, record), runtime_preview=True)
     if plan.fingerprint is None:
         contradiction = any(reason in {"failed"} for _, reason in plan.blocked)
         message, repair = "Runtime preview is blocked before any target write.", "Resolve every listed reason, then preview again."
@@ -305,8 +332,39 @@ def _runtime_preview(request: UpdateRequest, record: InstanceInventoryRecordV2, 
             message, repair = colour_outside_guidance(context.seams.uid, plan.lifecycle.launchagent_label, cast(dict[str, JsonValue], plan.lifecycle.pre_transition))
         elif plan.lifecycle.unproven_reason == SUPERVISOR_LAUNCH_NEEDS_HAND_ROUTE:
             message, repair = supervisor_hand_route_guidance(plan.lifecycle.launchagent_label)
+        elif _offline_reason(context, record, plan.lifecycle.unproven_reason):
+            message, repair = offline_repair
+            _set_lifecycle_repair(data, repair)
         return CommandResult(PREVIEW_KIND, "awaiting_user", message, ExitCode.FAILED if contradiction else ExitCode.HUMAN_ACTION, "runtime_plan_blocked", repair, data=data)
-    return CommandResult(PREVIEW_KIND, "runtime_preview_ready", "Runtime preview completed; approve with --yes --approval-fingerprint <runtime fingerprint>.", ExitCode.OK, data=data)
+    result = CommandResult(PREVIEW_KIND, "runtime_preview_ready", _runtime_approval_message(plan), ExitCode.OK, data=data)
+    return disclose_dropped_tables(result, dropped_tables(context.seams, record), runtime_preview=True)
+
+
+def _offline_reason(context: PlanContext, record: InstanceInventoryRecordV2, reason: str | None) -> bool:
+    if reason == "service_offline_before_transition":
+        return True
+    if reason != "lifecycle_strategy_unproven" or effective_router_label(context.seams, record) is None:
+        return False
+    try:
+        return context.seams.read_health(context.registry, 30).get("status") != "healthy"
+    except ManagerError:
+        return True
+
+
+def _set_lifecycle_repair(data: dict[str, JsonValue], repair: str) -> None:
+    for row in cast(list[dict[str, JsonValue]], data["blocked"]):
+        if row["subject"] == "lifecycle" and row["reason"] in {"service_offline_before_transition", "lifecycle_strategy_unproven"}:
+            row["repair"] = repair
+
+
+def _runtime_approval_message(plan: RuntimePlan) -> str:
+    lines = ["Runtime preview completed; approve with --yes --approval-fingerprint <runtime fingerprint>."]
+    for operation in plan.operations:
+        for action in operation.planned_actions:
+            if action.startswith(RELEASE_REMOVAL_ACTION):
+                plugin = action.removeprefix(RELEASE_REMOVAL_ACTION)
+                lines.append(f"Remove {plugin} from the plugin roster because the new release no longer contains {plugin}.")
+    return "\n".join(lines)
 
 
 def _blocked_runtime_preview(exc: UpdateBlockedError, journal: dict[str, JsonValue]) -> CommandResult:

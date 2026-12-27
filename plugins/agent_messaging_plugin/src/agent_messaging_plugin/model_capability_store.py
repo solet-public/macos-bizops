@@ -29,7 +29,7 @@ from ananta.llm.agent_messaging.state_results import require_completed, require_
 
 from .dispatch_tier_selection import EFFORT_ORDER, BillingObjective, CapabilityCell, CatalogWindow, catalog_staleness_window, resolve_freshness_window
 from .model_capability_fetch import DiscoveredCell, DiscoveryRun, Reading
-from .model_capability_harness import RUNTIME_ADAPTERS, HarnessError, adapter_for_runtime
+from .model_capability_harness import HarnessError, adapter_for_runtime, installed_runtime_adapters
 from .model_capability_harness_pass import ACCEPTANCE_CHANGE_METRIC, refresh_outlook
 from .model_capability_reconcile import (
     CellKey,
@@ -70,9 +70,6 @@ logger = logging.getLogger(__name__)
 _PLUGIN_ROOT: Final[Path] = Path(__file__).resolve().parents[2]
 SEED_PATH: Final[Path] = _PLUGIN_ROOT / "model_capability_seed.v1.json"
 USAGE_ECONOMICS_PATH: Final[Path] = _PLUGIN_ROOT / "model_profiles" / "usage_economics.v1.json"
-CATALOG_POLICY_ID: Final[str] = "catalog"
-"""Governing configuration identity (seat ruling agm-_3fa65478)."""
-
 CATALOG_PAGE_SIZE: Final[int] = 100
 """Rows per `query_ordered` page: the state layer's own page cap. A catalog
 read walks the pages with the `after` cursor until a short page."""
@@ -660,10 +657,17 @@ def reconcile_discovery(
 
 
 _MANUAL_SOURCE_ID: Final[str] = "manual_record"
-_RUNTIME_PROVIDERS: Final[Mapping[str, str]] = MappingProxyType({runtime: adapter.provider for runtime, adapter in RUNTIME_ADAPTERS.items()})
-"""A view of `RUNTIME_ADAPTERS`, the one table that names a runtime's provider."""
-KNOWN_RUNTIMES: Final[tuple[str, ...]] = tuple(sorted(RUNTIME_ADAPTERS))
 _MAX_EXCERPT: Final[int] = 512
+
+
+def _runtime_providers() -> Mapping[str, str]:
+    """Each installed runtime's provider, read at call time from the adapters, the one table that names it."""
+    return MappingProxyType({runtime: adapter.provider for runtime, adapter in installed_runtime_adapters().items()})
+
+
+def known_runtimes() -> tuple[str, ...]:
+    """The installed runtimes, sorted, read at call time."""
+    return tuple(sorted(installed_runtime_adapters()))
 
 
 @dataclass(frozen=True, slots=True)
@@ -681,8 +685,9 @@ class ManualCell:
 
 
 def _validate_manual_cell(cell: ManualCell) -> None:
-    if cell.runtime not in _RUNTIME_PROVIDERS:
-        raise CatalogError("parameter_invalid", f"runtime must be one of {sorted(_RUNTIME_PROVIDERS)}; got {cell.runtime!r}.")
+    providers = _runtime_providers()
+    if cell.runtime not in providers:
+        raise CatalogError("parameter_invalid", f"runtime must be one of {sorted(providers)}; got {cell.runtime!r}.")
     if not cell.model.strip():
         raise CatalogError("parameter_invalid", "model must be a non-blank canonical model id.")
     if cell.effort not in EFFORT_ORDER:
@@ -707,7 +712,7 @@ def _record_manual_observations(state: StateManagementInterface, run_id: str, ce
             "source_id": _MANUAL_SOURCE_ID,
             "fetch_method": f"recorded directly via record_model_capability_cell; source: {cell.source_ref}"[:_MAX_EXCERPT],
             "fetched_at": recorded_at,
-            "provider": _RUNTIME_PROVIDERS[cell.runtime],
+            "provider": _runtime_providers()[cell.runtime],
             "runtime": cell.runtime,
             "model": cell.model,
             "effort": cell.effort,
@@ -758,7 +763,7 @@ def record_manual_cell(
     recorded_at = _now_iso()
     observation_ids = _record_manual_observations(state, run_id, cell, recorded_at=recorded_at)
     record: dict[str, Any] = {
-        "provider": _RUNTIME_PROVIDERS[cell.runtime],
+        "provider": _runtime_providers()[cell.runtime],
         "runtime": cell.runtime,
         "model": cell.model,
         "effort": cell.effort,
@@ -830,8 +835,9 @@ class CellTransition:
 
 
 def _validate_transition_fields(request: CellTransition) -> None:
-    if request.runtime not in _RUNTIME_PROVIDERS:
-        raise CatalogError("parameter_invalid", f"runtime must be one of {sorted(_RUNTIME_PROVIDERS)}; got {request.runtime!r}.")
+    providers = _runtime_providers()
+    if request.runtime not in providers:
+        raise CatalogError("parameter_invalid", f"runtime must be one of {sorted(providers)}; got {request.runtime!r}.")
     if not request.model.strip():
         raise CatalogError("parameter_invalid", "model must be a non-blank canonical model id.")
     if request.effort is not None and not request.effort.strip():
@@ -921,7 +927,7 @@ def _write_transition_observation(
         "source_id": _LIFECYCLE_SOURCE_ID,
         "fetch_method": f"{verb} called by {request.actor}"[:_MAX_EXCERPT],
         "fetched_at": stamp,
-        "provider": _RUNTIME_PROVIDERS[request.runtime],
+        "provider": _runtime_providers()[request.runtime],
         "runtime": request.runtime,
         "model": row["model"],
         "effort": row["effort"],
@@ -1102,8 +1108,9 @@ def read_cell_history(
     null when the page was short, which means the history is exhausted; a full
     page may be followed by an empty one.
     """
-    if runtime not in _RUNTIME_PROVIDERS:
-        raise CatalogError("parameter_invalid", f"runtime must be one of {sorted(_RUNTIME_PROVIDERS)}; got {runtime!r}.")
+    providers = _runtime_providers()
+    if runtime not in providers:
+        raise CatalogError("parameter_invalid", f"runtime must be one of {sorted(providers)}; got {runtime!r}.")
     if not model.strip() or not effort.strip():
         raise CatalogError("parameter_invalid", "model and effort are required and must be non-blank.")
     if not 1 <= limit <= CATALOG_PAGE_SIZE:
@@ -1201,16 +1208,9 @@ def selection_catalog(
     return tuple(cells)
 
 
-def resolve_catalog_window(state: StateManagementInterface, cells: Sequence[dict[str, Any]], *, requested: object = None) -> CatalogWindow:
-    """Read governing policy per use, leaving pure annotation to freshness helpers."""
-    from .model_catalog_policy import read_catalog_policy
-
-    if requested is not None:
-        return resolve_freshness_window(cells, requested=requested)
-    policy = read_catalog_policy(state, CATALOG_POLICY_ID)
-    if policy is None:
-        return resolve_freshness_window(cells, policy_status="unconfigured")
-    return resolve_freshness_window(cells, policy_hours=policy.staleness_window_hours, policy_status=policy.provenance.lifecycle_state, policy_revision_id=policy.provenance.revision_id)
+def resolve_catalog_window(state: StateManagementInterface, cells: Sequence[dict[str, Any]], *, requested: object = None) -> CatalogWindow:  # noqa: ARG001
+    """Resolve the window per use, leaving pure annotation to freshness helpers."""
+    return resolve_freshness_window(cells, requested=requested)
 
 
 def default_billing_objective(runtime: str | None, *, now: datetime, path: Path = USAGE_ECONOMICS_PATH) -> BillingObjective:
@@ -1234,10 +1234,9 @@ def default_billing_objective(runtime: str | None, *, now: datetime, path: Path 
 
 
 __all__ = [
-    "CATALOG_POLICY_ID",
     "CatalogWindow",
     "resolve_catalog_window",
-    "KNOWN_RUNTIMES",
+    "known_runtimes",
     "CATALOG_PAGE_SIZE",
     "CATALOG_READ_CEILING",
     "HISTORY_DEFAULT_LIMIT",

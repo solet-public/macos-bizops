@@ -9,11 +9,9 @@ This package provides validation functionality including:
 Modules:
     validation: Core validation logic
     validation_coordinator: Coordinates validation operations
-    validation_service: Service layer for validation
 """
 
 __all__ = [
     "validation",
     "validation_coordinator",
-    "validation_service",
 ]

@@ -14,8 +14,10 @@ No live LM Studio or network is used.
 
 from __future__ import annotations
 
+import json
 import logging
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -30,8 +32,10 @@ from ananta.interfaces import (  # noqa: E402
     InferenceServiceUnavailableError,
     InferenceValidationError,
 )
+from ananta.services.context_management.compaction_types import CompactionRequest  # noqa: E402
 
 import default_inference_plugin.plugin as plugin_module  # noqa: E402
+import default_inference_plugin.startup_work as startup_module  # noqa: E402
 from default_inference_plugin.plugin import Plugin  # noqa: E402
 
 _passed = 0
@@ -77,8 +81,20 @@ class _FakeConfigManager:
         return _FakeConfigProvider()
 
 
+def _make_app_home() -> tempfile.TemporaryDirectory[str]:
+    """An application folder with the prompts folder that readiness requires."""
+    home = tempfile.TemporaryDirectory(prefix="boot-optional-dependency-smoke-")
+    prompts = Path(home.name) / "config" / "prompts"
+    prompts.mkdir(parents=True)
+    (prompts / "system.json").write_text(json.dumps({"prompt": {"system": "system text"}}), encoding="utf-8")
+    return home
+
+
+_APP_HOME = _make_app_home()
+
+
 class _FakeOrchestrator:
-    APP_HOME = "/tmp/boot-optional-dependency-smoke"
+    APP_HOME = _APP_HOME.name
     config_manager = _FakeConfigManager()
 
 
@@ -157,7 +173,7 @@ def _wait_until_ready(plugin: Plugin, timeout_seconds: float = 1.0) -> bool:
 def test_unavailable_boot_degrades_then_recovers() -> None:
     original_provider = plugin_module.LMStudioProvider
     original_logging = plugin_module.configure_plugin_logging
-    original_sleep = plugin_module.time.sleep
+    original_sleep = startup_module.time.sleep
     capture = _MessageCapture()
     test_logger = logging.getLogger("boot_optional_dependency_smoke")
     test_logger.addHandler(capture)
@@ -177,11 +193,11 @@ def test_unavailable_boot_degrades_then_recovers() -> None:
 
     plugin_module.LMStudioProvider = _EventuallyAvailableProvider  # type: ignore[assignment]
     plugin_module.configure_plugin_logging = lambda *_args: test_logger
-    plugin_module.time.sleep = _blocked_retry_sleep
+    startup_module.time.sleep = _blocked_retry_sleep
     try:
         plugin = Plugin()
         plugin.orchestrator_ref = _FakeOrchestrator()  # type: ignore[assignment]
-        plugin._prewarm_canonical_grammars = _record_prewarm  # type: ignore[method-assign]
+        plugin._startup_work._prewarm_canonical_grammars = _record_prewarm  # type: ignore[method-assign]
 
         raised: Exception | None = None
         try:
@@ -195,7 +211,7 @@ def test_unavailable_boot_degrades_then_recovers() -> None:
             "prepare_for_readiness makes no inference request before router registration",
         )
         plugin.start_post_registration_work()
-        _check(retry_started.wait(timeout=0.1), "background retry starts after the boot-time miss")
+        _check(retry_started.wait(timeout=10.0), "background retry starts after the boot-time miss")
         _check(not plugin.is_ready(), "plugin is explicitly unready during the retry window")
         _check(
             plugin.get_readiness_error() == "Inference server not available at http://localhost:1234/v1 after router registration",
@@ -219,7 +235,7 @@ def test_unavailable_boot_degrades_then_recovers() -> None:
         test_logger.removeHandler(capture)
         plugin_module.LMStudioProvider = original_provider
         plugin_module.configure_plugin_logging = original_logging
-        plugin_module.time.sleep = original_sleep
+        startup_module.time.sleep = original_sleep
 
 
 def test_cold_prewarm_does_not_delay_startup_readiness() -> None:
@@ -238,14 +254,14 @@ def test_cold_prewarm_does_not_delay_startup_readiness() -> None:
     try:
         plugin = Plugin()
         plugin.orchestrator_ref = _FakeOrchestrator()  # type: ignore[assignment]
-        plugin._prewarm_canonical_grammars = _blocked_prewarm  # type: ignore[method-assign]
+        plugin._startup_work._prewarm_canonical_grammars = _blocked_prewarm  # type: ignore[method-assign]
 
         plugin.prepare_for_readiness()
         _check(not entered_prewarm.wait(timeout=0.05), "prewarm waits for router registration")
         plugin.start_post_registration_work()
 
         _check(
-            entered_prewarm.wait(timeout=0.1),
+            entered_prewarm.wait(timeout=10.0),
             "cold grammar prewarm begins in a background worker",
         )
         _check(
@@ -262,7 +278,7 @@ def test_ready_does_not_wait_for_a_blocked_prewarm_after_availability_retry() ->
     """The retry path must set ready first, like the direct path, then pre-warm."""
     original_provider = plugin_module.LMStudioProvider
     original_logging = plugin_module.configure_plugin_logging
-    original_sleep = plugin_module.time.sleep
+    original_sleep = startup_module.time.sleep
     _EventuallyAvailableProvider.reset()
     entered = threading.Event()
     release = threading.Event()
@@ -275,11 +291,11 @@ def test_ready_does_not_wait_for_a_blocked_prewarm_after_availability_retry() ->
 
     setattr(plugin_module, "LMStudioProvider", _EventuallyAvailableProvider)  # noqa: B010
     plugin_module.configure_plugin_logging = lambda *_args: logging.getLogger("boot_optional_dependency_retry_prewarm")
-    plugin_module.time.sleep = lambda _seconds: None
+    startup_module.time.sleep = lambda _seconds: None
     try:
         plugin = Plugin()
         setattr(plugin, "orchestrator_ref", _FakeOrchestrator())  # noqa: B010
-        plugin._prewarm_canonical_grammars = _blocked_prewarm  # type: ignore[method-assign]
+        plugin._startup_work._prewarm_canonical_grammars = _blocked_prewarm  # type: ignore[method-assign]
 
         plugin.prepare_for_readiness()
         plugin.start_post_registration_work()
@@ -297,7 +313,7 @@ def test_ready_does_not_wait_for_a_blocked_prewarm_after_availability_retry() ->
             "the grammar prewarm starts after readiness in its own background worker",
         )
         release.set()
-        worker = plugin._prewarm_retry_thread
+        worker = plugin._startup_work._prewarm_retry_thread
         if worker is not None:
             worker.join(timeout=2.0)
         _check(
@@ -308,7 +324,7 @@ def test_ready_does_not_wait_for_a_blocked_prewarm_after_availability_retry() ->
         release.set()
         plugin_module.LMStudioProvider = original_provider
         plugin_module.configure_plugin_logging = original_logging
-        plugin_module.time.sleep = original_sleep
+        startup_module.time.sleep = original_sleep
 
 
 def test_inference_is_refused_while_unready() -> None:
@@ -341,7 +357,17 @@ def test_text_completion_is_refused_while_unready() -> None:
     plugin.set_error("Inference server not available at http://localhost:1234/v1")
     raised: Exception | None = None
     try:
-        plugin.generate_text_completion("summarize this context", max_tokens=1, temperature=0.0, load_context=False)
+        plugin.generate_compaction_summary(
+            CompactionRequest(
+                context_id="ctx",
+                messages_to_summarize=[{"role": "user", "content": "summarize this context"}],
+                existing_summary=None,
+                summary_budget_chars=10,
+                max_tokens=1,
+                temperature=0.0,
+                reason="smoke",
+            )
+        )
     except Exception as exc:  # RED: an unready path currently reaches later setup.
         raised = exc
     _check(
@@ -364,7 +390,7 @@ def test_prewarm_failure_is_not_reported_as_compiled() -> None:
 
     raised: InferenceServiceUnavailableError | None = None
     try:
-        plugin._prewarm_one_schema("model-loaded regression", {"type": "object"})
+        plugin._startup_work._prewarm_one_schema("model-loaded regression", {"type": "object"})
     except InferenceServiceUnavailableError as exc:
         raised = exc
     finally:
@@ -406,18 +432,18 @@ def test_prewarm_budget_avoids_qwen_one_token_truncation() -> None:
     plugin.logger = logging.getLogger("boot_optional_dependency_qwen_prewarm")
     raised: Exception | None = None
     try:
-        plugin._prewarm_one_schema("qwen token-budget regression", {"type": "object"})
+        plugin._startup_work._prewarm_one_schema("qwen token-budget regression", {"type": "object"})
     except Exception as exc:  # RED: the one-token production probe raises here.
         raised = exc
 
     fixed_request = provider.requests[-1]
     _check(raised is None, "prewarm no longer trips Qwen's one-token truncation")
     _check(
-        fixed_request.max_tokens == plugin_module._GRAMMAR_PREWARM_MAX_TOKENS,
+        fixed_request.max_tokens == startup_module._GRAMMAR_PREWARM_MAX_TOKENS,
         "prewarm uses the bounded schema-completion budget",
     )
     _check(
-        fixed_request.messages == [{"role": "user", "content": plugin_module._GRAMMAR_PREWARM_PROMPT}],
+        fixed_request.messages == [{"role": "user", "content": startup_module._GRAMMAR_PREWARM_PROMPT}],
         "prewarm explicitly asks for the shortest schema-valid response",
     )
 

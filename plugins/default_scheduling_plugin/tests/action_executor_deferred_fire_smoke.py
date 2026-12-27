@@ -18,7 +18,7 @@ which drops the schedule on the very next process restart's restore pass.
 Fix under test: on `_action_executor is None`, `_execute_action` must NOT
 call `_mark_schedule_failed` — `schedules.status` stays untouched so the
 schedule survives `restore_schedules` on the next deploy, and the universal
-job tracker records `"pending"` (an allowed value per `core_schemas.py`'s
+job tracker records `"pending"` (an allowed value per `core_schema_jobs.py`'s
 `asynchronous_jobs.status` CHECK constraint — `"deferred"` is not, and this
 fix deliberately avoids a schema change) rather than `"failed"`.
 
@@ -67,9 +67,7 @@ class _FakeRepository:
         self.error_message_by_id: dict[str, str | None] = {schedule_id: None}
         self.update_calls: list[tuple[str, str, str | None]] = []
 
-    def update_schedule_status(
-        self, schedule_id: str, status: str, error_message: str | None = None
-    ) -> bool:
+    def update_schedule_status(self, schedule_id: str, status: str, error_message: str | None = None) -> bool:
         self.update_calls.append((schedule_id, status, error_message))
         self.status_by_id[schedule_id] = status
         self.error_message_by_id[schedule_id] = error_message

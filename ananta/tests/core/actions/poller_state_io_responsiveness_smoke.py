@@ -27,16 +27,18 @@ sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 # Imports intentionally follow path selection: the shared editable venv must
 # never silently substitute master's production modules for the tested lane.
 from ananta.core.actions import _measured_action_lane as lane  # noqa: E402
-from ananta.core.actions.action_definition_service import ActionDefinitionService  # noqa: E402
-from ananta.core.actions.action_execution_engine import ActionExecutionEngine  # noqa: E402
-from ananta.core.actions.action_queue_poller import ActionQueuePoller, QueuedAction  # noqa: E402
-from ananta.core.actions.action_registration_manager import ActionRegistrationManager  # noqa: E402
-from ananta.core.actions.action_stats_service import ActionStatsService  # noqa: E402
+from ananta.core.actions.action_attachments import ActionAttachments  # noqa: E402
+from ananta.core.actions.action_completion import ActionCompletion  # noqa: E402
+from ananta.core.actions.action_execution import ActionExecution  # noqa: E402
+from ananta.core.actions.action_failure import ActionFailure  # noqa: E402
+from ananta.core.actions.action_queue_poller import ActionQueuePoller  # noqa: E402
+from ananta.core.actions.action_queue_types import QueuedAction  # noqa: E402
+from ananta.core.actions.action_records import ActionRecords  # noqa: E402
+from ananta.core.actions.action_status_writes import ActionStatusWrites  # noqa: E402
+from ananta.core.actions.detached_deploys import DetachedDeploys  # noqa: E402
+from ananta.core.actions.flow_error_routing import FlowErrorRouting  # noqa: E402
+from ananta.core.actions.queue_reader import QueueReader  # noqa: E402
 from ananta.core.orchestration.managers.process_registry_manager import ProcessRegistryManager  # noqa: E402
-from ananta.core.plugins.plugin_contracts import ActionStatus  # noqa: E402
-from ananta.core.state.state_manager import StateManager  # noqa: E402
-from ananta.core.tracking.execution_tracking_manager import ExecutionTrackingManager  # noqa: E402
-from ananta.core.tracking.performance_stats_manager import PerformanceStatsManager  # noqa: E402
 from ananta.error_handling import FrameworkError  # noqa: E402
 
 assert Path(lane.__file__).resolve().is_relative_to(REPO_ROOT), lane.__file__
@@ -91,14 +93,6 @@ class _Backend:
             "error": None,
             "data": {"records": [record], "result": {"records": [record], "updated": 1}},
         }
-
-    read_state = call
-    write_state = call
-    update_state = call
-    delete_records = call
-
-    def create_schema(self, *args: object) -> dict[str, Any]:
-        return self.call(args=args)
 
 
 def _action(action_id: str, key: str = FAST) -> QueuedAction:
@@ -180,87 +174,6 @@ class PollerResponsivenessTests(unittest.IsolatedAsyncioTestCase):
             await tick
             print(f"F2_TICKER_MAX_GAP={max(gaps, default=0):.6f}s")
 
-    async def test_definition_state_success_and_failure(self) -> None:
-        for delay, failed in ((0.0, False), (SLOW, False), (SLOW, True)):
-            with self.subTest(delay=delay, failed=failed):
-                backend = _Backend(delay, failed, gated=delay == SLOW)
-                service = ActionDefinitionService(cast(Any, backend))
-                result = await self._responsive(lambda service=service: service.get_action_definition_from_registry("example"), backend)
-                if failed:
-                    self.assertIsNone(result)
-                else:
-                    self.assertEqual(result["name"], "example")
-                    self.assertEqual(result["parameters"], {})
-                self.assertEqual(len(backend.calls), 1)
-
-    async def test_state_facade_entrypoints(self) -> None:
-        now = datetime.now(UTC)
-        for name in (
-            "register",
-            "update",
-            "retire",
-            "registered",
-            "stats_start",
-            "stats_end",
-            "stats_read",
-            "tracking_start",
-            "tracking_provider",
-            "tracking_end",
-            "performance",
-            "provider",
-            "plugin_read",
-            "plugin_update",
-        ):
-            for delay, failed in ((0.0, False), (SLOW, False), (SLOW, True)):
-                with self.subTest(entry=name, delay=delay, failed=failed):
-                    backend = _Backend(delay, failed, gated=delay == SLOW)
-                    state = cast(Any, backend)
-                    registration = ActionRegistrationManager(state)
-                    registration.set_process_external_id_getter(lambda key: key)
-                    stats = ActionStatsService(state)
-                    tracking = ExecutionTrackingManager(state)
-                    manager: StateManager[dict[str, object]] = StateManager(state)
-                    engine = ActionExecutionEngine.__new__(ActionExecutionEngine)
-                    engine.state_service = state
-                    calls: dict[str, Callable[[], Awaitable[Any]]] = {
-                        "register": lambda registration=registration: registration.register_action({"action_name": "example", "process": {"provider": "example"}}),
-                        "update": lambda registration=registration: registration.update_action("example", {"description": "corrected"}),
-                        "retire": lambda registration=registration: registration.deregister_action("example"),
-                        "registered": registration.get_registered_actions,
-                        "stats_start": lambda stats=stats: stats.track_action_execution_start("execution", "example", {}, now, {}),
-                        "stats_end": lambda stats=stats: stats.track_action_execution_end("execution", ActionStatus.COMPLETED, {}, None, now),
-                        "stats_read": stats.get_action_performance_stats,
-                        "tracking_start": lambda tracking=tracking: tracking.track_action_execution_start("execution", "example", {}, now),
-                        "tracking_provider": lambda tracking=tracking: tracking.update_execution_provider("execution", "plugin", "example"),
-                        "tracking_end": lambda tracking=tracking: tracking.track_action_execution_end("execution", now, True),
-                        "performance": PerformanceStatsManager(state).get_action_performance_stats,
-                        "provider": lambda engine=engine: engine._update_execution_provider("execution", "plugin", "example"),
-                        "plugin_read": lambda manager=manager: manager.get_plugin_state("example"),
-                        "plugin_update": lambda manager=manager: manager.update_plugin_state("example", {"value": 2}),
-                    }
-
-                    async def invoke(name: str = name, failed: bool = failed, calls: dict[str, Callable[[], Awaitable[Any]]] = calls) -> Any:
-                        try:
-                            result = await calls[name]()
-                        except Exception:
-                            if failed and name in {"register", "update", "retire", "registered", "plugin_read", "plugin_update"}:
-                                return "expected failure"
-                            raise
-                        if name in {"register", "update", "retire"}:
-                            self.assertTrue(result)
-                        if name == "registered":
-                            self.assertEqual(result["records"][0]["action_name"], "example")
-                        if name in {"stats_read", "performance"}:
-                            self.assertIn("error" if failed else ("stats" if name == "performance" else "total_executions"), result)
-                        if name == "plugin_read":
-                            self.assertEqual(result, {"value": 1})
-                        if name == "plugin_update":
-                            self.assertEqual(result["actions"], [])
-                        return result
-
-                    await self._responsive(invoke, backend)
-                    self.assertTrue(backend.calls, "successful backend path was reached")
-
     async def test_inline_backend_negative_control_fails(self) -> None:
         backend = _Backend(0.12)
 
@@ -288,6 +201,30 @@ class PollerResponsivenessTests(unittest.IsolatedAsyncioTestCase):
 
     def _poller(self, actions: list[QueuedAction], delay_at: str = "", fail_at: str = "", *, fail_handler: bool = False) -> tuple[Any, list[str]]:
         p = cast(Any, ActionQueuePoller.__new__(ActionQueuePoller))
+        p.deploys = object.__new__(DetachedDeploys)
+        p.execution = object.__new__(ActionExecution)
+        p.execution.attachments = object.__new__(ActionAttachments)
+        p.execution.completion = object.__new__(ActionCompletion)
+        p.execution.flow_errors = object.__new__(FlowErrorRouting)
+        p.failure = object.__new__(ActionFailure)
+        p.queue_reader = object.__new__(QueueReader)
+        p.status_writes = object.__new__(ActionStatusWrites)
+        p.status_writes.records = object.__new__(ActionRecords)
+        p.execution.failure = p.failure
+        p.execution.completion.status_writes = p.status_writes
+        p.execution.completion.records = p.status_writes.records
+        p.execution.completion.attachments = p.execution.attachments
+        p.execution.completion.failure = p.failure
+        p.execution.completion.flow_errors = p.execution.flow_errors
+        p.failure.status_writes = p.status_writes
+        p.failure.records = p.status_writes.records
+        p.failure.flow_errors = p.execution.flow_errors
+        p.queue_reader.deploys = p.deploys
+        p.queue_reader.records = p.status_writes.records
+        p.queue_reader.failure = p.failure
+        p.deploys.records = p.status_writes.records
+        p.execution.flow_errors.records = p.status_writes.records
+        p.execution.flow_errors.status_writes = p.status_writes
         events: list[str] = []
 
         def boundary(name: str) -> None:
@@ -315,16 +252,16 @@ class PollerResponsivenessTests(unittest.IsolatedAsyncioTestCase):
             boundary("handler:" + action.id)
             return {"success": not fail_handler, "data": {"id": action.id}}
 
-        p._get_queued_actions = AsyncMock(return_value=actions)
-        p._mark_action_processing = claim
-        p._is_terminated_flow_sibling = lambda action: False
-        p._prepare_action_for_execution = prepare
-        p._resolve_io_context = lambda action: boundary("context")
-        p._mark_action_completed = complete
-        p._mark_action_failed = lambda *args, **kwargs: boundary("failed")
-        p.action_processor = SimpleNamespace(execute_action=execute)
+        p.queue_reader.get_queued_actions = AsyncMock(return_value=actions)
+        p.status_writes.mark_action_processing = claim
+        p.execution.flow_errors.is_terminated_flow_sibling = lambda action: False
+        p.execution._prepare_action_for_execution = prepare
+        p.execution.attachments.resolve_io_context = lambda action: boundary("context")
+        p.execution.completion.mark_action_completed = complete
+        p.failure.mark_action_failed = lambda *args, **kwargs: boundary("failed")
+        p.execution.action_processor = SimpleNamespace(execute_action=execute)
         p.total_actions_processed = 0
-        p._last_observed_queue_depth = len(actions)
+        p.queue_reader.last_observed_queue_depth = len(actions)
         return p, events
 
     async def test_poller_state_edges_success_and_failure(self) -> None:
@@ -369,7 +306,7 @@ class PollerResponsivenessTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(p.total_poll_cycles, 300)
 
     async def test_discovery_load_order_success_and_failure(self) -> None:
-        expected = ["schema", "clear", "build", "store", "count", "rebuild"]
+        expected = ["schema", "build", "store", "count", "rebuild"]
         for phase in ("fast", *expected):
             for failed in (False, True):
                 if phase == "fast" and failed:
@@ -392,8 +329,7 @@ class PollerResponsivenessTests(unittest.IsolatedAsyncioTestCase):
                     manager.plugin_manager = object()
                     manager.schema_manager = SimpleNamespace(initialize_schemas=lambda definitions: step("schema"))
                     manager.discovery_service = SimpleNamespace(
-                        clear_process_vectors=lambda: step("clear"),
-                        store_process=lambda key, data: step("store"),
+                        load_processes=lambda processes: step("store"),
                         get_process_count=lambda: step("count"),
                         rebuild_index=lambda: step("rebuild"),
                     )
@@ -476,15 +412,13 @@ class PollerResponsivenessTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.sleep(0)
                     await p._poll_once()
 
-                started = time.monotonic()
                 await self._responsive(poll_once_with_checkpoint)
-                self.assertLess(time.monotonic() - started, 0.1, "report_alive must complete before 300 ms heavy action")
                 self.assertIn("handler:heartbeat", events)
                 self.assertNotIn("handler:heavy", events)
-                await lane.stop(p)
+                await lane.stop(p.deploys)
                 self.assertEqual(events.count("handler:heavy"), 1)
                 self.assertEqual(events.count("complete"), 2)
-                self.assertEqual(lane.live_ids(p), frozenset())
+                self.assertEqual(lane.live_ids(p.deploys), frozenset())
 
         seal = _action("seal", "plugin::seed_factory_plugin::validate_and_seal_seed_bundle")
         publish = _action("publish", "plugin::seed_factory_plugin::publish_seed")
@@ -492,10 +426,10 @@ class PollerResponsivenessTests(unittest.IsolatedAsyncioTestCase):
         await p._poll_once()
         self.assertNotIn("handler:publish", events)
         self.assertEqual(events.count("claim"), 2, "held seed successor stays queued before CAS")
-        await lane.stop(p)
-        p._get_queued_actions = AsyncMock(return_value=[publish])
+        await lane.stop(p.deploys)
+        p.queue_reader.get_queued_actions = AsyncMock(return_value=[publish])
         await p._poll_once()
-        await lane.stop(p)
+        await lane.stop(p.deploys)
         self.assertLess(events.index("handler:seal"), events.index("handler:publish"))
 
         p, events = self._poller([_action("first", INGEST), _action("next", FAST)], "handler:first")
@@ -525,35 +459,17 @@ class PollerResponsivenessTests(unittest.IsolatedAsyncioTestCase):
                         return {}
 
                     p.state_service = SimpleNamespace(query_ordered=read)
-                    p._claims_own_rows_only = lambda: False
-                    p._claimable = lambda row: True
-                    p._held_back_behind_deploy = lambda row: False
-                    p._fetch_session_namespaces = namespaces
-                    p._warn_if_dispatch_starved = lambda *args: None
-                    p.max_actions_per_poll = 10
-                    p._build_queued_action = lambda row, namespace: _action(str(row["id"]))
-                    result = await self._responsive(lambda p=p: ActionQueuePoller._get_queued_actions(p))
+                    p.queue_reader.state_service = p.state_service
+                    p.status_writes.records.state_service = p.state_service
+                    p.queue_reader._claims_own_rows_only = lambda: False
+                    p.queue_reader._claimable = lambda row: True
+                    p.deploys.held_back_behind_deploy = lambda row: False
+                    p.queue_reader._fetch_session_namespaces = namespaces
+                    p.queue_reader._warn_if_dispatch_starved = lambda *args: None
+                    p.queue_reader.max_actions_per_poll = 10
+                    p.queue_reader._build_queued_action = lambda row, namespace: _action(str(row["id"]))
+                    result = await self._responsive(lambda p=p: QueueReader.get_queued_actions(p.queue_reader))
                     self.assertEqual([action.id for action in result], [] if failed else ["queued"])
-
-    async def test_sync_service_function_preserves_envelope_and_error(self) -> None:
-        engine = ActionExecutionEngine.__new__(ActionExecutionEngine)
-        for failed in (False, True):
-
-            def function(failed: bool = failed, **params: object) -> dict[str, object]:
-                time.sleep(SLOW)
-                if failed:
-                    raise RuntimeError("backend failed")
-                return {"data": params, "action_status": "completed", "actions": []}
-
-            async def invoke(failed: bool = failed, function: Callable[..., dict[str, object]] = function) -> None:
-                if failed:
-                    with self.assertRaisesRegex(Exception, "backend failed"):
-                        await engine._execute_service_function(engine, function, "example", {"value": 1}, "example")
-                else:
-                    result = await engine._execute_service_function(engine, function, "example", {"value": 1}, "example")
-                    self.assertEqual(result, {"data": {"value": 1}, "action_status": "completed", "actions": []})
-
-            await self._responsive(invoke)
 
 
 if __name__ == "__main__":

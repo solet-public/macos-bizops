@@ -14,7 +14,9 @@ the installed Claude plugin cache copy's hooks against the shipped hooks; the
 refresh is settled only when that diff is empty, the tracked hook manifest is
 pinned to ``<clone>/.venv/bin/python3``, and the coordination receipt reads
 back against the cache and the checkout (create's own probe predicates,
-iss_fa27466f).  Otherwise it pins a still-bare manifest, reinstalls when the
+iss_fa27466f).  Registry entries that the
+reinstall or the registration would turn into two are refused first, with the
+command that removes them (``claude_registry_entries``).  Otherwise it pins a still-bare manifest, reinstalls when the
 cache is or will be stale, and republishes the receipt.  When the plugin is
 not visible at all it registers this clone's own marketplace first
 (``coordination_marketplace``, iss_c9a7b626).  The helpers at the bottom are shared with
@@ -31,6 +33,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
+from .claude_registry_entries import RegistryEntry, ambiguity_repair, blocking_entries, receipt_repair, registry_entries
 from .coordination_hook_installation import hook_root_matches_expected
 from .coordination_marketplace import HOOK_MANIFEST, pin_action, pin_needed, receipt_action
 from .coordination_marketplace import register as register_marketplace
@@ -39,7 +42,22 @@ from .existing_install_file_locations import migrate_file_locations
 from .export_root_validation import BUSINESS_CONNECTOR_PLUGINS
 from .setup_adapter_contract import AdapterRequest, JsonObject, JsonValue, evidence, planned_action, result
 from .setup_adapter_runtime import CommandOutcome, Runtime, describe_outcome, executable_fallback_directories, resolve_executable
-from .setup_plugin_operations import RehostedClaudeCache, RehostedReceiptApprovalError, _manifest_has_absolute_python, _patch_hook_manifest, _publish_claude_receipt, claude_cache_receipt_is_current, plugin_list_rows, plugin_row_visible, publish_approved_rehosted_receipt, rehosted_claude_cache, run_plugin_list
+from .setup_plugin_operations import (
+    RehostedClaudeCache,
+    RehostedReceiptApprovalError,
+    _manifest_has_absolute_python,
+    _patch_hook_manifest,
+    _publish_claude_receipt,
+    claude_cache_receipt_is_current,
+    failed_rehost,
+    plugin_list_rows,
+    plugin_load_error,
+    plugin_policy_blocked,
+    plugin_row_visible,
+    publish_approved_rehosted_receipt,
+    rehosted_claude_cache,
+    run_plugin_list,
+)
 from .target_reconciliation import PLIST_PARSE_ERRORS
 
 STRUCTURED_OUTPUT_LIMIT = 64 * 1024
@@ -295,13 +313,18 @@ class CacheFacts:
     #: iss_fa27466f: the coordination receipt reads back against this cache and the checkout (create's probe predicate).
     received: bool = False
     rehosted: RehostedClaudeCache | None = None
+    failed_owner: RehostedClaudeCache | None = None
+    #: Why Claude did not load the enabled plugin, when no re-hosted copy can stand in for it.
+    load_error: str | None = None
+    policy_blocked: bool = False
 
     @property
     def settled(self) -> bool:
-        return self.current and self.pinned and self.received
+        return self.pinned and (self.received if self.current else self.policy_blocked)
 
     def evidence(self) -> JsonObject:
-        return facts_evidence("cache.coordination_hooks", {"selector": self.selector, "visible": self.visible, "cache_root": str(self.cache_root) if self.cache_root else "none", "diff_empty": self.current, "hooks_pinned": self.pinned, "receipt_current": self.received}, verified=self.settled)
+        failed: dict[str, str | int | bool] = {} if self.load_error is None else {"load_error": self.load_error}
+        return facts_evidence("cache.coordination_hooks", {**failed, "selector": self.selector, "visible": self.visible, "cache_root": str(self.cache_root) if self.cache_root else "none", "diff_empty": self.current, "hooks_pinned": self.pinned, "receipt_current": self.received}, verified=self.settled)
 
 
 def plugin_cache_refresh(request: AdapterRequest, runtime: Runtime) -> JsonObject:
@@ -323,22 +346,30 @@ def _refresh_plugin_cache(request: AdapterRequest, runtime: Runtime, facts: Cach
     items = [facts.evidence()]
     if facts.rehosted is not None:
         return _refresh_rehosted_receipt(request, facts, facts.rehosted, items)
-    if facts.settled:
+    if facts.settled or (not facts.visible and facts.load_error):
         if request.phase == "probe":
             return result(request, status="verified", evidence_items=items)
         return result(request, status="applied", retry_safe=True, evidence_items=items)
     if not facts.visible:
+        refusal = _ambiguity_refusal(request, runtime, facts, installs=True, uninstalls=False)
+        if refusal is not None:
+            return refusal
         return _register_marketplace(request, runtime, facts, items)
     return _settle(request, runtime, facts, items)
 
 
 def _receipt_only_refresh(request: AdapterRequest, facts: CacheFacts) -> JsonObject:
+    """Bind a receipt write to the exact cache described by the preview.
+
+    A plain preview discovers the selection. An approval or an apply echoes
+    that selection so a changed registry cannot redirect the approved write.
+    """
     selected = facts.rehosted
     repair = "Inspect the loaded Claude plugin and run the relevant update or receipt-only preview again before approving a write."
     if request.public_inputs.get("receipt_only") is not True:
         return blocked(request, "coordination_receipt_mode_invalid", repair)
     if selected is None:
-        return blocked(request, "coordination_receipt_unavailable", repair)
+        return _confirm_failed_owner(request, facts, repair)
     expected: JsonObject = {"receipt_only": True}
     write_approved = request.public_inputs.get("receipt_write_approved")
     if isinstance(write_approved, bool):
@@ -350,6 +381,18 @@ def _receipt_only_refresh(request: AdapterRequest, facts: CacheFacts) -> JsonObj
     if write_approved is False and not facts.received:
         return blocked(request, "coordination_receipt_write_not_approved", repair)
     return _refresh_rehosted_receipt(request, facts, selected, [facts.evidence()])
+
+
+def _confirm_failed_owner(request: AdapterRequest, facts: CacheFacts, repair: str) -> JsonObject:
+    """Confirm only the existing default. A failed copy cannot receive a new approval.
+
+    The command decodes the selection before reading the checkpoint, even when
+    the receipt is current. Supply the same verified root and hook digest as a
+    normal preview while keeping failed copies out of the write path.
+    """
+    if facts.failed_owner and facts.received and request.public_inputs == {"receipt_only": True}:
+        return _refresh_rehosted_receipt(request, facts, facts.failed_owner, [facts.evidence()])
+    return blocked(request, "coordination_receipt_unavailable", repair)
 
 
 def _refresh_rehosted_receipt(
@@ -364,9 +407,9 @@ def _refresh_rehosted_receipt(
                 evidence_id="cache.coordination_receipt.rehosted",
                 kind="readiness",
                 status="warning" if facts.received else "blocked",
-                summary="Claude loaded a re-hosted coordination-hooks installation",
+                summary="Current receipt names a re-hosted copy with a load error" if facts.failed_owner else "Claude loaded a re-hosted coordination-hooks installation",
                 observed=selected.selector,
-                expected=facts.selector,
+                expected=facts.selector if not facts.failed_owner else "coordination-hooks@" + request.name.replace("_", "-"),
                 source=request.operation_ref,
             ),
             facts_evidence(
@@ -394,10 +437,24 @@ def _settle(request: AdapterRequest, runtime: Runtime, facts: CacheFacts, items:
     pinning = pin is True
     # Pinning rewrites the tracked manifest, so the cache copy of it goes stale and is reinstalled too.
     reinstall = pinning or not facts.current
+    if facts.policy_blocked and reinstall:
+        return _pin_blocked_hooks(request, runtime, items)
+    refusal = _ambiguity_refusal(request, runtime, facts, installs=reinstall, uninstalls=reinstall)
+    if refusal is not None:
+        return refusal
     if request.phase == "probe":
         return _pending_or_verified(request, items, False, "Pin the hook interpreter, refresh the plugin cache and publish the coordination receipt.", _settle_actions(request, facts, pinning, reinstall))
     failed = _apply_settle(request, runtime, facts, pinning, reinstall)
     return failed if failed is not None else result(request, status="applied", retry_safe=True, evidence_items=items)
+
+
+def _pin_blocked_hooks(request: AdapterRequest, runtime: Runtime, items: list[JsonObject]) -> JsonObject:
+    """Pin shipped hooks without removing a copy Claude cannot reinstall."""
+    if request.phase == "probe":
+        return _pending_or_verified(request, items, False, "Pin the shipped hooks.", [pin_action(request.target)])
+    if (error := _patch_hook_manifest(request.target / HOOK_MANIFEST, request.target, runtime)) is not None:
+        return blocked(request, "hook_manifest_invalid", error)
+    return result(request, status="applied", retry_safe=True, evidence_items=items)
 
 
 def _settle_refusal(request: AdapterRequest, facts: CacheFacts, pin: bool | tuple[str, str]) -> JsonObject | None:
@@ -429,7 +486,7 @@ def _apply_settle(request: AdapterRequest, runtime: Runtime, facts: CacheFacts, 
         return refused
     receipt_error = _publish_claude_receipt(request, runtime, facts.executable, request.name.replace("_", "-"), facts.selector)
     if receipt_error is not None:
-        return blocked(request, "coordination_receipt_invalid", f"The coordination receipt was not published ({receipt_error}); inspect `claude plugin list`, then run `solet-manager update {request.name} --dry-run` again.")
+        return _receipt_refusal(request, runtime, facts.selector, f"The coordination receipt was not published ({receipt_error}); inspect `claude plugin list`, then run `solet-manager update {request.name} --dry-run` again.")
     return None
 
 
@@ -442,8 +499,31 @@ def _register_marketplace(request: AdapterRequest, runtime: Runtime, facts: Cach
         return _pending_or_verified(request, items, False, f"Register this clone's marketplace and install {facts.selector}.", plan.actions(request.target))
     failed = register_marketplace(request, runtime, facts.executable, plan)
     if failed is not None:
-        return blocked(request, failed[0], f"A registration step failed ({failed[0]}: {failed[1]}); inspect `claude plugin marketplace list` and `claude plugin list`, then run `solet-manager update {request.name} --dry-run` again.")
+        repair = f"A registration step failed ({failed[0]}: {failed[1]}); inspect `claude plugin marketplace list` and `claude plugin list`, then run `solet-manager update {request.name} --dry-run` again."
+        if failed[0] == "coordination_receipt_invalid":
+            return _receipt_refusal(request, runtime, facts.selector, repair)
+        return blocked(request, failed[0], repair)
     return result(request, status="applied", retry_safe=True, evidence_items=items)
+
+
+def _registry_entries(runtime: Runtime, selector: str) -> tuple[RegistryEntry, ...]:
+    return registry_entries(read_json(runtime.home / ".claude/plugins/installed_plugins.json"), selector)
+
+
+def _ambiguity_refusal(request: AdapterRequest, runtime: Runtime, facts: CacheFacts, *, installs: bool, uninstalls: bool) -> JsonObject | None:
+    """public #107: refuse, before any plugin command changes anything, entries that would end the update in two."""
+    blocking = blocking_entries(_registry_entries(runtime, facts.selector), installs=installs, uninstalls=uninstalls)
+    if not blocking:
+        return None
+    return blocked(request, "claude_plugin_registry_ambiguous", ambiguity_repair(blocking, facts.selector, home=runtime.home, target=request.target, name=request.name))
+
+
+def _receipt_refusal(request: AdapterRequest, runtime: Runtime, selector: str, repair: str) -> JsonObject:
+    """A refused receipt keeps ``repair`` unless two or more entries are the cause; then it names them and reconcile."""
+    present = tuple(entry for entry in _registry_entries(runtime, selector) if entry.present)
+    if len(present) >= 2:
+        repair = receipt_repair(present, selector, home=runtime.home, target=request.target, name=request.name)
+    return blocked(request, "coordination_receipt_invalid", repair)
 
 
 def _cache_facts(request: AdapterRequest, runtime: Runtime, executable: str) -> CacheFacts:
@@ -454,13 +534,23 @@ def _cache_facts(request: AdapterRequest, runtime: Runtime, executable: str) -> 
     if rows is None:
         return CacheFacts(executable, selector, False, None, False, list_failure=_list_failure(listed))
     visible = any(plugin_row_visible("claude", row, selector) for row in rows)
+    load_error = plugin_load_error(rows, selector)
     cache_root = _cache_root(runtime, selector)
-    if not visible:
-        return _rehosted_cache_facts(request, runtime, executable, selector, rows)
+    policy_blocked = plugin_policy_blocked(rows, selector)
+    load_error = load_error or ("marketplace-blocked-by-policy" if policy_blocked else None)
+    if not visible or load_error is not None:
+        other = _rehosted_cache_facts(request, runtime, executable, selector, rows)
+        if not visible or other.rehosted is not None:
+            return other
+    return _configured_facts(request, executable, selector, cache_root, load_error, policy_blocked)
+
+
+def _configured_facts(request: AdapterRequest, executable: str, selector: str, cache_root: Path | None, load_error: str | None, policy_blocked: bool) -> CacheFacts:
+    """Measure the enabled configured copy when it owns the update."""
     current = cache_root is not None and hook_root_matches_expected(cache_root / "hooks", request.target / _SHIPPED_HOOKS)
     pinned = _manifest_has_absolute_python(request.target / HOOK_MANIFEST, request.target)
     received = current and cache_root is not None and claude_cache_receipt_is_current(request, selector, cache_root)
-    return CacheFacts(executable, selector, visible, cache_root, current, pinned=pinned, received=received)
+    return CacheFacts(executable, selector, True, cache_root, current, pinned=pinned, received=received, load_error=load_error, policy_blocked=policy_blocked)
 
 
 def _cache_root(runtime: Runtime, selector: str) -> Path | None:
@@ -481,8 +571,14 @@ def _rehosted_cache_facts(
     selector: str,
     rows: list[JsonObject],
 ) -> CacheFacts:
+    """Distinguish a loaded replacement from a cache retained for diagnosis."""
     selected = rehosted_claude_cache(request, runtime, rows, selector)
     if isinstance(selected, str):
+        owner = failed_rehost(request, runtime, rows, selector)
+        if owner:
+            identity, root, error, proof = owner
+            failed = RehostedClaudeCache(identity, root, proof) if proof.startswith("sha256:") else None
+            return CacheFacts(executable, identity, False, root, True, pinned=True, received=claude_cache_receipt_is_current(request, selector, root, require_default=True), failed_owner=failed, load_error=error)
         return CacheFacts(executable, selector, False, None, False)
     received = claude_cache_receipt_is_current(request, selector, selected.root, require_default=True)
     return CacheFacts(executable, selector, False, selected.root, True, pinned=True, received=received, rehosted=selected)

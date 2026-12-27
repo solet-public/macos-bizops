@@ -4,7 +4,7 @@ Same shape as gmail_actions/drive_actions: take an already-built service client
 plus a ``params`` dict, return plain result dicts. ``export_spreadsheet`` takes
 the **Drive** service, not the Sheets service — Google-native docs are exported
 via Drive's ``export_media``, not the product API (see
-``drive_actions.export_media_to_blob``).
+``drive_actions.save_export``).
 
 Invalid parameters raise ``ValueError`` (-> gsuite.invalid_params); Google API
 errors propagate to the plugin's ``HttpError`` classifier; a malformed
@@ -17,8 +17,9 @@ import csv
 from pathlib import Path
 from typing import Any
 
+from ananta.file_locations.downloads import Saver
+
 from .constants import (
-    BLOB_NAMESPACE,
     ERROR_RESULT_TOO_LARGE,
     PARAM_ACKNOWLEDGE_OVERRIDE,
     PARAM_ROW_LIMIT,
@@ -29,7 +30,7 @@ from .constants import (
     SHEETS_TAB_FILE_DELIMITERS,
     SHEETS_VALUE_INPUT_OPTION_USER_ENTERED,
 )
-from .drive_actions import BlobWriter, export_media_to_blob, export_target
+from .drive_actions import BlobWriter, export_target, save_export
 
 
 class ResultTooLargeError(RuntimeError):
@@ -260,11 +261,10 @@ def _require_requests(params: dict[str, Any], key: str = "requests") -> list[dic
     return value
 
 
-def export_spreadsheet(drive: Any, params: dict[str, Any], blob_writer: BlobWriter) -> dict[str, Any]:
-    """Export a spreadsheet to csv/xlsx via Drive's export_media; return sheet_blob_key."""
-    spreadsheet_id, mime, filename = export_target(params, SHEETS_DEFAULT_EXPORT_FORMAT, SHEETS_EXPORT_MIME_BY_FORMAT)
-    blob_key = export_media_to_blob(drive, spreadsheet_id, mime, filename, blob_writer)
-    return {"sheet_blob_key": blob_key, "namespace": BLOB_NAMESPACE, "filename": filename}
+def export_spreadsheet(drive: Any, params: dict[str, Any], blob_writer: BlobWriter, save: Saver) -> dict[str, Any]:
+    """Export a spreadsheet to csv/xlsx via Drive's export_media and save it."""
+    target = export_target(params, SHEETS_DEFAULT_EXPORT_FORMAT, SHEETS_EXPORT_MIME_BY_FORMAT)
+    return save_export(drive, params, target, "sheets_export", "sheet_blob_key", blob_writer, save)
 
 
 def _require_grid(params: dict[str, Any], key: str) -> list[list[Any]]:

@@ -30,9 +30,18 @@ ROOT = Path(__file__).resolve().parents[3]
 for source in (ROOT, ROOT / "ananta/src", ROOT / "ananta/tests/core/actions", ROOT / "plugins/platform_dev_surface_plugin/src"):
     sys.path.insert(0, str(source))
 
+from ananta.core.actions.action_attachments import ActionAttachments
+from ananta.core.actions.action_completion import ActionCompletion  # noqa: E402
+from ananta.core.actions.action_execution import ActionExecution  # noqa: E402
 from ananta.core.actions.action_factory import ActionFactory
+from ananta.core.actions.action_failure import ActionFailure  # noqa: E402
 from ananta.core.actions.action_processor import ActionProcessor
-from ananta.core.actions.action_queue_poller import ActionQueuePoller, QueuedAction
+from ananta.core.actions.action_queue_poller import ActionQueuePoller
+from ananta.core.actions.action_queue_types import QueuedAction
+from ananta.core.actions.action_records import ActionRecords
+from ananta.core.actions.action_status_writes import ActionStatusWrites  # noqa: E402
+from ananta.core.actions.action_work_products import ActionWorkProducts
+from ananta.core.actions.returned_actions import ReturnedActions  # noqa: E402
 from ananta.core.event_orchestrator import EventOrchestrator
 from ananta.core.orchestration.execution_context import ExecutionContextManager
 from ananta.core.orchestration.service_bindings import BindingSource, ServiceBinding, ServiceBindings, ServiceName
@@ -46,16 +55,12 @@ from ananta.services.discovery_service.service import DiscoveryService
 from ananta.services.job_service.service import JobService
 from async_job_atomic_completion_smoke import FixtureAction  # pyright: ignore[reportMissingImports] - retained core action fixture
 from async_job_fixture_support import JobState  # pyright: ignore[reportMissingImports] - retained transactional state fixture
-from full_smoke_schedule_doubles import CapturingScheduler
 from platform_dev_surface_plugin.bounded_subprocess import SubprocessResult
 from platform_dev_surface_plugin.plugin import PlatformDevSurfacePlugin
-from platform_dev_surface_plugin.quality import full_battery, landing_verify, operations
-from platform_dev_surface_plugin.quality.full_battery import FullBatteryProducer
+from platform_dev_surface_plugin.quality import landing_verify, operations
 from platform_dev_surface_plugin.quality.operations import QualityOperations
 
 from quality_gates import smoke_proof
-from quality_gates.full_smoke_campaign import CampaignStore
-from quality_gates.smoke_identity import FrozenTree
 from quality_gates.smoke_pass_store import SmokePassStore
 from quality_gates.tests._focused_smoke_selector_fixture import FrozenProofFixture
 
@@ -71,7 +76,6 @@ SELECTED = frozenset(
         "correct_smoke_proof",
         "get_smoke_proof",
         "get_smoke_proof_history",
-        "list_full_smoke_campaigns",
         "list_gates",
         "list_smoke_proofs",
         "predict_gate_smokes_merge",
@@ -81,7 +85,6 @@ SELECTED = frozenset(
         "run_selected_smokes",
         "run_test",
         "select_smokes",
-        "trigger_full_smoke_battery",
         "verify_hash_manifest",
     }
 )
@@ -124,7 +127,6 @@ class Harness:
         # Production modules retain their verified checkout identity. Only
         # operation data (registers/proofs) is redirected to an owned fixture.
         self.plugin._quality._repo_root = root
-        self.scheduler = CapturingScheduler()
         plugins = PluginManager()
         plugins.plugins[self.plugin.name] = self.plugin
         bindings = ServiceBindings(str(root))
@@ -133,7 +135,6 @@ class Harness:
         orchestrator: Any = EventOrchestrator.__new__(EventOrchestrator)
         orchestrator.APP_HOME, orchestrator.plugin_manager, orchestrator.service_bindings = str(root), plugins, bindings
         orchestrator.async_job_manager, orchestrator.action_recorder = self.manager, None
-        orchestrator.service_manager = SimpleNamespace(scheduling_service=self.scheduler)
         self.plugin.set_orchestrator_ref(orchestrator)
         self.processes: dict[str, Any] = {}
         module = importlib.import_module("ananta.services.quality_service.interfaces.public")
@@ -143,31 +144,52 @@ class Harness:
         contexts = ExecutionContextManager()
         contexts.create_context("flow")
         self.processor = ActionProcessor(plugins, state_service=cast(Any, self.state), orchestrator=orchestrator, process_registry={"processes": self.processes}, execution_context_manager=contexts, discovery_service=discovery)
-        self.factory = ActionFactory(process_registry={"processes": self.processes}, state_service=self.state._id_service, template_engine=cast(Any, LiteralTemplates()))
+        self.factory = ActionFactory(process_registry={"processes": self.processes}, state_service=cast(Any, SimpleNamespace(fields=self.state._id_service)), template_engine=cast(Any, LiteralTemplates()))
         self.jobs = JobService(cast(Any, self.state), self.manager)
         self.routes: list[dict[str, Any]] = []
         self.failures: list[str] = []
         self.actions: dict[str, FixtureAction] = {}
         self.poller: Any = ActionQueuePoller.__new__(ActionQueuePoller)
-        self.poller.state_service, self.poller._flow_runtime_graph = self.state, self.manager._flow_runtime_graph
-        self.poller._async_process_cache = {}
-        self.poller._retrieve_action_details = lambda identity, **_kwargs: (self.actions[identity].process_key, "quality admission", "{}", None, "s", "flow", None, {}, "inference", None, None)
-        for method in ("_update_action_status_to_completed", "_store_action_result", "_record_work_products_after_success"):
-            setattr(self.poller, method, lambda *_args: None)
-        self.poller._extract_and_store_attachments = lambda *_args: []
-        self.poller._submit_returned_actions = lambda *_args: True
-        self.poller._maybe_dispatch_result_processing = lambda **kwargs: self.routes.append(kwargs["result"])
-        self.poller._retrieve_failed_action_details = lambda identity: (self.actions[identity].process_key, "{}", "quality admission", "captured error transport", "s", "flow", None, None)
-        self.poller._process_error_processor_template = lambda _identity, message, *_args, **_kwargs: self.failures.append(message)
-        self.manager.set_registered_completion_handler(self.poller._complete_registered_job)
+        self.poller.execution = object.__new__(ActionExecution)
+        self.poller.execution.attachments = object.__new__(ActionAttachments)
+        self.poller.execution.completion = object.__new__(ActionCompletion)
+        self.poller.execution.completion.returned_actions = object.__new__(ReturnedActions)
+        self.poller.execution.completion.work_products = object.__new__(ActionWorkProducts)
+        self.poller.failure = object.__new__(ActionFailure)
+        self.poller.status_writes = object.__new__(ActionStatusWrites)
+        self.poller.status_writes.records = object.__new__(ActionRecords)
+        self.poller.execution.failure = self.poller.failure
+        self.poller.execution.completion.status_writes = self.poller.status_writes
+        self.poller.execution.completion.records = self.poller.status_writes.records
+        self.poller.execution.completion.attachments = self.poller.execution.attachments
+        self.poller.execution.completion.failure = self.poller.failure
+        self.poller.failure.status_writes = self.poller.status_writes
+        self.poller.failure.records = self.poller.status_writes.records
+        self.poller.state_service, self.poller.execution._flow_runtime_graph = self.state, self.manager.tokens.flow_runtime_graph
+        self.poller.failure._flow_runtime_graph = self.poller.execution._flow_runtime_graph
+        self.poller.execution.completion._flow_runtime_graph = self.poller.execution._flow_runtime_graph
+        self.poller.status_writes._flow_runtime_graph = self.poller.execution._flow_runtime_graph
+        self.poller.execution.completion.state_service = self.poller.state_service
+        self.poller.status_writes.state_service = self.poller.state_service
+        self.poller.status_writes.records.state_service = self.poller.state_service
+        self.poller.status_writes.records.retrieve_action_details = lambda identity, **_kwargs: (self.actions[identity].process_key, "quality admission", "{}", None, "s", "flow", None, {}, "inference", None, None)
+        self.poller.execution.completion.work_products.record_work_products_after_success = lambda *_args: None
+        for method in ("update_action_status_to_completed", "store_action_result"):
+            setattr(self.poller.status_writes, method, lambda *_args: None)
+        self.poller.execution.attachments.extract_and_store_attachments = lambda *_args: []
+        self.poller.execution.completion.returned_actions.submit_returned_actions = lambda *_args: True
+        self.poller.execution.completion._maybe_dispatch_result_processing = lambda **kwargs: self.routes.append(kwargs["result"])
+        self.poller.status_writes.records.retrieve_failed_action_details = lambda identity: (self.actions[identity].process_key, "{}", "quality admission", "captured error transport", "s", "flow", None, None)
+        self.poller.failure._process_error_processor_template = lambda _identity, message, *_args, **_kwargs: self.failures.append(message)
+        self.manager.set_registered_completion_handler(self.poller.execution.completion.complete_registered_job)
 
     def action(self, verb: str, arguments: dict[str, Any], *, token: bool = True) -> FixtureAction:
         key = f"service_interface::quality_service::{verb}"
         # Exercise the real factory with the real discovered declaration.
-        self.factory._validate_required_arguments(key, arguments)
-        runtime = self.factory.create_action({"process_key": key, "arguments": arguments, "notes": "quality admission", "flow_id": "flow", "session_id": "s", "error_processor_kind": "bridge_delivery"})
+        self.factory.definitions.validate_required_arguments(key, arguments)
+        runtime = self.factory.builder.create_action({"process_key": key, "arguments": arguments, "notes": "quality admission", "flow_id": "flow", "session_id": "s", "error_processor_kind": "bridge_delivery"})
         identity = f"action-{len(self.actions)}"
-        graph = self.manager._flow_runtime_graph
+        graph = self.manager.tokens.flow_runtime_graph
         assert graph is not None
         token_id = (self.token if not self.actions else graph.create_token("flow", TokenOwnerType.PROCESS, identity)) if token else None
         action = FixtureAction(identity, key, json.dumps(runtime["parameters"]), "quality admission", "now", session_id="s", flow_id="flow", flow_token_id=token_id, source_plugin="trusted-quality-caller")
@@ -179,7 +201,7 @@ class Harness:
         response = self.processor.execute_action(action)
         data = response.get("data")
         if isinstance(data, dict) and "job_id" in data:
-            self.poller._mark_action_completed(action.id, response, action.flow_token_id)
+            self.poller.execution.completion.mark_action_completed(action.id, response, action.flow_token_id)
         return response
 
     def finish(self, response: dict[str, Any], action: FixtureAction) -> dict[str, Any]:
@@ -221,8 +243,6 @@ def operation_arguments(verb: str, root: Path, request: dict[str, object], key: 
         "clear_smoke_proof": {"key": key, "fields": ["annotation"], "clear_reuse": True, "expected_version": 1, "reason": "owned fixture"},
         "retire_smoke_proof": {"key": key, "expected_version": 1, "reason": "owned fixture"},
         "reinstate_smoke_proof": {"key": key, "request": request, "expected_version": 1, "reason": "owned fixture"},
-        "trigger_full_smoke_battery": {"trigger": "manual"},
-        "list_full_smoke_campaigns": {"limit": 10},
     }
     return arguments.get(verb, {})
 
@@ -238,10 +258,6 @@ def park_target(harness: Harness, verb: str) -> tuple[Any, str]:
         return landing_verify, "_merge_file"
     if verb in {"select_smokes", "run_selected_smokes", "reinstate_smoke_proof"}:
         return smoke_proof, "read_sources"
-    if verb == "trigger_full_smoke_battery":
-        return harness.plugin._quality_ops().full_battery, "_request"
-    if verb == "list_full_smoke_campaigns":
-        return harness.plugin._quality_ops().full_battery, "list_campaigns"
     return SmokePassStore, "history"
 
 
@@ -302,7 +318,7 @@ class QualityAdmissionTests(unittest.TestCase):
                 response = cast(dict[str, Any], harness.processor.execute_action(cast(Any, action)))
                 elapsed_ms = (time.perf_counter_ns() - started) / 1_000_000
                 cpu_ms = (time.process_time() - cpu_started) * 1000
-                harness.poller._mark_action_completed(action.id, response, action.flow_token_id)
+                harness.poller.execution.completion.mark_action_completed(action.id, response, action.flow_token_id)
                 return response, elapsed_ms, cpu_ms
 
             with patch.object(harness.state, "read_state", side_effect=tracked_read), patch.object(harness.plugin._quality_ops(), "_read_smoke_register", side_effect=parked), ThreadPoolExecutor(max_workers=1) as executor:
@@ -344,15 +360,10 @@ class QualityAdmissionTests(unittest.TestCase):
                 key = smoke_proof.select_smokes(root, fixture.request(), store=store)["selected"][0]["key"]
                 store.observe(key, clean_observation(key), expected_version=0, principal="owned-fixture")
                 harness = Harness(root)
-                producer = FullBatteryProducer(root, "quality-admission-fixture", store=CampaignStore(root / "campaigns"), runner=lambda *_args: {"result": "passed", "exit_code": 0, "registered_count": 1, "summary": {"total": 1, "passed": 1}})
-                harness.plugin._quality_ops().full_battery = producer
                 stack.enter_context(patch.object(operations, "run_bounded", return_value=SubprocessResult(0, "owned gate result", False, 17, False)))
                 stack.enter_context(patch("quality_gates.run_smokes.execute_selected", side_effect=runner_result))
                 stack.enter_context(patch.object(landing_verify, "_git_show", return_value="suite/check_smoke.py\n"))
-                stack.enter_context(patch.object(full_battery, "read_tree", return_value=FrozenTree("b" * 40, "d" * 40, {})))
                 self.check_parked(harness, verb, operation_arguments(verb, root, fixture.request(), key))
-                with producer._slot:
-                    pass  # The existing campaign worker must finish before fixture cleanup.
 
     def check_parked(self, harness: Harness, verb: str, arguments: dict[str, Any]) -> None:
         target, attribute = park_target(harness, verb)
@@ -511,7 +522,7 @@ class QualityAdmissionTests(unittest.TestCase):
                     def notification(**_kwargs: Any) -> None:
                         raise RuntimeError("owned notification transport unavailable")
 
-                    harness.poller._maybe_dispatch_result_processing = notification
+                    harness.poller.execution.completion._maybe_dispatch_result_processing = notification
                 with patch.object(harness.plugin._quality_ops(), "_read_smoke_register", side_effect=leaf):
                     job = harness.run("list_gates", {})
                 self.assertEqual(effects, [mode], "uncertain operations must never be replayed")
@@ -532,38 +543,12 @@ class QualityAdmissionTests(unittest.TestCase):
                     self.assertEqual(len(harness.failures), 1)
                 print(f"PASS {mode}: exact-id result/error, no replay, terminal uncertainty remains visible")
 
-    def test_synchronous_late_hook_and_full_battery_singleton(self) -> None:
-        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
-            root = Path(directory)
-            harness = Harness(root)
-            # The real late boot hook continues to receive a full result.
+    def test_late_hook_injects_action_factory(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            harness = Harness(Path(directory))
             harness.plugin.set_action_factory(harness.factory)
-            self.assertEqual(harness.scheduler.creates, 0)
+            self.assertIs(harness.plugin.action_factory, harness.factory)
             self.assertEqual(harness.state.rows.get("job", []), [])
-            entered, release = threading.Event(), threading.Event()
-            executions: list[str] = []
-
-            def runner(campaign: dict[str, Any], _root: Path) -> dict[str, Any]:
-                executions.append(campaign["campaign_id"])
-                entered.set()
-                assert release.wait(PARK_SECONDS), "fixture releases the existing full-battery runner"
-                return {"result": "passed", "exit_code": 0, "registered_count": 1, "summary": {"total": 1, "passed": 1}}
-
-            producer = FullBatteryProducer(root, "quality-admission-fixture", store=CampaignStore(root / "campaigns"), runner=runner)
-            harness.plugin._quality_ops().full_battery = producer
-            stack.enter_context(patch.object(full_battery, "read_tree", return_value=FrozenTree("b" * 40, "d" * 40, {})))
-            try:
-                first = harness.run("trigger_full_smoke_battery", {"trigger": "manual"})
-                self.assertTrue(entered.wait(PARK_SECONDS))
-                second = harness.run("trigger_full_smoke_battery", {"trigger": "manual"})
-                self.assertEqual((first["result"]["status"], second["result"]["status"]), ("started", "already_running"))
-                self.assertEqual(first["result"]["campaign_id"], second["result"]["campaign_id"])
-                self.assertEqual(len(executions), 1)
-            finally:
-                release.set()
-                with producer._slot:
-                    pass
-            self.assertEqual(len(harness.state.rows["job"]), 2)
 
     def test_declarations_and_bounded_volatile_request(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -582,13 +567,13 @@ class QualityAdmissionTests(unittest.TestCase):
                 return {"owned_length": len(transferred["content"])}
 
             action = harness.action("select_smokes", {"request": request})
-            original = harness.processor._prepare_arguments
+            original = harness.processor.arguments.prepare_arguments
 
             def prepare(owned_action: Any) -> Any:
                 self.assertEqual(threading.current_thread().name, "registered-quality_service", "payload decoding/template serialization must occur in the owner")
                 return original(owned_action)
 
-            with patch.object(smoke_proof, "select_smokes", side_effect=produce), patch.object(harness.processor, "_prepare_arguments", side_effect=prepare):
+            with patch.object(smoke_proof, "select_smokes", side_effect=produce), patch.object(harness.processor.arguments, "prepare_arguments", side_effect=prepare):
                 response = harness.dispatch(action)
                 job = harness.finish(response, action)
             self.assertEqual(job["result"], {"owned_length": len(request["content"])})
@@ -614,12 +599,12 @@ class QualityAdmissionTests(unittest.TestCase):
         with ledger_fixture("fast_return_census", schema="quality_registered_admission") as fixture, tempfile.TemporaryDirectory() as directory:
             schemas = SchemaManager(fixture.state, fixture.plugin)
             schemas.initialize_schemas([CoreSchemaDefinitions.get_job_schema(), CoreSchemaDefinitions.get_job_payload_schema()])
-            fixture.state.set_schema_manager(schemas)
+            fixture.state.fields.set_schema_manager(schemas)
             harness = Harness(Path(directory))
             manager = AsyncJobManager(fixture.state, FlowRuntimeGraph(fixture.state))
-            orchestrator = cast(Any, harness.processor.orchestrator)
+            orchestrator = cast(Any, harness.processor.services.orchestrator)
             orchestrator.async_job_manager = manager
-            harness.processor.state_service = fixture.state
+            harness.processor.services.state_service = fixture.state
             action = harness.action("list_gates", {})
             entered, release = threading.Event(), threading.Event()
             original = harness.plugin._quality_ops()._read_smoke_register

@@ -51,7 +51,8 @@ from typing import Any, LiteralString, cast
 REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 sys.path.insert(
-    0, str(REPO_ROOT / "plugins" / "postgres_state_management_plugin" / "src"),
+    0,
+    str(REPO_ROOT / "plugins" / "postgres_state_management_plugin" / "src"),
 )
 sys.path.insert(
     0,
@@ -91,7 +92,7 @@ _failed: list[str] = []
 _THREAD_TABLE = "core__agent_thread"
 _ROOT = "local:agent_messaging"
 _T1 = ("agt-_t01", "agt-_t02", "agt-_t03")  # one txn → tied created_at
-_T2 = ("agt-_t04", "agt-_t05")              # later txn → strictly-greater created_at
+_T2 = ("agt-_t04", "agt-_t05")  # later txn → strictly-greater created_at
 _ALL = ["agt-_t01", "agt-_t02", "agt-_t03", "agt-_t04", "agt-_t05"]
 
 
@@ -105,10 +106,7 @@ def _check(condition: object, label: str) -> None:
         print(f"  FAIL  {label}")
 
 
-_PROFILE_PG_CONFIG = (
-    REPO_ROOT / "profile" / "config" / "plugins"
-    / "postgres_state_management_plugin.json"
-)
+_PROFILE_PG_CONFIG = REPO_ROOT / "profile" / "config" / "plugins" / "postgres_state_management_plugin.json"
 
 
 def _load_pg_config(schema_name: str) -> PostgresConfig:
@@ -146,13 +144,9 @@ class _LiveStateAdapter:
 def _create_thread_table(provider: PostgresProvider) -> None:
     schema = SchemaStandardizer().standardize_schema(get_agent_messaging_schema())
     schema_name = provider.config.schema_name
-    ops = [
-        op
-        for table in schema.tables.values()
-        for op in emit_create_table_ops(NAMESPACE, table, schema_name)
-    ]
+    ops = [op for table in schema.tables.values() for op in emit_create_table_ops(NAMESPACE, table, schema_name)]
     with provider.get_transactional_connection() as conn, conn.cursor() as cur:
-        provider.apply_schema_change_ops(cur, schema, ops)
+        provider.tables.apply_schema_change_ops(cur, schema, ops)
 
 
 def _seed_group(provider: PostgresProvider, schema: str, ids: tuple[str, ...]) -> None:
@@ -173,11 +167,18 @@ def _seed_group(provider: PostgresProvider, schema: str, ids: tuple[str, ...]) -
                     "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,0)",
                 ),
                 (
-                    tid, "core", "mcp_bridge", "peer:claude_code",
-                    "agent_messaging_plugin", "open",
-                    f"title-{suffix}", f"/wd/{suffix}",
-                    f"orig-label-{suffix}", f"agi-orig-{suffix}",
-                    f"recip-label-{suffix}", f"agi-recip-{suffix}",
+                    tid,
+                    "core",
+                    "mcp_bridge",
+                    "peer:claude_code",
+                    "agent_messaging_plugin",
+                    "open",
+                    f"title-{suffix}",
+                    f"/wd/{suffix}",
+                    f"orig-label-{suffix}",
+                    f"agi-orig-{suffix}",
+                    f"recip-label-{suffix}",
+                    f"agi-recip-{suffix}",
                 ),
             )
 
@@ -215,12 +216,7 @@ def test_field_mapping_and_order(source: AgentMessagingSessionSourcePlugin) -> N
     _check(ids == _ALL, f"discover_sessions(None) yields all threads in (created_at,id) order; got {ids}")
     first = refs[0]
     _check(
-        first.vendor_session_label == "title-01"
-        and first.project_path == "/wd/01"
-        and first.originator_session_label == "orig-label-01"
-        and first.originator_agent_instance_id == "agi-orig-01"
-        and first.recipient_session_label == "recip-label-01"
-        and first.recipient_agent_instance_id == "agi-recip-01",
+        first.vendor_session_label == "title-01" and first.project_path == "/wd/01" and first.originator_session_label == "orig-label-01" and first.originator_agent_instance_id == "agi-orig-01" and first.recipient_session_label == "recip-label-01" and first.recipient_agent_instance_id == "agi-recip-01",
         f"AgentThreadRow→ExternalSessionRef field mapping (t01); got {first}",
     )
 
@@ -231,8 +227,7 @@ def test_cursor_roundtrip_tie_safety(source: AgentMessagingSessionSourcePlugin) 
     # Resume AFTER t02 — t02 and t03 share T1 created_at. The reconstructed
     # opaque (created_at,id) cursor must return t03 (NOT drop the tied sibling).
     payload = source.session_discovery_cursor(_ROOT, by_id["agt-_t02"])
-    _check("thread_cursor" in payload and isinstance(payload["thread_cursor"], str),
-           f"session_discovery_cursor reconstructs an opaque thread_cursor; got {payload}")
+    _check("thread_cursor" in payload and isinstance(payload["thread_cursor"], str), f"session_discovery_cursor reconstructs an opaque thread_cursor; got {payload}")
     after = _discover_ids(source, payload)
     _check(
         after == ["agt-_t03", "agt-_t04", "agt-_t05"],

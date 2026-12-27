@@ -38,7 +38,8 @@ from typing import Any, LiteralString, cast
 REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "ananta" / "src"))
 sys.path.insert(
-    0, str(REPO_ROOT / "plugins" / "postgres_state_management_plugin" / "src"),
+    0,
+    str(REPO_ROOT / "plugins" / "postgres_state_management_plugin" / "src"),
 )
 
 importlib.import_module("ananta.core.config.config_manager")
@@ -85,10 +86,7 @@ def _check(condition: object, label: str) -> None:
         print(f"  FAIL  {label}")
 
 
-_PROFILE_PG_CONFIG = (
-    REPO_ROOT / "profile" / "config" / "plugins"
-    / "postgres_state_management_plugin.json"
-)
+_PROFILE_PG_CONFIG = REPO_ROOT / "profile" / "config" / "plugins" / "postgres_state_management_plugin.json"
 
 
 def _load_pg_config(schema_name: str) -> PostgresConfig:
@@ -133,13 +131,9 @@ class _LiveStateAdapter:
 def _create_tables(provider: PostgresProvider) -> None:
     schema = SchemaStandardizer().standardize_schema(get_agent_messaging_schema())
     schema_name = provider.config.schema_name
-    ops = [
-        op
-        for table in schema.tables.values()
-        for op in emit_create_table_ops(NAMESPACE, table, schema_name)
-    ]
+    ops = [op for table in schema.tables.values() for op in emit_create_table_ops(NAMESPACE, table, schema_name)]
     with provider.get_transactional_connection() as conn, conn.cursor() as cur:
-        provider.apply_schema_change_ops(cur, schema, ops)
+        provider.tables.apply_schema_change_ops(cur, schema, ops)
 
 
 def _seed_thread(provider: PostgresProvider, schema: str, *, tid: str, owner_bridge: str) -> None:
@@ -147,27 +141,27 @@ def _seed_thread(provider: PostgresProvider, schema: str, *, tid: str, owner_bri
         cur.execute(
             cast(
                 LiteralString,
-                f'INSERT INTO "{schema}"."{_THREAD_TABLE}" '
-                "(id, namespace, originator_type, originator_bridge_id, target_backend, "
-                "target_plugin_name, status, last_message_cursor, is_deleted) "
-                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,0)",
+                f'INSERT INTO "{schema}"."{_THREAD_TABLE}" (id, namespace, originator_type, originator_bridge_id, target_backend, target_plugin_name, status, last_message_cursor, is_deleted) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,0)',
             ),
-            (tid, "core", "mcp_bridge", owner_bridge, "peer:claude_code",
-             "agent_messaging_plugin", "open", 0),
+            (tid, "core", "mcp_bridge", owner_bridge, "peer:claude_code", "agent_messaging_plugin", "open", 0),
         )
 
 
 def _seed_message(
-    provider: PostgresProvider, schema: str, *, mid: str, thread_id: str, cursor: int, text: str,
+    provider: PostgresProvider,
+    schema: str,
+    *,
+    mid: str,
+    thread_id: str,
+    cursor: int,
+    text: str,
 ) -> None:
     content = json.dumps([{"type": "text", "text": text}])
     with provider.get_transactional_connection() as conn, conn.cursor() as cur:
         cur.execute(
             cast(
                 LiteralString,
-                f'INSERT INTO "{schema}"."{_MESSAGE_TABLE}" '
-                "(id, namespace, thread_id, cursor, role, kind, content, is_deleted) "
-                "VALUES (%s,%s,%s,%s,%s,%s,%s,0)",
+                f'INSERT INTO "{schema}"."{_MESSAGE_TABLE}" (id, namespace, thread_id, cursor, role, kind, content, is_deleted) VALUES (%s,%s,%s,%s,%s,%s,%s,0)',
             ),
             (mid, "core", thread_id, cursor, "agent", "message", content),
         )

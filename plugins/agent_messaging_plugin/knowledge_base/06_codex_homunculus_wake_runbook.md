@@ -42,7 +42,7 @@ The wire path is:
    `queued_wake`, because Codex does not use the solet's
    `peer_registry` native wake adapter table.
 4. The Codex MCP bridge subprocess is registered as `agent_id="codex"`.
-   `mcp_bridge/forwarder.py` emits Codex peer/post events as
+   `plugins/agent_messaging_plugin/src/agent_messaging_plugin/mcp_bridge/event_emitter.py` emits Codex peer/post events as
    `notifications/solet/peer_message`.
 5. The patched Codex CLI has an `McpServerNotificationSink` threaded
    through `codex-rs/rmcp-client`, `codex-rs/codex-mcp`, and

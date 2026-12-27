@@ -75,6 +75,7 @@ _SPAWN_PARAMETERS = sorted(
         "visibility",
         "local_name",
         "report_by_seconds",
+        "ends_when_done",  # Session completion is part of the generic spawn verb.
         "transport",
         "provider_env",
         "degraded_hooks_acknowledged",
@@ -368,7 +369,7 @@ def case_s09_digest_normalization() -> None:
 
 def _direct_claim(fx: _Fixture, label: str) -> str:
     identity = SupplyIdentity(_ASKER, label, _INVOCATION, "sha256:direct", "", "supply-smoke")
-    row = managed_session_record(ManagedSessionSpec(agent_instance_id=f"agi-{label}", host="tmux", asker=_ASKER, label=label))
+    row = managed_session_record(ManagedSessionSpec(agent_instance_id=f"agi-{label}", host="tmux", asker=_ASKER, label=label, agent_runtime="claude_code"))
     claim = insert_started_claim_and_session(cast(Any, fx.state), identity, LaunchOwner(f"session-supply-{'0' * 32}", os.getpid(), "token"), row)
     return str(claim["id"])
 

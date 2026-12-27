@@ -68,6 +68,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Mapping
 
     from ananta.interfaces.state_management_interface import StateManagementInterface, StateTransaction
+    from ananta.interfaces.state_service_protocol import StateServiceProtocol
 
 from _real_state_fake import RealShapeState  # noqa: E402
 from ananta.config.core_schemas import CoreSchemaDefinitions  # noqa: E402
@@ -78,8 +79,8 @@ from ananta.types.column_types import ColumnType  # noqa: E402
 from ananta.types.schema_standardizer import SchemaStandardizer  # noqa: E402
 from ananta.types.schema_types import ColumnDefinition, IndexDefinition, SchemaDefinition, TableSchema  # noqa: E402
 from postgres_state_management_plugin.postgres_backend.ddl_renderer import resolve_index_name  # noqa: E402
-from postgres_state_management_plugin.postgres_backend.provider import serialize_value_for_txn  # noqa: E402
 from postgres_state_management_plugin.postgres_backend.schema_diff import diff_schema  # noqa: E402
+from postgres_state_management_plugin.postgres_backend.statement_values import serialize_value_for_txn  # noqa: E402
 from session_limits_smoke import add_cell, add_session, at, correct, fixture, put, typed  # noqa: E402
 
 from agent_messaging_plugin import schema as schema_module  # noqa: E402
@@ -418,7 +419,7 @@ def _check_insert_wakes_asker(state: StateManagementInterface, requested: str, e
 
 
 def _cas_spec() -> ManagedSessionSpec:
-    return ManagedSessionSpec(agent_instance_id="agi-cas-" + uuid4().hex, host="headless", asker="persisted " + uuid4().hex)
+    return ManagedSessionSpec(agent_instance_id="agi-cas-" + uuid4().hex, host="headless", asker="persisted " + uuid4().hex, agent_runtime="claude_code")
 
 
 def _check_returning_cas() -> None:
@@ -577,7 +578,7 @@ def _advance(asker: str, previous: ChangeToken, label: str) -> ChangeToken:
 
 def _check_asker_insert(fixture: RealShapeState, state: StateManagementInterface, instance: str, asker: str, initial: ChangeToken) -> ChangeToken:
 
-    spec = ManagedSessionSpec(agent_instance_id=instance, host="headless", asker=asker)
+    spec = ManagedSessionSpec(agent_instance_id=instance, host="headless", asker=asker, agent_runtime="claude_code")
     fixture.fail_next("write")
     _expect_error(lambda: insert_managed_session(state, spec), StateOperationError, "failed insert surfaces the provider error")
     insert_managed_session(state, replace(spec, agent_instance_id=instance + "-legacy", asker=""))
@@ -657,7 +658,7 @@ def _check_asker_end(state: StateManagementInterface, instance: str, asker: str,
 
 def _check_asker_gap(state: StateManagementInterface, asker: str, previous: ChangeToken) -> None:
 
-    spec = ManagedSessionSpec(agent_instance_id="agi-gap-" + uuid4().hex, host="headless", asker=asker)
+    spec = ManagedSessionSpec(agent_instance_id="agi-gap-" + uuid4().hex, host="headless", asker=asker, agent_runtime="claude_code")
     query = state.query_ordered
     plugin = AgentMessagingPlugin()
 
@@ -706,7 +707,7 @@ def _check_asker_audit_failure() -> None:
     state = cast("StateManagementInterface", fixture)
     asker = "audit fault"
     instance = "agi-audit-" + uuid4().hex
-    insert_managed_session(state, ManagedSessionSpec(agent_instance_id=instance, host="headless", asker=asker))
+    insert_managed_session(state, ManagedSessionSpec(agent_instance_id=instance, host="headless", asker=asker, agent_runtime="claude_code"))
     previous = asker_change_signal.read_token(asker)
     fixture.fail_next("write")
     _expect_error(
@@ -721,7 +722,7 @@ def _check_asker_audit_failure() -> None:
 def _check_asker_reconnect(state: StateManagementInterface, asker: str) -> None:
 
     instance = "agi-reconnect-" + uuid4().hex
-    insert_managed_session(state, ManagedSessionSpec(agent_instance_id=instance, host="operator", asker=asker))
+    insert_managed_session(state, ManagedSessionSpec(agent_instance_id=instance, host="operator", asker=asker, agent_runtime="claude_code"))
     backfill_registration(state, agent_instance_id=instance, agent_id="codex", agent_session_id="ases-" + instance)
     row = read_managed_session(state, instance)
     _check(end_session_record(state, row, why="bridge closed", observation=None, directed_by=BRIDGE_CLOSE_DIRECTED_BY), "bridge-close end wins its CAS")
@@ -807,6 +808,7 @@ def test_insert_and_read() -> None:
         spawned_by_instance_id="agi-spawner",
         spawned_by_role="Claude-C",
         directed_by="operator:none",
+        agent_runtime="claude_code",
     )
     insert_managed_session(state, spec)
     row = read_managed_session(state, "agi-spawn-1")
@@ -831,6 +833,7 @@ def test_list_filters() -> None:
             agent_instance_id="agi-spawn-1",
             label="label-x",
             host="headless",
+            agent_runtime="claude_code",
         ),
     )
     insert_managed_session(
@@ -839,6 +842,7 @@ def test_list_filters() -> None:
             agent_instance_id="agi-spawn-2",
             label="label-y",
             host="operator",
+            agent_runtime="claude_code",
         ),
     )
     label_x_rows = list_managed_sessions(state, {"label": "label-x"})
@@ -867,6 +871,7 @@ def test_transition_guards() -> None:
         ManagedSessionSpec(
             agent_instance_id="agi-spawn-1",
             host="headless",
+            agent_runtime="claude_code",
         ),
     )
 
@@ -955,6 +960,7 @@ def test_backfill_registration_fires_once() -> None:
         ManagedSessionSpec(
             agent_instance_id="agi-spawn-3",
             host="headless",
+            agent_runtime="claude_code",
         ),
     )
     backfill_registration(
@@ -988,6 +994,7 @@ def test_backfill_reconnect_does_not_refire() -> None:
         ManagedSessionSpec(
             agent_instance_id="agi-spawn-3",
             host="headless",
+            agent_runtime="claude_code",
         ),
     )
     backfill_registration(
@@ -1091,6 +1098,7 @@ def test_backfill_registration_recovers_spawn_id_from_agent_session_id() -> None
         ManagedSessionSpec(
             agent_instance_id="agi-spawn-recover",
             host="tmux",
+            agent_runtime="claude_code",
         ),
     )
     backfill_registration(
@@ -1129,6 +1137,7 @@ def test_backfill_registration_fallback_refuses_when_recovered_row_not_spawning(
         ManagedSessionSpec(
             agent_instance_id="agi-spawn-completed",
             host="tmux",
+            agent_runtime="claude_code",
         ),
     )
     backfill_registration(
@@ -1221,6 +1230,7 @@ def test_set_host_ref() -> None:
         ManagedSessionSpec(
             agent_instance_id="agi-spawn-3",
             host="headless",
+            agent_runtime="claude_code",
         ),
     )
     set_host_ref(state, agent_instance_id="agi-spawn-3", host_ref="driver-pid-4242")
@@ -1252,6 +1262,7 @@ def test_written_columns_are_declared() -> None:
             spawned_by_role="Claude-C",
             directed_by="operator:none",
             report_by_seconds=900,
+            agent_runtime="claude_code",
         ),
     )
     declared = set(get_managed_session_schema().columns)
@@ -1267,7 +1278,7 @@ def test_insert_managed_session_writes_no_former_column() -> None:
     state = _state()
     row = insert_managed_session(
         state,
-        ManagedSessionSpec(agent_instance_id="agi-no-unit", host="headless"),
+        ManagedSessionSpec(agent_instance_id="agi-no-unit", host="headless", agent_runtime="claude_code"),
     )
     _check(_FORMER_COLUMNS.isdisjoint(row), f"a spawned ledger row records no former column (found {sorted(_FORMER_COLUMNS & set(row))})")
 
@@ -1279,6 +1290,7 @@ def _attempt_fixture() -> tuple[StateManagementInterface, HostAttempt]:
         ManagedSessionSpec(
             agent_instance_id="agi-attempt",
             host="operator",
+            agent_runtime="claude_code",
         ),
     )
     return state, HostAttempt(
@@ -1409,7 +1421,7 @@ def test_registration_during_origin_completion() -> None:
         filters = query["filters"]
         if not inserted and filters.get("session_origin") == "unknown" and "lifecycle_state" in filters:
             inserted = True
-            written = insert_managed_session(state, ManagedSessionSpec(agent_instance_id="late-origin", host="tmux"))
+            written = insert_managed_session(state, ManagedSessionSpec(agent_instance_id="late-origin", host="tmux", agent_runtime="claude_code"))
             # The fake applies no column default; Postgres fills each NOT NULL column with a declared default that an insert omits.
             declared = schema_module.get_managed_session_schema().columns
             omitted = {name: column.default for name, column in declared.items() if column.not_null and column.default is not None and name not in written}
@@ -1587,7 +1599,7 @@ def _tables(state: StateManagementInterface) -> dict[str, Any]:
 def _install(fixture_state: Any, plugin: Any, definition: SchemaDefinition) -> None:
     manager = SchemaManager(fixture_state, plugin)
     manager.initialize_schemas([CoreSchemaDefinitions.get_key_value_store_schema(), definition])
-    fixture_state.set_schema_manager(manager)
+    fixture_state.fields.set_schema_manager(manager)
 
 
 _SESSION_TABLE = f"{AGENT_ROLE_BINDING_NAMESPACE}__{TABLE_MANAGED_SESSION}"
@@ -1623,7 +1635,7 @@ def _check_classified_rows(state: StateManagementInterface) -> None:
     _check(result == {"status": "completed", "updated": 4}, f"the classifier classifies the upgraded rows (result {result})")
     origins = {identity: read_managed_session(state, identity)["session_origin"] for identity in _HISTORICAL_SESSIONS}
     _check(origins == {identity: spec[4] for identity, spec in _HISTORICAL_SESSIONS.items()}, f"each upgraded row records the origin its inputs imply ({origins})")
-    marker = require_completed(state.get_key_value(AGENT_ROLE_BINDING_NAMESPACE, session_origin_backfill.SESSION_ORIGIN_MARKER), "read origin marker")
+    marker = require_completed(cast("StateServiceProtocol", state).key_values.get_key_value(AGENT_ROLE_BINDING_NAMESPACE, session_origin_backfill.SESSION_ORIGIN_MARKER), "read origin marker")
     _check(marker["found"] and marker["value"] == "history_scanned", f"the history checkpoint reads back as scanned ({marker})")
     _check(session_origin_backfill.read_session_origin_completion(state) == {"status": "completed"}, "origin completion reads back as completed")
     waiting = require_records(state.query_state(AGENT_ROLE_BINDING_NAMESPACE, {"table": TABLE_SESSION_DEPENDENCY, "filters": {"waiter_instance_id": "old-spawn"}}))
@@ -1652,7 +1664,7 @@ def check_private_pg_fresh_install() -> None:
         session_columns = set(tables[f"{namespace}__{TABLE_MANAGED_SESSION}"]["columns"])
         _check(session_columns.isdisjoint(_REMOVED_SESSION_COLUMNS) and set(_UPGRADE_INPUTS) <= session_columns, "a fresh install declares the three upgrade inputs and no work-model column")
         _check(all(f"{namespace}__{table}" not in tables for table in _RETIRED_TABLES), "a fresh install creates none of the retired tables")
-        insert_managed_session(state, ManagedSessionSpec(agent_instance_id="agi-fresh", host="headless", session_origin="spawned", label="fresh"))
+        insert_managed_session(state, ManagedSessionSpec(agent_instance_id="agi-fresh", host="headless", session_origin="spawned", label="fresh", agent_runtime="claude_code"))
         row = read_managed_session(state, "agi-fresh")
         _check((row["label"], row["session_origin"]) == ("fresh", "spawned"), "the store writes a session into the fresh schema")
         _check(session_origin_backfill.backfill_session_origins(state) == {"status": "completed", "updated": 0}, "a fresh install has nothing to classify")

@@ -5,32 +5,30 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional, Protocol, cast
-
-if TYPE_CHECKING:
-    from ananta.core.plugins.plugin_manager import PluginManager
+from typing import Optional, Protocol, cast
 
 from ananta.constants import (
-    DEFAULT_LOG_RETENTION_DAYS,
     DEFAULT_MAX_ACTIONS_PER_CYCLE,
     DEFAULT_MAX_CONSECUTIVE_ERRORS,
     PLUGIN_CLI_PATTERN,
     STATE_VERSION,
 )
-from ananta.core.config.config_manager import initialize_config
+from ananta.core.config.config_manager import deletion_hold_reason, initialize_config
 from ananta.core.config.environment_config import EnvironmentConfig
 from ananta.core.event_orchestrator import EventOrchestrator
+from ananta.core.orchestration.startup_sequence import write_failed_start
 from ananta.core.plugins.plugin_contracts import ActionStatus, ErrorCode, ErrorSeverity
 from ananta.core.root_manifest.diagnostic import emit_startup_diagnostic
+from ananta.core.runtime import start_limit
 from ananta.core.runtime.loop_lag import install_loop_lag_monitor
-from ananta.core.runtime.stack_dump import install_stack_dump_handler
+from ananta.core.runtime.stack_dump import install_stack_dump_handler, stack_dump_file
 from ananta.error_handling import (
     AnantaError,
     ResourceError,
     SystemError,
     ValidationError,
 )
-from ananta.logging_setup import purge_old_logs, setup_logging
+from ananta.logging_setup import configured_log_retention_days, purge_old_logs, setup_logging
 
 
 class HasPluginMethods(Protocol):
@@ -237,29 +235,30 @@ def _set_environment_variables(app_home: Path, actions: str) -> None:
         os.environ["STARTING_PROMPT"] = actions
 
 
-def _create_bootstrap_plugin_manager(logger: logging.Logger) -> "PluginManager":
-    """Create plugin manager via bootstrap manager."""
-    from ananta.core.services.bootstrap_manager import BootstrapManager
-
-    try:
-        bootstrap_manager = BootstrapManager()
-        bootstrap_services = bootstrap_manager.create_bootstrap_services()
-        return bootstrap_manager.create_plugin_manager(bootstrap_services)
-    except Exception as bootstrap_error:
-        logger.error(f"Phase 1 bootstrap failed: {bootstrap_error}")
-        raise
+class _ProcessRegistryReader(Protocol):
+    def get_registry_data(self) -> dict[str, object] | None: ...
 
 
-def _execute_service_transitions(orchestrator: EventOrchestrator, plugin_manager: "PluginManager") -> None:
-    """Execute full service transition from bootstrap to plugin mode."""
-    from ananta.core.services.service_transition_coordinator import (
-        HasServicesCollection,
-        ServiceTransitionCoordinator,
-    )
+class _HasProcessRegistryManager(Protocol):
+    _process_registry_manager: _ProcessRegistryReader | None
 
-    orchestrator_protocol = cast(HasServicesCollection, orchestrator)
-    coordinator = ServiceTransitionCoordinator(orchestrator_protocol, plugin_manager, config_manager=orchestrator.config)
-    coordinator.execute_full_transition_sync()
+
+def _require_process_registry(orchestrator: _HasProcessRegistryManager) -> None:
+    """Refuse the start when the orchestrator did not build the process registry."""
+    registry_manager = orchestrator._process_registry_manager
+    if registry_manager is None:
+        raise RuntimeError("ProcessRegistryManager not found in orchestrator - system initialization failed")
+
+    registry_data = registry_manager.get_registry_data()
+    process_count = 0
+    if registry_data is not None:
+        processes_obj = registry_data.get("processes", {})
+        if isinstance(processes_obj, dict):
+            process_count = len(processes_obj)
+
+    # Only service_interface processes = orchestrator skipped building
+    if process_count <= 10:
+        raise RuntimeError("ProcessRegistryManager exists but registry is empty.")
 
 
 def _get_logging_outputs(log_outputs: str | None) -> list[str]:
@@ -281,7 +280,7 @@ def _reinitialize_logging_after_transition(
     log_outputs: str | None,
     logger: logging.Logger,
 ) -> None:
-    """Reinitialize logging with state_service after Phase 2 transitions."""
+    """Reinitialize logging with state_service after Phase 2 setup."""
     if not hasattr(orchestrator, "state_service") or not orchestrator.state_service:
         return
 
@@ -302,7 +301,6 @@ def _reinitialize_logging_after_transition(
 
 def _execute_infrastructure_setup(
     orchestrator: EventOrchestrator,
-    plugin_manager: "PluginManager",
     app_home: Path,
     log_level: str,
     log_outputs: str | None,
@@ -310,12 +308,11 @@ def _execute_infrastructure_setup(
 ) -> None:
     """Execute Phase 2 infrastructure setup."""
     try:
-        _execute_service_transitions(orchestrator, plugin_manager)
+        _require_process_registry(cast(_HasProcessRegistryManager, orchestrator))
         orchestrator.initialize_database_after_schema_creation()
         _reinitialize_logging_after_transition(orchestrator, app_home, log_level, log_outputs, logger)
     except Exception as setup_error:
-        logger.error(f"Infrastructure setup failed: {setup_error}")
-        raise
+        raise RuntimeError(f"Infrastructure setup failed: {setup_error}") from setup_error
 
 
 def initialize_components_sync(app_home: Path, args: argparse.Namespace) -> tuple[logging.Logger, EventOrchestrator]:
@@ -334,14 +331,11 @@ def initialize_components_sync(app_home: Path, args: argparse.Namespace) -> tupl
     orchestrator = _initialize_orchestrator_sync(
         app_home=app_home,
         starting_prompt=args.actions,
-        max_consecutive_errors=args.max_consecutive_errors,
-        max_actions_per_cycle=args.max_actions_per_cycle,
         plugin_config=args.plugin_config,
-        default_inference_provider=args.default_inference_provider,
     )
 
-    plugin_manager = _create_bootstrap_plugin_manager(logger)
-    _execute_infrastructure_setup(orchestrator, plugin_manager, app_home, args.log_level, args.log_outputs, logger)
+    start_limit.step("infrastructure_setup")
+    _execute_infrastructure_setup(orchestrator, app_home, args.log_level, args.log_outputs, logger)
 
     return logger, orchestrator
 
@@ -376,9 +370,14 @@ def _initialize_logging_sync(*, app_home: Path, log_level: str, log_outputs: str
             log_level=numeric_log_level,
             enabled_outputs=enabled_outputs,
         )
-        files_deleted, bytes_freed = purge_old_logs(str(Path(app_home) / "data" / "logs"))
+        held = deletion_hold_reason()
+        if held is not None:
+            logger.error(held)
+            return logger
+        retention_days = configured_log_retention_days()
+        files_deleted, bytes_freed = purge_old_logs(str(Path(app_home) / "data" / "logs"), retention_days)
         if files_deleted:
-            logger.info(f"Log retention sweep: deleted {files_deleted} file(s) older than {DEFAULT_LOG_RETENTION_DAYS} days ({bytes_freed / 1024 / 1024:.1f} MB freed)")
+            logger.info(f"Log retention sweep: deleted {files_deleted} file(s) older than {retention_days} days ({bytes_freed / 1024 / 1024:.1f} MB freed)")
         return logger
     except Exception as e:
         raise SystemError(
@@ -394,40 +393,21 @@ def _initialize_orchestrator_sync(
     *,
     app_home: Path,
     starting_prompt: str,
-    max_consecutive_errors: int,
-    max_actions_per_cycle: int,
     plugin_config: dict[str, dict[str, object]],
-    default_inference_provider: str | None = None,
 ) -> EventOrchestrator:
-    logger = logging.getLogger(__name__)
     try:
         # Always use EventOrchestrator (legacy orchestrator removed)
         orchestrator = EventOrchestrator(
             starting_prompt=starting_prompt,
-            max_consecutive_errors=max_consecutive_errors,
-            max_actions_per_cycle=max_actions_per_cycle,
             plugin_config=plugin_config,
-            default_inference_provider=default_inference_provider,
         )
 
         # Load initial state while services are still in bootstrap mode
-        try:
-            orchestrator.state_manager.load_sync()
-        except Exception as load_error:
-            logger.error(f"Failed to load initial state: {load_error}")
-            import traceback
-
-            logger.error(f"Traceback: {traceback.format_exc()}")
-            raise
-
-        # Service transitions will be handled in Phase 2 by initialize_components_sync
+        start_limit.step("load_initial_state")
+        orchestrator.state_manager.load_sync()
 
         return orchestrator
     except Exception as e:
-        logger.error(f"Exception in _initialize_orchestrator: {e}")
-        import traceback
-
-        logger.error(f"Full traceback: {traceback.format_exc()}")
         raise SystemError(
             message=f"Failed to initialize orchestrator: {e}",
             error_code=ErrorCode.SYSTEM_GENERIC,
@@ -517,6 +497,7 @@ def _run_orchestrator_or_exit(app_home: Path, args: argparse.Namespace) -> None:
     fatal_logger = logging.getLogger(__name__)
     try:
         logger, orchestrator = initialize_components_sync(app_home, args)
+        start_limit.done()
         # F1 startup diagnostic — NEVER BLOCKING per the 2026-06-15 PT lock.
         # REPO_ROOT derives from app_home (canonical layout: <repo_root>/profile/...).
         emit_startup_diagnostic(logger, app_home.resolve().parent)
@@ -530,22 +511,10 @@ def _run_orchestrator_or_exit(app_home: Path, args: argparse.Namespace) -> None:
         # this is the clean process-exit point on the success path.
         sys.exit(orchestrator.sigterm_exit_code)
     except AnantaError as e:
-        import traceback
-
-        header = f"FATAL AnantaError during runtime: {e}"
-        print(header, file=sys.stderr)
-        fatal_logger.critical(header)
-        traceback.print_exc()
-        fatal_logger.critical("FATAL traceback:\n%s", traceback.format_exc())
+        write_failed_start(fatal_logger, f"FATAL AnantaError during runtime: {e}", e)
         sys.exit(1)
     except Exception as e:
-        import traceback
-
-        header = f"FATAL Exception during runtime: {e}"
-        print(header, file=sys.stderr)
-        fatal_logger.critical(header)
-        traceback.print_exc()
-        fatal_logger.critical("FATAL traceback:\n%s", traceback.format_exc())
+        write_failed_start(fatal_logger, f"FATAL Exception during runtime: {e}", e)
         sys.exit(1)
 
 
@@ -555,6 +524,7 @@ def sync_main() -> None:
     app_home = _setup_environment_or_exit(args)
     # `kill -USR1 <pid>` dumps every Python thread's stack (iss_e0648481).
     install_stack_dump_handler(app_home)
+    start_limit.begin(stack_dump_file())
     _run_orchestrator_or_exit(app_home, args)
 
 

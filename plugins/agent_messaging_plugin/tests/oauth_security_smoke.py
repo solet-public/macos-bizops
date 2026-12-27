@@ -40,6 +40,7 @@ import hashlib
 import logging
 import sys
 from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import Mock
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -53,11 +54,12 @@ if str(_SRC) not in sys.path:
 
 from ananta.core.services.call_context import CallContext
 from ananta.vault_core import (
-    VaultOAuthRegistry,
     project_oauth_client_metadata,
 )
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from macos_vault_plugin.keychain_secrets import KeychainSecrets
+from macos_vault_plugin.oauth_clients import OAuthClients
 from macos_vault_plugin.plugin import MacosVaultPlugin
 
 from agent_messaging_plugin.mcp_streamable.auth import HMAC_KEY_BYTE_LENGTH
@@ -109,7 +111,9 @@ class _FakeClientStore:
         return True
 
     def verify_oauth_client_credentials(
-        self, client_id: str, client_secret: str,
+        self,
+        client_id: str,
+        client_secret: str,
     ) -> dict[str, Any] | None:
         rec = self.records.get(client_id)
         if rec is None or rec.get("secret") != client_secret:
@@ -124,24 +128,32 @@ class _FakeRefreshStore:
         self.tokens: dict[str, dict[str, Any]] = {}
 
     def issue_oauth_refresh_token(
-        self, *, client_id: str, scopes: list[str], audience: str,
+        self,
+        *,
+        client_id: str,
+        scopes: list[str],
+        audience: str,
         ttl_seconds: int,
     ) -> str:
         token = f"refresh-{client_id}-{len(self.issued)}"
         self.issued.append(
             {
-                "client_id": client_id, "scopes": scopes,
-                "audience": audience, "ttl_seconds": ttl_seconds,
+                "client_id": client_id,
+                "scopes": scopes,
+                "audience": audience,
+                "ttl_seconds": ttl_seconds,
             },
         )
         self.tokens[token] = {
-            "client_id": client_id, "scopes": scopes,
+            "client_id": client_id,
+            "scopes": scopes,
             "audience": audience,
         }
         return token
 
     def consume_oauth_refresh_token(
-        self, cleartext: str,
+        self,
+        cleartext: str,
     ) -> dict[str, Any] | None:
         return self.tokens.pop(cleartext, None)
 
@@ -173,7 +185,9 @@ class _FakeOauthStore:
         return list(self.rows.values())
 
     def update_client_redirect_uris(
-        self, client_id: str, redirect_uris: list[str],
+        self,
+        client_id: str,
+        redirect_uris: list[str],
     ) -> bool:
         row = self.rows.get(client_id)
         if row is None:
@@ -182,7 +196,9 @@ class _FakeOauthStore:
         return True
 
     def record_client_token_use(
-        self, client_id: str, fields: Mapping[str, str],
+        self,
+        client_id: str,
+        fields: Mapping[str, str],
     ) -> bool:
         """Record last-use evidence on the in-memory record."""
         record = self.rows.get(client_id)
@@ -209,17 +225,22 @@ def _make_vault_plugin() -> MacosVaultPlugin:
     """
     plugin: MacosVaultPlugin = object.__new__(MacosVaultPlugin)
     fake_store = _FakeOauthStore()
-    plugin._oauth_clients_store = fake_store
-    plugin._oauth_refresh_tokens_store = fake_store
-    plugin._ensure_schema = lambda: None
+    client_store = Mock()
+    client_store.read_one.side_effect = lambda filters: fake_store.get_client(filters["client_id"])
+    client_store.insert.side_effect = fake_store.insert_client
+    client_store.delete.side_effect = lambda filters, **_kwargs: fake_store.delete_client(filters["client_id"])
+    client_store.read.side_effect = fake_store.list_clients
+    client_store.update.side_effect = lambda filters, fields: fake_store.record_client_token_use(filters["client_id"], fields)
+    client_store.rows = fake_store.rows
+    refresh_store = Mock()
+    refresh_store.read_one.side_effect = lambda filters: fake_store.tokens.get(filters["token_hash"])
+    refresh_store.insert.side_effect = fake_store.insert_token
+    refresh_store.delete.side_effect = lambda filters, **_kwargs: fake_store.consume_token(filters["token_hash"])
     plugin.logger = logging.getLogger("oauth_security_smoke.vault")
-    plugin._oauth_registry = VaultOAuthRegistry(
-        client_storage=fake_store,
-        refresh_store=fake_store,
-        b64_encode=lambda b: base64.b64encode(b).decode("ascii"),
-        b64_decode=lambda s: base64.b64decode(s.encode("ascii")),
-        logger=plugin.logger,
-    )
+    plugin._secrets = KeychainSecrets("macos_vault_plugin", None, plugin.logger)
+    plugin._secrets.store_impl = Mock(return_value={"action_status": "completed"})
+    plugin._oauth = OAuthClients(plugin._secrets, client_store, refresh_store, plugin.logger)
+    plugin._oauth.prepare_registry()
     return plugin
 
 
@@ -269,7 +290,9 @@ def _not_approved() -> dict[str, Any]:
         "redirect_uris": ["https://test.example.com/cb"],
         "operator_approved": False,
         "grant_types": [
-            "authorization_code", "client_credentials", "refresh_token",
+            "authorization_code",
+            "client_credentials",
+            "refresh_token",
         ],
         "secret": "shh-noapprove",
     }
@@ -284,25 +307,14 @@ def case_1_register_404_and_metadata_clean() -> None:
     client = TestClient(_build_app(store))
 
     r = client.post("/register", json={"client_name": "x"})
-    assert r.status_code == 404, (
-        f"/register returned {r.status_code}: {r.text}"
-    )
+    assert r.status_code == 404, f"/register returned {r.status_code}: {r.text}"
 
     meta = client.get("/.well-known/oauth-authorization-server").json()
-    assert "registration_endpoint" not in meta, (
-        f"metadata advertises registration_endpoint: {meta}"
-    )
-    assert "client_credentials" not in meta.get("grant_types_supported", []), (
-        f"metadata advertises client_credentials: "
-        f"{meta.get('grant_types_supported')}"
-    )
+    assert "registration_endpoint" not in meta, f"metadata advertises registration_endpoint: {meta}"
+    assert "client_credentials" not in meta.get("grant_types_supported", []), f"metadata advertises client_credentials: {meta.get('grant_types_supported')}"
     path_prmd = client.get("/.well-known/oauth-protected-resource/mcp/streamable")
-    assert path_prmd.status_code == 200, (
-        f"path-specific PRMD returned {path_prmd.status_code}: {path_prmd.text}"
-    )
-    assert path_prmd.json().get("resource") == "https://test.example.com/mcp/streamable", (
-        f"path-specific PRMD advertised wrong resource: {path_prmd.json()}"
-    )
+    assert path_prmd.status_code == 200, f"path-specific PRMD returned {path_prmd.status_code}: {path_prmd.text}"
+    assert path_prmd.json().get("resource") == "https://test.example.com/mcp/streamable", f"path-specific PRMD advertised wrong resource: {path_prmd.json()}"
 
 
 def case_2_unapproved_rejected_at_authorize() -> None:
@@ -321,9 +333,7 @@ def case_2_unapproved_rejected_at_authorize() -> None:
         },
         follow_redirects=False,
     )
-    assert r.status_code == 401, (
-        f"/authorize returned {r.status_code}: {r.text}"
-    )
+    assert r.status_code == 401, f"/authorize returned {r.status_code}: {r.text}"
     assert r.json().get("error") == "invalid_client", r.json()
 
 
@@ -355,9 +365,7 @@ def case_3_unapproved_rejected_at_token_authcode() -> None:
         },
         follow_redirects=False,
     )
-    assert auth_resp.status_code == 302, (
-        f"setup /authorize: {auth_resp.status_code} {auth_resp.text}"
-    )
+    assert auth_resp.status_code == 302, f"setup /authorize: {auth_resp.status_code} {auth_resp.text}"
     code = parse_qs(urlparse(auth_resp.headers["location"]).query)["code"][0]
     # Now revoke approval to test the token-endpoint guard.
     store.records[_not_approved()["client_id"]]["operator_approved"] = False
@@ -371,10 +379,7 @@ def case_3_unapproved_rejected_at_token_authcode() -> None:
             "client_id": "client-unapproved",
         },
     )
-    assert r.status_code == 401, (
-        f"/oauth/token authorization_code unapproved: "
-        f"{r.status_code}: {r.text}"
-    )
+    assert r.status_code == 401, f"/oauth/token authorization_code unapproved: {r.status_code}: {r.text}"
     assert r.json().get("error") == "invalid_client", r.json()
 
 
@@ -390,10 +395,7 @@ def case_4_unapproved_rejected_at_token_client_credentials() -> None:
             "client_secret": "shh-noapprove",
         },
     )
-    assert r.status_code == 401, (
-        f"/oauth/token client_credentials unapproved: "
-        f"{r.status_code}: {r.text}"
-    )
+    assert r.status_code == 401, f"/oauth/token client_credentials unapproved: {r.status_code}: {r.text}"
     assert r.json().get("error") == "invalid_client", r.json()
 
 
@@ -415,10 +417,7 @@ def case_5_unapproved_rejected_at_token_refresh() -> None:
             "client_id": "client-unapproved",
         },
     )
-    assert r.status_code == 401, (
-        f"/oauth/token refresh_token unapproved: "
-        f"{r.status_code}: {r.text}"
-    )
+    assert r.status_code == 401, f"/oauth/token refresh_token unapproved: {r.status_code}: {r.text}"
     assert r.json().get("error") == "invalid_client", r.json()
 
 
@@ -436,9 +435,7 @@ def case_6_approved_missing_cc_rejected() -> None:
             "client_secret": record["secret"],
         },
     )
-    assert r.status_code == 400, (
-        f"/oauth/token cc w/o stored grant: {r.status_code}: {r.text}"
-    )
+    assert r.status_code == 400, f"/oauth/token cc w/o stored grant: {r.status_code}: {r.text}"
     assert r.json().get("error") == "unauthorized_client", r.json()
 
 
@@ -476,12 +473,8 @@ def case_7_approved_missing_refresh_grant_omits_refresh_token() -> None:
     assert r.status_code == 200, r.text
     body = r.json()
     assert "access_token" in body, f"no access_token: {body}"
-    assert "refresh_token" not in body, (
-        f"refresh_token leaked despite grant_types omission: {body}"
-    )
-    assert rs.issued == [], (
-        f"refresh store called despite grant_types omission: {rs.issued}"
-    )
+    assert "refresh_token" not in body, f"refresh_token leaked despite grant_types omission: {body}"
+    assert rs.issued == [], f"refresh store called despite grant_types omission: {rs.issued}"
 
 
 # ─── Cases 8-11 (vault action + projection per design §4) ──────────────────
@@ -523,14 +516,16 @@ def case_8_register_default_sets_operator_approved_and_grants() -> None:
     data = result["data"]
     assert data["operator_approved"] is True, data
     assert data["grant_types"] == [
-        "authorization_code", "refresh_token",
+        "authorization_code",
+        "refresh_token",
     ], data
     # The stored row should also carry both fields:
-    fake_store = cast("_FakeOauthStore", plugin._oauth_clients_store)
+    fake_store = cast("_FakeOauthStore", plugin._oauth.clients_store)
     stored = fake_store.rows[data["client_id"]]
     assert stored["operator_approved"] is True, stored
     assert stored["grant_types"] == [
-        "authorization_code", "refresh_token",
+        "authorization_code",
+        "refresh_token",
     ], stored
 
 
@@ -559,9 +554,7 @@ def case_9_register_invalid_grant_types_rejected() -> None:
     )
     assert result_empty["action_status"] == "error", result_empty
     err_empty = result_empty["error"]
-    assert err_empty is not None and "at least one" in err_empty["message"], (
-        err_empty
-    )
+    assert err_empty is not None and "at least one" in err_empty["message"], err_empty
 
     # Non-list grant_types should be rejected.
     result_non_list = _do_register(
@@ -586,20 +579,23 @@ def case_10_lookup_and_verify_both_project_new_fields() -> None:
     )
     assert reg["action_status"] == "completed", reg
     cid = str(reg["data"]["client_id"])
-    secret = str(reg["data"]["client_secret"])
+    stored_key, secret, *_ = cast("Mock", plugin._secrets.store_impl).call_args.args
+    assert reg["data"]["client_secret_vault_key"] == stored_key
 
     looked_up = plugin.lookup_oauth_client(cid)
     assert looked_up is not None, "lookup_oauth_client returned None"
     assert looked_up["operator_approved"] is True, looked_up
     assert looked_up["grant_types"] == [
-        "authorization_code", "client_credentials",
+        "authorization_code",
+        "client_credentials",
     ], looked_up
 
     verified = plugin.verify_oauth_client_credentials(cid, secret)
     assert verified is not None, "verify_oauth_client_credentials returned None"
     assert verified["operator_approved"] is True, verified
     assert verified["grant_types"] == [
-        "authorization_code", "client_credentials",
+        "authorization_code",
+        "client_credentials",
     ], verified
 
     # Wrong-secret path returns None (and never leaks fields).
@@ -610,28 +606,50 @@ def case_10_lookup_and_verify_both_project_new_fields() -> None:
 def case_11_missing_operator_approved_projects_false() -> None:
     """Projection treats missing/non-True operator_approved as False."""
     row_missing: dict[str, object] = {
-        "client_name": "x", "scopes": [], "redirect_uris": [],
+        "client_name": "x",
+        "scopes": [],
+        "redirect_uris": [],
     }
-    assert _project_oauth_client_metadata(
-        "c", row_missing,
-    )["operator_approved"] is False
+    assert (
+        _project_oauth_client_metadata(
+            "c",
+            row_missing,
+        )["operator_approved"]
+        is False
+    )
     # Non-bool truthy must also fail closed (Codex insistence).
     row_truthy_non_bool: dict[str, object] = {**row_missing, "operator_approved": 1}
-    assert _project_oauth_client_metadata(
-        "c", row_truthy_non_bool,
-    )["operator_approved"] is False
+    assert (
+        _project_oauth_client_metadata(
+            "c",
+            row_truthy_non_bool,
+        )["operator_approved"]
+        is False
+    )
     row_none: dict[str, object] = {**row_missing, "operator_approved": None}
-    assert _project_oauth_client_metadata(
-        "c", row_none,
-    )["operator_approved"] is False
+    assert (
+        _project_oauth_client_metadata(
+            "c",
+            row_none,
+        )["operator_approved"]
+        is False
+    )
     row_false: dict[str, object] = {**row_missing, "operator_approved": False}
-    assert _project_oauth_client_metadata(
-        "c", row_false,
-    )["operator_approved"] is False
+    assert (
+        _project_oauth_client_metadata(
+            "c",
+            row_false,
+        )["operator_approved"]
+        is False
+    )
     row_string: dict[str, object] = {**row_missing, "operator_approved": "true"}
-    assert _project_oauth_client_metadata(
-        "c", row_string,
-    )["operator_approved"] is False
+    assert (
+        _project_oauth_client_metadata(
+            "c",
+            row_string,
+        )["operator_approved"]
+        is False
+    )
 
 
 # ─── Extended coverage (beyond design §4) ──────────────────────────────────
@@ -639,18 +657,26 @@ def case_11_missing_operator_approved_projects_false() -> None:
 
 def case_12_projection_grant_types_empty_when_malformed() -> None:
     row: dict[str, object] = {
-        "client_name": "x", "scopes": [], "redirect_uris": [],
+        "client_name": "x",
+        "scopes": [],
+        "redirect_uris": [],
         "operator_approved": True,
         "grant_types": "not-a-list",  # malformed
     }
     assert _project_oauth_client_metadata("c", row)["grant_types"] == []
     row_missing: dict[str, object] = {
-        "client_name": "x", "scopes": [], "redirect_uris": [],
+        "client_name": "x",
+        "scopes": [],
+        "redirect_uris": [],
         "operator_approved": True,
     }
-    assert _project_oauth_client_metadata(
-        "c", row_missing,
-    )["grant_types"] == []
+    assert (
+        _project_oauth_client_metadata(
+            "c",
+            row_missing,
+        )["grant_types"]
+        == []
+    )
 
 
 def case_13_sm_projection_symmetric_with_default() -> None:
@@ -665,13 +691,13 @@ def case_13_sm_projection_symmetric_with_default() -> None:
     default_proj = _project_oauth_client_metadata("c", row)
     sm_proj = _sm_project("c", row)
     for k in (
-        "client_id", "operator_approved", "grant_types",
-        "scopes", "redirect_uris",
+        "client_id",
+        "operator_approved",
+        "grant_types",
+        "scopes",
+        "redirect_uris",
     ):
-        assert default_proj[k] == sm_proj[k], (
-            f"projection mismatch on {k}: "
-            f"default={default_proj[k]!r} sm={sm_proj[k]!r}"
-        )
+        assert default_proj[k] == sm_proj[k], f"projection mismatch on {k}: default={default_proj[k]!r} sm={sm_proj[k]!r}"
 
 
 # ─── Runner ────────────────────────────────────────────────────────────────

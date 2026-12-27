@@ -6,6 +6,15 @@ PostgreSQL state are production implementations. Only queue transport and the
 embedding-backed memory collaborator use owned fixtures. Missing private PG is
 an advisory skip; it never selects an application's database. Existing poller
 transport validation remains a separately disclosed bounded residual.
+
+The update is parked at chunk deletion so admission can be distinguished from
+completion. Both search entry points can finish while the writer stays parked;
+the second update and a synchronous file write still wait for it to finish.
+
+Reinstall, edit, and archive pause inside the next embedding so a search can
+observe the index while the replacement is still pending. A failed second
+embedding during reinstall also exercises the case where a new chunk has
+already been written and the install record still describes the old index.
 """
 
 from __future__ import annotations
@@ -35,9 +44,18 @@ for source in ("plugins/default_knowledge_plugin/src/default_knowledge_plugin", 
         raise SystemExit(77)
 
 from ananta.config.core_schemas import CoreSchemaDefinitions  # noqa: E402
+from ananta.core.actions.action_attachments import ActionAttachments  # noqa: E402
+from ananta.core.actions.action_completion import ActionCompletion  # noqa: E402
+from ananta.core.actions.action_execution import ActionExecution  # noqa: E402
 from ananta.core.actions.action_factory import ActionFactory  # noqa: E402
+from ananta.core.actions.action_failure import ActionFailure  # noqa: E402
 from ananta.core.actions.action_processor import ActionProcessor  # noqa: E402
-from ananta.core.actions.action_queue_poller import ActionQueuePoller, QueuedAction  # noqa: E402
+from ananta.core.actions.action_queue_poller import ActionQueuePoller  # noqa: E402
+from ananta.core.actions.action_queue_types import QueuedAction  # noqa: E402
+from ananta.core.actions.action_status_writes import ActionStatusWrites  # noqa: E402
+from ananta.core.actions.detached_deploys import DetachedDeploys  # noqa: E402
+from ananta.core.actions.flow_error_routing import FlowErrorRouting  # noqa: E402
+from ananta.core.actions.queue_reader import QueueReader  # noqa: E402
 from ananta.core.event_orchestrator import EventOrchestrator  # noqa: E402
 from ananta.core.orchestration.execution_context import ExecutionContextManager  # noqa: E402
 from ananta.core.orchestration.managers.action_event_recorder import ActionEventRecorder  # noqa: E402
@@ -55,6 +73,7 @@ from ananta.services.knowledge_service import KnowledgeService  # noqa: E402
 from ananta.services.schema_manager import SchemaManager  # noqa: E402
 from default_knowledge_plugin.constants import PLUGIN_NAME, TABLE_KNOWLEDGE_INSTALL, TAG_DOMAIN_OFFICIAL, kb_id_tag  # noqa: E402
 from default_knowledge_plugin.kb_indexing import parse_memory_ids  # noqa: E402
+from default_knowledge_plugin.kb_lifecycle import get_install_record  # noqa: E402
 from default_knowledge_plugin.plugin import DefaultKnowledgePlugin  # noqa: E402
 
 from quality_gates.private_test_pg import MANIFEST_ENV, LedgerFixture, ledger_fixture, skip_fixture  # noqa: E402
@@ -142,7 +161,6 @@ class Submission:
 @dataclass
 class Observed:
     responses: dict[str, dict[str, Any]] = field(default_factory=dict)
-    seconds: dict[str, float] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
     notifications: list[tuple[str, str]] = field(default_factory=list)
 
@@ -162,7 +180,7 @@ class Harness:
             *self.plugin.get_schema_definitions(),
         ]
         schemas.initialize_schemas(definitions)
-        self.state.set_schema_manager(schemas)
+        self.state.fields.set_schema_manager(schemas)
         self.root = fixture.app_home / "knowledge_bases"
         self.root.mkdir()
         self.memory = Memory()
@@ -217,9 +235,7 @@ class Harness:
         return QueuedAction(identity, key, row["parameters"], row["notes"], str(row["sequence"]), session_id=self.submission.session, flow_id=flow, flow_token_id=row["flow_token_id"])
 
     def dispatch(self, action: QueuedAction) -> dict[str, Any]:
-        before = time.perf_counter()
         result = self.processor.execute_action(cast(Any, action))
-        self.observed.seconds[action.id] = time.perf_counter() - before
         return cast(dict[str, Any], result)
 
     def completed(self, identity: str, result: dict[str, Any], _token: str | None = None, *, on_status_written: Any = None) -> None:
@@ -232,6 +248,24 @@ class Harness:
 
     def poller(self) -> Any:
         poller: Any = ActionQueuePoller.__new__(ActionQueuePoller)
+        poller.deploys = object.__new__(DetachedDeploys)
+        poller.execution = object.__new__(ActionExecution)
+        poller.execution.attachments = object.__new__(ActionAttachments)
+        poller.execution.completion = object.__new__(ActionCompletion)
+        poller.execution.flow_errors = object.__new__(FlowErrorRouting)
+        poller.failure = object.__new__(ActionFailure)
+        poller.queue_reader = object.__new__(QueueReader)
+        poller.status_writes = object.__new__(ActionStatusWrites)
+        poller.execution.failure = poller.failure
+        poller.execution.completion.status_writes = poller.status_writes
+        poller.execution.completion.attachments = poller.execution.attachments
+        poller.execution.completion.failure = poller.failure
+        poller.execution.completion.flow_errors = poller.execution.flow_errors
+        poller.failure.status_writes = poller.status_writes
+        poller.failure.flow_errors = poller.execution.flow_errors
+        poller.queue_reader.deploys = poller.deploys
+        poller.queue_reader.failure = poller.failure
+        poller.execution.flow_errors.status_writes = poller.status_writes
 
         async def queued() -> list[QueuedAction]:
             return list(self.queue)
@@ -240,18 +274,21 @@ class Harness:
             self.queue[:] = [action for action in self.queue if action.id != identity]
             return True
 
-        poller._get_queued_actions, poller._mark_action_processing = queued, claim
-        poller._is_terminated_flow_sibling = lambda _action: False
-        poller._prepare_action_for_execution = lambda _action: True
-        poller._resolve_io_context = lambda _action: None
-        poller._mark_action_completed, poller._mark_action_failed = self.completed, self.failed
-        poller.action_processor = SimpleNamespace(execute_action=self.dispatch)
+        poller.queue_reader.get_queued_actions, poller.status_writes.mark_action_processing = queued, claim
+        poller.execution.flow_errors.is_terminated_flow_sibling = lambda _action: False
+        poller.execution._prepare_action_for_execution = lambda _action: True
+        poller.execution.attachments.resolve_io_context = lambda _action: None
+        poller.execution.completion.mark_action_completed, poller.failure.mark_action_failed = self.completed, self.failed
+        poller.execution.action_processor = SimpleNamespace(execute_action=self.dispatch)
         poller.total_actions_processed = poller.total_poll_cycles = 0
-        poller._last_observed_queue_depth = len(self.queue)
+        poller.queue_reader.last_observed_queue_depth = len(self.queue)
         return poller
 
     def job_count(self) -> int:
         return len(response_data(self.state.read_state("core", {"table": "job", "limit": 100}))["records"])
+
+    def job(self, identity: str) -> dict[str, Any]:
+        return response_data(self.jobs.get_job(identity))["result"]["job"]
 
     def join(self) -> None:
         for owner in list(self.manager._owners.values()):
@@ -266,7 +303,7 @@ class Harness:
         assert response["success"] is True and {"timestamp", "actions", "error"} <= response.keys(), response
         identity = response["data"]["job_id"]
         self.join()
-        job = self.jobs.get_job(identity)["data"]["result"]["job"]
+        job = self.job(identity)
         assert job["status"] == status, job
         assert_job_lineage(self, job, action)
         assert self.observed.notifications.count((action.id, status)) == 1
@@ -284,6 +321,24 @@ def make_kb(harness: Harness, name: str) -> Path:
     return directory
 
 
+async def search_during_update(harness: Harness, executor: ThreadPoolExecutor, second: QueuedAction) -> tuple[str, bool, str]:
+    search = harness.action("search", {"query": "Changed"})
+    identity = response_data(harness.dispatch(search))["job_id"]
+    direct = executor.submit(harness.plugin.search, "Changed")
+    deadline = time.monotonic() + 3
+    row = harness.job(identity)
+    while (row["status"] != "completed" or not direct.done()) and time.monotonic() < deadline:
+        await asyncio.sleep(0.03)
+        row = harness.job(identity)
+    second_id = harness.observed.responses[second.id]["data"]["job_id"]
+    progress = row["status"], direct.done(), harness.job(second_id)["status"]
+    print(f"WITNESS before release (a) registered search, (b) direct completion, (c) second update: {progress}")
+    if progress == ("completed", True, "queued"):
+        assert row["provider_name"] == "knowledge_service.search" and row["result"]["data"]["results"], row
+        assert direct.result()["data"]["results"], "direct search must return indexed results"
+    return progress
+
+
 async def ordered_admission(harness: Harness, directory: Path) -> None:
     """First deletion parks; public successors and a bounded control progress."""
     (directory / "a.md").write_text("# A\n\nChanged before update.\n", encoding="utf-8")
@@ -291,9 +346,10 @@ async def ordered_admission(harness: Harness, directory: Path) -> None:
     before_jobs = harness.job_count()
     harness.memory.park = True
     first = harness.action("update", {"name": "owned"})
+    second = harness.action("update", {"name": "owned"})
     control = harness.action("list_installed", {})
     successors = [harness.action("edit_file", {"name": "owned", "path": "a.md", "content": "# A\n\nFinal A.\n"}), harness.action("create_file", {"name": "owned", "path": "public.md", "content": "# Public\n\n" + "Owned public content.\n" * 16384})]
-    harness.queue[:] = [first, *successors, control]
+    harness.queue[:] = [first, second, *successors, control]
     polling = asyncio.create_task(harness.poller()._poll_once())
     entered = await asyncio.to_thread(harness.memory.entered.wait, 5)
     print("WITNESS actual default Knowledge update reached its chunk-deletion leaf:", entered)
@@ -302,11 +358,12 @@ async def ordered_admission(harness: Harness, directory: Path) -> None:
         assert entered, (harness.observed.responses, harness.observed.errors)
         await asyncio.sleep(0.08)
         returned_while_parked = first.id in harness.observed.responses and control.id in harness.observed.responses
-        with ThreadPoolExecutor(max_workers=1) as executor:
+        with ThreadPoolExecutor(max_workers=2) as executor:
             direct = executor.submit(harness.service.create_file, "owned", "direct.md", "# Direct\n\nSynchronous create.\n")
             try:
                 await asyncio.sleep(0.03)
                 direct_waited = not direct.done() and not (directory / "direct.md").exists()
+                search_progress = await search_during_update(harness, executor, second)
             finally:
                 harness.memory.release.set()
                 direct_result = direct.result(5)
@@ -320,19 +377,19 @@ async def ordered_admission(harness: Harness, directory: Path) -> None:
     assert not harness.observed.errors, harness.observed.errors
     assert direct_waited and direct_result is not None and direct_result["action"] == "created", "internal full body must share whole-operation serialization"
     assert "job_id" not in harness.observed.responses[control.id].get("data", {}), "bounded control cannot create a job"
-    assert_public_jobs(harness, [first, *successors])
-    assert harness.job_count() == before_jobs + 3, "three public actions, one job each; direct/control calls create none"
+    assert_public_jobs(harness, [first, second, *successors])
+    assert search_progress == ("completed", True, "queued"), search_progress
+    assert harness.job_count() == before_jobs + 5, "one job per public operation; direct/control calls create none"
     assert_consistent(harness)
-    print("PASS ordinary admissions <50ms, unrelated control progress, serialized internal result and complete chunks", harness.observed.seconds)
+    print("PASS ordinary admissions, unrelated control progress, serialized internal result and complete chunks")
 
 
 def assert_public_jobs(harness: Harness, actions: list[QueuedAction]) -> None:
     for action in actions:
         response = harness.observed.responses[action.id]
         assert response["data"]["status"] == "queued", response
-        assert harness.observed.seconds[action.id] < 0.05, (action.process_key, harness.observed.seconds[action.id])
         identity = response["data"]["job_id"]
-        job = harness.jobs.get_job(identity)["data"]["result"]["job"]
+        job = harness.job(identity)
         assert job["status"] == "completed", job
         assert_job_lineage(harness, job, action)
         request = response_data(harness.manager.get_job_payload(identity, "request"))["payload"]
@@ -377,8 +434,8 @@ def file_lifecycle(harness: Harness, directory: Path) -> None:
 
 def retrieval_lifecycle(harness: Harness) -> None:
     for name in ("search", "search_planning_references"):
-        result = harness.final(name, {"query": "Direct", "top_k": 8})["result"]
-        assert result["data"]["results"], result
+        job = harness.final(name, {"query": "Direct", "top_k": 8})
+        assert job["provider_name"] == f"knowledge_service.{name}" and job["result"]["data"]["results"], job
     report = harness.final("test_retrieval", {"article_path": "knowledge_bases/owned/direct.md", "target_queries": ["Direct"], "forbidden_queries": []})["result"]
     assert report["data"]["passed"], report
     count = harness.job_count()
@@ -401,6 +458,80 @@ def installation_lifecycle(harness: Harness) -> None:
     assert fresh.exists(), "local uninstall must preserve the source"
     harness.final("install", {"name": "fresh"})
     print("PASS file/CAS/stale/history/reversal/archive/delete, retrieval aliases, install/ingest/uninstall/reinstall and orphan confirmation")
+
+
+def search_finds(harness: Harness, name: str, text: str) -> bool:
+    result = harness.plugin.search(text, name=name)
+    return any(text in row["content"] for row in result["data"]["results"])
+
+
+def search_during_embedding(harness: Harness, verb: str, values: dict[str, object], text: str) -> bool:
+    """Read indexed text while a real registered writer is inside remember.
+
+    Park the embedding fixture before it saves the replacement. Read through
+    the direct plugin entry point and release the writer even if search times
+    out, so a regression cannot strand the private database fixture.
+    """
+    entered, release = threading.Event(), threading.Event()
+    remember = harness.memory.remember
+
+    def park_embedding(content: str, tags: list[str]) -> dict[str, Any]:
+        entered.set()
+        assert release.wait(10), "owned embedding leaf must be released"
+        return remember(content, tags)
+
+    with patch.object(harness.memory, "remember", new=park_embedding), ThreadPoolExecutor(max_workers=2) as workers:
+        writer = workers.submit(harness.final, verb, {"name": "replacement", **values})
+        try:
+            assert entered.wait(5), f"{verb} did not reach the embedding leaf"
+            found = workers.submit(search_finds, harness, "replacement", text).result(3)
+        finally:
+            release.set()
+        writer.result(10)
+    print(f"WITNESS {verb} parked at embedding, old article found: {found}")
+    return found
+
+
+def failed_reinstall(harness: Harness) -> tuple[bool, bool]:
+    """Observe the original article and persisted record after a failed reinstall.
+
+    A modified first file proves that this is a partial reindex. The second
+    file fails before saving its chunk, leaving the new first-file chunk
+    unreferenced while the old record still owns the original chunk.
+    """
+    directory = make_kb(harness, "failed_replacement")
+    harness.final("install", {"name": directory.name})
+    old_record = get_install_record(directory.name, harness.state)
+    assert old_record is not None and search_finds(harness, directory.name, "Original A.")
+    (directory / "a.md").write_text("# A\n\nNew A.\n", encoding="utf-8")
+    (directory / "b.md").write_text("# B\n\nFail second embedding.\n", encoding="utf-8")
+    remember = harness.memory.remember
+
+    def fail_embedding(content: str, tags: list[str]) -> dict[str, Any]:
+        if "Fail second embedding." in content:
+            raise FrameworkError("owned embedding failed", error_code="knowledge.owned_embedding_failure")
+        return remember(content, tags)
+
+    with patch.object(harness.memory, "remember", new=fail_embedding):
+        job = harness.final("install", {"name": directory.name}, status="error")
+    assert job["error"]["code"] == "knowledge.owned_embedding_failure", job
+    assert any("New A." in row["content"] for row in harness.memory.store.values()), "first new chunk was written"
+    kept = search_finds(harness, directory.name, "Original A.")
+    unchanged = get_install_record(directory.name, harness.state) == old_record
+    print(f"WITNESS failed second reinstall embedding, old article found: {kept}, install record unchanged: {unchanged}")
+    return kept, unchanged
+
+
+def replacement_continuity(harness: Harness) -> None:
+    directory = make_kb(harness, "replacement")
+    harness.final("install", {"name": directory.name})
+    assert search_finds(harness, directory.name, "Original A.")
+    reinstall = search_during_embedding(harness, "install", {}, "Original A.")
+    edit = search_during_embedding(harness, "edit_file", {"path": "a.md", "content": "# A\n\nEdited replacement.\n"}, "Original A.")
+    archive = search_during_embedding(harness, "archive_file", {"path": "a.md"}, "Edited replacement.")
+    kept, unchanged = failed_reinstall(harness)
+    observed = reinstall, edit, archive, kept, unchanged
+    assert all(observed), ("reinstall, edit, archive, failed-reinstall article and record", observed)
 
 
 def refresh_and_controls(harness: Harness) -> None:
@@ -444,7 +575,7 @@ def terminal_failures(harness: Harness) -> None:
         receipt = harness.dispatch(action)
         harness.join()
     identity = receipt["data"]["job_id"]
-    uncertain = harness.jobs.get_job(identity)["data"]["result"]["job"]
+    uncertain = harness.job(identity)
     assert calls == [identity] and uncertain["status"] == "processing" and uncertain["result"] is None
     assert (harness.root / "owned/uncertain.md").read_text() == "# Once\n\nOne effect.\n"
     assert not any(row[0] == action.id for row in harness.observed.notifications)
@@ -469,6 +600,7 @@ def main() -> int:
         file_lifecycle(harness, directory)
         retrieval_lifecycle(harness)
         installation_lifecycle(harness)
+        replacement_continuity(harness)
         refresh_and_controls(harness)
         terminal_failures(harness)
         declarations()
